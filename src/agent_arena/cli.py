@@ -61,6 +61,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("swarm", help="operate the desktop graph scheduler and its workers")
 
     hack = commands.add_parser("hack", help="one fast, demo-first adversarial cycle")
     _add_run_arguments(hack)
@@ -336,6 +337,10 @@ def _open_path(path: Path, print_only: bool) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
+    if raw[:1] == ["swarm"]:
+        from .control.swarm_cli import main as swarm_main
+
+        return swarm_main(raw[1:])
     if raw[:1] == ["gui"]:
         from .gui import main as gui_main
 

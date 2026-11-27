@@ -1,0 +1,11 @@
+{
+  "kind": "preflight-only",
+  "checked_utc": "2026-11-27T19:11:50.029897+00:00",
+  "provider": "claude",
+  "cli_version": "2.1.323",
+  "authentication": "subscription",
+  "available": false,
+  "blocker": "overage_unverified",
+  "evidence": "Claude Code auth status confirmed first-party Max. The interactive /usage command requires workspace trust in this checkout. Current overage settings remain unknown.",
+  "inference_calls": 0
+}

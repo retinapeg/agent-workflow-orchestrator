@@ -1,0 +1,68 @@
+{
+  "started_utc": "2026-11-27T19:08:00.462608+00:00",
+  "finished_utc": "2026-11-27T19:08:04.350282+00:00",
+  "provider": "codex",
+  "cli_version": "0.171.0",
+  "authentication": "subscription",
+  "kind": "live-single-task-smoke",
+  "quota_preflight": {
+    "source": "account/rateLimits/read",
+    "primary_percent_used": 9,
+    "rate_limit_reached": false
+  },
+  "request": {
+    "role": "independent solver",
+    "round": 0,
+    "objective": "Multiply 6 by 7.",
+    "task": "Return the decimal integer as the entire answer string. Respond with an object containing answer, evidence and proposals; use empty arrays if appropriate.",
+    "inputs": [],
+    "instructions": "Use only the public task text."
+  },
+  "resource_budget": {
+    "attempts": 1,
+    "timeout_seconds": 50
+  },
+  "result": {
+    "status": "completed",
+    "text": "{\"answer\": \"42\", \"evidence\": [], \"proposals\": []}",
+    "error": null,
+    "requested_model": "gpt-6.1-sol",
+    "model": null,
+    "version": "0.171.0",
+    "usage": {
+      "input_tokens": 9594,
+      "output_tokens": 23,
+      "total_tokens": 9617
+    },
+    "cli_reported_cost_usd": null,
+    "api_equivalent_cost_usd": null,
+    "cash_cost_usd": null,
+    "duration_seconds": 3.887343291018624
+  },
+  "deterministic_check": {
+    "criterion": "answer string equals 42",
+    "passed": true
+  },
+  "events": [
+    {
+      "type": "thread.started",
+      "item_type": null
+    },
+    {
+      "type": "item.completed",
+      "item_type": "error"
+    },
+    {
+      "type": "turn.started",
+      "item_type": null
+    },
+    {
+      "type": "item.completed",
+      "item_type": "agent_message"
+    },
+    {
+      "type": "turn.completed",
+      "item_type": null
+    }
+  ]
+}

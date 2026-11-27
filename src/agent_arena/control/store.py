@@ -1,20 +1,23 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import secrets
 import sqlite3
 import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any, TextIO
 
 
 def uid(prefix: str) -> str:
     return prefix + "_" + secrets.token_hex(8)
 
 
-def encode(value):
+def encode(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
 
@@ -61,11 +64,118 @@ def issue_pairing_code(home: Path, issued_by="host"):
     return code, codes[-1]["expires"]
 
 
-class Store:
+def acquire_scheduler_lock(home: Path, wait_seconds: float = 0) -> TextIO:
+    lock = (home / "scheduler.lock").open("a")
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return lock
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                lock.close()
+                raise RuntimeError("Another scheduler owns this state directory") from None
+            time.sleep(0.5)
+
+
+class Ledger:
+    """SQLite transaction, command replay and audit primitives shared by both task types."""
+
     def __init__(self, home: Path):
         self.home = home.expanduser().resolve()
         self.home.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = self.home / "control.sqlite3"
+
+    def scheduler_lock(self) -> TextIO:
+        return acquire_scheduler_lock(self.home)
+
+    def connect(self, timeout: float = 10.0) -> sqlite3.Connection:
+        """A connection that waits up to ``timeout`` seconds for another writer's lock."""
+        db = sqlite3.connect(self.path, timeout=timeout, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+        return db
+
+    @contextlib.contextmanager
+    def transaction(self, timeout: float = 10.0) -> Iterator[sqlite3.Connection]:
+        db = self.connect(timeout)
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def event(self, db: sqlite3.Connection, kind: str, **data: Any) -> None:
+        db.execute(
+            "INSERT INTO events(time,kind,data) VALUES(?,?,?)",
+            (time.time(), kind, encode({"schema": 1, **data})),
+        )
+
+    def command(self, key: str, payload: Any, callback: Callable[[sqlite3.Connection], Any]) -> Any:
+        if not key or len(key) > 128:
+            raise ValueError("An idempotency key is required")
+        digest = hashlib.sha256(encode(payload).encode()).hexdigest()
+        with self.transaction() as db:
+            old = db.execute("SELECT * FROM commands WHERE key=?", (key,)).fetchone()
+            if old:
+                if old["digest"] != digest:
+                    raise Conflict("Idempotency key reused for a different command")
+                return json.loads(old["response"])
+            result = callback(db)
+            db.execute("INSERT INTO commands VALUES(?,?,?)", (key, digest, encode(result)))
+            return result
+
+    def backup(self, destination: Path):
+        if destination.exists():
+            raise ValueError("Backup destination must be new")
+        with contextlib.closing(self.connect()) as src, sqlite3.connect(destination) as dst:
+            src.backup(dst)
+        os.chmod(destination, 0o600)
+
+
+class Store(Ledger):
+    @classmethod
+    def open_existing(cls, home: Path) -> Store:
+        """Attach to a current engineering ledger without creating, migrating or archiving it."""
+        root = home.expanduser().resolve()
+        path = root / "control.sqlite3"
+        if not path.is_file():
+            raise ValueError(f"no enrolled engineering ledger at {path}")
+        required = TABLES | {
+            "meta",
+            "commands",
+            "events",
+            "task_dependencies",
+            "sessions",
+            "messages",
+        }
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+            if not required <= tables:
+                raise ValueError("selected home requires the current engineering ledger schema")
+            schema = db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
+            migrated = db.execute(
+                "SELECT 1 FROM meta WHERE key=?", (ARCHIVE_PROOF_MIGRATION,)
+            ).fetchone()
+            columns = {r[1] for r in db.execute("PRAGMA table_info(sessions)")}
+            if (
+                schema != ("1",)
+                or not migrated
+                or not {"id", "label", "created", "last_seen", "away_since"} <= columns
+            ):
+                raise ValueError("engineering ledger requires migration by its existing controller")
+        # The ordinary constructor runs migrations. Attach only after the read-only checks pass.
+        store = cls.__new__(cls)
+        store.home, store.path = root, path
+        return store
+
+    def __init__(self, home: Path):
+        super().__init__(home)
         with self.connect() as db:
             db.executescript("""
             PRAGMA journal_mode=WAL;
@@ -139,27 +249,6 @@ class Store:
         self.path.chmod(0o600)
         archive_proof_projects(self)
 
-    def connect(self, timeout=10.0):
-        """A connection that waits up to ``timeout`` seconds for another writer's lock."""
-        db = sqlite3.connect(self.path, timeout=timeout, isolation_level=None)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
-        db.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
-        return db
-
-    @contextlib.contextmanager
-    def transaction(self, timeout=10.0):
-        db = self.connect(timeout)
-        try:
-            db.execute("BEGIN IMMEDIATE")
-            yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
-
     @staticmethod
     def unpack(row):
         if row is None:
@@ -191,26 +280,6 @@ class Store:
                 db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()[0]
             )
 
-    def event(self, db, kind, **data):
-        db.execute(
-            "INSERT INTO events(time,kind,data) VALUES(?,?,?)",
-            (time.time(), kind, encode({"schema": 1, **data})),
-        )
-
-    def command(self, key, payload, callback):
-        if not key or len(key) > 128:
-            raise ValueError("An idempotency key is required")
-        digest = hashlib.sha256(encode(payload).encode()).hexdigest()
-        with self.transaction() as db:
-            old = db.execute("SELECT * FROM commands WHERE key=?", (key,)).fetchone()
-            if old:
-                if old["digest"] != digest:
-                    raise Conflict("Idempotency key reused for a different command")
-                return json.loads(old["response"])
-            result = callback(db)
-            db.execute("INSERT INTO commands VALUES(?,?,?)", (key, digest, encode(result)))
-            return result
-
     def update_task(self, db, task, state, reason, **extra):
         data = {
             k: v
@@ -223,13 +292,6 @@ class Store:
             (state, encode(data), task["id"]),
         )
         self.event(db, "task.changed", task_id=task["id"], state=state, reason=reason)
-
-    def backup(self, destination: Path):
-        if destination.exists():
-            raise ValueError("Backup destination must be new")
-        with contextlib.closing(self.connect()) as src, sqlite3.connect(destination) as dst:
-            src.backup(dst)
-        os.chmod(destination, 0o600)
 
 
 ARCHIVE_PROOF_MIGRATION = "migration.archive_proof_projects"

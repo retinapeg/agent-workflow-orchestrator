@@ -164,9 +164,14 @@ def add_account(store, name, provider, config_home=None, model=None):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Arena mobile build control")
-    parser.add_argument("--home", type=Path, default=DEFAULT_HOME)
+    parser = argparse.ArgumentParser(description="Arena engineering build control")
+    parser.add_argument(
+        "--home", type=Path, help=f"existing control home (default: {DEFAULT_HOME})"
+    )
     sub = parser.add_subparsers(dest="command", required=True)
+    from . import build_cli
+
+    build_cli.add_parser(sub)
     for command in ["serve", "start"]:
         p = sub.add_parser(command)
         p.add_argument("--port", type=int)
@@ -227,6 +232,12 @@ def main(argv=None):
     p.add_argument("--origin")
     p.add_argument("--keep-awake", action="store_true")
     args = parser.parse_args(argv)
+    if args.command == "build":
+        if args.home is None:
+            parser.error("build needs --home PATH for the intended engineering ledger")
+        return build_cli.run(args)
+    if args.home is None:
+        args.home = DEFAULT_HOME
     if args.command == "prune-workspaces":
         if not (math.isfinite(args.days) and args.days >= 0):
             parser.error("--days must be a number of days, zero or more")

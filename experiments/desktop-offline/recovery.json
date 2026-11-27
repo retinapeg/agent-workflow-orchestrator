@@ -1,0 +1,367 @@
+{
+  "attempts": [
+    {
+      "end": 1795807079.499656,
+      "id": "attempt_633cbd054a34e4c1",
+      "result": {
+        "api_equivalent_cost_usd": null,
+        "cash_cost_usd": null,
+        "cli_reported_cost_usd": null,
+        "duration_seconds": 0.024825082975439727,
+        "error": null,
+        "model": "scripted-v1",
+        "requested_model": null,
+        "status": "completed",
+        "text": "{\"answer\": \"41\", \"evidence\": [], \"proposals\": []}",
+        "trace": {
+          "events": [
+            "fixture"
+          ],
+          "filtered": true,
+          "stderr_bytes": 0,
+          "stderr_capture_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stderr_truncated": false,
+          "stdout_bytes": 50,
+          "stdout_capture_sha256": "e2dcf3a1b6f8557354060bedd6ae04dc441ba5c4b8d8f266e39d106284375f26",
+          "stdout_truncated": false
+        },
+        "usage": {
+          "input_tokens": null,
+          "output_tokens": null,
+          "total_tokens": null
+        },
+        "version": "scripted-v1",
+        "worker_confirmed": true
+      },
+      "start": 1795807079.386066,
+      "task": "t1"
+    },
+    {
+      "end": 1795807147.52634,
+      "id": "attempt_813d23542dcc33c2",
+      "result": {
+        "error": "lease_expired",
+        "status": "failed",
+        "termination_confirmed": false,
+        "usage": null
+      },
+      "start": 1795807079.5008562,
+      "task": "t2"
+    },
+    {
+      "end": 1795807147.666798,
+      "id": "attempt_e4ba9834bf0610a7",
+      "result": {
+        "api_equivalent_cost_usd": null,
+        "cash_cost_usd": null,
+        "cli_reported_cost_usd": null,
+        "duration_seconds": 0.025269500009017065,
+        "error": null,
+        "model": "scripted-v1",
+        "requested_model": null,
+        "status": "completed",
+        "text": "{\"answer\": \"41\", \"evidence\": [], \"proposals\": []}",
+        "trace": {
+          "events": [
+            "fixture"
+          ],
+          "filtered": true,
+          "stderr_bytes": 0,
+          "stderr_capture_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stderr_truncated": false,
+          "stdout_bytes": 50,
+          "stdout_capture_sha256": "e2dcf3a1b6f8557354060bedd6ae04dc441ba5c4b8d8f266e39d106284375f26",
+          "stdout_truncated": false
+        },
+        "usage": {
+          "input_tokens": null,
+          "output_tokens": null,
+          "total_tokens": null
+        },
+        "version": "scripted-v1",
+        "worker_confirmed": true
+      },
+      "start": 1795807147.534522,
+      "task": "t2"
+    },
+    {
+      "end": 1795807147.760213,
+      "id": "attempt_7007b41108ce47e8",
+      "result": {
+        "api_equivalent_cost_usd": null,
+        "cash_cost_usd": null,
+        "cli_reported_cost_usd": null,
+        "duration_seconds": 0.024897625000448897,
+        "error": null,
+        "model": "scripted-v1",
+        "requested_model": null,
+        "status": "completed",
+        "text": "{\"answer\": \"41\", \"evidence\": [], \"proposals\": []}",
+        "trace": {
+          "events": [
+            "fixture"
+          ],
+          "filtered": true,
+          "stderr_bytes": 0,
+          "stderr_capture_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stderr_truncated": false,
+          "stdout_bytes": 50,
+          "stdout_capture_sha256": "e2dcf3a1b6f8557354060bedd6ae04dc441ba5c4b8d8f266e39d106284375f26",
+          "stdout_truncated": false
+        },
+        "usage": {
+          "input_tokens": null,
+          "output_tokens": null,
+          "total_tokens": null
+        },
+        "version": "scripted-v1",
+        "worker_confirmed": true
+      },
+      "start": 1795807147.668007,
+      "task": "t3"
+    }
+  ],
+  "coordinator": "local",
+  "coordinator_killed_at": 1795807079.5744052,
+  "coordinator_pid": 49125,
+  "earlier_development_trial": {
+    "attempts": [
+      {
+        "end": 1795806828.6697128,
+        "id": "attempt_78ef121701739d82",
+        "result": {
+          "api_equivalent_cost_usd": null,
+          "cash_cost_usd": null,
+          "cli_reported_cost_usd": null,
+          "duration_seconds": 0.024700333015061915,
+          "error": null,
+          "model": "scripted-v1",
+          "requested_model": null,
+          "status": "completed",
+          "text": "{\"answer\": \"41\", \"evidence\": [], \"proposals\": []}",
+          "usage": {
+            "input_tokens": null,
+            "output_tokens": null,
+            "total_tokens": null
+          },
+          "version": "scripted-v1",
+          "worker_confirmed": true
+        },
+        "start": 1795806828.580672,
+        "task": "t1"
+      },
+      {
+        "end": 1795806896.950444,
+        "id": "attempt_7b6e73ca45a2409b",
+        "result": {
+          "error": "lease_expired",
+          "status": "failed",
+          "usage": null
+        },
+        "start": 1795806828.6709619,
+        "task": "t2"
+      },
+      {
+        "end": 1795806897.080378,
+        "id": "attempt_802ad5fb971dcc8d",
+        "result": {
+          "api_equivalent_cost_usd": null,
+          "cash_cost_usd": null,
+          "cli_reported_cost_usd": null,
+          "duration_seconds": 0.02466741600073874,
+          "error": null,
+          "model": "scripted-v1",
+          "requested_model": null,
+          "status": "completed",
+          "text": "{\"answer\": \"41\", \"evidence\": [], \"proposals\": []}",
+          "usage": {
+            "input_tokens": null,
+            "output_tokens": null,
+            "total_tokens": null
+          },
+          "version": "scripted-v1",
+          "worker_confirmed": true
+        },
+        "start": 1795806896.956945,
+        "task": "t2"
+      },
+      {
+        "end": 1795806897.165353,
+        "id": "attempt_8a73d677c8823375",
+        "result": {
+          "api_equivalent_cost_usd": null,
+          "cash_cost_usd": null,
+          "cli_reported_cost_usd": null,
+          "duration_seconds": 0.023601499997312203,
+          "error": null,
+          "model": "scripted-v1",
+          "requested_model": null,
+          "status": "completed",
+          "text": "{\"answer\": \"41\", \"evidence\": [], \"proposals\": []}",
+          "usage": {
+            "input_tokens": null,
+            "output_tokens": null,
+            "total_tokens": null
+          },
+          "version": "scripted-v1",
+          "worker_confirmed": true
+        },
+        "start": 1795806897.081611,
+        "task": "t3"
+      }
+    ],
+    "coordinator": "local",
+    "coordinator_killed_at": 1795806828.753831,
+    "coordinator_pid": 48409,
+    "final_attempts_per_node": [
+      1,
+      2,
+      1
+    ],
+    "fixture": "scripted-v1, two independent jobs and one join, parallel=1",
+    "graph_state": "verified",
+    "guardian_and_child_confirmed_gone_at": 1795806830.771956,
+    "guardian_pid": 48412,
+    "interrupted_attempt": "attempt_7b6e73ca45a2409b",
+    "lease_time_advanced": false,
+    "original_completed_attempt": "attempt_78ef121701739d82",
+    "original_lease_expiry": 1795806896.6709619,
+    "provider_pid": 48413,
+    "restart_at": 1795806830.774733,
+    "retry_claimed_at": 1795806896.956945,
+    "run": "swarm_d2e6bd2b09dd1bcb",
+    "signal": "SIGKILL",
+    "source_head": "0f0b05e5c9f27669b58ebcc35c774e50f83a074c",
+    "source_note": "Live development branch. Source digests bound the files at launch and after return; the coordinator retained its imported modules, later worker subprocesses loaded their on-disk version.",
+    "source_paths_changed_during_trial": [
+      "src/agent_arena/control/swarm.py",
+      "src/agent_arena/control/swarm_runtime.py",
+      "src/agent_arena/control/swarm_transport.py",
+      "src/agent_arena/providers/swarm_cli.py",
+      "tests/control/test_swarm_runtime.py"
+    ],
+    "source_sha256_at_end": {
+      "src/agent_arena/control/swarm.py": "61820a1b632af20e4588c3f619ca664aedc0852b0bd83110e38d3be83a94a9f3",
+      "src/agent_arena/control/swarm_runtime.py": "defba858a95b8e09973ed3fb6d57e626e5422a43bb2d4dd52d92f16a8c7e1b52",
+      "src/agent_arena/control/swarm_transport.py": "3809d9a7f212fae8b48cd5405040ccce9db989c9045514cf42c32ce5e89cb7bf",
+      "src/agent_arena/process.py": "8a2670220772d4933d343ac41c4027b7337fae4ca5487ace95ab25f760c6296a",
+      "src/agent_arena/providers/swarm_cli.py": "8f60e1a2fe5d1d8063d984481ffc0940af2b8a6dd6daa328e3525b82657d1c60",
+      "tests/control/test_swarm_runtime.py": "debd9c81c49b4dc5deb2f17e72ad583a35b756bc81d0f23b68ff328e59301706"
+    },
+    "source_sha256_at_start": {
+      "src/agent_arena/control/swarm.py": "a09c68bcbd1f1b09b17c1757cded1c0757db2f5f4c385fb6073c21e34ed489dd",
+      "src/agent_arena/control/swarm_runtime.py": "1d12bbd5cfddc04f0cc2eed66198eb724e48ab8f1c67852e053d2a72790b012f",
+      "src/agent_arena/control/swarm_transport.py": "b71822bff17c3eafcf773e38c1afdbaa8170aab9f7849aef01273c9d7a17252e",
+      "src/agent_arena/process.py": "8a2670220772d4933d343ac41c4027b7337fae4ca5487ace95ab25f760c6296a",
+      "src/agent_arena/providers/swarm_cli.py": "e46f84ef40ed9633bafc2231fe5361fed7d155b3655ded2de1ea5bb690b11cf9",
+      "tests/control/test_swarm_runtime.py": "d94abd941fddd80a4ce0ea87cbe2f68967fe6a914d7ab5c228e0953b1c29ff57"
+    },
+    "verification": [
+      {
+        "artifact": "attempt_8a73d677c8823375",
+        "checker": "public_exact_utf8_sha256",
+        "expected_sha256": "3d914f9348c9cc0ff8a79716700b9fcd4d2f3e711608004eb8f138bcba7f14d9",
+        "observed_sha256": "3d914f9348c9cc0ff8a79716700b9fcd4d2f3e711608004eb8f138bcba7f14d9",
+        "passed": true,
+        "task": "t3"
+      }
+    ]
+  },
+  "final_attempts_per_node": [
+    1,
+    2,
+    1
+  ],
+  "fixture": "scripted-v1, two independent jobs and one join, parallel=1",
+  "graph_state": "verified",
+  "guardian_and_child_confirmed_gone_at": 1795807081.60179,
+  "guardian_pid": 49128,
+  "interrupted_attempt": "attempt_813d23542dcc33c2",
+  "lease_time_advanced": false,
+  "original_completed_attempt": "attempt_633cbd054a34e4c1",
+  "original_lease_expiry": 1795807147.5008562,
+  "provider_pid": 49129,
+  "restart_at": 1795807081.603203,
+  "retry_claimed_at": 1795807147.534522,
+  "run": "swarm_73b34f95b23e9efd",
+  "signal": "SIGKILL",
+  "snapshot_sources_sha256": {
+    "src/agent_arena/__init__.py": "1342896c0d3d900672b8ba7d2ea5398a32d607b4fbfab631edfb409ef4ff6720",
+    "src/agent_arena/__main__.py": "307299fda7b77d22c64cb51430ec75e5f59d78e9c948786afb3b2544fe45e4b7",
+    "src/agent_arena/acquisition/__init__.py": "09f5cbcff640139af35fffa61ac956d013ec43ed3a1fbe8a0c4f7c454f1e03b0",
+    "src/agent_arena/acquisition/__main__.py": "62b3a6487b90605028b8d94dfd6279323f13932291e7d861b8d1c89d8df3d039",
+    "src/agent_arena/acquisition/core.py": "392a11731dd649f9156576eb6263521432bb0df1b38279df98f8420ca3101026",
+    "src/agent_arena/acquisition/data.py": "12fa8e827f39638eaad4e4ebec29d806e6e228231c0a61d0f51e43d05b406c75",
+    "src/agent_arena/acquisition/evaluation.py": "0758ece9c14c061425d1b1bd30e38b0ae6bb7ec2f388721ae57751f0a554da6c",
+    "src/agent_arena/acquisition/web.py": "b10640c4fb668b1da8ad40e437fcc0011431ff6c16136da260ced1a7a0869b2e",
+    "src/agent_arena/adaptive.py": "af953b6fd2fde7a469c86a1d86f39d481e306565223dc3a9cda860c36d5c24fa",
+    "src/agent_arena/audit.py": "2dd6fbc3d5b27546875ec71c2df88e04ab2f9d94efba0f19237fe110999b03c8",
+    "src/agent_arena/batch.py": "64b7439225dadb0ad84e76bb58d477c3e34593630d8542a49ffb65c4fdd1bc23",
+    "src/agent_arena/cli.py": "aed9ff2e9d3a3519341852bf0d225718d1bb0969336a2aa32011c1a87f19f3cc",
+    "src/agent_arena/config.py": "a3c6417bd10f6d56d9464c621293938475ebacc39a1eda6796b57f07a24fb4c5",
+    "src/agent_arena/control/__init__.py": "4e442ff542865928f5a92a19507204666435bbf4621de4b4f6c26a4714400724",
+    "src/agent_arena/control/__main__.py": "3ec1266b92d7ace8cc3982d801129a9eca5a1bc4927bbee03ded4573ca1c41dc",
+    "src/agent_arena/control/activation.py": "f2de11dae2db0735a26920bd0de6e4b9656f12719e3c6e284d461cf6159a5a91",
+    "src/agent_arena/control/api.py": "78949187ba085a1d9221b61cc8faf9dd7d64a0f001d8b6da5cd8b26f59d2c0dc",
+    "src/agent_arena/control/configuration.py": "f85c0329330fa84a8388814b5ae84bc9e25e826a34a195576cbe00db24f021d6",
+    "src/agent_arena/control/conversation.py": "8abd0906af06331c6d42ee74ad3c68d0e5f9b96629971762454ba8b806db60b5",
+    "src/agent_arena/control/diagnostics.py": "e1d6576fe28b158a549279f6e6266a257921d62f8a8ca92816c77d34b3d684ac",
+    "src/agent_arena/control/discovery.py": "653c34e76e64c4b4c1939f463edf3d7d7d61eb498944169d14fadb9af05e39c8",
+    "src/agent_arena/control/engine.py": "d01e2ee15c78b512417c538400aa6c8f89329eaf951bfae66351f8953716724d",
+    "src/agent_arena/control/enrolment.py": "ec72351620c89ec177bfe251226619968709398aba32e43496644396c57ce2c1",
+    "src/agent_arena/control/intent.py": "c8a48fe1db4a467d1e632266cecb5edf57a15158ba553fccf51072fe7380ea53",
+    "src/agent_arena/control/livetail.py": "18ed0ef60d883b0b037550677093f19a81016f559e3eff8b5953b5530b23adc2",
+    "src/agent_arena/control/planning.py": "c662a9dec7a6befbd8c4764e97e6131b14687a23874306704b27c2988b44aa10",
+    "src/agent_arena/control/provisioning.py": "186263dc2bae1d54281ab91edb2734ef07f0977da77238b53ae9485c99112c7a",
+    "src/agent_arena/control/publication.py": "739dc7ca6ad6dbcfb12defa5403ee93032874c60fb19ecafeda4c52b1017c608",
+    "src/agent_arena/control/recovery.py": "21ca22703591fdaf34877a41025fd3071780ddb3de6c41f9ede1e3b7c9d4f669",
+    "src/agent_arena/control/redaction.py": "36b3a0dedd4a085713790154e57d6464b7fcb2728cfbaa7a7054235f312829c3",
+    "src/agent_arena/control/remote.py": "9ba032232d05c23644ca38a52408f62acb90178101cb3c23dd8b78d0ef3c5e74",
+    "src/agent_arena/control/routing.py": "9fe36662e139a26e72cc08962207a8e4b18c352a3bcfec66e22114178c1ddc9a",
+    "src/agent_arena/control/status.py": "95484db6b0c70b4e951ca33fac8243286ae2e629a2d7a8e0e26a806c39e191cb",
+    "src/agent_arena/control/store.py": "19f94a5506e9978dc9b3bc1e1b5a021605ea4e934264d1024b8626472d799615",
+    "src/agent_arena/control/story.py": "81a3fe0d89a75fc5576a3c584dd547f31fbbb8177c52a0eaebd875580c51c9a4",
+    "src/agent_arena/control/structured_build.py": "1e9af186add75d6666be27f13ee563649da61336cb12c6b22d70a9a57ed6bbc0",
+    "src/agent_arena/control/swarm.py": "2ca3b5ed13a2563899cab627055c36fd90e2793fb4c29157c16f2d8bc7518617",
+    "src/agent_arena/control/swarm_cli.py": "cff450a564fb748989e109dedc706dd0c28fb614925c093fa71e28ece17caed2",
+    "src/agent_arena/control/swarm_runtime.py": "defba858a95b8e09973ed3fb6d57e626e5422a43bb2d4dd52d92f16a8c7e1b52",
+    "src/agent_arena/control/swarm_transport.py": "165714435bef2da6f258f88a65de4cbbf324309c83493fe7c4ebcda9727d5e41",
+    "src/agent_arena/control/titles.py": "a4c8103a56750fd389a77b616c3dc87c81e82c688353ccda8078ebd2afc51b57",
+    "src/agent_arena/control/views.py": "8456b38cac980e3488a3cca21f08002105dba352b7a807260cbbf7c1e9dd64af",
+    "src/agent_arena/control/worker.py": "4f0f176f4945f2eaae90006e8e72b9558e7d84248d44a9a022bb63036f3f52ae",
+    "src/agent_arena/control/workspaces.py": "f95cb53bb2b0fe2bfbe4e097b5629fba2e2e1adef81d1c8a5af3492084aec23e",
+    "src/agent_arena/errors.py": "6069c095a46ec284e56c02a24f015796e70d3e396a16de05c35a53b8932c44ac",
+    "src/agent_arena/evaluator.py": "67b5bd5ecf6b29f9e91bc788d0ae25f01903c7ecccf1ee7248155540063eb034",
+    "src/agent_arena/gitops.py": "27ee581bf82b55a8a630ef0d1a4af05c6d43d919ff2ba7d6774206a22d9e7bc8",
+    "src/agent_arena/gui.py": "52df3f53d7d4b425f66a67957447e2d92e33109e5d074f2e98484074a89dbf89",
+    "src/agent_arena/integration.py": "0e34b89e3e5843c40bc2006f4e1a4d73a4441f2bbe46388c6fd9f19177fb71e7",
+    "src/agent_arena/ledger.py": "e330032ad3e9dfcf158e8ea2a5028237a886f6e6180c2f598194fae91cd9158e",
+    "src/agent_arena/models.py": "41018eed76bcd7ad2e8f1bfc9a8e24324e2faadf3371991debeae6ccf2708cb3",
+    "src/agent_arena/orchestrator.py": "c5c3f2801360e375590bbf2e37bd4f64175ae71f403ad8bed1e6c28e17bb3643",
+    "src/agent_arena/pricing.py": "685b8047f9c03d88ec9c94463373d74c6a0a2447b293ed57d3a447c4c9927cdc",
+    "src/agent_arena/process.py": "8a2670220772d4933d343ac41c4027b7337fae4ca5487ace95ab25f760c6296a",
+    "src/agent_arena/prompting.py": "25f4ad0d688991d1f4d6a426c33a2dd2a7c9b44eca2ebbc880322b6b1a11603e",
+    "src/agent_arena/prompts/__init__.py": "27a63ccf803def9e25ca60472fafb5aa6fec38b08685659d2b94bb38476df9f5",
+    "src/agent_arena/providers/__init__.py": "e513d8f4c284eb9ed2c0271a0da1d1f798a6a32a1f851a2898a4ec189d403c69",
+    "src/agent_arena/providers/api.py": "87c7203ba6dcc713a79675101a44384a201979ff64c5efb363e32bcdb5489bf8",
+    "src/agent_arena/providers/base.py": "67be3ed8073170203476d576cfec1ec37c508ed2bfbe4bf82b6802e1542cc0b6",
+    "src/agent_arena/providers/cli.py": "94e09c68e964cc45c4028d9ff96510ec1625164df8a6b5b32a102ecccbc60a77",
+    "src/agent_arena/providers/scripted.py": "e0525a5423367a47f9fd7418e77139192c5142b6c92787e6b698e06b3b5eb2e6",
+    "src/agent_arena/providers/swarm_cli.py": "8f60e1a2fe5d1d8063d984481ffc0940af2b8a6dd6daa328e3525b82657d1c60",
+    "src/agent_arena/run_mode.py": "acfb6cb25d70cc48c0527b3ab7c19e8f56c2cbd2660aee1355ded7d302507209",
+    "src/agent_arena/scoring.py": "19e5901685b22745b40f66660dfa260b03000145d0a40754a75bc6c4f4c0d7fb",
+    "tests/control/test_swarm_runtime.py": "2fff02aa70af77690e993e62ab14c08287854a541f9de6b1367e25dbd7a73b30"
+  },
+  "source_head": "0f0b05e5c9f27669b58ebcc35c774e50f83a074c",
+  "source_note": "All Python source files and the trial fixture frozen in a temporary snapshot before starting. Their SHA-256 digests were identical after the run.",
+  "verification": [
+    {
+      "artifact": "attempt_7007b41108ce47e8",
+      "checker": "public_exact_utf8_sha256",
+      "expected_sha256": "3d914f9348c9cc0ff8a79716700b9fcd4d2f3e711608004eb8f138bcba7f14d9",
+      "observed_sha256": "3d914f9348c9cc0ff8a79716700b9fcd4d2f3e711608004eb8f138bcba7f14d9",
+      "passed": true,
+      "task": "t3"
+    }
+  ]
+}

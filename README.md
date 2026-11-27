@@ -1,4 +1,68 @@
-# Autobuild (agent-workflow-orchestrator)
+# Agent Workflow Orchestrator
+
+Run a bounded group of text agents from Terminal. Independent solvers work on the same objective. A critic can inspect their answers, a synthesiser joins them, and Python checks the final answer against a supplied SHA-256 digest. SQLite records each call and its dependencies so you can inspect a failure or resume interrupted work. See the [current verification record](STATE.md) and [architecture decision](docs/DESKTOP_SWARM_ADR.md).
+
+## Run the offline example
+
+From the repository root, use Python 3.11 or newer.
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+team swarm doctor
+```
+
+The example below uses scripted workers. Their first answer is deliberately wrong so you can inspect the failed check and the next round. The expected digest is SHA-256 of the two UTF-8 bytes `42`.
+
+```sh
+RUN=$(team swarm submit 'What is six times seven? Return just the integer.' \
+  --agent offline --agent offline --synthesiser offline \
+  --answer-sha256 73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049)
+team swarm start "$RUN"
+team swarm events "$RUN"
+team swarm resources "$RUN"
+```
+
+In the [recorded offline experiment](experiments/desktop-offline/summary.json), both zero-refinement runs failed the check, and both runs allowed one repair verified `42`. The four runs made 12 scripted calls in total. [Design and reproduction steps](experiments/desktop-offline/manifest.json)
+
+For a subscription run, `doctor` distinguishes local CLI sign-in from permission to dispatch. Check the account's billing controls for paid overage or credit consumption after the included allowance. Once disabled, set `ARENA_CLAUDE_OVERAGE_DISABLED=1` or `ARENA_CODEX_OVERAGE_DISABLED=1` in the environment of the worker using that account. The variable records your confirmation. It cannot change the provider's billing settings.
+
+Use providers marked available in `doctor`, for example `--agent codex:mathematical_reasoner --agent claude:independent_solver --critic codex --synthesiser claude`. The command accepts repeatable `--model PROVIDER=MODEL` overrides. The Gemini CLI adapter currently blocks live dispatch while its included entitlement cannot be verified. Google moved individual/free and AI Pro/Ultra subscribers off Gemini CLI on 18 June 2026. [Provider decision and source](docs/DESKTOP_SWARM_ADR.md)
+
+Use `--adaptive` with at least two `--agent` entries to try the first solver alone. A passed public check ends the run immediately. A failed or missing check opens the independent branches and a join. Use `--repair-critic PROVIDER` for a critic who only runs after a failed check. Specify public development checks here. Held-out grading belongs outside the solver and scheduler loop.
+
+## Operate a run
+
+| Task | Terminal command |
+| --- | --- |
+| Save an objective and print its run ID | `team swarm submit 'OBJECTIVE' --agent codex` |
+| Start or resume in the foreground | `team swarm start RUN` or `team swarm resume RUN` |
+| Inspect active agents and graph dependencies | `team swarm agents [RUN]` and `team swarm graph RUN` |
+| Follow ordered events in another Terminal | `team swarm events RUN --follow` |
+| Pause new dispatches while active tasks drain | `team swarm pause RUN` |
+| Change the provider of a pending task in a ready or paused graph | `team swarm reassign RUN TASK PROVIDER` |
+| Cancel a required task or the whole run | `team swarm cancel RUN TASK` or `team swarm cancel RUN` |
+| Request a global stop, then later allow new runs | `team swarm stop` then `team swarm clear-stop` |
+| Probe and register an existing private SSH destination | `team swarm worker-add AIR_ALIAS --capacity 2` |
+| Clear a quota hold after the provider confirms a reset | `team swarm confirm-quota-reset PROVIDER`, then `team swarm resume RUN` |
+| List registered workers without contacting them | `team swarm workers` |
+| Inspect usage or save an experiment record | `team swarm resources RUN` or `team swarm export RUN > run.json` |
+
+Canceling an input invalidates its required join. A global stop applies to runs sharing this coordinator state directory. Clearing it allows new work. Ctrl-C interrupts the foreground coordinator. Wait for cleanup before resuming. The wall-clock deadline includes paused time. When worker capacity or credentials change, resume reruns preflight. A remote cleanup that cannot be confirmed is reported explicitly. Start/resume exit 0 for verified completion, 3 for a run needing attention, and 2 for a command or ownership error. Without an answer checker a completed claim needs review.
+
+By default state lives under `.arena-control/swarm/` in the checkout. Use `team swarm --home PATH COMMAND` for a separate experiment. `submit --key KEY` makes identical submissions replayable. Set concurrency, call budget, time and refinement limits with `submit --help`. `./"Agent Arena.command"` opens the local preflight in Terminal.
+
+Air registration is deferred at the owner's request. When resumed, it requires a working, host-verified private SSH connection and the worker CLI on its own PATH. The coordinator owns the database and dispatches structured jobs. Keep the run directory local to the coordinator. [Worker setup and recovery](docs/SWARM_WORKERS.md) · [Scientific evaluation protocol](docs/SWARM_EVALUATION.md)
+
+For work that edits Git, the existing engineering controller accepts scoped builds for manually governed enrolled projects. Use its Terminal bridge to inspect the project, submit an engineering task, inspect verification, or cancel it. The swarm's text workers have no project tools. [Engineering task commands and permissions](docs/SWARM_CODING.md)
+
+## Historical interfaces and experiments
+
+The phone-operated Autobuild UI, contest workflows and synthetic campaign demo are retained for existing users and reproduction. The desktop swarm runs from Terminal without building the web frontend.
+
+<details>
+<summary>Autobuild, October 2026 evidence and earlier experiments</summary>
 
 **A phone-operated autonomous software builder that runs on one Mac.** You describe a change in plain language and leave. A director model turns the request into an engineering specification; Codex CLI and Claude Code workers build it in isolated workspaces; sandboxed checks, a review by the other provider and an approval record decide what reaches the project's local `main`. No model ever decides on its own that work is verified.
 
@@ -63,7 +127,7 @@ Do two coding agents catch each other's mistakes? Codex and Claude build the sam
 - 197 offline tests with scripted providers and fake runners; no credentials or model calls needed.
 - The contest record is prose in [VALIDATION.md](VALIDATION.md); its audit archive is kept outside the repository.
 
-**Run mode (October 2026):** the harness runs Claude Code or Codex headless on a task file, checks each step itself, prices each call from a user-supplied pricing table (unpriced calls are recorded as null) and writes a build journal per queue. See [docs/RUN_MODE.md](docs/RUN_MODE.md) for `run` and the cost ledger, and [docs/GUIDE.md](docs/GUIDE.md) for the control panel; queues and build journals are so far described only in `STATE.md` (2026-10-04 entry).
+**Run mode (October 2026):** the harness runs Claude Code or Codex headless on a task file, checks each step itself, prices each call from a user-supplied pricing table (unpriced calls are recorded as null) and writes a build journal per queue. See [docs/RUN_MODE.md](docs/RUN_MODE.md) for `run` and the cost ledger, and [docs/GUIDE.md](docs/GUIDE.md) for the control panel; the 4 October queue and build-journal notes are in the [historical state record](docs/HISTORICAL_STATE_2026-10.md).
 
 ```bash
 pip install -e '.[dev]' && pytest -q      # 197 tests collected; all passed on 2026-10-06
@@ -82,3 +146,5 @@ PYTHONPATH=src python3 -m agent_arena.acquisition demo
 This safe entry point does not invoke the coding-agent CLI, queues or worktrees. It starts a local dashboard with a fresh synthetic database. Dashboard browser verification remains pending because this recovery sandbox denies listener binding. The service/action tests and frozen evaluation run without a listener.
 
 [Demo and limitations](docs/acquisition/README.md) · [Evaluation](docs/acquisition/evaluation/report.md) · [Architecture](docs/acquisition/architecture.md) · [Learning guide](LEARNING_GUIDE.md) · [Two-minute demo](docs/acquisition/interview-demo.md) · [Recovery report](RECOVERY_JOB_C_REPORT.md)
+
+</details>

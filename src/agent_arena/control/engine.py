@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 
 import psutil
 
-from .store import Conflict, Store, encode, uid
+from .store import Conflict, Store, acquire_scheduler_lock, encode, uid
 from .titles import display_title
 
 ACTIVE = {"leased", "running", "verifying", "reviewing", "recovering"}
@@ -331,17 +331,7 @@ class Engine:
         # A restarting service overlaps its predecessor for a few seconds while that one
         # finishes shutting down. Waiting here (instead of exiting and letting launchd
         # retry every 10 s) is what keeps the phone from seeing 502s during a restart.
-        self.lock = (self.store.home / "scheduler.lock").open("a")
-        deadline = time.monotonic() + wait_seconds
-        while True:
-            try:
-                fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    self.lock.close()
-                    raise RuntimeError("Another scheduler owns this state directory") from None
-                time.sleep(0.5)
+        self.lock = acquire_scheduler_lock(self.store.home, wait_seconds)
         self.thread = threading.Thread(target=self.loop, name="arena-scheduler", daemon=True)
         self.thread.start()
 

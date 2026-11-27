@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "date": "2026-11-27",
+  "experiment": "Scripted desktop graph width and refinement",
+  "purpose": "Check execution, joining, rejection, retry limits and accounting through the public terminal entry point.",
+  "objective": "What is six times seven? Return just the integer.",
+  "provider": "offline",
+  "fixture_version": "scripted-v1",
+  "fixture_rule": "Return answer 41 in round zero and 42 in later rounds, with empty evidence and proposals.",
+  "answer_sha256": "73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049",
+  "common_options": ["--synthesiser", "offline", "--parallel", "2", "--machine-limit", "2", "--provider-limit", "2", "--max-agents", "6", "--max-depth", "8", "--timeout", "20", "--time-limit", "60"],
+  "arms": [
+    {"id": "one-no-repair", "independent_solvers": 1, "max_rounds": 0},
+    {"id": "two-no-repair", "independent_solvers": 2, "max_rounds": 0},
+    {"id": "one-repair", "independent_solvers": 1, "max_rounds": 1},
+    {"id": "two-repair", "independent_solvers": 2, "max_rounds": 1}
+  ],
+  "procedure": "Use a fresh local --home, no enrolled remote workers. In listed order, submit the objective once per arm. Repeat --agent offline for each independent solver, pass --max-rounds and --answer-sha256, then append common_options. Start once in the foreground and save the public export. Keep failed runs.",
+  "primary_score": "A submitted arm counts as verified only when the final state is verified and a persisted exact SHA-256 check passes.",
+  "expectations": "Both zero-round arms must fail the checker and stop. Both one-round arms must recover. Wider arms must have distinct first-stage calls and a join depending on both.",
+  "denominator": "All four assigned arms, once each on one fixed fixture. Raw attempts and measured usage coverage are retained.",
+  "limits": "A single deterministic fixture measures graph behaviour. It provides no estimate for model accuracy, physics performance or private-network operation."
+}

@@ -1,0 +1,83 @@
+{
+  "schema": 1,
+  "manifest_sha256": "c7476caca726d419965b561291fe0d9dc5435c8d559df7d9c56b9c3164502fa2",
+  "code_sha256": {
+    "src/agent_arena/control/swarm.py": "21359ea417437b57cffbb35155e0a4127fafa5f9a9ba0455bcafe9decb618af6",
+    "src/agent_arena/control/swarm_runtime.py": "039e6b07f49fd66243ab2a7a95084c130a5335e3b318681c78042fcee907687f",
+    "src/agent_arena/control/swarm_transport.py": "ff52dab7546c29d14bdbcabb1a62d2b0a344ef2e348894f95c9098c6f22901e1",
+    "src/agent_arena/providers/swarm_cli.py": "cdd241f8ad7988c456bca36aa24d48af98798f802fd9bd059a0659bf37d53779",
+    "src/agent_arena/control/swarm_cli.py": "91e4cf5f2533cbcc557f421451cdaa00a64b96730fef5487d71effb34952ae7a"
+  },
+  "assigned_arms": 4,
+  "attempted_arms": 4,
+  "verified_arms": 2,
+  "failed_arms": 2,
+  "total_attempts": 12,
+  "arms": [
+    {
+      "arm": "one-no-repair",
+      "export_sha256": "34a9f34e39d2b7ac46648bd474696769a40d3e71ce7a99175716149f233ca1b0",
+      "state": "failed",
+      "verified": false,
+      "start_exit_code": 3,
+      "independent_solvers": 1,
+      "join_parents": 1,
+      "repairs": 0,
+      "calls": 2,
+      "peak_overlapping_attempt_leases": 1,
+      "passed_checks": 0,
+      "failed_checks": 2,
+      "reported_total_tokens": null,
+      "calls_with_reported_tokens": 0
+    },
+    {
+      "arm": "two-no-repair",
+      "export_sha256": "18ed313724403616f09d1c8ff5b7c9c2d65b2bc2b43d1d61a738c16cbca88573",
+      "state": "failed",
+      "verified": false,
+      "start_exit_code": 3,
+      "independent_solvers": 2,
+      "join_parents": 2,
+      "repairs": 0,
+      "calls": 3,
+      "peak_overlapping_attempt_leases": 2,
+      "passed_checks": 0,
+      "failed_checks": 3,
+      "reported_total_tokens": null,
+      "calls_with_reported_tokens": 0
+    },
+    {
+      "arm": "one-repair",
+      "export_sha256": "2931065b0895aceffe76ff540f0f1d5a65927b78a05c70338fe75d44c3c50f60",
+      "state": "verified",
+      "verified": true,
+      "start_exit_code": 0,
+      "independent_solvers": 1,
+      "join_parents": 1,
+      "repairs": 1,
+      "calls": 3,
+      "peak_overlapping_attempt_leases": 1,
+      "passed_checks": 1,
+      "failed_checks": 2,
+      "reported_total_tokens": null,
+      "calls_with_reported_tokens": 0
+    },
+    {
+      "arm": "two-repair",
+      "export_sha256": "951375cf3ede0659d96ba386c4ec1ef70035896fcf131b89038d0ad35db16d56",
+      "state": "verified",
+      "verified": true,
+      "start_exit_code": 0,
+      "independent_solvers": 2,
+      "join_parents": 2,
+      "repairs": 1,
+      "calls": 4,
+      "peak_overlapping_attempt_leases": 2,
+      "passed_checks": 1,
+      "failed_checks": 3,
+      "reported_total_tokens": null,
+      "calls_with_reported_tokens": 0
+    }
+  ],
+  "interpretation": "All four scripted outcomes matched the registered expectations. Concurrency is measured from coordinator attempt timestamps. Model compute and accuracy were not measured."
+}
