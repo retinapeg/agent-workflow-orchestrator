@@ -1,0 +1,40 @@
+{
+  "source_commit": "95acfa780da3d347d11b3f6ef247a51f91105f37",
+  "protocol_sha256": "c7476caca726d419965b561291fe0d9dc5435c8d559df7d9c56b9c3164502fa2",
+  "archive": "confirmation.zip",
+  "archive_sha256": "5f2e6070eb4f008d563fb68c678ec633f89cc6b2525f5c67fb681938dd4d844f",
+  "evidence": "Scripted fixture replication. Exact worker-native stdout and stderr for every invocation are included alongside the public exports.",
+  "assigned": 4,
+  "calls": 12,
+  "verified": 2,
+  "arms": [
+    {
+      "arm": "one-no-repair",
+      "run": "swarm_7182007051642af3",
+      "calls": 2,
+      "state": "failed",
+      "export_sha256": "49e0dbd2c9ef3886249ae8c7f94c369eea25522f19d7c2465e8d9068c20c8ce3"
+    },
+    {
+      "arm": "two-no-repair",
+      "run": "swarm_eb81c8344b1fd2e3",
+      "calls": 3,
+      "state": "failed",
+      "export_sha256": "6110c448cdd484ebba1a938fb57d4ab6c13303f079d992dbcc13669b94504808"
+    },
+    {
+      "arm": "one-repair",
+      "run": "swarm_b87c56ff7e6117f7",
+      "calls": 3,
+      "state": "verified",
+      "export_sha256": "ba0eb5b2ab8a9e63a5e2a86ea4bd817bc3593a7ffd6865c7a825efe0d90800a6"
+    },
+    {
+      "arm": "two-repair",
+      "run": "swarm_90e450bb70a7096e",
+      "calls": 4,
+      "state": "verified",
+      "export_sha256": "b6dc9bd7cf1a2eeb91aa04518ebd7c0eb9b29e0b370883acdd270a323ed31516"
+    }
+  ]
+}
