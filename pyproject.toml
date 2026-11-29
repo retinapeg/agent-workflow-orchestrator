@@ -17,6 +17,7 @@ api = [
   "openai>=1.66",
   "anthropic>=0.77",
 ]
+bench = ["numpy>=1.26"]
 dev = [
   "mypy>=1.13",
   "pytest>=8.0",

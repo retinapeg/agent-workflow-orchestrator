@@ -1,0 +1,225 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_arena import bench, cli
+from agent_arena.bench import (
+    Question,
+    exact_answer,
+    generate,
+    load_results,
+    parse_number,
+    parse_sizes,
+    render_report,
+    score,
+    spectrum,
+)
+from agent_arena.errors import ArenaError
+from agent_arena.swarm import SwarmResult
+
+np = pytest.importorskip("numpy")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_pricing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_PRICING_FILE", str(tmp_path / "no-pricing.toml"))
+
+
+# --------------------------------------------------------------------------- exact answers
+
+
+def dense_levels(sites: int, boundary: str, delta: float, j2: float) -> Any:
+    """An independent construction: Kronecker products of Pauli matrices on the full space."""
+    sx = np.array([[0, 1], [1, 0]]) / 2
+    sy = np.array([[0, -1j], [1j, 0]]) / 2
+    sz = np.array([[1, 0], [0, -1]]) / 2
+
+    def site(op: Any, k: int) -> Any:
+        out = np.array([[1.0]])
+        for position in range(sites):
+            out = np.kron(out, op if position == k else np.eye(2))
+        return out
+
+    h = np.zeros((2**sites, 2**sites), dtype=complex)
+    ring = boundary == "ring"
+    for i in range(sites if ring else sites - 1):
+        j = (i + 1) % sites
+        h += site(sx, i) @ site(sx, j) + site(sy, i) @ site(sy, j)
+        h += delta * site(sz, i) @ site(sz, j)
+    if j2:
+        for i in range(sites if ring else sites - 2):
+            j = (i + 2) % sites
+            for op in (sx, sy, sz):
+                h += j2 * site(op, i) @ site(op, j)
+    return np.linalg.eigvalsh(h)
+
+
+@pytest.mark.parametrize(
+    ("sites", "boundary", "delta", "j2"),
+    [
+        (3, "ring", 1.0, 0.0),
+        (4, "ring", 1.0, 0.0),
+        (4, "ring", 0.5, 0.0),
+        (5, "ring", 2.0, 0.5),
+        (5, "open", 1.5, 0.2),
+        (6, "ring", 1.0, 0.0),
+        (6, "open", 0.5, 0.5),
+        (7, "ring", 1.0, 0.2),
+    ],
+)
+def test_sector_diagonalisation_matches_an_independent_dense_construction(
+    sites: int, boundary: str, delta: float, j2: float
+) -> None:
+    ours = sorted(
+        value for sector in spectrum(sites, boundary, delta, j2).values() for value in sector
+    )
+    assert np.allclose(ours, dense_levels(sites, boundary, delta, j2), atol=1e-9)
+
+
+def test_known_values() -> None:
+    six = spectrum(6, "ring", 1.0, 0.0)
+    assert exact_answer("ground_energy", six, None) == pytest.approx(-2.8027756377, abs=1e-9)
+    assert exact_answer("degeneracy", six, None) == 1.0
+    four = spectrum(4, "ring", 1.0, 0.0)
+    assert exact_answer("ground_energy", four, None) == pytest.approx(-2.0)
+    assert exact_answer("gap", four, None) == pytest.approx(1.0)
+    assert exact_answer("sector_energy", four, 2) == pytest.approx(-1.0)  # total Sz = 1
+    assert exact_answer("degeneracy", spectrum(3, "ring", 1.0, 0.0), None) == 4.0
+
+
+def test_generation_is_reproducible_distinct_and_spread_over_kinds() -> None:
+    first, again = generate(12, [4, 5, 6, 7], seed=3), generate(12, [4, 5, 6, 7], seed=3)
+    assert first == again and generate(12, [4, 5, 6, 7], seed=4) != first
+    assert len({q.text for q in first}) == 12
+    assert [q.kind for q in first[:4]] == list(bench.KINDS)
+    assert all(q.sites in {4, 5, 6, 7} and str(q.sites) in q.text for q in first)
+    assert all(str(q.answer) not in q.text for q in first)  # the answer is not in the question
+    with pytest.raises(ArenaError, match="between 3 and 14"):
+        parse_sizes("2-20")
+    assert parse_sizes("4-6,9") == [4, 5, 6, 9]
+
+
+# --------------------------------------------------------------------------- scoring
+
+
+def question(answer: float, kind: str = "ground_energy") -> Question:
+    tolerance = 0.5 if kind == "degeneracy" else 5e-5
+    return Question("q001", kind, 6, "ring", 1.0, 0.0, None, "text", answer, tolerance)
+
+
+def outcome(final: str | None) -> SwarmResult:
+    return SwarmResult(ok=True, stopped=False, answer="", final=final, results=[], checks=[])
+
+
+@pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        ("-2.802776", -2.802776),
+        ("E0 = −2.802776 J", -2.802776),
+        ("E_0/J = -2.8028 for N=6", -2.8028),
+        ("-3/4", -0.75),
+        ("approximately 1.5e-3", 0.0015),
+        ("4 (two doublets)", 4.0),
+        ("unique", None),
+        (None, None),
+    ],
+)
+def test_parse_number(text: str | None, value: float | None) -> None:
+    assert parse_number(text) == (pytest.approx(value) if value is not None else None)
+
+
+def test_scoring_is_exact_within_tolerance() -> None:
+    q = question(-2.8027756377)
+    assert score(q, outcome("-2.802776")).status == "PASS"
+    assert score(q, outcome("-2.8027")).status == "FAIL"  # four places is not enough
+    assert score(q, outcome("-2.5")).status == "FAIL"
+    assert score(q, outcome("it is unique")).status == "UNKNOWN"
+    assert score(q, outcome(None)).status == "UNKNOWN"
+    assert score(question(4.0, "degeneracy"), outcome("4")).status == "PASS"
+    assert score(question(4.0, "degeneracy"), outcome("2")).status == "FAIL"
+    assert "claimed -2.500000, exact -2.802776" in score(q, outcome("-2.5")).detail
+
+
+# --------------------------------------------------------------------------- command line
+
+
+def test_generate_writes_a_file_and_will_not_overwrite(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "q.json"
+    args = ["bench", "generate", str(path), "--count", "5", "--sizes", "4-6", "--seed", "9"]
+    assert cli.main(args) == 0
+    data = json.loads(path.read_text())
+    assert len(data["questions"]) == 5 and data["seed"] == 9
+    assert "Do not give it to an agent" in capsys.readouterr().out
+    assert cli.main(args) == 2 and "already exists" in capsys.readouterr().err
+
+
+def make_questions(tmp_path: Path, count: int = 3) -> Path:
+    path = tmp_path / "q.json"
+    assert cli.main(["bench", "generate", str(path), "--count", str(count), "--sizes", "4-5"]) == 0
+    return path
+
+
+def test_run_scores_every_question_at_every_shape_and_resumes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    questions = make_questions(tmp_path)
+    out = tmp_path / "results"
+    base = ["bench", "run", str(questions), "--models", "scripted", "--out", str(out), "--quiet"]
+    assert cli.main([*base, "--shape", "1", "--shape", "1,2", "--dry-run"]) == 0
+    assert (
+        "6 runs (3 questions x 2 shapes, 0 already done), 15 model calls" in capsys.readouterr().out
+    )
+    assert not out.exists()
+
+    assert cli.main([*base, "--shape", "1"]) == 0
+    rows = load_results(out)
+    assert [(r["question"], r["shape"], r["status"]) for r in rows] == [
+        ("q001", "1", "UNKNOWN"),  # the scripted agent gives no FINAL ANSWER line
+        ("q002", "1", "UNKNOWN"),
+        ("q003", "1", "UNKNOWN"),
+    ]
+    assert all((out / "runs" / row["run"] / "events.jsonl").is_file() for row in rows)
+    capsys.readouterr()
+
+    assert cli.main([*base, "--shape", "1", "--shape", "1,2"]) == 0  # only the new shape runs
+    text = capsys.readouterr().out
+    assert "3 runs (3 questions x 2 shapes, 3 already done), 12 model calls" in text
+    assert len(load_results(out)) == 6
+    report = (out / "report.md").read_text()
+    assert "| `1` | off | 3 | 0 | 0 | 3 | 0% | 3 |" in report
+    assert "| `1,2` | off | 3 | 0 | 0 | 3 | 0% | 12 |" in report
+    assert "is noise" in report  # the small-sample warning
+
+
+def test_call_limit_covers_the_whole_benchmark(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    questions = make_questions(tmp_path, count=8)
+    args = ["bench", "run", str(questions), "--models", "scripted", "--out", str(tmp_path / "r")]
+    assert cli.main([*args, "--shape", "1,3,9", "--dry-run"]) == 0
+    assert "136 model calls" in capsys.readouterr().out  # 8 x 17, under the limit of 150
+    assert cli.main([*args, "--shape", "1,3,9", "--shape", "1,3"]) == 2
+    assert "can make 176 model calls, over the limit of 150" in capsys.readouterr().err
+
+
+def test_report_groups_by_shape_and_code_and_counts_costs() -> None:
+    def row(question: str, shape: str, code: bool, status: str, cost: str | None) -> Any:
+        fixed = {"kind": "gap", "sites": 6, "detail": "d", "calls": 5, "seconds": 10.0}
+        chosen = {"question": question, "shape": shape, "code": code, "status": status}
+        return fixed | chosen | {"cost_usd": cost}
+
+    rows = [
+        row("q001", "1", False, "FAIL", "0.10"),
+        row("q002", "1", False, "PASS", "0.30"),
+        row("q001", "1,3", True, "PASS", "0.50"),
+        row("q002", "1,3", True, "ERROR", None),
+    ]
+    report = render_report(rows)
+    assert "| `1` | off | 2 | 1 | 1 | 0 | 50% | 10 | $0.4000 | 10s |" in report
+    assert "| `1,3` | on | 2 | 1 | 0 | 1 | 50% | 10 | $0.5000 + 1 unknown | 10s |" in report

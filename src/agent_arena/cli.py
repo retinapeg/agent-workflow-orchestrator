@@ -13,6 +13,7 @@ from typing import Any, cast
 
 from . import __version__
 from . import ask as ask_command
+from . import bench as bench_command
 from . import swarm as swarm_command
 from . import watch as watch_command
 from .audit import verify_manifest
@@ -75,6 +76,11 @@ def _parser() -> argparse.ArgumentParser:
         "swarm", help="research mode: agents in layers work one question, scored by checks"
     )
     swarm_command.add_arguments(swarm)
+
+    bench = commands.add_parser(
+        "bench", help="measure accuracy and cost per swarm shape on generated questions"
+    )
+    bench_command.add_arguments(bench)
 
     watch = commands.add_parser("watch", help="open a local page that shows a run live")
     watch_command.add_arguments(watch)
@@ -239,6 +245,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return ask_command.run(args)
         if args.command == "swarm":
             return swarm_command.run(args)
+        if args.command == "bench":
+            return bench_command.run(args)
         if args.command == "watch":
             return watch_command.run(args)
         if args.command in MODES:

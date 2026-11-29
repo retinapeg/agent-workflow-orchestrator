@@ -71,6 +71,10 @@ class LivePrinter:
             self._line(agent, f"· tool {event['name']} {event.get('detail', '')}".rstrip())
         elif kind in {"error", "note"}:
             self._line(agent, f"! {event['message']}")
+        elif kind == "code":
+            self._line(agent, f"· ran Python (run {event['round']}, exit {event['exit_code']})")
+            for line in str(event["output"]).splitlines()[:12]:
+                self._line(agent, f"  | {line}")
         elif kind == "check":
             detail = f" · {event['detail']}" if event.get("detail") else ""
             self._line(agent, f"check {event['name']}: {event['status']}{detail}")

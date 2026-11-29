@@ -7,9 +7,10 @@ They review each other's diffs. Deterministic checks run in a fresh checkout of 
 scoring reads only those check results. A model's review can reject a candidate but can never rescue
 one that fails a required check.
 
-**Status: mid-rebuild (0.4.0).** Three things work today: `team swarm` (research agents in
-layers, scored by your own checks), `team watch` (a live local page for any run) and the two
-build modes, `team hack` and `team dev`. See [Roadmap](#roadmap) for what is next.
+**Status: mid-rebuild (0.4.0).** What works today: `team swarm` (research agents in layers,
+optionally running code, scored by your own checks), `team bench` (accuracy and cost per swarm
+shape), `team watch` (a live local page for any run) and the two build modes, `team hack` and
+`team dev`. See [Roadmap](#roadmap) for what is next.
 
 ## Install
 
@@ -88,8 +89,8 @@ Things to know before scaling up:
   (default 40) refuses to start.
 - **`--parallel`** caps model calls in flight (default 3). Subscription CLIs rate-limit quickly;
   large shapes need the API providers.
-- **Swarm agents have no tools.** They reason; they cannot run code. In the one live trial so far
-  (see below) that was the binding limit, not the number of agents.
+- **Without `--code`, swarm agents have no tools.** They reason; they cannot compute. In the one
+  live trial so far (see below) that was the binding limit, not the number of agents.
 - A failed member is reported to its lead as failed. A plan that does not come back as the
   right number of sub-tasks falls back to giving each member the whole task, and says so in
   the log.
@@ -97,6 +98,58 @@ Things to know before scaling up:
 The exit code is 0 when every check passes, 1 when a check fails or is unknown, and 3 when the
 run was stopped or the lead failed. Each run directory holds `question.md`, `answer.md`,
 `final.txt` and `events.jsonl`.
+
+### Letting agents run code
+
+```bash
+team swarm QUESTION --layers 1,3 --models claude:MODEL --code
+```
+
+With `--code`, an agent that wants a computation writes Python in a fenced block starting
+```` ```python run ````. The orchestrator runs it and shows the agent what it printed, up to
+`--code-rounds` times per answer (default 2). Planners do not run code; workers and leads do.
+Because the loop is in the orchestrator, it works the same for every provider.
+
+Code a model wrote is untrusted, so each run gets:
+
+- a fresh, empty scratch directory, a scrubbed environment and `python -I`
+- a wall-clock and CPU limit (`--code-timeout`, default 60 s), an output cap and a file-size cap
+- on macOS, the system sandbox: no network, no writing outside the scratch directory, no reading
+  of `~/.ssh`, `~/.aws`, `~/.claude`, `~/.codex`, keychains and similar
+
+Only macOS has the sandbox layer. Elsewhere `--code` refuses to start unless you pass
+`--allow-unsandboxed-code`, which leaves only the limits. Agents are told which of numpy, scipy,
+sympy, mpmath and networkx the interpreter can import; use `--python PATH` to pick an
+interpreter that has them.
+
+Each code round is another model call, so the call counts above become upper bounds:
+`1,3` with two rounds is up to 13 calls.
+
+## Bench: accuracy and cost per shape
+
+```bash
+pip install -e '.[bench]'                         # numpy, for the exact answers
+team bench generate questions.json --count 20 --sizes 4-10 --seed 1
+team bench run questions.json --shape 1 --shape 1,3 --shape 1,3,9 \
+  --models claude:LEAD claude:SUB claude:WORKER,codex:WORKER \
+  --code --out results/ --dry-run                 # drop --dry-run to run it
+team bench report results/
+```
+
+`generate` draws spin-1/2 chain Hamiltonians (ring or open, XXZ anisotropy, optional
+next-nearest coupling) and asks for a ground-state energy, a gap, the lowest energy in a spin
+sector, or a degeneracy. The exact answers come from diagonalisation and are stored in the
+file, which no agent is shown. A new seed gives new questions, so nothing can have been
+memorised, and chain length is the difficulty dial.
+
+`run` puts every question to every shape and scores the number in each FINAL ANSWER line
+against the exact value. No model judges anything. It refuses to start past `--max-calls`
+(default 150) for the whole benchmark, writes one row per run to `results.jsonl`, and skips rows
+that are already there, so an interrupted benchmark resumes where it stopped. Run it once with
+`--code` and once without, into the same `--out`, to compare the two.
+
+`report` gives accuracy, wrong answers, non-answers, calls, cost and time per shape, and warns
+when there are too few questions for a difference between rows to mean anything.
 
 ### What the first live trial showed (29 November 2026)
 
@@ -112,7 +165,7 @@ Two runs are an anecdote, not a rate. What they do show: the orchestration worke
 parallel work, a lead that refused to trust conflicting reports, a check that refused to pass),
 and on a question that needs a real computation, agents without tools do not get there at either
 size. After the first run the prompts were changed to tell agents plainly that they have no
-tools. Giving workers a way to run code is the next thing that would move accuracy.
+tools, and `--code` was added. Neither change has been run against a live model yet.
 
 ### Watch a run
 
@@ -160,6 +213,7 @@ team dev  task.md --repo . --config team.toml
 |---|---|
 | `team ask` | Send one question to several agents at once and watch them answer. |
 | `team swarm` | Research mode: agents in layers work one question, scored by your checks. |
+| `team bench` | Generate questions with exact answers, run them at several shapes, report accuracy and cost. |
 | `team watch` | Open a local page that shows a run live, with a stop button. |
 | `team hack` | Fast mode. One revision round and a 5-minute limit per agent phase by default. |
 | `team dev` | Careful mode. Two revision rounds and a 10-minute limit per agent phase by default. |
@@ -187,6 +241,8 @@ new branch for you to inspect and merge yourself.
 | `agents.py` | The one model-call boundary: `run_agent` and `run_agents`, streaming into the event log. |
 | `events.py` | The append-only event log every run writes and every viewer reads. |
 | `swarm.py` | The layered plan, work, synthesise and check cycle. |
+| `coderun.py` | Runs agent-written Python under limits, inside the macOS sandbox where there is one. |
+| `bench.py` | Question generator with exact answers, the benchmark runner and its report. |
 | `runs.py`, `watch.py`, `watch.html` | Run directories, the stop signal, and the local watch page. |
 | `streams.py`, `pricing.py` | Turn each CLI's event stream into per-call token usage, and price it from a table you supply. |
 | `integration.py` | Materialise a winner into a new branch. |
@@ -205,8 +261,9 @@ More detail: [reference](docs/REFERENCE.md), [audit format](docs/AUDIT_FORMAT.md
    with swarm mode.
 4. **Done: `team swarm`.** Research mode: agents arranged in configurable layers (for example
    `1,3,9`), mixing Claude and GPT models, scored by deterministic checks.
-   - Next: let workers run code in a sandbox, then `team bench` to run a question set at several
-     shapes and report accuracy and cost per shape.
+   - Done: `--code` (agents run Python under limits, sandboxed on macOS) and `team bench`
+     (generated questions, exact scoring, accuracy and cost per shape).
+   - Not yet run against live models: `--code`, `team bench`, and the Codex provider.
 5. **Move `hack` and `dev` onto the new boundary.**
 
 ## Earlier work

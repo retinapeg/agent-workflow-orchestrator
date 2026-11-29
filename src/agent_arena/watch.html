@@ -86,6 +86,11 @@ pre { margin: 0; padding: 12px 14px; font: 13px/1.5 var(--mono); white-space: pr
 .check.PASS { color: var(--ok); } .check.FAIL { color: var(--bad); }
 .check.UNKNOWN { color: var(--run); }
 .note { color: var(--run); }
+.codebox { display: block; border-left: 3px solid var(--accent); padding: 4px 0 4px 10px;
+  margin: 4px 0; }
+.codehead { color: var(--muted); font-size: 11px; text-transform: uppercase;
+  letter-spacing: .06em; }
+.codesrc { color: var(--accent); } .codeout { color: var(--ink); }
 @media (max-width: 760px) {
   main { grid-template-columns: 1fr; grid-template-rows: minmax(120px, 38%) 1fr; }
   #tree { border-right: 0; border-bottom: 1px solid var(--line); }
@@ -133,7 +138,7 @@ function resetRun(name) {
 function agent(id) {
   if (!agents.has(id)) {
     agents.set(id, { id, parent: null, role: "", provider: "", model: "", system: "", task: "",
-      state: "waiting", parts: [], error: null, calls: [], cost: null, costMissing: [],
+      state: "waiting", parts: [], error: null, calls: [], cost: null, costMissing: [], finishes: 0,
       duration: null, started: null });
   }
   return agents.get(id);
@@ -161,15 +166,22 @@ function apply(event) {
     a.parts.push({ text: event.text });
   } else if (event.kind === "tool") {
     a.parts.push({ tool: `· ${event.name} ${event.detail || ""}`.trimEnd() });
+  } else if (event.kind === "code") {
+    a.parts.push({ code: event.code.trimEnd(), output: event.output,
+      head: `run ${event.round} · ` + (event.timed_out ? "timed out" : `exit ${event.exit_code}`) + ` · ${event.seconds}s` });
   } else if (event.kind === "note") {
     a.parts.push({ note: "! " + event.message });
   } else if (event.kind === "error") {
     a.error = event.message;
   } else if (event.kind === "agent_finished") {
     const state = event.ok ? "done" : event.error === "stopped" ? "stopped" : "failed";
-    Object.assign(a, { state, error: event.error || a.error,
-      calls: event.calls || [], cost: event.cost_usd, costMissing: event.cost_missing || [],
-      duration: event.duration_seconds });
+    // An agent that ran code is called more than once; add the calls up.
+    const first = a.finishes === 0;
+    const cost = event.cost_usd == null || (!first && a.cost == null) ? null
+      : String(Number(event.cost_usd) + (first ? 0 : Number(a.cost)));
+    Object.assign(a, { state, error: event.error || null, calls: a.calls.concat(event.calls || []),
+      cost, costMissing: event.cost_missing || [], finishes: a.finishes + 1,
+      duration: (first ? 0 : a.duration) + event.duration_seconds });
   }
 }
 
@@ -293,6 +305,13 @@ function renderDetail(force) {
   const output = $("output");
   for (let i = Number(box.dataset.shown); i < a.parts.length; i += 1) {
     const part = a.parts[i];
+    if (part.code !== undefined) {
+      const box = el("span", "codebox");
+      box.append(el("span", "codehead", "Python · " + part.head + "\n"), el("span", "codesrc", part.code + "\n"),
+        el("span", "codehead", "printed\n"), el("span", "codeout", part.output + "\n"));
+      output.append(document.createTextNode("\n"), box, document.createTextNode("\n"));
+      continue;
+    }
     output.append(part.tool ? el("span", "tool", "\n" + part.tool + "\n")
       : part.note ? el("span", "note", part.note + "\n") : document.createTextNode(part.text));
   }
