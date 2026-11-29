@@ -269,9 +269,11 @@ def _process_failure(result: Any, what: str) -> str | None:
     if result.timed_out:
         return f"{what} timed out after {result.duration_seconds:.0f}s"
     if result.exit_code != 0:
-        tail = (result.stderr or "").strip().splitlines()[-3:]
+        # Some CLIs explain a failure on stdout, so fall back to its last plain-text lines.
+        plain = [line for line in (result.stdout or "").splitlines() if line.strip()[:1] != "{"]
+        tail = ((result.stderr or "").strip().splitlines() or plain)[-3:]
         return f"{what} exited with code {result.exit_code}" + (
-            ": " + " | ".join(tail) if tail else ""
+            ": " + " | ".join(line.strip()[:300] for line in tail) if tail else ""
         )
     return None
 
@@ -397,6 +399,8 @@ def codex_argv(spec: AgentSpec) -> list[str]:
     return [
         spec.executable or "codex",
         "exec",
+        # Swarm agents start in an empty scratch directory, which is not a Git repository.
+        "--skip-git-repo-check",
         "--cd",
         str(spec.cwd or Path.cwd()),
         "--sandbox",
@@ -461,9 +465,10 @@ def _run_codex(
         text=state["final"] or parsed["summary"].get("final_text") or "",
         calls=parsed["calls"],
     )
-    outcome.error = _process_failure(result, "Codex")
-    if outcome.error is None and state["failed"]:
+    if state["failed"]:  # Codex's own message says more than its exit code
         outcome.error = f"Codex reported: {state['failed']}"
+    else:
+        outcome.error = _process_failure(result, "Codex")
     if outcome.error is None and not outcome.text:
         outcome.error = "Codex ended without an answer"
     return outcome

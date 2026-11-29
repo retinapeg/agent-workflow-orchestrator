@@ -469,3 +469,41 @@ def test_default_model_leaves_the_choice_to_the_cli(tmp_path: Path) -> None:
     assert "--model" not in codex_argv(AgentSpec("a", "codex", "default", "q"))
     assert "--model" not in claude_argv(AgentSpec("a", "claude", "default", "q"))
     assert "--model" in codex_argv(AgentSpec("a", "codex", "gpt-x", "q"))
+
+
+def test_codex_failure_shows_its_own_message_or_its_last_output(
+    tmp_path: Path, log: EventLog
+) -> None:
+    said = [{"type": "error", "message": "The model `default` does not exist"}]
+    spec = AgentSpec("g1", "codex", "m", "q", executable=fake_cli(tmp_path, "c1", said, code=1))
+    assert run_agent(spec, log).error == "Codex reported: The model `default` does not exist"
+    script = tmp_path / "c2"
+    script.write_text(
+        f"#!{sys.executable}\nprint('error: unexpected argument --foo')\nraise SystemExit(2)\n"
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    plain = run_agent(AgentSpec("g2", "codex", "m", "q", executable=str(script)), log)
+    assert plain.error == "Codex exited with code 2: error: unexpected argument --foo"
+
+
+def test_codex_runs_outside_a_git_repository(tmp_path: Path) -> None:
+    argv = codex_argv(AgentSpec("a", "codex", "m", "q"))
+    assert argv[1:3] == ["exec", "--skip-git-repo-check"]
+
+
+def test_example_ring_check_does_not_guess_between_numbers(tmp_path: Path) -> None:
+    import subprocess
+
+    script = Path(__file__).parent.parent / "examples" / "swarm" / "check_ring_energy.py"
+    final = tmp_path / "final.txt"
+
+    def code(text: str) -> int:
+        final.write_text(text)
+        return subprocess.run([sys.executable, str(script), str(final)], check=False).returncode
+
+    assert code("-2.802776") == 0 and code("E0 = \u22122.802776 J") == 0
+    assert code("-2.5") == 1
+    assert (
+        code("E0 = \u22121 \u2212 \u221a13/2 \u2248 \u22122.8028 J; unique") == 2
+    )  # was a false FAIL
+    assert code("unique") == 2

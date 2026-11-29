@@ -243,8 +243,14 @@ computes the exact value, -2.802776 J, and compares.
 | `1,3` (5 calls) | Sonnet lead, Haiku workers | The three workers reported -1.5, -2.6667 and -2.1850. The lead noticed they disagreed, said it would verify by running code, could not, and gave no final answer. Cost $0.53. | UNKNOWN |
 | `1` (1 call) | Sonnet | Thought for the full 10-minute limit and timed out with no answer. Cost not reported. | not run |
 | `1` with `--code` (2 calls) | Sonnet | Wrote a 64x64 exact diagonalisation, ran it in the macOS sandbox, and reported -2.8028. About 10 seconds, $0.03. | PASS |
+| `1,3` with `--code` (8 calls) | Sonnet | Three workers reached -2.8027756377 by three different routes and the lead confirmed it, with the correct closed form. $0.21. | right answer, scored FAIL |
 
-Three runs are an anecdote, not a rate, and they were not run under matched conditions. What
+The last row was a scoring bug, not a wrong answer: the lead wrote the formula before the
+value ("-1 - sqrt 13/2 = -2.8028") and the example check read the first number, -1. The check
+now refuses to choose between several numbers, and the question asks for the number alone.
+On this one question the swarm was right at seven times the single agent's cost.
+
+Four runs are an anecdote, not a rate, and they were not run under matched conditions. What
 they do show: the orchestration worked (planning, parallel work, a lead that refused to trust
 conflicting reports, a check that refused to pass), and on a question that needs a real
 computation, one agent that could run code got there where one agent and four agents without it
