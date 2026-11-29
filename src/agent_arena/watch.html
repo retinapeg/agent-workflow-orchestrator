@@ -217,7 +217,8 @@ function ordered() {  // parents before their children, siblings in first-seen o
 
 function renderHeader() {
   const list = [...agents.values()];
-  const count = (state) => list.filter((a) => a.state === state).length;
+  const people = list.filter((a) => a.role !== "plan");  // a plan is a step, not an agent
+  const count = (state) => people.filter((a) => a.state === state).length;
   const failed = count("failed");
   let state = "waiting";
   if (runState.finished) state = runState.finished.stopped ? "stopped" : failed ? "failed" : "finished";
@@ -243,7 +244,7 @@ function renderHeader() {
     }
   }
   banner.className = banner.childNodes.length ? "shown" : "";
-  stat("agents", String(list.filter((a) => a.role !== "plan").length));
+  stat("agents", String(people.length));
   if (count("waiting")) stat("waiting", String(count("waiting")));
   stat("running", String(count("running")));
   stat("done", String(count("done")));
