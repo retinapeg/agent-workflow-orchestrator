@@ -144,6 +144,44 @@ def test_scoring_is_exact_within_tolerance() -> None:
     assert "claimed -2.500000, exact -2.802776" in score(q, outcome("-2.5")).detail
 
 
+@pytest.mark.parametrize(
+    "final",
+    [
+        "E0 = \u22122.802776 J",
+        "-2.802776 (in units of J)",
+        "-2.802776 J, i.e. E0 = -2.802776",  # the same number twice is still one number
+    ],
+)
+def test_one_number_with_a_name_or_unit_is_scored(final: str) -> None:
+    assert score(question(-2.8027756377), outcome(final)).status == "PASS"
+
+
+@pytest.mark.parametrize(
+    "final",
+    [
+        "E0 = \u2212(2+\u221a13)/2 = \u22122.802776 J",  # a formula first...
+        "E0 = \u22122.802776 J (\u2212(2+\u221a13)/2); unique, gap 0.6847 J",  # ...or last
+        "-2.802776 \u00b1 0.000001",
+    ],
+)
+def test_several_numbers_are_not_guessed_at(final: str) -> None:
+    # Whichever number came first used to be scored, so the same correct answer passed or
+    # failed on formatting alone.
+    result = score(question(-2.8027756377), outcome(final))
+    assert result.status == "UNKNOWN" and "expected one" in result.detail
+
+
+def test_agents_are_told_the_format_at_run_time(tmp_path: Path) -> None:
+    questions = make_questions(tmp_path, count=1)
+    out = tmp_path / "results"
+    args = ["bench", "run", str(questions), "--shape", "1", "--models", "scripted"]
+    assert cli.main([*args, "--out", str(out), "--quiet"]) == 0
+    (run_dir,) = (out / "runs").iterdir()
+    assert "must hold one number and nothing else" in (run_dir / "question.md").read_text()
+    stored = json.loads(questions.read_text())["questions"][0]["text"]
+    assert "must hold one number" not in stored  # added at run time, not baked into the file
+
+
 # --------------------------------------------------------------------------- command line
 
 
