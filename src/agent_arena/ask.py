@@ -9,9 +9,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import secrets
 import sys
-from datetime import UTC, datetime
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, TextIO
@@ -20,8 +19,8 @@ from .agents import PROVIDERS, AgentError, AgentResult, AgentSpec, run_agents
 from .errors import ArenaError
 from .events import RUN, EventLog
 from .pricing import PriceTable, default_pricing_path, load_price_table
-
-DEFAULT_RUN_ROOT = Path("~/.team/runs")
+from .process import ProcessRunner
+from .runs import DEFAULT_RUN_ROOT, EVENTS_FILE, cancel_now, new_run_dir, stoppable
 
 
 def parse_agent(value: str, index: int, question: str, args: argparse.Namespace) -> AgentSpec:
@@ -93,13 +92,6 @@ def _prices(path: str | None) -> PriceTable | None:
     return load_price_table(chosen)
 
 
-def new_run_dir(root: Path, label: str) -> Path:
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    run_dir = root.expanduser() / f"{stamp}-{label}-{secrets.token_hex(3)}"
-    run_dir.mkdir(parents=True)
-    return run_dir
-
-
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("question", help="the question, or a path to a file containing it")
     parser.add_argument(
@@ -127,7 +119,7 @@ def run(args: argparse.Namespace, out: TextIO | None = None) -> int:
     specs = [parse_agent(value, index, question, args) for index, value in enumerate(args.agent, 1)]
     run_dir = new_run_dir(Path(args.out) if args.out else DEFAULT_RUN_ROOT, "ask")
     listener = None if args.quiet or args.json else LivePrinter(stream)
-    with EventLog(run_dir / "events.jsonl", listener) as log:
+    with EventLog(run_dir / EVENTS_FILE, listener) as log:
         log.emit(
             RUN,
             "run_started",
@@ -135,8 +127,27 @@ def run(args: argparse.Namespace, out: TextIO | None = None) -> int:
             agents=[spec.agent_id for spec in specs],
             parallel=args.parallel,
         )
-        results = run_agents(specs, log, parallel=args.parallel, prices=_prices(args.pricing))
-        log.emit(RUN, "run_finished", ok=all(result.ok for result in results))
+        runner = ProcessRunner()
+        with stoppable(run_dir, runner) as cancel:
+            pool = ThreadPoolExecutor(max_workers=1)
+            job = pool.submit(
+                run_agents,
+                specs,
+                log,
+                parallel=args.parallel,
+                runner=runner,
+                prices=_prices(args.pricing),
+                cancel=cancel,
+            )
+            try:
+                results = job.result()
+            except KeyboardInterrupt:  # Ctrl-C: stop the agents, then finish the log normally
+                cancel_now(cancel, runner)
+                results = job.result()
+            finally:
+                pool.shutdown()
+            stopped = cancel.is_set()
+        log.emit(RUN, "run_finished", ok=all(result.ok for result in results), stopped=stopped)
     _report(results, run_dir, stream, as_json=args.json)
     return 0 if all(result.ok for result in results) else 3
 
@@ -164,4 +175,5 @@ def _report(results: list[AgentResult], run_dir: Path, out: TextIO, *, as_json: 
         cost = format_usd(result.cost_usd)
         state = "ok" if result.ok else f"FAILED ({result.error})"
         print(f"{result.agent_id}: {state} · {result.duration_seconds}s · {cost}", file=out)
-    print(f"Event log: {run_dir / 'events.jsonl'}", file=out)
+    print(f"Event log: {run_dir / EVENTS_FILE}", file=out)
+    print(f"Watch it:  team watch {run_dir}", file=out)

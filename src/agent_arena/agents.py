@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import codecs
 import json
+import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -44,6 +45,9 @@ MAX_CLI_OUTPUT_BYTES = 50_000_000
 
 _READ_TOOLS = "Read,Glob,Grep"
 _WRITE_TOOLS = "Read,Glob,Grep,Edit,Write"
+
+
+STOPPED = "stopped"  # the ``error`` of an agent that was cancelled
 
 
 class AgentError(ArenaError):
@@ -113,12 +117,14 @@ def run_agent(
     runner: ProcessRunner | None = None,
     prices: PriceTable | None = None,
     client: Any = None,
+    cancel: threading.Event | None = None,
 ) -> AgentResult:
     """Run one agent to completion, streaming its work into ``log``.
 
     Never raises for a failure inside the agent: that comes back as ``ok=False`` with the
     reason in ``error`` and whatever text arrived before it. ``client`` injects an SDK client
-    for the API providers (tests use this).
+    for the API providers (tests use this). Setting ``cancel`` stops the agent at its next
+    chunk; CLI agents are stopped by cancelling ``runner``.
     """
 
     started = time.monotonic()
@@ -132,11 +138,17 @@ def run_agent(
         system=spec.system,
         task=spec.task,
     )
-    try:
-        handler = _HANDLERS[spec.provider]
-        outcome = handler(spec, log, runner or ProcessRunner(), client)
-    except Exception as exc:  # noqa: BLE001 - one agent's failure must not take down a swarm
-        outcome = _Outcome(error=f"{type(exc).__name__}: {exc}")
+    stop = cancel or threading.Event()
+    if stop.is_set():
+        outcome = _Outcome(error=STOPPED)
+    else:
+        try:
+            handler = _HANDLERS[spec.provider]
+            outcome = handler(spec, log, runner or ProcessRunner(), client, stop)
+        except Exception as exc:  # noqa: BLE001 - one agent's failure must not take down a swarm
+            outcome = _Outcome(error=f"{type(exc).__name__}: {exc}")
+        if stop.is_set():
+            outcome.error = STOPPED
     if outcome.error:
         log.emit(spec.agent_id, "error", message=outcome.error)
 
@@ -185,8 +197,12 @@ def run_agents(
     runner: ProcessRunner | None = None,
     prices: PriceTable | None = None,
     clients: dict[str, Any] | None = None,
+    cancel: threading.Event | None = None,
 ) -> list[AgentResult]:
-    """Run many agents, at most ``parallel`` at a time. Results come back in ``specs`` order."""
+    """Run many agents, at most ``parallel`` at a time. Results come back in ``specs`` order.
+
+    Once ``cancel`` is set, agents that have not started are skipped and reported as stopped.
+    """
 
     if parallel < 1:
         raise AgentError("parallel must be at least 1")
@@ -204,6 +220,7 @@ def run_agents(
                 runner=shared,
                 prices=prices,
                 client=lookup.get(spec.provider),
+                cancel=cancel,
             )
             for spec in specs
         ]
@@ -293,7 +310,9 @@ def claude_argv(spec: AgentSpec) -> list[str]:
     ]
 
 
-def _run_claude(spec: AgentSpec, log: EventLog, runner: ProcessRunner, _: Any) -> _Outcome:
+def _run_claude(
+    spec: AgentSpec, log: EventLog, runner: ProcessRunner, _: Any, __: threading.Event
+) -> _Outcome:
     state: dict[str, Any] = {"streamed": False, "final": None, "failed": None}
 
     def handle(event: dict[str, Any]) -> None:
@@ -392,7 +411,9 @@ def codex_argv(spec: AgentSpec) -> list[str]:
     ]
 
 
-def _run_codex(spec: AgentSpec, log: EventLog, runner: ProcessRunner, _: Any) -> _Outcome:
+def _run_codex(
+    spec: AgentSpec, log: EventLog, runner: ProcessRunner, _: Any, __: threading.Event
+) -> _Outcome:
     state: dict[str, Any] = {"final": None, "failed": None}
 
     def handle(event: dict[str, Any]) -> None:
@@ -448,7 +469,9 @@ def _run_codex(spec: AgentSpec, log: EventLog, runner: ProcessRunner, _: Any) ->
 # --------------------------------------------------------------------------- Anthropic API
 
 
-def _run_anthropic(spec: AgentSpec, log: EventLog, _: ProcessRunner, client: Any) -> _Outcome:
+def _run_anthropic(
+    spec: AgentSpec, log: EventLog, _: ProcessRunner, client: Any, stop: threading.Event
+) -> _Outcome:
     if client is None:
         try:
             from anthropic import Anthropic
@@ -466,6 +489,8 @@ def _run_anthropic(spec: AgentSpec, log: EventLog, _: ProcessRunner, client: Any
     parts: list[str] = []
     with client.messages.stream(**payload) as stream:
         for chunk in stream.text_stream:
+            if stop.is_set():
+                return _Outcome(text="".join(parts))
             parts.append(chunk)
             log.emit(spec.agent_id, "text", text=chunk)
         final = stream.get_final_message()
@@ -490,18 +515,20 @@ def _run_anthropic(spec: AgentSpec, log: EventLog, _: ProcessRunner, client: Any
             }
         ],
     )
-    stop = getattr(final, "stop_reason", None)
-    if stop == "max_tokens":
+    reason = getattr(final, "stop_reason", None)
+    if reason == "max_tokens":
         outcome.error = f"answer cut off at max_output_tokens={spec.max_output_tokens}"
-    elif stop not in {"end_turn", "stop_sequence"}:
-        outcome.error = f"Anthropic stop reason was {stop!r}"
+    elif reason not in {"end_turn", "stop_sequence"}:
+        outcome.error = f"Anthropic stop reason was {reason!r}"
     return outcome
 
 
 # --------------------------------------------------------------------------- OpenAI API
 
 
-def _run_openai(spec: AgentSpec, log: EventLog, _: ProcessRunner, client: Any) -> _Outcome:
+def _run_openai(
+    spec: AgentSpec, log: EventLog, _: ProcessRunner, client: Any, stop: threading.Event
+) -> _Outcome:
     if client is None:
         try:
             from openai import OpenAI
@@ -522,6 +549,8 @@ def _run_openai(spec: AgentSpec, log: EventLog, _: ProcessRunner, client: Any) -
     parts: list[str] = []
     with client.responses.stream(**payload) as stream:
         for event in stream:
+            if stop.is_set():
+                return _Outcome(text="".join(parts))
             if getattr(event, "type", None) == "response.output_text.delta":
                 chunk = getattr(event, "delta", "")
                 if isinstance(chunk, str) and chunk:
@@ -567,16 +596,23 @@ def _count(source: Any, name: str) -> int | None:
 # --------------------------------------------------------------------------- scripted
 
 
-def _run_scripted(spec: AgentSpec, log: EventLog, _: ProcessRunner, __: Any) -> _Outcome:
+def _run_scripted(
+    spec: AgentSpec, log: EventLog, _: ProcessRunner, __: Any, stop: threading.Event
+) -> _Outcome:
     chunks = spec.script or (f"[scripted answer to: {spec.task.strip()[:80]}]",)
+    sent: list[str] = []
     for chunk in chunks:
         if spec.script_delay_seconds:
-            time.sleep(spec.script_delay_seconds)
+            stop.wait(spec.script_delay_seconds)
+        if stop.is_set():
+            break
+        sent.append(chunk)
         log.emit(spec.agent_id, "text", text=chunk)
-    return _Outcome(text="".join(chunks))
+    return _Outcome(text="".join(sent))
 
 
-_HANDLERS: dict[str, Callable[[AgentSpec, EventLog, ProcessRunner, Any], _Outcome]] = {
+_Handler = Callable[[AgentSpec, EventLog, ProcessRunner, Any, threading.Event], _Outcome]
+_HANDLERS: dict[str, _Handler] = {
     "claude": _run_claude,
     "codex": _run_codex,
     "anthropic": _run_anthropic,
