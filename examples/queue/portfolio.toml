@@ -6,7 +6,7 @@
 # Before the first night:  team queue examples/queue/portfolio.toml --preflight
 
 [defaults]
-agent = "codex"                       # the Codex CLI's own default model
+agent = "codex:gpt-6.2-astra"         # pinned, so cost estimates need no assumption
 review = "claude:sonnet"              # must approve once the checks pass; looks for invented results
 task = "briefs/presentable.md"
 checks = ["shape=python3 -m agent_arena.portfolio_check"]
