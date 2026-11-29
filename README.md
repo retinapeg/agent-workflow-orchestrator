@@ -143,7 +143,8 @@ file, which no agent is shown. A new seed gives new questions, so nothing can ha
 memorised, and chain length is the difficulty dial.
 
 `run` puts every question to every shape and scores the number in each FINAL ANSWER line
-against the exact value. No model judges anything. It refuses to start past `--max-calls`
+against the exact value. No model judges anything. Agents are told that line must hold one
+number; a line holding several different numbers is reported as no answer, not guessed at. It refuses to start past `--max-calls`
 (default 150) for the whole benchmark, writes one row per run to `results.jsonl`, and skips rows
 that are already there, so an interrupted benchmark resumes where it stopped. Run it once with
 `--code` and once without, into the same `--out`, to compare the two.
@@ -160,12 +161,18 @@ computes the exact value, -2.802776 J, and compares.
 |---|---|---|---|
 | `1,3` (5 calls) | Sonnet lead, Haiku workers | The three workers reported -1.5, -2.6667 and -2.1850. The lead noticed they disagreed, said it would verify by running code, could not, and gave no final answer. Cost $0.53. | UNKNOWN |
 | `1` (1 call) | Sonnet | Thought for the full 10-minute limit and timed out with no answer. Cost not reported. | not run |
+| `1` with `--code` (2 calls) | Sonnet | Wrote a 64x64 exact diagonalisation, ran it in the macOS sandbox, and reported -2.8028. About 10 seconds, $0.03. | PASS |
 
-Two runs are an anecdote, not a rate. What they do show: the orchestration worked (planning,
-parallel work, a lead that refused to trust conflicting reports, a check that refused to pass),
-and on a question that needs a real computation, agents without tools do not get there at either
-size. After the first run the prompts were changed to tell agents plainly that they have no
-tools, and `--code` was added. Neither change has been run against a live model yet.
+Three runs are an anecdote, not a rate, and they were not run under matched conditions. What
+they do show: the orchestration worked (planning, parallel work, a lead that refused to trust
+conflicting reports, a check that refused to pass), and on a question that needs a real
+computation, one agent that could run code got there where one agent and four agents without it
+did not.
+
+The passing run also shows what a check does and does not certify. Beside the correct number the
+agent offered a closed form, -(1 + sqrt 13)/2, which is -2.3028 and wrong; the correct form is
+-(2 + sqrt 13)/2. The check compared the number and nothing else, so the prose around a PASS is
+still unverified.
 
 ### Watch a run
 
@@ -263,7 +270,8 @@ More detail: [reference](docs/REFERENCE.md), [audit format](docs/AUDIT_FORMAT.md
    `1,3,9`), mixing Claude and GPT models, scored by deterministic checks.
    - Done: `--code` (agents run Python under limits, sandboxed on macOS) and `team bench`
      (generated questions, exact scoring, accuracy and cost per shape).
-   - Not yet run against live models: `--code`, `team bench`, and the Codex provider.
+   - `--code` has now run live once (one Claude agent, macOS sandbox). Not yet run against
+     live models: `team bench`, a swarm with `--code`, and the Codex provider.
 5. **Move `hack` and `dev` onto the new boundary.**
 
 ## Earlier work

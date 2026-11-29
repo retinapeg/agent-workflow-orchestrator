@@ -80,8 +80,8 @@ Now answer your own task. Be exact and do not pad."""
 
 FINAL_INSTRUCTION = f"""
 
-End your reply with one line that starts with "{FINAL_MARKER}" followed by the answer in its \
-shortest exact form."""
+End your reply with one line that starts with "{FINAL_MARKER}" followed by the answer alone, in \
+the form the question asks for. Put working, formulas and caveats above that line, not on it."""
 
 
 @dataclass

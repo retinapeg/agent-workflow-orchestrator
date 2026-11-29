@@ -45,6 +45,11 @@ from .swarm import (
     parse_models,
 )
 
+# Added to every question at run time, so the scorer never has to choose between numbers.
+ANSWER_FORMAT = (
+    "\n\nThe FINAL ANSWER line must hold one number and nothing else, written as a plain "
+    "decimal (or an integer for a count), for example: FINAL ANSWER: -1.234567"
+)
 RESULTS_FILE = "results.jsonl"
 REPORT_FILE = "report.md"
 DEFAULT_MAX_CALLS = 150
@@ -240,10 +245,32 @@ def parse_number(text: str | None) -> float | None:
         return None
 
 
+def final_numbers(text: str | None) -> list[float]:
+    """Every distinct number on the line, in order of appearance."""
+    values: list[float] = []
+    for match in NUMBER.finditer(text or ""):
+        value = parse_number(match.group(0))
+        if value is not None and not any(abs(value - seen) < 1e-12 for seen in values):
+            values.append(value)
+    return values
+
+
 def score(question: Question, result: SwarmResult) -> CheckResult:
-    claimed = parse_number(result.final)
-    if claimed is None:
+    """Compare the one number on the FINAL ANSWER line with the exact value.
+
+    A line holding several different numbers (a formula beside its value, an answer with an
+    error bar) is not scored: picking one would be the scorer guessing, and which one comes
+    first is a matter of formatting, not physics. It is reported as no answer, not as wrong.
+    """
+    numbers = final_numbers(result.final)
+    if not numbers:
         return CheckResult("exact", "UNKNOWN", "no number in the FINAL ANSWER line")
+    if len(numbers) > 1:
+        shown = ", ".join(f"{value:g}" for value in numbers[:4])
+        return CheckResult(
+            "exact", "UNKNOWN", f"several numbers on the FINAL ANSWER line ({shown}); expected one"
+        )
+    claimed = numbers[0]
     ok = abs(claimed - question.answer) <= question.tolerance
     detail = f"claimed {claimed:.6f}, exact {question.answer:.6f}"
     return CheckResult("exact", "PASS" if ok else "FAIL", detail)
@@ -491,7 +518,7 @@ def _run(args: argparse.Namespace, stream: TextIO) -> int:
         print(f"\n[{number}/{len(todo)}] {question.id} · shape {shape}", file=stream)
         started = time.monotonic()
         result, run_dir = execute(
-            question.text,
+            question.text + ANSWER_FORMAT,
             root,
             layers,
             out_dir / "runs",
