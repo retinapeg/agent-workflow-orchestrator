@@ -8,6 +8,8 @@ stopped at any time without affecting a run.
     GET  /api/runs              the runs under the run root, newest first
     GET  /api/events?run=&offset=   new events from byte ``offset`` of that run's log
     POST /api/stop?run=         ask that run to stop (creates its STOP file)
+    GET  /api/plan?layers=&models=  what a swarm of that shape would be
+    POST /api/start             start a run described by a JSON body
 """
 
 from __future__ import annotations
@@ -22,12 +24,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from . import launch
 from .errors import ArenaError
 from .runs import DEFAULT_RUN_ROOT, EVENTS_FILE, request_stop, stop_requested
 
 DEFAULT_PORT = 8765
 MAX_CHUNK_BYTES = 2_000_000  # per poll; the page asks again straight away if there is more
 STOP_HEADER = "X-Team-Watch"
+MAX_BODY_BYTES = 300_000
 
 
 def list_runs(root: Path) -> list[dict[str, Any]]:
@@ -128,6 +132,10 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
                     run_dir = resolve_run(root, query.get("run", [""])[0])
                     offset = int(query.get("offset", ["0"])[0])
                     self._json(read_chunk(run_dir, offset))
+                elif url.path == "/api/plan":
+                    body: dict[str, Any] = {key: values[0] for key, values in query.items()}
+                    body["code"] = body.get("code") == "1"
+                    self._json(launch.plan(body))
                 else:
                     self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
             except (ArenaError, ValueError) as exc:
@@ -138,9 +146,21 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
                 return
             url = urlsplit(self.path)
             # A plain cross-site form cannot set a custom header, so requiring one means only
-            # this page's own script can ask a run to stop.
-            if url.path != "/api/stop" or self.headers.get(STOP_HEADER) != "1":
+            # this page's own script can stop a run or start one.
+            if url.path not in {"/api/stop", "/api/start"} or self.headers.get(STOP_HEADER) != "1":
                 self._json({"error": "not allowed"}, HTTPStatus.FORBIDDEN)
+                return
+            if url.path == "/api/start":
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if not 0 < length <= MAX_BODY_BYTES:
+                        raise ArenaError("the request is empty or too large")
+                    body = json.loads(self.rfile.read(length))
+                    if not isinstance(body, dict):
+                        raise ArenaError("the request must be a JSON object")
+                    self._json(launch.start(root, body))
+                except (ArenaError, ValueError) as exc:
+                    self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                 return
             try:
                 run_dir = resolve_run(root, parse_qs(url.query).get("run", [""])[0])

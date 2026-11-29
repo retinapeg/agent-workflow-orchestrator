@@ -34,6 +34,20 @@ python examples/offline/run_demo.py
 This creates a throwaway repository, runs two scripted agents through a full build, review and
 check cycle, and prints the report and the audit directory.
 
+## Start from the page, no commands
+
+```bash
+team watch
+```
+
+This opens a local page. Press **New run**, type the question or task, pick the kind of run
+(research swarm, ask several models, or build in a repository), set the shape and the models,
+and press **Start**. The page shows how many agents and model calls the shape means before you
+start, then follows the run live, with a stop button. It starts the same commands described
+below; nothing is available there that the command line lacks.
+
+The page listens on `127.0.0.1` only and refuses requests that do not come from itself.
+
 ## Ask several agents the same question
 
 ```bash
@@ -102,7 +116,7 @@ team dev  task.md --repo . --config team.toml
 | `team queue` | Run several builds one after another, for unattended work. |
 | `team swarm` | Research mode: agents in layers work one question, scored by your checks. |
 | `team bench` | Generate questions with exact answers, run them at several shapes, report accuracy and cost. |
-| `team watch` | Open a local page that shows a run live, with a stop button. |
+| `team watch` | Open the local page: start runs, watch them live, stop them. `team app` is the same. |
 | `team hack` | Fast mode. One revision round and a 5-minute limit per agent phase by default. |
 | `team dev` | Careful mode. Two revision rounds and a 10-minute limit per agent phase by default. |
 | `team doctor` | Validate the configuration and that each provider is available. |
@@ -155,8 +169,9 @@ More detail: [reference](docs/REFERENCE.md), [audit format](docs/AUDIT_FORMAT.md
    - `--code` has now run live once (one Claude agent, macOS sandbox). Not yet run against
      live models: `team bench`, a swarm with `--code`, and the Codex provider.
 5. **Partly done: the keep-going loop.** `team build` and `team queue` run on the new boundary.
+   Done: starting and dialling runs from the watch page.
    Still to do: fold `hack` and `dev` into it as presets, swarm as a switch inside a build,
-   start-and-dial controls on the watch page, and Gemini as a provider.
+   and Gemini as a provider.
 
 ## Earlier work
 
