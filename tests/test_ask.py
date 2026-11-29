@@ -105,3 +105,8 @@ def test_live_printer_prints_whole_lines_per_agent(tmp_path: Path) -> None:
 def test_cost_is_shown_to_four_places_and_unknown_is_never_zero() -> None:
     assert format_usd("0.006671600000000001") == "$0.0067"
     assert format_usd(None) == "cost unknown" and format_usd("n/a") == "cost unknown"
+
+
+def test_estimates_are_marked_as_estimates() -> None:
+    assert format_usd("0.224", estimated=True) == "≈$0.2240 at API prices"
+    assert format_usd("0.224") == "$0.2240" and format_usd(None, estimated=True) == "cost unknown"

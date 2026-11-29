@@ -114,6 +114,10 @@ class BuildResult:
             return None
         return str(sum((Decimal(result.cost_usd or "0") for result in ran), Decimal(0)))
 
+    @property
+    def cost_estimated(self) -> bool:
+        return any(result.cost_source == "table" for result in self.agent_results)
+
 
 # --------------------------------------------------------------------------- git
 
@@ -482,7 +486,7 @@ def report(result: BuildResult, repo: Path, out: TextIO) -> None:
         print(f"  check {check.name}: {check.status}", file=out)
     print(
         f"  {result.rounds_used} round(s) · {result.files_changed} file(s) changed · "
-        f"{format_usd(result.cost_usd)}",
+        f"{format_usd(result.cost_usd, result.cost_estimated)}",
         file=out,
     )
     if result.files_changed:

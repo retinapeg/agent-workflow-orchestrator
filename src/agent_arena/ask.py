@@ -9,16 +9,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
+from importlib import resources
 from pathlib import Path
 from typing import Any, TextIO
 
 from .agents import PROVIDERS, AgentError, AgentResult, AgentSpec, run_agents
 from .errors import ArenaError
 from .events import RUN, EventLog
-from .pricing import PriceTable, default_pricing_path, load_price_table
+from .pricing import ENV_VAR, PriceTable, default_pricing_path, load_price_table
 from .process import ProcessRunner
 from .runs import DEFAULT_RUN_ROOT, EVENTS_FILE, cancel_now, new_run_dir, stoppable
 
@@ -43,10 +45,17 @@ def parse_agent(value: str, index: int, question: str, args: argparse.Namespace)
     )
 
 
-def format_usd(value: str | None) -> str:
-    """Display form only; the event log keeps the exact figure."""
+def format_usd(value: str | None, estimated: bool = False) -> str:
+    """Display form only; the event log keeps the exact figure.
+
+    ``estimated`` marks a figure worked out from API list prices (the run itself was on a
+    subscription), as opposed to one the provider reported.
+    """
     try:
-        return f"${Decimal(value):.4f}" if value else "cost unknown"
+        if not value:
+            return "cost unknown"
+        amount = f"${Decimal(value):.4f}"
+        return f"≈{amount} at API prices" if estimated else amount
     except InvalidOperation:
         return "cost unknown"
 
@@ -82,7 +91,9 @@ class LivePrinter:
             rest = self._partial.pop(agent, "")
             if rest:  # the last line had no trailing newline
                 self._line(agent, rest)
-            cost = format_usd(event.get("cost_usd"))
+            cost = format_usd(event.get("cost_usd"), event.get("cost_source") == "table")
+            if event.get("cost_note"):
+                cost += f" ({event['cost_note']})"
             state = "done" if event["ok"] else "FAILED"
             self._line(agent, f"{state} · {event['duration_seconds']}s · {cost}")
 
@@ -91,12 +102,19 @@ class LivePrinter:
 
 
 def load_prices(path: str | None) -> PriceTable | None:
-    chosen = Path(path).expanduser() if path else default_pricing_path()
-    if not chosen.is_file():
-        if path:
+    if path:
+        chosen = Path(path).expanduser()
+        if not chosen.is_file():
             raise ArenaError(f"pricing file not found: {chosen}")
+        return load_price_table(chosen)
+    chosen = default_pricing_path()
+    if chosen.is_file():
+        return load_price_table(chosen)
+    if os.environ.get(ENV_VAR):  # pointed somewhere on purpose, and nothing is there
         return None
-    return load_price_table(chosen)
+    # No table of the user's own: estimate with the list prices shipped with the tool.
+    with resources.as_file(resources.files("agent_arena").joinpath("prices.toml")) as packaged:
+        return load_price_table(packaged)
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -179,7 +197,7 @@ def _report(results: list[AgentResult], run_dir: Path, out: TextIO, *, as_json: 
         return
     print(file=out)
     for result in results:
-        cost = format_usd(result.cost_usd)
+        cost = format_usd(result.cost_usd, result.cost_source == "table")
         state = "ok" if result.ok else f"FAILED ({result.error})"
         print(f"{result.agent_id}: {state} · {result.duration_seconds}s · {cost}", file=out)
     print(f"Event log: {run_dir / EVENTS_FILE}", file=out)
