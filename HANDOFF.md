@@ -95,6 +95,8 @@ PASSED or FAILED. Steps run one at a time. To include another job (for example G
 Physics Bench V3 launcher) without it competing for the allowance, pass its command as an
 argument: `sh examples/queue/tonight.sh 'COMMAND'`; it runs after the lab and before the
 benchmark. Do not start a second Codex job in another terminal while this runs.
+Steps 1 and 2 also use Claude (reviewer). Prefix the command with `CODEX_ONLY=1` to use no
+Claude: the replay then has no reviewer and the lab is skipped.
 Everything is logged to `~/tonight.log`. Nothing
 is pushed or merged. **Untested live:** `team queue` passing end to end, the lab's Codex run
 with today's Codex CLI, and `team bench`. In the morning, give `~/tonight.log` to an assistant.
