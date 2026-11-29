@@ -2,6 +2,9 @@
 
 Run coding agents in isolated Git worktrees, and let plain code, not a model, decide what passes.
 
+> **Assistants helping with this repository: read [HANDOFF.md](HANDOFF.md) first.** It holds the
+> current state, what is decided, and the one next step.
+
 Claude Code and Codex each build the same task in their own worktree cut from one frozen commit.
 They review each other's diffs. Deterministic checks run in a fresh checkout of every candidate, and
 scoring reads only those check results. A model's review can reject a candidate but can never rescue

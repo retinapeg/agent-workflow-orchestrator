@@ -68,11 +68,16 @@ def extract_run_block(text: str) -> str | None:
     return blocks[-1] if blocks and blocks[-1].strip() else None
 
 
-def sandbox_profile(workdir: Path, home: Path) -> str:
-    """macOS sandbox profile: no network, writes only in the scratch directory, no secrets."""
+def sandbox_profile(workdir: Path, home: Path, also: tuple[Path, ...] = ()) -> str:
+    """macOS sandbox profile: no network, no secrets, writes only in the directories given.
+
+    Later rules win, so the directories being worked in are allowed last: a work directory
+    that happens to sit under a denied one (runs live in ``~/.team``) must stay usable.
+    """
+    working = [str(path.resolve()) for path in (workdir, *also)]
     profile = "(version 1)(allow default)(deny network*)(deny file-write*)"
     # The same writable set the earlier control plane ran its checks under.
-    for path in (str(workdir.resolve()), "/private/tmp", "/tmp", "/dev/null"):
+    for path in ("/private/tmp", "/tmp", "/dev/null"):
         profile += f"(allow file-write* (subpath {json.dumps(path)}))"
     for name in (
         ".ssh",
@@ -90,6 +95,8 @@ def sandbox_profile(workdir: Path, home: Path) -> str:
         "Library/Application Support",
     ):
         profile += f"(deny file-read* (subpath {json.dumps(str(home / name))}))"
+    for path in working:
+        profile += f"(allow file-read* file-write* (subpath {json.dumps(path)}))"
     return profile
 
 
