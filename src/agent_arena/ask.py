@@ -94,6 +94,8 @@ class LivePrinter:
             cost = format_usd(event.get("cost_usd"), event.get("cost_source") == "table")
             if event.get("cost_note"):
                 cost += f" ({event['cost_note']})"
+            elif not event.get("cost_usd") and event.get("cost_missing"):
+                cost += f" ({event['cost_missing'][0]})"
             state = "done" if event["ok"] else "FAILED"
             self._line(agent, f"{state} · {event['duration_seconds']}s · {cost}")
 
@@ -198,6 +200,8 @@ def _report(results: list[AgentResult], run_dir: Path, out: TextIO, *, as_json: 
     print(file=out)
     for result in results:
         cost = format_usd(result.cost_usd, result.cost_source == "table")
+        if result.cost_usd is None and result.cost_missing:
+            cost += f" ({result.cost_missing[0]})"
         state = "ok" if result.ok else f"FAILED ({result.error})"
         print(f"{result.agent_id}: {state} · {result.duration_seconds}s · {cost}", file=out)
     print(f"Event log: {run_dir / EVENTS_FILE}", file=out)

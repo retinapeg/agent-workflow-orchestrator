@@ -110,3 +110,20 @@ def test_cost_is_shown_to_four_places_and_unknown_is_never_zero() -> None:
 def test_estimates_are_marked_as_estimates() -> None:
     assert format_usd("0.224", estimated=True) == "≈$0.2240 at API prices"
     assert format_usd("0.224") == "$0.2240" and format_usd(None, estimated=True) == "cost unknown"
+
+
+def test_unknown_cost_says_why(tmp_path: Path) -> None:
+    out = io.StringIO()
+    with EventLog(tmp_path / "events.jsonl", LivePrinter(out)) as log:
+        log.emit(
+            "a",
+            "agent_finished",
+            ok=True,
+            text="",
+            duration_seconds=1.0,
+            cost_usd=None,
+            cost_missing=["call 1: input tokens not reported"],
+        )
+    assert out.getvalue().strip() == (
+        "[a] done · 1.0s · cost unknown (call 1: input tokens not reported)"
+    )
