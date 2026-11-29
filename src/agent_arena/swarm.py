@@ -129,6 +129,11 @@ class SwarmResult:
             return None
         return str(sum((Decimal(result.cost_usd or "0") for result in ran), Decimal(0)))
 
+    @property
+    def cost_estimated(self) -> bool:
+        """True when any part of the total is an API-price estimate, not a reported cost."""
+        return any(result.cost_source == "table" for result in self.results)
+
 
 # --------------------------------------------------------------------------- shape
 
@@ -704,8 +709,9 @@ def _report(result: SwarmResult, run_dir: Path, out: TextIO, *, as_json: bool) -
         return
     print(file=out)
     state = "stopped" if result.stopped else "ok" if result.ok else "FAILED"
+    cost = format_usd(result.cost_usd, result.cost_estimated)
     print(
-        f"Run: {state} · {len(result.results)} model calls · {format_usd(result.cost_usd)}"
+        f"Run: {state} · {len(result.results)} model calls · {cost}"
         + (f" · {len(failed)} agents failed" if failed else ""),
         file=out,
     )

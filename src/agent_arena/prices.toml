@@ -1,0 +1,34 @@
+# API list prices used to ESTIMATE what a run would have cost on the API.
+#
+# Subscription CLIs (Codex, Claude Code) have no marginal dollar cost; this answers "what is this
+# much compute worth?" so runs can be compared. Claude Code reports its own figure, so only
+# models it does not cover need an entry here.
+#
+# To change or add prices, copy this file to ~/.agent-arena/pricing.toml (or pass --pricing).
+# Units: USD per million tokens. An entry without `source` and `retrieved` is ignored.
+
+version = "2026-11-29"
+
+# When a CLI is left to pick its own model (`codex:default`) and its output does not name the
+# model, price the call as this one and say so. Pin the model (`codex:gpt-6.2-astra`) to remove
+# the assumption.
+[assumed_models]
+codex = "gpt-6.2-sol"
+
+[models."gpt-6.2-astra"]
+input_per_mtok = 8.00
+cache_read_per_mtok = 0.40
+output_per_mtok = 40.00
+reasoning = "included_in_output"       # reasoning tokens are counted inside output tokens
+missing_cache_write = "assume_zero"    # the launch page states no cache-write price
+source = "https://openai.com/index/introducing-gpt-6-2-astra-sol/"
+retrieved = "2026-11-29"
+
+[models."gpt-6.2-sol"]
+input_per_mtok = 2.00
+cache_read_per_mtok = 0.10
+output_per_mtok = 10.00
+reasoning = "included_in_output"
+missing_cache_write = "assume_zero"
+source = "https://openai.com/index/introducing-gpt-6-2-astra-sol/"
+retrieved = "2026-11-29"

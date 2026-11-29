@@ -184,6 +184,7 @@ function apply(event) {
       : String(Number(event.cost_usd) + (first ? 0 : Number(a.cost)));
     Object.assign(a, { state, error: event.error || null, calls: a.calls.concat(event.calls || []),
       cost, costMissing: event.cost_missing || [], finishes: a.finishes + 1,
+      estimated: a.estimated || event.cost_source === "table", costNote: event.cost_note || a.costNote,
       duration: (first ? 0 : a.duration) + event.duration_seconds });
   }
 }
@@ -253,7 +254,7 @@ function renderHeader() {
   stat("done", String(count("done")));
   stat("failed", String(failed));
   if (count("stopped")) stat("stopped", String(count("stopped")));
-  stat("cost", known.length ? usd(total) + (unknown.length ? ` + ${unknown.length} unknown` : "")
+  stat("cost", known.length ? (known.some((a) => a.estimated) ? "≈" : "") + usd(total) + (unknown.length ? ` + ${unknown.length} unknown` : "")
     : unknown.length ? "unknown" : "—");
   stat("output tokens", sum(list.flatMap((a) => a.calls), "output").toLocaleString());
 
@@ -274,7 +275,7 @@ function renderTree() {
     name.append(el("span", "sub", [a.role, a.provider, a.model].filter(Boolean).join(" · ")));
     const live = a.state === "running" && a.started ? (Date.now() - a.started) / 1000 : a.duration;
     const bits = [secs(live)];
-    if (a.cost != null) bits.push(usd(a.cost));
+    if (a.cost != null) bits.push((a.estimated ? "≈" : "") + usd(a.cost));
     row.append(name, el("span", "meta", bits.filter(Boolean).join("  ")));
     row.addEventListener("click", () => { selected = a.id; pinned = true; render(true); });
     tree.append(row);
@@ -299,7 +300,8 @@ function renderDetail(force) {
   if (a.parent) facts.push("asked by " + a.parent);
   if (a.duration != null) facts.push(secs(a.duration));
   if (a.calls.length) facts.push(`${inputOf(a.calls).toLocaleString()} in / ${sum(a.calls, "output").toLocaleString()} out tokens`);
-  if (a.cost != null) facts.push(usd(a.cost));
+  if (a.cost != null) facts.push(a.estimated ? `≈${usd(a.cost)} at API prices`
+    + (a.costNote ? ` (${a.costNote})` : "") : usd(a.cost));
   else if (a.costMissing.length) facts.push("cost unknown: " + a.costMissing[0]);
   box.querySelector(".facts").textContent = facts.join("  ·  ");
   box.querySelector(".prompt").textContent = (a.system ? a.system + "\n\n" : "") + a.task;

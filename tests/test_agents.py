@@ -507,3 +507,70 @@ def test_example_ring_check_does_not_guess_between_numbers(tmp_path: Path) -> No
         code("E0 = \u22121 \u2212 \u221a13/2 \u2248 \u22122.8028 J; unique") == 2
     )  # was a false FAIL
     assert code("unique") == 2
+
+
+def packaged_prices() -> Any:
+    from agent_arena.ask import load_prices
+
+    return load_prices(None)
+
+
+def test_packaged_table_estimates_a_codex_run_and_says_what_it_assumed(
+    tmp_path: Path, log: EventLog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AGENT_PRICING_FILE", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))  # no ~/.agent-arena/pricing.toml of the user's own
+    usage = {"input_tokens": 100_000, "cached_input_tokens": 40_000, "output_tokens": 10_000}
+    events = [
+        {"type": "item.completed", "item": {"type": "agent_message", "text": "4"}},
+        {"type": "turn.completed", "usage": usage},
+    ]
+    spec = AgentSpec("g1", "codex", "default", "q", executable=fake_cli(tmp_path, "cx", events))
+    result = run_agent(spec, log, prices=packaged_prices())
+    # gpt-6.2-sol: 60k fresh input at $2, 40k cached at $0.10, 10k output at $10, per million
+    assert result.cost_usd is not None and float(result.cost_usd) == pytest.approx(0.224)
+    assert result.cost_source == "table"
+    assert result.cost_note == "model not reported; priced as gpt-6.2-sol"
+    assert (
+        result.calls[0]["model"] == "gpt-6.2-sol" and result.calls[0]["model_source"] == "assumed"
+    )
+    assert events_of(log)[-1]["cost_note"] == result.cost_note
+
+
+def test_a_model_the_stream_names_or_the_user_pins_is_priced_without_assumption(
+    tmp_path: Path, log: EventLog, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AGENT_PRICING_FILE", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    usage = {"input_tokens": 1_000_000, "cached_input_tokens": 0, "output_tokens": 0}
+    turn = {"type": "turn.completed", "usage": usage}
+    message = {"type": "item.completed", "item": {"type": "agent_message", "text": "4"}}
+    named = [{"type": "thread.started", "session": {"model": "gpt-6.2-astra"}}, message, turn]
+    stated = AgentSpec("g1", "codex", "default", "q", executable=fake_cli(tmp_path, "c1", named))
+    first = run_agent(stated, log, prices=packaged_prices())
+    assert float(first.cost_usd or 0) == pytest.approx(8.0) and first.cost_note is None
+    assert first.calls[0]["model_source"] == "reported"
+    pinned = AgentSpec(
+        "g2", "codex", "gpt-6.2-sol", "q", executable=fake_cli(tmp_path, "c2", [message, turn])
+    )
+    second = run_agent(pinned, log, prices=packaged_prices())
+    assert float(second.cost_usd or 0) == pytest.approx(2.0) and second.cost_note is None
+    unknown = AgentSpec(
+        "g3", "codex", "gpt-9", "q", executable=fake_cli(tmp_path, "c3", [message, turn])
+    )
+    third = run_agent(unknown, log, prices=packaged_prices())
+    assert third.cost_usd is None and "'gpt-9' not in the pricing file" in third.cost_missing[0]
+
+
+def test_users_own_table_wins_and_an_explicit_missing_file_means_no_prices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_arena.ask import load_prices
+
+    monkeypatch.setenv("AGENT_PRICING_FILE", str(tmp_path / "absent.toml"))
+    assert load_prices(None) is None
+    own = tmp_path / "mine.toml"
+    own.write_text('version = "x"\n')
+    monkeypatch.setenv("AGENT_PRICING_FILE", str(own))
+    table = load_prices(None)
+    assert table is not None and table.version == "x" and table.models == {}

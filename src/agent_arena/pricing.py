@@ -47,6 +47,8 @@ class PriceTable:
     sha256: str | None = None
     path: str | None = None
     warnings: tuple[str, ...] = ()
+    # provider -> the model to price a call as when the CLI was left to choose its own
+    assumed: tuple[tuple[str, str], ...] = ()
 
     def stamp(self) -> dict[str, str | None]:
         """What to record next to every computed cost."""
@@ -89,7 +91,12 @@ def load_price_table(path: Path | None) -> PriceTable:
         models[str(name)] = entry
         for alias in entry.get("aliases", []) or []:
             models[str(alias)] = entry
-    return PriceTable(models, version, digest, str(path), tuple(warnings))
+    assumed_raw = raw.get("assumed_models", {})
+    assumed = tuple(
+        (str(provider), str(model))
+        for provider, model in (assumed_raw.items() if isinstance(assumed_raw, dict) else [])
+    )
+    return PriceTable(models, version, digest, str(path), tuple(warnings), assumed)
 
 
 def _decimal(value: Any) -> Decimal | None:
@@ -128,6 +135,14 @@ def price_call(
             counts[category] = 0
             continue
         tokens = _count(call, category)
+        if (
+            tokens is None
+            and category == "cache_write"
+            and entry.get("missing_cache_write") == ("assume_zero")
+        ):
+            # The provider's stream has no cache-write count. Said out loud, not hidden.
+            tokens = 0
+            notes.append(f"{label}: cache writes not reported; assumed none")
         if tokens is None:
             return CallCost(None, f"{label}: {category} tokens not reported")
         counts[category] = tokens

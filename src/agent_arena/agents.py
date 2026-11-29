@@ -100,6 +100,7 @@ class AgentResult:
     cost_usd: str | None = None  # None means not known, never zero
     cost_source: str | None = None  # "cli" (reported by the CLI) or "table" (priced by us)
     cost_missing: list[str] = field(default_factory=list)  # why the cost is not known
+    cost_note: str | None = None  # an assumption the estimate rests on
     duration_seconds: float = 0.0
 
 
@@ -155,6 +156,13 @@ def run_agent(
 
     cost, source = outcome.cli_cost, "cli" if outcome.cli_cost else None
     missing: list[str] = []
+    note: str | None = None
+    if cost is None and outcome.calls and prices is not None:
+        assumed = dict(prices.assumed).get(spec.provider)
+        for call in outcome.calls:
+            if call.get("model") == DEFAULT_MODEL and assumed:
+                call["model"], call["model_source"] = assumed, "assumed"
+                note = f"model not reported; priced as {assumed}"
     if cost is None and outcome.calls:
         if prices is None:
             missing = ["no pricing table"]
@@ -173,6 +181,7 @@ def run_agent(
         cost_usd=cost,
         cost_source=source,
         cost_missing=missing,
+        cost_note=note if cost is not None else None,
         duration_seconds=round(time.monotonic() - started, 3),
     )
     log.emit(
@@ -185,6 +194,7 @@ def run_agent(
         cost_usd=result.cost_usd,
         cost_source=result.cost_source,
         cost_missing=result.cost_missing,
+        cost_note=result.cost_note,
         duration_seconds=result.duration_seconds,
     )
     return result
@@ -263,6 +273,20 @@ class _LineFeed:
 
 def _dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
+
+
+def _named_model(event: dict[str, Any], depth: int = 0) -> str | None:
+    """A model name stated anywhere near the top of a stream event."""
+    value = event.get("model")
+    if isinstance(value, str) and value and value != DEFAULT_MODEL:
+        return value
+    if depth < 2:
+        for child in event.values():
+            if isinstance(child, dict):
+                found = _named_model(child, depth + 1)
+                if found:
+                    return found
+    return None
 
 
 def _process_failure(result: Any, what: str) -> str | None:
@@ -421,10 +445,12 @@ def codex_argv(spec: AgentSpec) -> list[str]:
 def _run_codex(
     spec: AgentSpec, log: EventLog, runner: ProcessRunner, _: Any, __: threading.Event
 ) -> _Outcome:
-    state: dict[str, Any] = {"final": None, "failed": None}
+    state: dict[str, Any] = {"final": None, "failed": None, "model": None}
 
     def handle(event: dict[str, Any]) -> None:
         kind = event.get("type")
+        if state["model"] is None:  # use the model's real name if Codex ever states it
+            state["model"] = _named_model(event)
         item = _dict(event.get("item"))
         item_type = item.get("type")
         if kind == "item.completed" and item_type == "agent_message":
@@ -461,6 +487,9 @@ def _run_codex(
         on_output=_LineFeed(handle),
     )
     parsed = parse_codex_stream(result.stdout, spec.model)
+    if state["model"]:
+        for call in parsed["calls"]:
+            call["model"], call["model_source"] = state["model"], "reported"
     outcome = _Outcome(
         text=state["final"] or parsed["summary"].get("final_text") or "",
         calls=parsed["calls"],

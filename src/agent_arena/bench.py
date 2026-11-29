@@ -431,6 +431,7 @@ def summarise(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "calls": sum(item["calls"] for item in items),
                 "cost_usd": str(sum(costs, Decimal(0))) if costs else None,
                 "cost_unknown": len(items) - len(costs),
+                "cost_estimated": any(item.get("cost_estimated") for item in items),
                 "seconds": sum(item["seconds"] for item in items) / len(items),
             }
         )
@@ -450,7 +451,7 @@ def render_report(rows: list[dict[str, Any]]) -> str:
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in table:
-        cost = format_usd(row["cost_usd"])
+        cost = format_usd(row["cost_usd"], row["cost_estimated"]).replace(" at API prices", "")
         if row["cost_unknown"] and row["cost_usd"]:
             cost += f" + {row['cost_unknown']} unknown"
         lines.append(
@@ -470,6 +471,12 @@ def render_report(rows: list[dict[str, Any]]) -> str:
             f"| {row['question']} | {row['kind']} | {row['sites']} | `{row['shape']}` | "
             f"{'on' if row['code'] else 'off'} | {row['status']} | {row['detail']} |"
         )
+    if any(row["cost_estimated"] for row in table):
+        lines += [
+            "",
+            "Costs marked ≈ are estimates at API list prices: those runs were on a subscription "
+            "and had no marginal cost.",
+        ]
     smallest = min((row["questions"] for row in table), default=0)
     if 0 < smallest < 30:
         lines += [
@@ -668,6 +675,7 @@ def _run(args: argparse.Namespace, stream: TextIO) -> int:
             "calls": len(result.results),
             "failed_agents": sum(not item.ok for item in result.results),
             "cost_usd": result.cost_usd,
+            "cost_estimated": result.cost_estimated,
             "seconds": round(time.monotonic() - started, 1),
             "run": run_dir.name,
         }
