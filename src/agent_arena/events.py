@@ -16,6 +16,7 @@ Event kinds
 ``tool``             the agent used a tool (name and a short detail)
 ``error``            something went wrong inside the agent
 ``note``             something the orchestrator did that is worth knowing (not a failure)
+``code``             Python the agent asked to run, and what it printed
 ``check``            a deterministic check's name, status (PASS, FAIL, UNKNOWN) and detail
 ``agent_finished``   ok, final text, per-call usage, cost, duration
 ``run_finished``     run-level totals
@@ -40,6 +41,7 @@ KINDS = frozenset(
         "tool",
         "error",
         "note",
+        "code",
         "check",
         "agent_finished",
         "run_finished",

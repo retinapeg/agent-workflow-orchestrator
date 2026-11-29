@@ -25,6 +25,7 @@ import json
 import shlex
 import sys
 import threading
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -33,8 +34,9 @@ from typing import Any, TextIO
 
 from .agents import PROVIDERS, AgentError, AgentResult, AgentSpec, run_agent
 from .ask import LivePrinter, format_usd, load_prices
+from .coderun import CodeRunner, extract_run_block, tool_instructions
 from .errors import ArenaError, ProviderError
-from .events import RUN, EventLog
+from .events import RUN, EventLog, Listener
 from .pricing import PriceTable
 from .process import ProcessRunner, sanitized_environment
 from .providers.api import extract_json_object
@@ -197,9 +199,14 @@ def walk(node: Node) -> list[Node]:
     return [node, *(item for child in node.children for item in walk(child))]
 
 
-def count_calls(root: Node) -> int:
-    """An agent with a team is called twice (plan, then synthesise); the rest once."""
-    return sum(2 if node.children else 1 for node in walk(root))
+def count_calls(root: Node, code_rounds: int = 0) -> int:
+    """The most model calls the shape can make.
+
+    Every agent answers once, an agent with a team also plans once, and with code switched on
+    each answer can take up to ``code_rounds`` further calls (one after each run).
+    """
+    nodes = walk(root)
+    return len(nodes) * (1 + code_rounds) + sum(1 for node in nodes if node.children)
 
 
 def describe(root: Node) -> list[dict[str, Any]]:
@@ -265,6 +272,8 @@ class Swarm:
         timeout_seconds: int = 600,
         max_output_tokens: int = 8000,
         scripts: dict[str, tuple[str, ...]] | None = None,
+        code: CodeRunner | None = None,
+        code_rounds: int = 2,
     ) -> None:
         if parallel < 1:
             raise ArenaError("--parallel must be at least 1")
@@ -275,6 +284,8 @@ class Swarm:
         self._cancel = cancel or threading.Event()
         self._effort, self._timeout, self._max_tokens = effort, timeout_seconds, max_output_tokens
         self._scripts = scripts or {}
+        self._code, self._code_rounds = code, code_rounds
+        self._script_turn: dict[str, int] = {}
         self._results: list[AgentResult] = []
         self._results_lock = threading.Lock()
 
@@ -301,7 +312,7 @@ class Swarm:
             timeout_seconds=self._timeout,
             max_output_tokens=self._max_tokens,
             cwd=Path.cwd(),
-            script=self._scripts.get(agent_id, ()),
+            script=self._script_for(agent_id),
         )
         with self._gate:  # held only while this one call runs, never while waiting on a team
             result = run_agent(
@@ -316,19 +327,74 @@ class Swarm:
             self._results.append(result)
         return result
 
+    def _plan_note(self) -> str:
+        if self._code is None:
+            return ""
+        return "\n\nThe people doing the sub-tasks can run Python, so you may ask for computations."
+
+    def _script_for(self, agent_id: str) -> tuple[str, ...]:
+        """Scripted provider only. With code on, a script holds one whole reply per call."""
+        script = self._scripts.get(agent_id, ())
+        if self._code is None or not script:
+            return script
+        with self._results_lock:
+            turn = self._script_turn.get(agent_id, 0)
+            self._script_turn[agent_id] = turn + 1
+        return (script[min(turn, len(script) - 1)],)
+
+    def _answer(self, node: Node, system: str, task: str) -> AgentResult:
+        """One agent's answer to its task, running any code it asks for along the way."""
+        closing = FINAL_INSTRUCTION if node.parent is None else ""
+        if self._code is None:
+            return self._call(node, node.id, system + NO_TOOLS + closing, task)
+        system += tool_instructions(self._code, self._code_rounds) + closing
+        result = self._call(node, node.id, system, task)
+        transcript = ""
+        for used in range(1, self._code_rounds + 1):
+            code = extract_run_block(result.text) if result.ok else None
+            if code is None:
+                break
+            outcome = self._code.run(code)
+            self.log.emit(
+                node.id,
+                "code",
+                round=used,
+                code=code,
+                output=outcome.output,
+                exit_code=outcome.exit_code,
+                timed_out=outcome.timed_out,
+                seconds=round(outcome.seconds, 3),
+            )
+            transcript += (
+                f"\n\n### Your reply {used}\n{result.text.strip()}"
+                f"\n\n### What run {used} printed ({outcome.summary})\n```\n{outcome.output}\n```"
+            )
+            left = self._code_rounds - used
+            status = (
+                f"You have {left} run{'s' if left != 1 else ''} left."
+                if left
+                else "You have no runs left: reply now with your answer and no run block."
+            )
+            result = self._call(
+                node, node.id, system, f"{task}\n\n## Your work so far{transcript}\n\n{status}"
+            )
+        return result
+
     def _context(self, node: Node, task: str) -> str:
         if node.parent is None:
             return task
         return f"Overall question, for context only:\n{self.question}\n\nYour task:\n{task}"
 
     def _solve(self, node: Node, task: str) -> AgentResult:
-        closing = NO_TOOLS + (FINAL_INSTRUCTION if node.parent is None else "")
         if not node.children:
-            return self._call(node, node.id, WORK_SYSTEM + closing, self._context(node, task))
+            return self._answer(node, WORK_SYSTEM, self._context(node, task))
 
         count = len(node.children)
         plan = self._call(
-            node, node.plan_id, PLAN_SYSTEM.format(count=count), self._context(node, task)
+            node,
+            node.plan_id,
+            PLAN_SYSTEM.format(count=count) + self._plan_note(),
+            self._context(node, task),
         )
         subtasks = parse_subtasks(plan.text, count) if plan.ok else None
         if subtasks is None:
@@ -355,7 +421,7 @@ class Swarm:
         briefing = f"{self._context(node, task)}\n\n## Your team's reports\n\n" + "\n\n".join(
             sections
         )
-        return self._call(node, node.id, SYNTHESIS_SYSTEM + closing, briefing)
+        return self._answer(node, SYNTHESIS_SYSTEM, briefing)
 
 
 # --------------------------------------------------------------------------- checks
@@ -440,6 +506,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help=f"refuse to start if the shape needs more model calls (default {DEFAULT_MAX_CALLS})",
     )
     parser.add_argument("--dry-run", action="store_true", help="show the tree and stop")
+    add_code_arguments(parser)
     parser.add_argument("--effort", help="reasoning effort, passed to providers that take one")
     parser.add_argument("--timeout", type=int, default=600, help="seconds per model call")
     parser.add_argument("--max-output-tokens", type=int, default=8000)
@@ -450,32 +517,65 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
 
 
-def run(args: argparse.Namespace, out: TextIO | None = None) -> int:
-    stream = out or sys.stdout
-    supplied = Path(args.question).expanduser()
-    question = supplied.read_text(encoding="utf-8") if supplied.is_file() else args.question
-    if not question.strip():
-        raise AgentError("the question is empty")
-    layers = parse_layers(args.layers)
-    root = build_tree(layers, parse_models(args.models, len(layers)))
-    checks = [parse_check(value) for value in args.check]
-    agents, calls = len(walk(root)), count_calls(root)
+@dataclass
+class Settings:
+    """Everything about how a swarm runs that is not its shape or its question."""
 
-    if args.dry_run:
-        print(render_tree(root), file=stream)
-        print(f"\n{agents} agents, {calls} model calls, up to {args.parallel} at once", file=stream)
-        return 0
-    if calls > args.max_calls:
-        raise ArenaError(
-            f"--layers {args.layers} needs {calls} model calls, over the limit of "
-            f"{args.max_calls}. Raise it on purpose with --max-calls {calls}."
-        )
+    parallel: int = 3
+    effort: str | None = None
+    timeout_seconds: int = 600
+    max_output_tokens: int = 8000
+    check_timeout: int = 120
+    prices: PriceTable | None = None
+    code: CodeRunner | None = None
+    code_rounds: int = 2
+    scripts: dict[str, tuple[str, ...]] | None = None  # scripted provider, for tests and demos
 
-    run_dir = new_run_dir(Path(args.out) if args.out else DEFAULT_RUN_ROOT, "swarm")
+
+Scorer = Callable[[SwarmResult], CheckResult]
+
+
+def code_runner_from(args: argparse.Namespace) -> CodeRunner | None:
+    if not args.code:
+        return None
+    return CodeRunner(
+        python=args.python,
+        timeout_seconds=args.code_timeout,
+        allow_unsandboxed=args.allow_unsandboxed_code,
+    )
+
+
+def add_code_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--code", action="store_true", help="let agents run Python and see what it prints"
+    )
+    parser.add_argument("--code-rounds", type=int, default=2, help="runs allowed per answer")
+    parser.add_argument("--code-timeout", type=int, default=60, help="seconds per run")
+    parser.add_argument("--python", help="interpreter for agent code (default: this one)")
+    parser.add_argument(
+        "--allow-unsandboxed-code",
+        action="store_true",
+        help="run agent code where the macOS sandbox is unavailable, with limits only",
+    )
+
+
+def execute(
+    question: str,
+    root: Node,
+    layers: list[int],
+    run_root: Path,
+    settings: Settings,
+    *,
+    checks: Sequence[CheckSpec] = (),
+    scorer: Scorer | None = None,
+    listener: Listener | None = None,
+    label: str = "swarm",
+) -> tuple[SwarmResult, Path]:
+    """Run one swarm to completion in a new run directory, check it, and finish its log."""
+
+    run_dir = new_run_dir(run_root, label)
     (run_dir / "question.md").write_text(question, encoding="utf-8")
-    listener = None if args.quiet or args.json else LivePrinter(stream)
-    if listener is not None:
-        print(f"{agents} agents, {calls} model calls. Watch it: team watch {run_dir}", file=stream)
+    rounds = settings.code_rounds if settings.code else 0
     runner = ProcessRunner()
     with EventLog(run_dir / EVENTS_FILE, listener) as log:
         log.emit(
@@ -484,8 +584,9 @@ def run(args: argparse.Namespace, out: TextIO | None = None) -> int:
             mode="swarm",
             question=question,
             layers=layers,
-            parallel=args.parallel,
-            planned_calls=calls,
+            parallel=settings.parallel,
+            planned_calls=count_calls(root, rounds),
+            code=settings.code.isolation if settings.code else None,
             tree=describe(root),
         )
         with stoppable(run_dir, runner) as cancel:
@@ -493,13 +594,16 @@ def run(args: argparse.Namespace, out: TextIO | None = None) -> int:
                 root,
                 question,
                 log,
-                parallel=args.parallel,
+                parallel=settings.parallel,
                 runner=runner,
-                prices=load_prices(args.pricing),
+                prices=settings.prices,
                 cancel=cancel,
-                effort=args.effort,
-                timeout_seconds=args.timeout,
-                max_output_tokens=args.max_output_tokens,
+                effort=settings.effort,
+                timeout_seconds=settings.timeout_seconds,
+                max_output_tokens=settings.max_output_tokens,
+                scripts=settings.scripts,
+                code=settings.code,
+                code_rounds=settings.code_rounds,
             )
             pool = ThreadPoolExecutor(max_workers=1)
             job = pool.submit(swarm.run)
@@ -512,20 +616,66 @@ def run(args: argparse.Namespace, out: TextIO | None = None) -> int:
                 pool.shutdown()
         (run_dir / "answer.md").write_text(result.answer, encoding="utf-8")
         (run_dir / "final.txt").write_text((result.final or "") + "\n", encoding="utf-8")
-        if result.ok and not result.stopped and checks:
+        if result.ok and not result.stopped:
             runner.reset_cancellation()
-            result.checks = run_checks(checks, run_dir, log, runner, args.check_timeout)
-        failed = sum(not item.ok for item in result.results)
+            result.checks = run_checks(list(checks), run_dir, log, runner, settings.check_timeout)
+            if scorer is not None:
+                scored = scorer(result)
+                log.emit(RUN, "check", name=scored.name, status=scored.status, detail=scored.detail)
+                result.checks.append(scored)
         log.emit(
             RUN,
             "run_finished",
             ok=result.ok,
             stopped=result.stopped,
             final=result.final,
-            failed_agents=failed,
+            failed_agents=sum(not item.ok for item in result.results),
             checks={item.name: item.status for item in result.checks},
             cost_usd=result.cost_usd,
         )
+    return result, run_dir
+
+
+def run(args: argparse.Namespace, out: TextIO | None = None) -> int:
+    stream = out or sys.stdout
+    supplied = Path(args.question).expanduser()
+    question = supplied.read_text(encoding="utf-8") if supplied.is_file() else args.question
+    if not question.strip():
+        raise AgentError("the question is empty")
+    layers = parse_layers(args.layers)
+    root = build_tree(layers, parse_models(args.models, len(layers)))
+    checks = [parse_check(value) for value in args.check]
+    rounds = args.code_rounds if args.code else 0
+    agents, calls = len(walk(root)), count_calls(root, rounds)
+    size = f"{agents} agents, {'up to ' if rounds else ''}{calls} model calls"
+
+    if args.dry_run:
+        print(render_tree(root), file=stream)
+        print(f"\n{size}, up to {args.parallel} at once", file=stream)
+        return 0
+    if calls > args.max_calls:
+        raise ArenaError(
+            f"--layers {args.layers} can make {calls} model calls, over the limit of "
+            f"{args.max_calls}. Raise it on purpose with --max-calls {calls}."
+        )
+    code = code_runner_from(args)
+    listener = None if args.quiet or args.json else LivePrinter(stream)
+    if listener is not None:
+        print(size + (f". Agent code: {code.isolation}" if code else ""), file=stream)
+    settings = Settings(
+        parallel=args.parallel,
+        effort=args.effort,
+        timeout_seconds=args.timeout,
+        max_output_tokens=args.max_output_tokens,
+        check_timeout=args.check_timeout,
+        prices=load_prices(args.pricing),
+        code=code,
+        code_rounds=args.code_rounds,
+    )
+    run_root = Path(args.out) if args.out else DEFAULT_RUN_ROOT
+    result, run_dir = execute(
+        question, root, layers, run_root, settings, checks=checks, listener=listener
+    )
     _report(result, run_dir, stream, as_json=args.json)
     if result.stopped or not result.ok:
         return 3

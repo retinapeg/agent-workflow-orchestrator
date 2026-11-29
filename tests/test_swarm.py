@@ -248,7 +248,7 @@ def test_call_limit_refuses_before_spending_anything(
 ) -> None:
     args = ["swarm", "q", "--layers", "1,10,100", "--models", "scripted", "--out", str(tmp_path)]
     assert cli.main(args) == 2
-    assert "needs 122 model calls, over the limit of 40" in capsys.readouterr().err
+    assert "can make 122 model calls, over the limit of 40" in capsys.readouterr().err
     assert list(tmp_path.iterdir()) == []
 
 
