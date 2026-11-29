@@ -7,8 +7,9 @@ They review each other's diffs. Deterministic checks run in a fresh checkout of 
 scoring reads only those check results. A model's review can reject a candidate but can never rescue
 one that fails a required check.
 
-**Status: mid-rebuild (0.4.0).** This branch is the cleared core. Two modes work today. The swarm
-research mode and the live view are not built yet; see [Roadmap](#roadmap).
+**Status: mid-rebuild (0.4.0).** Two build modes work today, and `team ask` runs Claude and GPT
+agents side by side through one streaming boundary. The swarm research mode and the live web view
+are not built yet; see [Roadmap](#roadmap).
 
 ## Install
 
@@ -29,6 +30,47 @@ python examples/offline/run_demo.py
 This creates a throwaway repository, runs two scripted agents through a full build, review and
 check cycle, and prints the report and the audit directory.
 
+## Ask several agents the same question
+
+```bash
+team ask "Is the ground state of the 6-site Heisenberg ring unique?" \
+  --agent claude:MODEL --agent codex:MODEL
+```
+
+Each `--agent` is `provider:model`. Every agent's answer prints as it arrives, labelled with the
+agent's id, and the whole run is written to one `events.jsonl`.
+
+| Provider | Runs on | Needs |
+|---|---|---|
+| `claude` | Claude Code CLI | your Claude sign-in |
+| `codex` | Codex CLI | your ChatGPT sign-in |
+| `anthropic` | Anthropic API, billed per token | `ANTHROPIC_API_KEY` and `pip install -e '.[api]'` |
+| `openai` | OpenAI API, billed per token | `OPENAI_API_KEY` and `pip install -e '.[api]'` |
+| `scripted` | nothing; replays fixed text | nothing (write it as `--agent scripted`) |
+
+Useful options: `--parallel N` (agents running at once, default 3), `--system TEXT`, `--effort`,
+`--timeout SECONDS`, `--pricing FILE`, `--json`.
+
+Cost is reported by the Claude Code CLI itself. For the other providers it is computed from a
+pricing table you supply (see `pricing.example.toml`); without one the cost is shown as unknown,
+never as zero.
+
+### The event log
+
+Every model call in this project goes through `run_agent` in `agents.py`, and everything an agent
+does is appended to the run's `events.jsonl`, one JSON object per line:
+
+| `kind` | Carries |
+|---|---|
+| `run_started`, `run_finished` | run-level settings and outcome |
+| `agent_started` | provider, model, parent agent, and the system text and task as sent |
+| `text` | a chunk of the agent's answer, in arrival order |
+| `tool` | a tool the agent used |
+| `error` | what went wrong inside the agent |
+| `agent_finished` | ok, final text, per-call token usage, cost, duration |
+
+`seq` increases by one per event across the run, so a viewer can resume from the last number it saw.
+
 ## Use it on a real repository
 
 Copy `team.example.toml` to `team.toml`, set the checks for your project, then:
@@ -41,6 +83,7 @@ team dev  task.md --repo . --config team.toml
 
 | Command | What it does |
 |---|---|
+| `team ask` | Send one question to several agents at once and watch them answer. |
 | `team hack` | Fast mode. One revision round and a 5-minute limit per agent phase by default. |
 | `team dev` | Careful mode. Two revision rounds and a 10-minute limit per agent phase by default. |
 | `team doctor` | Validate the configuration and that each provider is available. |
@@ -64,6 +107,8 @@ new branch for you to inspect and merge yourself.
 | `evaluator.py`, `scoring.py` | Run the configured checks and benchmarks; pick the winner from those results alone. |
 | `orchestrator.py` | The build, review, revise and evaluate cycle. |
 | `audit.py` | An append-only `events.jsonl` and a hashed manifest for every run. |
+| `agents.py` | The one model-call boundary: `run_agent` and `run_agents`, streaming into the event log. |
+| `events.py` | The append-only event log every run writes and every viewer reads. |
 | `streams.py`, `pricing.py` | Turn each CLI's event stream into per-call token usage, and price it from a table you supply. |
 | `integration.py` | Materialise a winner into a new branch. |
 
@@ -73,8 +118,9 @@ More detail: [reference](docs/REFERENCE.md), [audit format](docs/AUDIT_FORMAT.md
 ## Roadmap
 
 1. **Done: clear the ground.** One command, one package name, the core only.
-2. **One model boundary.** A single streaming call that every mode uses, writing every agent's
-   prompt, output and cost to one event log.
+2. **Done: one model boundary.** `run_agent` streams every agent's prompt, output and cost into
+   one event log. Checked live with Claude Code; Codex and the two APIs are tested against recorded
+   streams and still need a live run.
 3. **`team watch`.** A local page that shows the agent tree live, with each agent's output, the
    running cost and a stop button.
 4. **`team swarm`.** Research mode: agents arranged in configurable layers (for example `[1, 3, 9]`),

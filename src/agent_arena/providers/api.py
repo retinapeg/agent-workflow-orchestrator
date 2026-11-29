@@ -550,7 +550,7 @@ class OpenAIAPIProvider(_APIProvider):
     def run(self, request: AgentRequest, artifact_dir: Path) -> AgentResult:
         prompt = self._prepare(request, artifact_dir)
         try:
-            from openai import OpenAI  # type: ignore[import-not-found]
+            from openai import OpenAI
 
             key_env = str(self.engineer.options.get("api_key_env", "OPENAI_API_KEY"))
             kwargs: dict[str, Any] = {
@@ -608,7 +608,7 @@ class AnthropicAPIProvider(_APIProvider):
     def run(self, request: AgentRequest, artifact_dir: Path) -> AgentResult:
         prompt = self._prepare(request, artifact_dir)
         try:
-            from anthropic import Anthropic  # type: ignore[import-not-found]
+            from anthropic import Anthropic
 
             key_env = str(self.engineer.options.get("api_key_env", "ANTHROPIC_API_KEY"))
             kwargs: dict[str, Any] = {

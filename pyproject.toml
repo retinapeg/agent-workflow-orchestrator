@@ -44,3 +44,9 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 python_version = "3.11"
 strict = true
 packages = ["agent_arena"]
+
+# The API SDKs are optional. Do not type-check into them (or their dependencies).
+[[tool.mypy.overrides]]
+module = ["anthropic", "anthropic.*", "openai", "openai.*"]
+follow_imports = "skip"
+ignore_missing_imports = true
