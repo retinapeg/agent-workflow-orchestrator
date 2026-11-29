@@ -55,6 +55,22 @@ Cost is reported by the Claude Code CLI itself. For the other providers it is co
 pricing table you supply (see `pricing.example.toml`); without one the cost is shown as unknown,
 never as zero.
 
+### Watch a run
+
+```bash
+team watch            # the latest run
+team watch RUN_DIR    # a specific one
+```
+
+Opens a local page showing the agents as a tree (who asked whom), each agent's state, time and
+cost, and the selected agent's prompt and output as it streams. **Stop run** cancels every agent
+in that run. The page follows whichever agent is active until you click one.
+
+The server listens on this machine only (127.0.0.1) and only reads the run directories. A run
+does not need the page to be open, and the page can be opened on a run that has already finished.
+From another terminal, `touch RUN_DIR/STOP` does the same as the button; so does Ctrl-C in the
+terminal running the agents.
+
 ### The event log
 
 Every model call in this project goes through `run_agent` in `agents.py`, and everything an agent
@@ -84,6 +100,7 @@ team dev  task.md --repo . --config team.toml
 | Command | What it does |
 |---|---|
 | `team ask` | Send one question to several agents at once and watch them answer. |
+| `team watch` | Open a local page that shows a run live, with a stop button. |
 | `team hack` | Fast mode. One revision round and a 5-minute limit per agent phase by default. |
 | `team dev` | Careful mode. Two revision rounds and a 10-minute limit per agent phase by default. |
 | `team doctor` | Validate the configuration and that each provider is available. |
@@ -109,6 +126,7 @@ new branch for you to inspect and merge yourself.
 | `audit.py` | An append-only `events.jsonl` and a hashed manifest for every run. |
 | `agents.py` | The one model-call boundary: `run_agent` and `run_agents`, streaming into the event log. |
 | `events.py` | The append-only event log every run writes and every viewer reads. |
+| `runs.py`, `watch.py`, `watch.html` | Run directories, the stop signal, and the local watch page. |
 | `streams.py`, `pricing.py` | Turn each CLI's event stream into per-call token usage, and price it from a table you supply. |
 | `integration.py` | Materialise a winner into a new branch. |
 
@@ -121,8 +139,9 @@ More detail: [reference](docs/REFERENCE.md), [audit format](docs/AUDIT_FORMAT.md
 2. **Done: one model boundary.** `run_agent` streams every agent's prompt, output and cost into
    one event log. Checked live with Claude Code; Codex and the two APIs are tested against recorded
    streams and still need a live run.
-3. **`team watch`.** A local page that shows the agent tree live, with each agent's output, the
-   running cost and a stop button.
+3. **Done: `team watch`.** A local page that shows the agent tree live, with each agent's
+   output, the running cost and a stop button. The controls for layers and agent counts arrive
+   with swarm mode.
 4. **`team swarm`.** Research mode: agents arranged in configurable layers (for example `[1, 3, 9]`),
    mixing Claude and GPT models, scored by deterministic checks.
 5. **Move `hack` and `dev` onto the new boundary.**

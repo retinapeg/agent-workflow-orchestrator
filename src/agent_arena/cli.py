@@ -13,6 +13,7 @@ from typing import Any, cast
 
 from . import __version__
 from . import ask as ask_command
+from . import watch as watch_command
 from .audit import verify_manifest
 from .config import ArenaConfig, load_config, with_model_overrides
 from .errors import ArenaError
@@ -68,6 +69,9 @@ def _parser() -> argparse.ArgumentParser:
         "ask", help="send one question to several agents at once and watch them answer"
     )
     ask_command.add_arguments(ask)
+
+    watch = commands.add_parser("watch", help="open a local page that shows a run live")
+    watch_command.add_arguments(watch)
 
     doctor = commands.add_parser("doctor", help="validate configuration and provider availability")
     doctor.add_argument("--config", default="team.toml")
@@ -227,6 +231,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "ask":
             return ask_command.run(args)
+        if args.command == "watch":
+            return watch_command.run(args)
         if args.command in MODES:
             return _run_task(args, MODES[args.command])
         if args.command == "doctor":

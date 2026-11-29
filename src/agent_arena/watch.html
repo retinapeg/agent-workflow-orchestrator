@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>team watch</title>
+<style>
+:root {
+  --bg: #f6f5f1; --panel: #ffffff; --line: #dedbd2; --ink: #1c1b18; --muted: #6b675e;
+  --accent: #1f5fbf; --run: #b7791f; --ok: #2f7d4f; --bad: #b3372f; --wait: #a8a49a;
+  --code-bg: #faf9f6; --sel: #e9f0fb;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15161a; --panel: #1d1f24; --line: #30333b; --ink: #e8e6e1; --muted: #9a978f;
+    --accent: #7fb0ff; --run: #e0a84a; --ok: #6fc58e; --bad: #ef8079; --wait: #5d6069;
+    --code-bg: #181a1f; --sel: #26303f;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 var(--sans);
+  display: flex; flex-direction: column; }
+button, select { font: inherit; color: inherit; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px;
+  padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+header h1 { font-size: 15px; margin: 0; font-weight: 650; letter-spacing: .01em; }
+select { background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+  padding: 5px 8px; max-width: 320px; }
+.pill { font-size: 12px; font-weight: 600; padding: 2px 9px; border-radius: 999px;
+  border: 1px solid currentColor; text-transform: uppercase; letter-spacing: .05em; }
+.pill.running { color: var(--run); } .pill.finished { color: var(--ok); }
+.pill.failed, .pill.stopped { color: var(--bad); } .pill.waiting { color: var(--muted); }
+.stats { display: flex; flex-wrap: wrap; gap: 4px 18px; color: var(--muted);
+  font-variant-numeric: tabular-nums; }
+.stats b { color: var(--ink); font-weight: 600; }
+.spacer { flex: 1; }
+#stop { background: var(--bad); color: #fff; border: 0; border-radius: 6px; padding: 6px 14px;
+  font-weight: 600; cursor: pointer; }
+#stop:disabled { background: var(--wait); cursor: default; }
+main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(280px, 34%) 1fr; }
+#tree { overflow: auto; border-right: 1px solid var(--line); background: var(--panel);
+  padding: 6px 0; }
+.row { display: grid; grid-template-columns: 12px 1fr auto; gap: 8px; align-items: baseline;
+  width: 100%; text-align: left; background: none; border: 0; cursor: pointer;
+  padding: 6px 12px 6px calc(12px + var(--depth, 0) * 18px);
+  border-left: 3px solid transparent; }
+.row:hover { background: var(--bg); }
+.row.selected { background: var(--sel); border-left-color: var(--accent); }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--wait);
+  align-self: center; }
+.dot.running { background: var(--run); animation: pulse 1.1s ease-in-out infinite; }
+.dot.done { background: var(--ok); } .dot.failed { background: var(--bad); }
+.dot.stopped { background: none; border: 2px solid var(--wait); }
+@keyframes pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .dot.running { animation: none; } }
+.name { font-weight: 600; overflow-wrap: anywhere; }
+.sub { display: block; font-weight: 400; font-size: 12px; color: var(--muted); }
+.meta { font-size: 12px; color: var(--muted); text-align: right; white-space: nowrap;
+  font-variant-numeric: tabular-nums; }
+#detail { overflow: auto; padding: 16px 20px 40px; min-width: 0; }
+#detail h2 { font-size: 16px; margin: 0 0 2px; }
+.facts { color: var(--muted); font-size: 13px; margin-bottom: 14px;
+  font-variant-numeric: tabular-nums; }
+details { border: 1px solid var(--line); border-radius: 8px; background: var(--panel);
+  margin-bottom: 12px; }
+summary { cursor: pointer; padding: 8px 12px; font-weight: 600; font-size: 13px; }
+pre { margin: 0; padding: 12px 14px; font: 13px/1.5 var(--mono); white-space: pre-wrap;
+  overflow-wrap: anywhere; background: var(--code-bg); border-top: 1px solid var(--line);
+  border-radius: 0 0 8px 8px; }
+.label { font-size: 12px; text-transform: uppercase; letter-spacing: .06em;
+  color: var(--muted); margin: 14px 0 6px; }
+#output { border: 1px solid var(--line); border-radius: 8px; min-height: 80px; }
+.tool { color: var(--accent); }
+.errorbox { border: 1px solid var(--bad); color: var(--bad); border-radius: 8px;
+  padding: 10px 12px; margin-bottom: 12px; overflow-wrap: anywhere; }
+.empty { color: var(--muted); padding: 40px 20px; }
+@media (max-width: 760px) {
+  main { grid-template-columns: 1fr; grid-template-rows: minmax(120px, 38%) 1fr; }
+  #tree { border-right: 0; border-bottom: 1px solid var(--line); }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>team watch</h1>
+  <select id="runs" aria-label="Run"></select>
+  <span id="state" class="pill waiting">waiting</span>
+  <div class="stats" id="stats"></div>
+  <span class="spacer"></span>
+  <button id="stop" disabled>Stop run</button>
+</header>
+<main>
+  <nav id="tree" aria-label="Agents"></nav>
+  <section id="detail"><p class="empty">No run selected.</p></section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+};
+
+let run = null;          // name of the run being shown
+let offset = 0;          // byte offset into its event log
+let agents = new Map();  // id -> agent record, in first-seen order
+let runState = { started: null, finished: null, stopRequested: false };
+let selected = null;     // agent id shown on the right
+let pinned = false;      // true once the user has clicked an agent
+let timer = null;
+
+function resetRun(name) {
+  run = name; offset = 0; agents = new Map(); selected = null; pinned = false;
+  runState = { started: null, finished: null, stopRequested: false };
+  history.replaceState(null, "", "#" + encodeURIComponent(name));
+}
+
+function agent(id) {
+  if (!agents.has(id)) {
+    agents.set(id, { id, parent: null, provider: "", model: "", system: "", task: "",
+      state: "waiting", parts: [], error: null, calls: [], cost: null, costMissing: [],
+      duration: null, started: null });
+  }
+  return agents.get(id);
+}
+
+function apply(event) {
+  if (event.agent === "run") {
+    if (event.kind === "run_started") runState.started = event;
+    if (event.kind === "run_finished") runState.finished = event;
+    return;
+  }
+  const a = agent(event.agent);
+  if (event.kind === "agent_started") {
+    Object.assign(a, { parent: event.parent || null, provider: event.provider,
+      model: event.model, system: event.system || "", task: event.task || "",
+      state: "running", started: Date.parse(event.time) });
+  } else if (event.kind === "text") {
+    a.parts.push({ text: event.text });
+  } else if (event.kind === "tool") {
+    a.parts.push({ tool: `· ${event.name} ${event.detail || ""}`.trimEnd() });
+  } else if (event.kind === "error") {
+    a.error = event.message;
+  } else if (event.kind === "agent_finished") {
+    const state = event.ok ? "done" : event.error === "stopped" ? "stopped" : "failed";
+    Object.assign(a, { state, error: event.error || a.error,
+      calls: event.calls || [], cost: event.cost_usd, costMissing: event.cost_missing || [],
+      duration: event.duration_seconds });
+  }
+}
+
+const sum = (calls, key) => calls.reduce((n, c) => n + (Number.isInteger(c[key]) ? c[key] : 0), 0);
+// Tokens the model read: providers that report cached tokens separately need them added back.
+const inputOf = (calls) => calls.reduce((n, c) => n + (c.input || 0)
+  + (c.input_includes_cache_read ? 0 : (c.cache_read || 0) + (c.cache_write || 0)), 0);
+const usd = (value) => "$" + Number(value).toFixed(4);
+const secs = (value) => value == null ? "" : value < 60 ? value.toFixed(1) + "s"
+  : Math.floor(value / 60) + "m " + Math.round(value % 60) + "s";
+
+function depthOf(a) {
+  let depth = 0, seen = new Set();
+  while (a && a.parent && agents.has(a.parent) && !seen.has(a.id)) {
+    seen.add(a.id); a = agents.get(a.parent); depth += 1;
+  }
+  return depth;
+}
+
+function ordered() {  // parents before their children, siblings in first-seen order
+  const kids = new Map(), roots = [];
+  for (const a of agents.values()) {
+    if (a.parent && agents.has(a.parent)) {
+      if (!kids.has(a.parent)) kids.set(a.parent, []);
+      kids.get(a.parent).push(a);
+    } else roots.push(a);
+  }
+  const out = [];
+  const walk = (a) => { out.push(a); (kids.get(a.id) || []).forEach(walk); };
+  roots.forEach(walk);
+  return out;
+}
+
+function renderHeader() {
+  const list = [...agents.values()];
+  const count = (state) => list.filter((a) => a.state === state).length;
+  const failed = count("failed");
+  let state = "waiting";
+  if (runState.finished) state = runState.finished.stopped ? "stopped" : failed ? "failed" : "finished";
+  else if (runState.started) state = "running";
+  $("state").className = "pill " + state;
+  $("state").textContent = state;
+
+  const known = list.filter((a) => a.cost != null);
+  const unknown = list.filter((a) => (a.state === "done" || a.state === "failed") && a.cost == null && a.calls.length);
+  const total = known.reduce((n, a) => n + Number(a.cost), 0);
+  const stats = $("stats");
+  stats.replaceChildren();
+  const stat = (label, value) => { const s = el("span"); s.append(label + " ", el("b", "", value)); stats.append(s); };
+  stat("agents", String(list.length));
+  stat("running", String(count("running")));
+  stat("done", String(count("done")));
+  stat("failed", String(failed));
+  if (count("stopped")) stat("stopped", String(count("stopped")));
+  stat("cost", known.length ? usd(total) + (unknown.length ? ` + ${unknown.length} unknown` : "")
+    : unknown.length ? "unknown" : "—");
+  stat("output tokens", sum(list.flatMap((a) => a.calls), "output").toLocaleString());
+
+  const stop = $("stop");
+  stop.disabled = state !== "running" || runState.stopRequested;
+  stop.textContent = runState.stopRequested && state === "running" ? "Stopping…" : "Stop run";
+}
+
+function renderTree() {
+  const tree = $("tree");
+  tree.replaceChildren();
+  if (!agents.size) { tree.append(el("p", "empty", "No agents yet.")); return; }
+  for (const a of ordered()) {
+    const row = el("button", "row" + (a.id === selected ? " selected" : ""));
+    row.style.setProperty("--depth", depthOf(a));
+    row.append(el("span", "dot " + a.state));
+    const name = el("span", "name", a.id);
+    name.append(el("span", "sub", [a.provider, a.model].filter(Boolean).join(" · ")));
+    const live = a.state === "running" && a.started ? (Date.now() - a.started) / 1000 : a.duration;
+    const bits = [secs(live)];
+    if (a.cost != null) bits.push(usd(a.cost));
+    row.append(name, el("span", "meta", bits.filter(Boolean).join("  ")));
+    row.addEventListener("click", () => { selected = a.id; pinned = true; render(true); });
+    tree.append(row);
+  }
+}
+
+function renderDetail(force) {
+  const box = $("detail");
+  const a = selected && agents.get(selected);
+  if (!a) { box.replaceChildren(el("p", "empty", run ? "Waiting for the first agent…" : "No run selected.")); return; }
+  const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  if (box.dataset.agent !== a.id || force) {
+    box.dataset.agent = a.id;
+    box.replaceChildren(el("h2", "", a.id), el("div", "facts"), el("div", "errorslot"));
+    const prompt = el("details");
+    prompt.append(el("summary", "", "Prompt as sent"), el("pre", "prompt"));
+    box.append(prompt, el("div", "label", "Output"), el("pre"));
+    box.lastChild.id = "output";
+    box.dataset.shown = "0";
+  }
+  const facts = [a.state, [a.provider, a.model].filter(Boolean).join(" · ")];
+  if (a.parent) facts.push("asked by " + a.parent);
+  if (a.duration != null) facts.push(secs(a.duration));
+  if (a.calls.length) facts.push(`${inputOf(a.calls).toLocaleString()} in / ${sum(a.calls, "output").toLocaleString()} out tokens`);
+  if (a.cost != null) facts.push(usd(a.cost));
+  else if (a.costMissing.length) facts.push("cost unknown: " + a.costMissing[0]);
+  box.querySelector(".facts").textContent = facts.join("  ·  ");
+  box.querySelector(".prompt").textContent = (a.system ? a.system + "\n\n" : "") + a.task;
+  const slot = box.querySelector(".errorslot");
+  const problem = a.state === "stopped" ? null : a.error;
+  slot.replaceChildren(...(problem ? [el("div", "errorbox", problem)] : []));
+  const output = $("output");
+  for (let i = Number(box.dataset.shown); i < a.parts.length; i += 1) {
+    const part = a.parts[i];
+    output.append(part.tool ? el("span", "tool", "\n" + part.tool + "\n") : document.createTextNode(part.text));
+  }
+  box.dataset.shown = String(a.parts.length);
+  if (stick) box.scrollTop = box.scrollHeight;
+}
+
+function render(force) {
+  if (!pinned) {  // follow the action until the user picks an agent
+    const list = [...agents.values()];
+    const running = list.filter((a) => a.state === "running");
+    const pick = running[running.length - 1] || list[list.length - 1];
+    if (pick) selected = pick.id;
+  }
+  renderHeader(); renderTree(); renderDetail(force);
+}
+
+async function poll() {
+  if (!run) return;
+  const name = run;
+  try {
+    const response = await fetch(`/api/events?run=${encodeURIComponent(name)}&offset=${offset}`);
+    const data = await response.json();
+    if (name !== run) return;
+    if (data.error) throw new Error(data.error);
+    data.events.forEach(apply);
+    offset = data.offset;
+    runState.stopRequested = data.stop_requested;
+    if (data.events.length) render(false); else renderHeader();
+    schedule(data.more ? 0 : runState.finished ? 2500 : 400);
+  } catch (error) {
+    schedule(2000);
+  }
+}
+function schedule(ms) { clearTimeout(timer); timer = setTimeout(poll, ms); }
+
+async function loadRuns() {
+  const data = await (await fetch("/api/runs")).json();
+  const select = $("runs");
+  const wanted = decodeURIComponent(location.hash.slice(1));
+  const names = data.runs.map((r) => r.name);
+  select.replaceChildren(...names.map((name) => el("option", "", name)));
+  if (!names.length) { $("detail").replaceChildren(el("p", "empty", "No runs yet in " + data.root + ". Start one with: team ask …")); return; }
+  const pick = names.includes(run) ? run : names.includes(wanted) ? wanted : names[0];
+  select.value = pick;
+  if (pick !== run) { resetRun(pick); render(true); schedule(0); }
+}
+
+$("runs").addEventListener("change", (event) => { resetRun(event.target.value); render(true); schedule(0); });
+$("stop").addEventListener("click", async () => {
+  if (!run) return;
+  $("stop").disabled = true;
+  await fetch(`/api/stop?run=${encodeURIComponent(run)}`, { method: "POST", headers: { "X-Team-Watch": "1" } });
+  runState.stopRequested = true; renderHeader();
+});
+setInterval(() => { if ([...agents.values()].some((a) => a.state === "running")) renderTree(); }, 1000);
+setInterval(loadRuns, 5000);
+loadRuns();
+</script>
+</body>
+</html>
