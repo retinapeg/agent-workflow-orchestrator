@@ -1,7 +1,7 @@
 # Validation Record
 
 > Historical. These entries describe releases up to 0.3.2, which included the adaptive modes,
-> run mode and the phone control plane. That code is preserved at the `autobuild-v0.3.2` tag.
+> run mode and the phone control plane. That code is preserved on the `archive/autobuild-v0.3.2` branch.
 
 ## Offline demo repair — 22 September 2026
 

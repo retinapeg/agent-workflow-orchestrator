@@ -86,7 +86,7 @@ More detail: [reference](docs/REFERENCE.md), [audit format](docs/AUDIT_FORMAT.md
 Until 0.3.2 this repository also held Autobuild (a phone-operated control plane with its own web
 app), a single-agent run mode with a cost ledger, adaptive multi-task loops and a synthetic campaign
 demo. All of it, including the recorded live-run evidence, is preserved at the
-[`autobuild-v0.3.2`](../../tree/autobuild-v0.3.2) tag. The earlier validation log is in
+[`archive/autobuild-v0.3.2`](../../tree/archive/autobuild-v0.3.2) branch. The earlier validation log is in
 [docs/VALIDATION.md](docs/VALIDATION.md).
 
 The one recorded live Codex-versus-Claude contest is what motivated the controlled experiment in
