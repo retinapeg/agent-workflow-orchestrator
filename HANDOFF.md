@@ -5,7 +5,7 @@ this repository. It is short on purpose. If your advice would contradict it, eit
 or change it in the same commit as the code that makes it wrong. Leo should never have to
 reconcile two assistants.
 
-Last updated: 2026-11-29 20:50 UTC, by Claude.
+Last updated: 2026-11-29 22:45 UTC, by Claude.
 
 ## Rules for assistants
 
@@ -80,36 +80,32 @@ reported FAILING only because of the sandbox bug; the reviewer never ran.
 - Codex model for tonight: `gpt-6.2-astra` (Leo's choice; the allowance expires 17:00 on
   2026-11-30).
 
+## State at 2026-11-29 22:45 UTC (seen on the Neo's Terminal windows)
+
+- **Agent Reliability Lab:** finished. 35/36 episodes complete, 0 hidden-test failures, 0
+  reviewer flags (run `20261129T194549Z-99cc8e25-full`). A null result: the tasks are too easy
+  for `gpt-6-sol`. Section 9 of the generated summary states the opposite of the data
+  ("did not establish correctness" with 0/35 failures); that template needs fixing.
+- **Agentic Physics Bench V3, Codex port (GPT's launcher, `~/Projects/v3-codex-strict-run`):**
+  running the held-out phase, episode a-067, 134 calls made. Do not disturb it.
+- **Portfolio queue:** finished (results not yet read by an assistant).
+- **Fisher benchmark** (`~/results-fisher/`): running, 40 of 60 done.
+- **DroneWatch 3D replay:** Leo and Codex CLI rebuilt it as a replay of the seeded
+  `operator_demo` tracker run. Commit `e321259` on branch
+  `team/20261129T193645Z-build-7c5727` in `~/team-work/dronewatch`; not pushed.
+
 ## Next step for Leo (one thing)
 
-Tonight's Codex work follows the priorities GPT set on 2026-11-29 (DroneWatch 3D replay, then
-Agent Reliability Lab), with the Fisher benchmark last. It is one command, in Terminal:
+Codex allowance expires 17:00 on 2026-11-30 with most of it unused. To use it on the scale
+question (1 agent versus 31 versus 111 on harder Fisher questions, about 1,900 calls):
 
 ```bash
-cd ~/team-swarm && source .venv/bin/activate && git pull && caffeinate -i sh examples/queue/tonight.sh
+cd ~/team-swarm && source .venv/bin/activate && git pull && caffeinate -i sh examples/queue/scale.sh
 ```
 
-It clones `dronewatch` and `agent_reliability_lab` into `~/team-work` if missing, then runs:
-
-1. `team queue examples/queue/tonight.toml`: Codex builds `replay.html` in DroneWatch until
-   the node tests pass (including scrub-equals-play), then Claude reviews.
-2. The lab's own `cross_review_v2_codex.json` run (12 tasks, 3 repetitions, as configured) and
-   its analysis.
-3. `team bench` on 20 Fisher-zeros questions at shapes 1, 1,3 and 1,3,9.
-
-Each step runs even if the one before fails; the last lines of the output list each step as
-PASSED or FAILED. Steps run one at a time. To include another job (for example GPT's Agentic
-Physics Bench V3 launcher) without it competing for the allowance, pass its command as an
-argument: `sh examples/queue/tonight.sh 'COMMAND'`; it runs after the lab and before the
-benchmark. Do not start a second Codex job in another terminal while this runs.
-Steps 1 and 2 also use Claude (reviewer). Prefix the command with `CODEX_ONLY=1` to use no
-Claude: the replay then has no reviewer and the lab is skipped.
-Everything is logged to `~/tonight.log`. Nothing
-is pushed or merged. **Untested live:** `team queue` passing end to end, the lab's Codex run
-with today's Codex CLI, and `team bench`. In the morning, give `~/tonight.log` to an assistant.
-
-Gravity Gauntlet (Daytona compute) is not in tonight's run. Agentic Physics Bench V3: Leo has
-approved it and GPT is preparing its launcher; run it through the argument above.
+It waits for the running benchmark, then runs for a few hours. Untested live at these sizes.
+In the morning: read `~/results-fisher/` and `~/results-scale/` reports, the three portfolio
+branches, and V3's outcome.
 
 ## Not built yet
 
