@@ -69,8 +69,11 @@ class LivePrinter:
                 self._line(agent, line)
         elif kind == "tool":
             self._line(agent, f"· tool {event['name']} {event.get('detail', '')}".rstrip())
-        elif kind == "error":
+        elif kind in {"error", "note"}:
             self._line(agent, f"! {event['message']}")
+        elif kind == "check":
+            detail = f" · {event['detail']}" if event.get("detail") else ""
+            self._line(agent, f"check {event['name']}: {event['status']}{detail}")
         elif kind == "agent_finished":
             rest = self._partial.pop(agent, "")
             if rest:  # the last line had no trailing newline
@@ -83,7 +86,7 @@ class LivePrinter:
         print(f"[{agent}] {text}", file=self._out, flush=True)
 
 
-def _prices(path: str | None) -> PriceTable | None:
+def load_prices(path: str | None) -> PriceTable | None:
     chosen = Path(path).expanduser() if path else default_pricing_path()
     if not chosen.is_file():
         if path:
@@ -136,7 +139,7 @@ def run(args: argparse.Namespace, out: TextIO | None = None) -> int:
                 log,
                 parallel=args.parallel,
                 runner=runner,
-                prices=_prices(args.pricing),
+                prices=load_prices(args.pricing),
                 cancel=cancel,
             )
             try:

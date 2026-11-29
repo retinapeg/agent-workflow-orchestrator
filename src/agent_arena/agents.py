@@ -322,7 +322,11 @@ def _run_claude(
         if kind == "stream_event":
             inner = _dict(event.get("event"))
             delta = _dict(inner.get("delta"))
-            if inner.get("type") == "content_block_delta" and delta.get("type") == "text_delta":
+            block = _dict(inner.get("content_block"))
+            if inner.get("type") == "content_block_start" and block.get("type") == "thinking":
+                # Thinking text is not shown, but a long silence should not look like a hang.
+                log.emit(spec.agent_id, "tool", name="thinking", detail="")
+            elif inner.get("type") == "content_block_delta" and delta.get("type") == "text_delta":
                 text = delta.get("text")
                 if isinstance(text, str) and text:
                     state["streamed"] = True
