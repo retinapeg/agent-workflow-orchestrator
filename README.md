@@ -37,10 +37,14 @@ check cycle, and prints the report and the audit directory.
 ## Start from the page, no commands
 
 ```bash
-team watch
+team app --install     # once, on macOS: adds a Team icon to ~/Applications
 ```
 
-This opens a local page. Press **New run**, type the question or task, pick the kind of run
+After that, open **Team** from Spotlight like any other application; no terminal is needed.
+`team app` opens the same window from a terminal, and `team watch` opens it as a browser tab.
+The window is Chrome showing a page served by this machine to this machine only.
+
+In the window: Press **New run**, type the question or task, pick the kind of run
 (research swarm, ask several models, or build in a repository), set the shape and the models,
 and press **Start**. The page shows how many agents and model calls the shape means before you
 start, then follows the run live, with a stop button. It starts the same commands described
@@ -116,7 +120,8 @@ team dev  task.md --repo . --config team.toml
 | `team queue` | Run several builds one after another, for unattended work. |
 | `team swarm` | Research mode: agents in layers work one question, scored by your checks. |
 | `team bench` | Generate questions with exact answers, run them at several shapes, report accuracy and cost. |
-| `team watch` | Open the local page: start runs, watch them live, stop them. `team app` is the same. |
+| `team app` | The page in its own window. `--install` adds a Team icon so no terminal is needed. |
+| `team watch` | The same page as a browser tab: start runs, watch them live, stop them. |
 | `team hack` | Fast mode. One revision round and a 5-minute limit per agent phase by default. |
 | `team dev` | Careful mode. Two revision rounds and a 10-minute limit per agent phase by default. |
 | `team doctor` | Validate the configuration and that each provider is available. |
