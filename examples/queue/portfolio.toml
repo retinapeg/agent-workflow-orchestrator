@@ -1,0 +1,27 @@
+# Leave this running overnight:  caffeinate -i team queue examples/queue/portfolio.toml
+#
+# Each job runs in its own branch of a fresh clone. Nothing is pushed and nothing is merged;
+# in the morning you read each branch and merge the ones you like.
+#
+# Before the first night:  team queue examples/queue/portfolio.toml --preflight
+
+[defaults]
+agent = "codex"                       # the Codex CLI's own default model
+review = "claude:sonnet"              # must approve once the checks pass; looks for invented results
+task = "briefs/presentable.md"
+checks = ["shape=python3 -m agent_arena.portfolio_check"]
+protect = ["*.py", "*.ipynb", "tests/*", "data/*"]
+rounds = 4
+timeout = 2400
+
+[[job]]
+name = "fleetcast"
+repo = "~/team-work/fleetcast"
+
+[[job]]
+name = "agentic-physics-bench"
+repo = "~/team-work/agentic-physics-bench"
+
+[[job]]
+name = "agent-context-router"
+repo = "~/team-work/agent-context-router"

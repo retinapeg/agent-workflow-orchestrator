@@ -2,9 +2,12 @@
 
 Usage: python check_ring_energy.py FINAL_FILE [N]
 
-Exit 0 if the first number in FINAL_FILE matches the exact value to 1e-3, 1 if it does not,
-2 if no number can be read. The exact value is computed here by power iteration on the full
-2^N-dimensional Hamiltonian, so the check depends on no model and no library.
+Exit 0 if the number in FINAL_FILE matches the exact value to 1e-3, 1 if it does not, and 2 if
+there is no number or there are several different ones (a formula beside its value, say): the
+check does not guess which was meant.
+
+The exact value is computed here by power iteration on the full 2^N-dimensional Hamiltonian, so
+the check depends on no model and no library.
 """
 
 from __future__ import annotations
@@ -49,12 +52,16 @@ def ground_energy(sites: int, iterations: int = 600) -> float:
 def main() -> int:
     text = Path(sys.argv[1]).read_text(encoding="utf-8")
     sites = int(sys.argv[2]) if len(sys.argv) > 2 else 6
-    # The first number that is not part of a name such as "E0" or "S_1".
-    match = re.search(r"(?<![A-Za-z_\d.])[-+\u2212]?\d+(?:\.\d+)?", text)
-    if not match:
+    # Numbers that are not part of a name such as "E0" or "S_1".
+    found = re.findall(r"(?<![A-Za-z_\d.])[-+\u2212]?\d+(?:\.\d+)?", text)
+    numbers = sorted({float(token.replace("\u2212", "-")) for token in found})
+    if not numbers:
         print("no number found in the final answer")
         return 2
-    claimed = float(match.group(0).replace("−", "-"))
+    if len(numbers) > 1:
+        print(f"several numbers on the final line {numbers}; expected E0 alone")
+        return 2
+    claimed = numbers[0]
     exact = ground_energy(sites)
     ok = abs(claimed - exact) <= TOLERANCE
     print(f"claimed {claimed:.6f}, exact {exact:.6f}, {'match' if ok else 'MISMATCH'}")

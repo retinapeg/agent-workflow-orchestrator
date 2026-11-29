@@ -153,7 +153,10 @@ function apply(event) {
           provider: planned.provider, model: planned.model });
       }
     }
-    if (event.kind === "check") runState.checks.push(event);
+    if (event.kind === "check") {
+      runState.checks = runState.checks.filter((c) => c.name !== event.name);
+      runState.checks.push(event);
+    }
     if (event.kind === "run_finished") runState.finished = event;
     return;
   }

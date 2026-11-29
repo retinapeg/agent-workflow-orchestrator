@@ -69,6 +69,7 @@ class Question:
     text: str
     answer: float
     tolerance: float
+    family: str = "spin"  # "spin" or "fisher"; `sites` is the size dial for both
 
 
 # --------------------------------------------------------------------------- exact answers
@@ -227,6 +228,109 @@ def generate(count: int, sizes: list[int], seed: int) -> list[Question]:
     return questions
 
 
+# --------------------------------------------------------------------------- Fisher zeros
+
+FISHER_KINDS = ("fisher_im", "fisher_re")
+MAX_ROOT_ERROR = 1e-9  # reject a draw whose roots cannot be located at least this well
+MIN_SEPARATION = 1e-3  # ...or whose nearest zero has a rival almost as near the real axis
+
+
+def fisher_zeros(logits: list[int]) -> list[tuple[float, float, float]]:
+    """Zeros of Z(beta) = sum_i exp(beta * l_i) with 0 < Im(beta) <= pi, nearest the axis first.
+
+    With z = exp(beta), Z is a polynomial in z whose coefficient of z^k is the number of logits
+    equal to k, so its roots are the zeros: beta = ln|z| + i arg(z). Each entry is
+    (Re beta, Im beta, error bound on z). The bound is the first-order rounding error of
+    evaluating the polynomial, divided by the size of its derivative there; it is infinite at a
+    repeated root, where the position is not well determined in floating point.
+    """
+    np = _numpy()
+    counts = [0.0] * (max(logits) + 1)
+    for logit in logits:
+        counts[logit] += 1.0
+    high_first = np.array(counts[::-1])
+    derivative = np.polyder(high_first)
+    roots = np.roots(high_first).astype(complex)
+    for _ in range(4):  # Newton polish
+        slope = np.polyval(derivative, roots)
+        safe = np.where(slope == 0, 1.0, slope)
+        roots = roots - np.where(slope == 0, 0.0, np.polyval(high_first, roots) / safe)
+    zeros = []
+    for root in roots:
+        angle = float(np.angle(root))
+        if angle <= 1e-12:  # the conjugate half; no root is real and positive
+            continue
+        size = float(np.polyval(np.abs(high_first), abs(root)))
+        slope = abs(complex(np.polyval(derivative, root)))
+        bound = float("inf") if slope == 0 else 64 * 2.2e-16 * size / slope
+        zeros.append((float(np.log(abs(root))), angle, bound))
+    return sorted(zeros, key=lambda zero: zero[1])
+
+
+def fisher_text(logits: list[int], kind: str) -> str:
+    part = "imaginary part, Im(beta)," if kind == "fisher_im" else "real part, Re(beta),"
+    return (
+        f"A softmax over a vocabulary of {len(logits)} tokens has the integer logits\n\n"
+        f"    l = {sorted(logits)}\n\n"
+        "Its partition function at inverse temperature beta is\n\n"
+        "    Z(beta) = sum_i exp(beta * l_i).\n\n"
+        "Z is positive for every real beta, but it has zeros at complex beta (Fisher zeros), and "
+        "they repeat with period 2*pi*i. Among the zeros with 0 < Im(beta) <= pi, take the one "
+        "closest to the real axis, that is the one with the smallest Im(beta).\n\n"
+        f"What is the {part} of that zero? Give a decimal number to six decimal places."
+    )
+
+
+def fisher_question(rng: random.Random, degree: int, kind: str) -> tuple[list[int], float] | None:
+    """One draw: logits and the exact answer, or None if the draw is ill-conditioned."""
+    vocabulary = rng.randint(degree // 2 + 2, 2 * degree + 2)
+    logits = [0, degree] + [rng.randint(0, degree) for _ in range(vocabulary - 2)]
+    zeros = fisher_zeros(logits)
+    if not zeros or max(bound for _, _, bound in zeros) > MAX_ROOT_ERROR:
+        return None
+    if len(zeros) > 1 and zeros[1][1] - zeros[0][1] < MIN_SEPARATION:
+        return None  # two zeros almost equally near: which is "nearest" would be a coin toss
+    real, imaginary, _ = zeros[0]
+    return logits, (imaginary if kind == "fisher_im" else real)
+
+
+def generate_fisher(count: int, sizes: list[int], seed: int) -> list[Question]:
+    rng = random.Random(seed)
+    questions: list[Question] = []
+    seen: set[tuple[Any, ...]] = set()
+    attempts = 0
+    while len(questions) < count:
+        attempts += 1
+        if attempts > count * 400:
+            raise ArenaError("could not draw that many well-conditioned questions; widen --sizes")
+        degree = rng.choice(sizes)
+        kind = FISHER_KINDS[len(questions) % len(FISHER_KINDS)]
+        drawn = fisher_question(rng, degree, kind)
+        if drawn is None:
+            continue
+        logits, answer = drawn
+        key = (tuple(sorted(logits)), kind)
+        if key in seen:
+            continue
+        seen.add(key)
+        questions.append(
+            Question(
+                id=f"q{len(questions) + 1:03d}",
+                kind=kind,
+                sites=degree,
+                boundary="",
+                delta=0.0,
+                j2=0.0,
+                sector=None,
+                text=fisher_text(logits, kind),
+                answer=round(answer, 10),
+                tolerance=5e-5,
+                family="fisher",
+            )
+        )
+    return questions
+
+
 # --------------------------------------------------------------------------- scoring
 
 
@@ -379,7 +483,11 @@ def render_report(rows: list[dict[str, Any]]) -> str:
 # --------------------------------------------------------------------------- commands
 
 
-def parse_sizes(value: str) -> list[int]:
+FAMILIES = {"spin": ("4-10", 14, "sites"), "fisher": ("6-24", 60, "for the largest logit")}
+
+
+def parse_sizes(value: str, family: str = "spin") -> list[int]:
+    limit, unit = FAMILIES[family][1], FAMILIES[family][2]
     try:
         sizes: set[int] = set()
         for part in value.split(","):
@@ -387,8 +495,8 @@ def parse_sizes(value: str) -> list[int]:
             sizes.update(range(int(low), int(high or low) + 1))
     except ValueError as exc:
         raise ArenaError(f"--sizes {value!r}: write it like 4-10 or 4,6,8") from exc
-    if not sizes or min(sizes) < 3 or max(sizes) > 14:
-        raise ArenaError("--sizes must be between 3 and 14 sites")
+    if not sizes or min(sizes) < 3 or max(sizes) > limit:
+        raise ArenaError(f"--sizes must be between 3 and {limit} {unit}")
     return sorted(sizes)
 
 
@@ -398,7 +506,17 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     make = actions.add_parser("generate", help="write a question set with exact answers")
     make.add_argument("out", help="file to write, for example questions.json")
     make.add_argument("--count", type=int, default=20)
-    make.add_argument("--sizes", default="4-10", help="chain lengths to draw from (max 14)")
+    make.add_argument(
+        "--family",
+        choices=tuple(FAMILIES),
+        default="spin",
+        help="spin: spin-chain spectra. fisher: complex-temperature zeros of a softmax",
+    )
+    make.add_argument(
+        "--sizes",
+        help="difficulty range: chain lengths for spin (default 4-10, max 14), "
+        "largest logit for fisher (default 6-24, max 60)",
+    )
     make.add_argument("--seed", type=int, default=1, help="a new seed gives new questions")
 
     go = actions.add_parser("run", help="put every question to every shape, and score it")
@@ -448,8 +566,15 @@ def _generate(args: argparse.Namespace, stream: TextIO) -> int:
     path = Path(args.out).expanduser()
     if path.exists():
         raise ArenaError(f"{path} already exists; choose another name or delete it")
-    questions = generate(args.count, parse_sizes(args.sizes), args.seed)
-    payload = {"seed": args.seed, "sizes": args.sizes, "questions": [asdict(q) for q in questions]}
+    sizes = args.sizes or FAMILIES[args.family][0]
+    make = generate_fisher if args.family == "fisher" else generate
+    questions = make(args.count, parse_sizes(sizes, args.family), args.seed)
+    payload = {
+        "family": args.family,
+        "seed": args.seed,
+        "sizes": sizes,
+        "questions": [asdict(q) for q in questions],
+    }
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {len(questions)} questions to {path}", file=stream)
     print("The file holds the exact answers. Do not give it to an agent.", file=stream)
@@ -514,6 +639,7 @@ def _run(args: argparse.Namespace, stream: TextIO) -> int:
     )
     out_dir.mkdir(parents=True, exist_ok=True)
     listener = None if args.quiet else LivePrinter(stream)
+    errors = 0
     for number, (question, (shape, layers, root)) in enumerate(todo, start=1):
         print(f"\n[{number}/{len(todo)}] {question.id} · shape {shape}", file=stream)
         started = time.monotonic()
@@ -549,6 +675,20 @@ def _run(args: argparse.Namespace, stream: TextIO) -> int:
         if result.stopped:  # a stopped run is not a result; leave it to be rerun
             print("Stopped. Rerun the same command to carry on from here.", file=stream)
             return 3
+        if not result.ok:
+            # The lead itself failed (a usage limit, a missing CLI, a timeout). That says nothing
+            # about the question, so it is not recorded and will be tried again on a rerun.
+            errors += 1
+            print("  not recorded: the run failed, so this is not an answer", file=stream)
+            if errors >= 2:
+                print(
+                    "Two runs in a row failed. Stopping: check the agent's usage limit, then "
+                    "rerun the same command to carry on.",
+                    file=stream,
+                )
+                return 3
+            continue
+        errors = 0
         with (out_dir / RESULTS_FILE).open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row) + "\n")
     report = render_report(load_results(out_dir))
