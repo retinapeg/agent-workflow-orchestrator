@@ -56,6 +56,67 @@ Cost is reported by the Claude Code CLI itself. For the other providers it is co
 pricing table you supply (see `pricing.example.toml`); without one the cost is shown as unknown,
 never as zero.
 
+## Build: keep an agent going until the checks pass
+
+```bash
+team build "Add a --json flag to the report command, with a test." \
+  --repo ~/code/myproject --agent codex \
+  --check "tests=python3 -m pytest -q" --protect "tests/test_core.py"
+```
+
+This is for work you want to leave running. Two things usually go wrong with that: the agent
+stops to ask permission, or it runs with everything allowed and declares itself done without
+doing the job. Here it can do neither.
+
+- **It cannot ask.** The agent runs with approvals off, and is told nobody is there.
+- **It cannot wander.** It works in a separate Git worktree on a new branch `team/...`. Your
+  checked-out files and your current branch are never touched, and nothing is pushed. Codex
+  runs in its own workspace-write sandbox with the network off.
+- **It does not decide when it is done.** After each round the harness runs your `--check`
+  commands. A failing check's output goes back to the agent for another round, up to `--rounds`
+  (default 4). Only exit code 0 on every check counts as passed.
+- **Progress is kept.** Each round is committed on the branch, so a run that stops half way
+  still has its work.
+
+Options worth knowing:
+
+| Option | What it does |
+|---|---|
+| `--agent codex` or `claude[:MODEL]` | Who does the work. Without a model the CLI uses its own default. |
+| `--review PROVIDER[:MODEL]` | A second model must approve once the checks pass. It can send work back; it cannot pass work the checks failed. |
+| `--protect GLOB` | Existing files the agent may not change (tests, data). Changes to them are undone and the agent is told. |
+| `--unsandboxed-checks` | On macOS the checks run in the system sandbox (no network), because they execute code an agent just wrote. Use this if a check needs the network. |
+
+When it finishes it prints how to look at the result and how to accept it:
+
+```
+git -C REPO diff BASE..team/RUN     # look
+git -C REPO merge team/RUN          # accept
+```
+
+Claude Code as the builder can read and edit files but has no shell, so it cannot run the
+checks itself; Codex can. Both get the check output back either way.
+
+### A night's work: `team queue`
+
+```bash
+team queue examples/queue/portfolio.toml --preflight   # no agent, no cost: can the checks run here?
+caffeinate -i team queue examples/queue/portfolio.toml # run them all; caffeinate keeps the Mac awake
+```
+
+A queue file lists jobs (`repo`, `task`, `checks`, and anything from the table above), with
+shared settings under `[defaults]`. Jobs run one after another; a job that fails does not stop
+the rest, and a summary is written beside the file. `--preflight` runs every job's checks on the
+repositories as they are now, so a check that cannot pass on this machine (a missing package)
+is found before a night is spent on it.
+
+`examples/queue/portfolio.toml` is a ready-made example: it asks for a short honest README and
+a draft post for each repository, protects all code, checks the shape with
+`python3 -m agent_arena.portfolio_check`, and has a second model review for invented results.
+
+Not yet run against a live agent: `team build` and `team queue` are tested with a stand-in
+CLI that edits files. Run one job while watching before leaving a queue overnight.
+
 ## Swarm: a research question worked in layers
 
 ```bash
@@ -136,11 +197,20 @@ team bench run questions.json --shape 1 --shape 1,3 --shape 1,3,9 \
 team bench report results/
 ```
 
-`generate` draws spin-1/2 chain Hamiltonians (ring or open, XXZ anisotropy, optional
-next-nearest coupling) and asks for a ground-state energy, a gap, the lowest energy in a spin
-sector, or a degeneracy. The exact answers come from diagonalisation and are stored in the
-file, which no agent is shown. A new seed gives new questions, so nothing can have been
-memorised, and chain length is the difficulty dial.
+`generate` has two question families, chosen with `--family`:
+
+- `spin` (default): spin-1/2 chain Hamiltonians (ring or open, XXZ anisotropy, optional
+  next-nearest coupling), asking for a ground-state energy, a gap, the lowest energy in a spin
+  sector, or a degeneracy. Exact answers come from diagonalisation. Chain length is the dial.
+- `fisher`: the complex-temperature (Fisher) zeros of a softmax. Given integer logits, the
+  partition function `Z(beta) = sum_i exp(beta * l_i)` is a polynomial in `z = exp(beta)`, so
+  its zeros are that polynomial's roots. The question asks for the real or imaginary part of
+  the zero nearest the real axis. The largest logit is the dial. Draws with a repeated root, a
+  poorly located root or two zeros almost equally near are rejected, so every question has one
+  well-determined answer. Answers were checked against an independent root-finder to 1e-10.
+
+The answers are stored in the file, which no agent is shown. A new seed gives new questions,
+so nothing can have been memorised.
 
 `run` puts every question to every shape and scores the number in each FINAL ANSWER line
 against the exact value. No model judges anything. Agents are told that line must hold one
@@ -151,6 +221,17 @@ that are already there, so an interrupted benchmark resumes where it stopped. Ru
 
 `report` gives accuracy, wrong answers, non-answers, calls, cost and time per shape, and warns
 when there are too few questions for a difference between rows to mean anything.
+
+Two things to know when the agents are Codex:
+
+- **Codex always has a shell.** A Codex agent can run Python whether or not `--code` is given,
+  so "with code" versus "without code" can only be compared using Claude or API agents.
+- **Keep the answer file out of reach.** Agents start in an empty directory, but a Codex agent
+  can read files elsewhere on the machine if it goes looking. Nothing tells it where the
+  question file is; still, treat a Codex result as less contamination-proof than a Claude one.
+
+A run whose lead agent fails (a usage limit, a timeout) is not recorded as an answer, and the
+benchmark stops after two such failures in a row. Rerunning the same command carries on.
 
 ### What the first live trial showed (29 November 2026)
 
@@ -219,6 +300,8 @@ team dev  task.md --repo . --config team.toml
 | Command | What it does |
 |---|---|
 | `team ask` | Send one question to several agents at once and watch them answer. |
+| `team build` | Keep an agent working in a repository until your checks pass. |
+| `team queue` | Run several builds one after another, for unattended work. |
 | `team swarm` | Research mode: agents in layers work one question, scored by your checks. |
 | `team bench` | Generate questions with exact answers, run them at several shapes, report accuracy and cost. |
 | `team watch` | Open a local page that shows a run live, with a stop button. |
@@ -249,7 +332,8 @@ new branch for you to inspect and merge yourself.
 | `events.py` | The append-only event log every run writes and every viewer reads. |
 | `swarm.py` | The layered plan, work, synthesise and check cycle. |
 | `coderun.py` | Runs agent-written Python under limits, inside the macOS sandbox where there is one. |
-| `bench.py` | Question generator with exact answers, the benchmark runner and its report. |
+| `bench.py` | Question generators with exact answers, the benchmark runner and its report. |
+| `build.py` | The keep-going loop (`team build`) and the job queue (`team queue`). |
 | `runs.py`, `watch.py`, `watch.html` | Run directories, the stop signal, and the local watch page. |
 | `streams.py`, `pricing.py` | Turn each CLI's event stream into per-call token usage, and price it from a table you supply. |
 | `integration.py` | Materialise a winner into a new branch. |
@@ -272,7 +356,9 @@ More detail: [reference](docs/REFERENCE.md), [audit format](docs/AUDIT_FORMAT.md
      (generated questions, exact scoring, accuracy and cost per shape).
    - `--code` has now run live once (one Claude agent, macOS sandbox). Not yet run against
      live models: `team bench`, a swarm with `--code`, and the Codex provider.
-5. **Move `hack` and `dev` onto the new boundary.**
+5. **Partly done: the keep-going loop.** `team build` and `team queue` run on the new boundary.
+   Still to do: fold `hack` and `dev` into it as presets, swarm as a switch inside a build,
+   start-and-dial controls on the watch page, and Gemini as a provider.
 
 ## Earlier work
 

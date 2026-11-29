@@ -307,3 +307,12 @@ def test_check_sees_the_final_answer_file(
     assert code == 0  # the scripted lead gives no FINAL ANSWER line, so the file is empty
     (check,) = [e for e in read_events(run_dir / EVENTS_FILE) if e["kind"] == "check"]
     assert check["detail"] == "final was ''"
+
+
+def test_agents_start_in_an_empty_directory_not_beside_the_answer_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "questions.json").write_text('{"answer": 42}')
+    swarm = Swarm(tree("1"), "q", EventLog(tmp_path / "run" / EVENTS_FILE))
+    assert swarm._agent_dir != tmp_path and list(swarm._agent_dir.iterdir()) == []

@@ -261,3 +261,77 @@ def test_report_groups_by_shape_and_code_and_counts_costs() -> None:
     report = render_report(rows)
     assert "| `1` | off | 2 | 1 | 1 | 0 | 50% | 10 | $0.4000 | 10s |" in report
     assert "| `1,3` | on | 2 | 1 | 0 | 1 | 50% | 10 | $0.5000 + 1 unknown | 10s |" in report
+
+
+# --------------------------------------------------------------------------- Fisher zeros
+
+
+@pytest.mark.parametrize(
+    ("logits", "real", "imaginary"),
+    [
+        ([0, 1], 0.0, 3.141592653589793),  # 1 + z
+        ([0, 1, 2], 0.0, 2.0943951023931953),  # 1 + z + z^2: cube roots of unity
+        ([0, 0, 1], 0.6931471805599453, 3.141592653589793),  # 2 + z
+        ([0, 2], 0.0, 1.5707963267948966),  # 1 + z^2
+    ],
+)
+def test_fisher_zeros_known_cases(logits: list[int], real: float, imaginary: float) -> None:
+    got_real, got_imaginary, bound = bench.fisher_zeros(logits)[0]
+    assert got_real == pytest.approx(real, abs=1e-12)
+    assert got_imaginary == pytest.approx(imaginary, abs=1e-12) and bound < 1e-12
+
+
+def test_fisher_zero_really_is_a_zero_and_nothing_is_nearer() -> None:
+    logits = [0, 1, 4, 6, 7, 7, 7, 10, 10]
+    zeros = bench.fisher_zeros(logits)
+    real, imaginary, _ = zeros[0]
+    beta = complex(real, imaginary)
+    assert abs(sum(np.exp(beta * k) for k in logits)) < 1e-9
+    assert all(other[1] >= imaginary for other in zeros) and len(zeros) == 5  # degree 10
+
+
+def test_repeated_roots_are_rejected_as_ill_conditioned() -> None:
+    binomial = [0] + [1] * 4 + [2] * 6 + [3] * 4 + [4]  # (1 + z)^4
+    assert max(bound for _, _, bound in bench.fisher_zeros(binomial)) > bench.MAX_ROOT_ERROR
+
+
+def test_fisher_generation_is_reproducible_and_states_the_logits() -> None:
+    first = bench.generate_fisher(8, [6, 8, 10, 12], seed=2)
+    assert first == bench.generate_fisher(8, [6, 8, 10, 12], seed=2)
+    assert {q.family for q in first} == {"fisher"} and len({q.text for q in first}) == 8
+    assert [q.kind for q in first[:2]] == ["fisher_im", "fisher_re"]
+    for q in first:
+        assert "l = [0, " in q.text and "smallest Im(beta)" in q.text
+        assert 0 < q.answer <= 3.1416 if q.kind == "fisher_im" else True
+
+
+def test_generate_cli_family_and_old_files_still_load(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "fisher.json"
+    args = ["bench", "generate", str(path), "--family", "fisher", "--count", "4", "--seed", "3"]
+    assert cli.main(args) == 0
+    data = json.loads(path.read_text())
+    assert data["family"] == "fisher" and data["sizes"] == "6-24"
+    assert bench.load_questions(path)[0].family == "fisher"
+    for item in data["questions"]:
+        del item["family"]  # a file written before families existed
+    path.write_text(json.dumps(data))
+    assert bench.load_questions(path)[0].family == "spin"
+    assert cli.main(["bench", "generate", str(tmp_path / "x.json"), "--sizes", "4-20"]) == 2
+    assert "between 3 and 14 sites" in capsys.readouterr().err
+
+
+def test_runs_whose_agents_fail_are_not_recorded_as_answers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    questions = make_questions(tmp_path, count=4)
+    monkeypatch.setenv("PATH", str(tmp_path))  # no `codex` anywhere: every run fails
+    out = tmp_path / "results"
+    code = cli.main(
+        ["bench", "run", str(questions), "--shape", "1", "--models", "codex:default"]
+        + ["--out", str(out), "--quiet"]
+    )
+    text = capsys.readouterr().out
+    assert code == 3 and "Two runs in a row failed" in text
+    assert load_results(out) == []  # nothing recorded, so a rerun tries them all again

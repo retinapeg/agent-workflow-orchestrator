@@ -14,6 +14,7 @@ from typing import Any, cast
 from . import __version__
 from . import ask as ask_command
 from . import bench as bench_command
+from . import build as build_command
 from . import swarm as swarm_command
 from . import watch as watch_command
 from .audit import verify_manifest
@@ -76,6 +77,13 @@ def _parser() -> argparse.ArgumentParser:
         "swarm", help="research mode: agents in layers work one question, scored by checks"
     )
     swarm_command.add_arguments(swarm)
+
+    build = commands.add_parser(
+        "build", help="keep an agent working in a repository until your checks pass"
+    )
+    build_command.add_build_arguments(build)
+    queue = commands.add_parser("queue", help="run several builds one after another")
+    build_command.add_queue_arguments(queue)
 
     bench = commands.add_parser(
         "bench", help="measure accuracy and cost per swarm shape on generated questions"
@@ -245,6 +253,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return ask_command.run(args)
         if args.command == "swarm":
             return swarm_command.run(args)
+        if args.command == "build":
+            return build_command.run(args)
+        if args.command == "queue":
+            return build_command.run_queue(args)
         if args.command == "bench":
             return bench_command.run(args)
         if args.command == "watch":

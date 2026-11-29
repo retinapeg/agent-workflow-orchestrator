@@ -47,6 +47,7 @@ _READ_TOOLS = "Read,Glob,Grep"
 _WRITE_TOOLS = "Read,Glob,Grep,Edit,Write"
 
 
+DEFAULT_MODEL = "default"  # CLI providers: leave the model to the CLI itself
 STOPPED = "stopped"  # the ``error`` of an agent that was cancelled
 
 
@@ -283,8 +284,7 @@ def claude_argv(spec: AgentSpec) -> list[str]:
     return [
         spec.executable or "claude",
         "-p",
-        "--model",
-        spec.model,
+        *(["--model", spec.model] if spec.model != DEFAULT_MODEL else []),
         *(["--effort", spec.effort] if spec.effort else []),
         "--output-format",
         "stream-json",
@@ -409,8 +409,7 @@ def codex_argv(spec: AgentSpec) -> list[str]:
         "--ephemeral",
         "--json",
         *(["-c", f'model_reasoning_effort="{spec.effort}"'] if spec.effort else []),
-        "--model",
-        spec.model,
+        *(["--model", spec.model] if spec.model != DEFAULT_MODEL else []),
         "-",
     ]
 

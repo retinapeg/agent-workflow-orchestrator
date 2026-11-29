@@ -463,3 +463,9 @@ def test_claude_thinking_is_marked_so_silence_does_not_look_like_a_hang(
     assert run_agent(spec, log).ok
     kinds = [(e["kind"], e.get("name")) for e in events_of(log, "c1")]
     assert kinds[1] == ("tool", "thinking") and kinds[2][0] == "text"
+
+
+def test_default_model_leaves_the_choice_to_the_cli(tmp_path: Path) -> None:
+    assert "--model" not in codex_argv(AgentSpec("a", "codex", "default", "q"))
+    assert "--model" not in claude_argv(AgentSpec("a", "claude", "default", "q"))
+    assert "--model" in codex_argv(AgentSpec("a", "codex", "gpt-x", "q"))

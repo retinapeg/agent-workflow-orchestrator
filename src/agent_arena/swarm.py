@@ -24,6 +24,7 @@ import argparse
 import json
 import shlex
 import sys
+import tempfile
 import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -287,6 +288,9 @@ class Swarm:
         self._code, self._code_rounds = code, code_rounds
         self._script_turn: dict[str, int] = {}
         self._results: list[AgentResult] = []
+        # CLI agents can read files where they start. An empty directory keeps them away
+        # from whatever is beside the command, such as a file of exact answers.
+        self._agent_dir = Path(tempfile.mkdtemp(prefix="team-swarm-"))
         self._results_lock = threading.Lock()
 
     def run(self) -> SwarmResult:
@@ -311,7 +315,7 @@ class Swarm:
             effort=self._effort,
             timeout_seconds=self._timeout,
             max_output_tokens=self._max_tokens,
-            cwd=Path.cwd(),
+            cwd=self._agent_dir,
             script=self._script_for(agent_id),
         )
         with self._gate:  # held only while this one call runs, never while waiting on a team
