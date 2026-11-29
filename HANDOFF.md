@@ -90,12 +90,17 @@ It clones `dronewatch` and `agent_reliability_lab` into `~/team-work` if missing
    its analysis.
 3. `team bench` on 20 Fisher-zeros questions at shapes 1, 1,3 and 1,3,9.
 
-Each step runs even if the one before fails. Everything is logged to `~/tonight.log`. Nothing
+Each step runs even if the one before fails; the last lines of the output list each step as
+PASSED or FAILED. Steps run one at a time. To include another job (for example GPT's Agentic
+Physics Bench V3 launcher) without it competing for the allowance, pass its command as an
+argument: `sh examples/queue/tonight.sh 'COMMAND'`; it runs after the lab and before the
+benchmark. Do not start a second Codex job in another terminal while this runs.
+Everything is logged to `~/tonight.log`. Nothing
 is pushed or merged. **Untested live:** `team queue` passing end to end, the lab's Codex run
 with today's Codex CLI, and `team bench`. In the morning, give `~/tonight.log` to an assistant.
 
-Gravity Gauntlet (Daytona compute) and Agentic Physics Bench V3 (needs Leo's approval to
-launch) are deliberately not in tonight's run.
+Gravity Gauntlet (Daytona compute) is not in tonight's run. Agentic Physics Bench V3: Leo has
+approved it and GPT is preparing its launcher; run it through the argument above.
 
 ## Not built yet
 
