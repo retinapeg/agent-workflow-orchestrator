@@ -42,7 +42,7 @@ def test_code_is_refused_without_a_sandbox_unless_explicitly_allowed() -> None:
 def test_macos_profile_blocks_network_writes_and_credential_reads(tmp_path: Path) -> None:
     profile = sandbox_profile(tmp_path, Path("/Users/someone"))
     assert "(deny network*)" in profile and "(deny file-write*)" in profile
-    assert f'(allow file-write* (subpath "{tmp_path.resolve()}"))' in profile
+    assert f'(allow file-read* file-write* (subpath "{tmp_path.resolve()}"))' in profile
     for secret in (".ssh", ".aws", ".claude", ".codex", "Library/Keychains"):
         assert f'(deny file-read* (subpath "/Users/someone/{secret}"))' in profile
 

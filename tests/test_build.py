@@ -232,3 +232,50 @@ def test_portfolio_check_wants_a_result_a_run_section_and_a_post(tmp_path: Path)
     assert problems(tmp_path) == []
     (tmp_path / "LINKEDIN.md").write_text("too short")
     assert "LINKEDIN.md is 2 words" in problems(tmp_path)[0]
+
+
+def test_a_check_failing_identically_twice_stops_the_job_early(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, ALWAYS_WRONG)  # the agent does change things each round
+    broken = f"{sys.executable} -c \"raise PermissionError('Operation not permitted')\""
+    code = cli.main(
+        ["build", "x", "--repo", str(repo), "--check", f"env={broken}", "--rounds", "8"]
+        + ["--out", str(tmp_path / "runs"), "--json"]
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert code == 1 and result["rounds"] == 3  # not all eight
+    assert "identical output three rounds" in result["reason"]
+    assert "unable to pass on this machine (exit 1: PermissionError" in result["reason"]
+
+
+def test_checks_get_a_scratch_tmpdir_outside_the_worktree(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_ON_SECOND_TRY.replace('"Round 2" in prompt', "True"))
+    probe = (
+        f'{sys.executable} -c "import os, tempfile, pathlib; '
+        "t = pathlib.Path(tempfile.gettempdir()); (t / 'probe').write_text('x'); "
+        'raise SystemExit(pathlib.Path.cwd() in t.parents or t == pathlib.Path.cwd())"'
+    )
+    code = cli.main(
+        ["build", "x", "--repo", str(repo), "--check", f"tmp={probe}"]
+        + ["--out", str(tmp_path / "runs"), "--json"]
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert code == 0 and (Path(result["run_dir"]) / "tmp" / "probe").is_file()
+    assert "probe" not in sh(repo, "ls-tree", "-r", "--name-only", result["branch"])
+
+
+def test_sandbox_profile_allows_the_work_directory_even_under_a_denied_one() -> None:
+    from agent_arena.coderun import sandbox_profile
+
+    home = Path("/Users/someone")
+    work = home / ".team" / "runs" / "r1" / "work"
+    profile = sandbox_profile(work, home, (work.parent / "tmp",))
+    deny = profile.index('(deny file-read* (subpath "/Users/someone/.team"))')
+    allow = profile.index(
+        '(allow file-read* file-write* (subpath "/Users/someone/.team/runs/r1/work"))'
+    )
+    assert allow > deny  # later rules win
+    assert '(subpath "/Users/someone/.team/runs/r1/tmp"))' in profile[deny:]

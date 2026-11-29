@@ -169,12 +169,16 @@ def run_build_checks(
 ) -> list[tuple[CheckResult, str]]:
     """Run every check in the worktree. Exit 0 is PASS; anything else, or a timeout, is FAIL."""
     sandbox = job.sandbox_checks and sys.platform == "darwin" and Path(SANDBOX_EXEC).exists()
-    env = sanitized_environment(CHECK_ENV)
+    # Temporary files go beside the worktree, not in it (they would be committed) and not in
+    # the system temp directory (the sandbox does not allow writing there).
+    scratch = worktree.parent / "tmp"
+    scratch.mkdir(exist_ok=True)
+    env = sanitized_environment(CHECK_ENV, {"TMPDIR": str(scratch)})
     results = []
     for check in job.checks:
         argv = list(check.argv)
         if sandbox:  # the checks execute code an agent just wrote
-            argv = [SANDBOX_EXEC, "-p", sandbox_profile(worktree, Path.home()), *argv]
+            argv = [SANDBOX_EXEC, "-p", sandbox_profile(worktree, Path.home(), (scratch,)), *argv]
         try:
             done = runner.run(
                 argv,
@@ -205,6 +209,28 @@ def run_build_checks(
             )
         results.append((result, output))
     return results
+
+
+def probe_sandbox(job: BuildJob, worktree: Path, runner: ProcessRunner) -> None:
+    """Fail before any agent runs if the check sandbox cannot even list the work directory."""
+    if not (job.sandbox_checks and sys.platform == "darwin" and Path(SANDBOX_EXEC).exists()):
+        return
+    scratch = worktree.parent / "tmp"
+    scratch.mkdir(exist_ok=True)
+    argv = [SANDBOX_EXEC, "-p", sandbox_profile(worktree, Path.home(), (scratch,)), "/bin/ls", "."]
+    done = runner.run(
+        argv,
+        cwd=worktree,
+        timeout_seconds=30,
+        max_output_bytes=10_000,
+        env=sanitized_environment(CHECK_ENV),
+    )
+    if not done.ok:
+        raise ArenaError(
+            "the check sandbox cannot read the work directory, so no check could pass: "
+            f"{(done.stderr or done.stdout).strip()[:200]}. Use --unsandboxed-checks to run "
+            "the checks outside it."
+        )
 
 
 def feedback(results: list[tuple[CheckResult, str]], findings: list[str]) -> str:
@@ -315,6 +341,7 @@ def run_build(
                     message=f"{len(uncommitted)} uncommitted change(s) in {repo.name} are not "
                     "part of this build; it starts from the last commit.",
                 )
+            probe_sandbox(job, worktree, runner)
             with stoppable(run_dir, runner) as cancel:
                 pool = ThreadPoolExecutor(max_workers=1)
                 job_future = pool.submit(
@@ -362,6 +389,8 @@ def _rounds(
 ) -> None:
     provider, model = job.agent
     last_feedback = ""
+    previous: dict[str, str] = {}
+    repeats: dict[str, int] = {}
     for round_number in range(1, job.rounds + 1):
         if cancel.is_set():
             return
@@ -410,6 +439,23 @@ def _rounds(
             )
         if not failing and not findings:
             result.state, result.reason = "passed", f"all checks passed in round {round_number}"
+            return
+        # A check that fails with the very same output three rounds running, while the agent
+        # keeps changing things, is usually one that cannot pass on this machine.
+        outputs = {item.name: output for item, output in checked if item.status != "PASS"}
+        repeats = {
+            name: repeats.get(name, 0) + 1 if output and previous.get(name) == output else 0
+            for name, output in outputs.items()
+        }
+        previous = outputs
+        stuck = sorted(name for name, count in repeats.items() if count >= 2)
+        if stuck and not findings:
+            detail = next(item.detail for item in result.checks if item.name == stuck[0])
+            result.state = "failing"
+            result.reason = (
+                f"check {', '.join(stuck)} failed with identical output three rounds running; "
+                f"it may be unable to pass on this machine ({detail})"
+            )
             return
         last_feedback = feedback(checked, findings)
         if restored:
