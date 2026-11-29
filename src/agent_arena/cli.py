@@ -90,8 +90,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     bench_command.add_arguments(bench)
 
-    watch = commands.add_parser("watch", help="open a local page that shows a run live")
+    watch = commands.add_parser(
+        "watch", help="open the local page: start runs, watch them live, stop them"
+    )
     watch_command.add_arguments(watch)
+    app = commands.add_parser("app", help="the same page as `team watch`")
+    watch_command.add_arguments(app)
 
     doctor = commands.add_parser("doctor", help="validate configuration and provider availability")
     doctor.add_argument("--config", default="team.toml")
@@ -259,7 +263,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return build_command.run_queue(args)
         if args.command == "bench":
             return bench_command.run(args)
-        if args.command == "watch":
+        if args.command in {"watch", "app"}:
             return watch_command.run(args)
         if args.command in MODES:
             return _run_task(args, MODES[args.command])

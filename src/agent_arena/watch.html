@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>team watch</title>
+<title>team</title>
 <style>
 :root {
   --bg: #f6f5f1; --panel: #ffffff; --line: #dedbd2; --ink: #1c1b18; --muted: #6b675e;
@@ -95,15 +95,50 @@ pre { margin: 0; padding: 12px 14px; font: 13px/1.5 var(--mono); white-space: pr
   main { grid-template-columns: 1fr; grid-template-rows: minmax(120px, 38%) 1fr; }
   #tree { border-right: 0; border-bottom: 1px solid var(--line); }
 }
+
+#new { background: var(--accent); color: #fff; border: 0; border-radius: 6px; padding: 6px 14px;
+  font-weight: 600; cursor: pointer; }
+dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--panel);
+  color: var(--ink); padding: 0; width: min(720px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px); }
+dialog::backdrop { background: rgba(0, 0, 0, .45); }
+.form { padding: 18px 20px; display: grid; gap: 14px; }
+.form h2 { margin: 0; font-size: 17px; }
+.form label { display: grid; gap: 5px; font-size: 13px; font-weight: 600; }
+.form .hint { font-weight: 400; color: var(--muted); font-size: 12px; }
+.form input[type=text], .form input[type=number], .form textarea { font: 13px/1.4 var(--mono);
+  color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+  padding: 7px 9px; width: 100%; }
+.form textarea { min-height: 96px; resize: vertical; font-family: var(--sans); font-size: 14px; }
+.modes, .presets, .row2, .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.modes button, .presets button { background: var(--bg); border: 1px solid var(--line);
+  border-radius: 999px; padding: 5px 13px; cursor: pointer; }
+.modes button[aria-pressed=true] { background: var(--sel); border-color: var(--accent);
+  font-weight: 600; }
+.row2 { align-items: flex-end; }
+.row2 > label { flex: 1 1 180px; }
+.check { display: flex !important; grid-template-columns: none; align-items: center; gap: 8px;
+  font-weight: 400 !important; }
+#preview { font: 12px/1.5 var(--mono); background: var(--code-bg); border: 1px solid var(--line);
+  border-radius: 8px; padding: 9px 11px; white-space: pre-wrap; color: var(--muted); }
+#preview b { color: var(--ink); }
+#formerror { color: var(--bad); font-size: 13px; min-height: 18px; overflow-wrap: anywhere; }
+.actions { justify-content: flex-end; }
+.actions button { border-radius: 6px; padding: 7px 16px; cursor: pointer; border: 1px solid var(--line);
+  background: var(--bg); }
+.actions #go { background: var(--accent); color: #fff; border: 0; font-weight: 600; }
+.actions #go:disabled { background: var(--wait); cursor: default; }
+[hidden] { display: none !important; }
 </style>
 </head>
 <body>
 <header>
-  <h1>team watch</h1>
+  <h1>team</h1>
   <select id="runs" aria-label="Run"></select>
   <span id="state" class="pill waiting">waiting</span>
   <div class="stats" id="stats"></div>
   <span class="spacer"></span>
+  <button id="new">New run</button>
   <button id="stop" disabled>Stop run</button>
 </header>
 <div id="banner"></div>
@@ -111,6 +146,58 @@ pre { margin: 0; padding: 12px 14px; font: 13px/1.5 var(--mono); white-space: pr
   <nav id="tree" aria-label="Agents"></nav>
   <section id="detail"><p class="empty">No run selected.</p></section>
 </main>
+<dialog id="dialog">
+  <form class="form" id="form">
+    <h2>New run</h2>
+    <div class="modes" role="group" aria-label="Kind of run">
+      <button type="button" data-mode="swarm" aria-pressed="true">Research swarm</button>
+      <button type="button" data-mode="ask" aria-pressed="false">Ask several models</button>
+      <button type="button" data-mode="build" aria-pressed="false">Build in a repo</button>
+    </div>
+    <label><span id="textlabel">The question</span>
+      <textarea id="f-text" required></textarea></label>
+
+    <div data-for="swarm">
+      <label>Shape <span class="hint">agents per layer, lead first</span>
+        <input type="text" id="f-layers" value="1,3" inputmode="numeric"></label>
+      <div class="presets" style="margin-top:8px">
+        <button type="button" data-layers="1">1 agent</button>
+        <button type="button" data-layers="1,3">1 + 3</button>
+        <button type="button" data-layers="1,3,9">1 + 3 + 9</button>
+        <button type="button" data-layers="1,5,25">1 + 5 + 25</button>
+      </div>
+    </div>
+    <div data-for="swarm" id="modelrows" class="row2"></div>
+    <div data-for="swarm" class="row2">
+      <label class="check"><input type="checkbox" id="f-code" checked> Let agents run Python</label>
+      <label>At once <input type="number" id="f-parallel" value="3" min="1" max="16"></label>
+      <label>Call limit <input type="number" id="f-maxcalls" value="60" min="1" max="5000"></label>
+    </div>
+    <div data-for="swarm" id="preview">…</div>
+
+    <label data-for="ask" hidden>Models <span class="hint">provider:model, separated by spaces</span>
+      <input type="text" id="f-agents" value="claude:sonnet codex:gpt-6.2-astra"></label>
+
+    <label data-for="build" hidden>Repository folder
+      <input type="text" id="f-repo" placeholder="~/team-work/fleetcast"></label>
+    <div data-for="build" class="row2" hidden>
+      <label>Builder <input type="text" id="f-agent" value="codex:gpt-6.2-astra"></label>
+      <label>Reviewer <span class="hint">optional</span>
+        <input type="text" id="f-review" value="claude:sonnet"></label>
+      <label>Rounds <input type="number" id="f-rounds" value="4" min="1" max="20"></label>
+    </div>
+    <label data-for="build" hidden>Checks that must pass <span class="hint">one per line, name=command</span>
+      <textarea id="f-checks" style="min-height:60px;font-family:var(--mono);font-size:13px">tests=python3 -m pytest -q</textarea></label>
+    <label data-for="build" hidden>Files it may not change <span class="hint">optional, e.g. tests/* *.ipynb</span>
+      <input type="text" id="f-protect"></label>
+
+    <div id="formerror" role="alert"></div>
+    <div class="actions">
+      <button type="button" id="cancel">Cancel</button>
+      <button type="submit" id="go">Start</button>
+    </div>
+  </form>
+</dialog>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -361,8 +448,9 @@ async function loadRuns() {
   const wanted = decodeURIComponent(location.hash.slice(1));
   const names = data.runs.map((r) => r.name);
   select.replaceChildren(...names.map((name) => el("option", "", name)));
-  if (!names.length) { $("detail").replaceChildren(el("p", "empty", "No runs yet in " + data.root + ". Start one with: team ask …")); return; }
-  const pick = names.includes(run) ? run : names.includes(wanted) ? wanted : names[0];
+  if (!names.length) { $("detail").replaceChildren(el("p", "empty", "No runs yet in " + data.root + ". Press New run to start one.")); return; }
+  let pick = names.includes(run) ? run : names.includes(wanted) ? wanted : names[0];
+  if (followNewest && !known.has(names[0])) { pick = names[0]; followNewest = false; }
   select.value = pick;
   if (pick !== run) { resetRun(pick); render(true); schedule(0); }
 }
@@ -377,6 +465,94 @@ $("stop").addEventListener("click", async () => {
 setInterval(() => { if ([...agents.values()].some((a) => a.state === "running")) renderTree(); }, 1000);
 setInterval(loadRuns, 5000);
 loadRuns();
+
+// ---------------------------------------------------------------- starting a run
+const DEFAULT_MODELS = ["claude:sonnet", "claude:sonnet,codex:gpt-6.2-astra"];
+let mode = "swarm", followNewest = false, known = new Set(), planTimer = null;
+const remember = (key, value) => { try { localStorage.setItem("team." + key, value); } catch (e) {} };
+const recall = (key, fallback) => { try { return localStorage.getItem("team." + key) ?? fallback; } catch (e) { return fallback; } };
+
+function layerCount() { return $("f-layers").value.split(",").filter((part) => part.trim()).length || 1; }
+
+function modelRows() {
+  const holder = $("modelrows"), existing = [...holder.querySelectorAll("input")].map((i) => i.value);
+  holder.replaceChildren();
+  for (let i = 0; i < layerCount(); i += 1) {
+    const label = el("label", "", i === 0 ? "Lead model" : `Layer ${i + 1} models`);
+    if (i > 0) label.append(el("span", "hint", " a comma mixes models in each team"));
+    const input = el("input"); input.type = "text";
+    input.value = existing[i] ?? recall("model" + i, DEFAULT_MODELS[Math.min(i, 1)]);
+    input.addEventListener("input", previewSoon);
+    label.append(input); holder.append(label);
+  }
+}
+
+function swarmBody() {
+  return { mode: "swarm", text: $("f-text").value, layers: $("f-layers").value.replace(/\s/g, ""),
+    models: [...$("modelrows").querySelectorAll("input")].map((i) => i.value.trim()),
+    code: $("f-code").checked, parallel: Number($("f-parallel").value), max_calls: Number($("f-maxcalls").value) };
+}
+
+function previewSoon() { clearTimeout(planTimer); planTimer = setTimeout(preview, 200); }
+async function preview() {
+  if (mode !== "swarm") return;
+  const body = swarmBody(), box = $("preview");
+  const query = new URLSearchParams({ layers: body.layers, models: body.models.join(" "), code: body.code ? "1" : "0" });
+  try {
+    const data = await (await fetch("/api/plan?" + query)).json();
+    box.replaceChildren();
+    if (data.error) { box.textContent = data.error; return; }
+    const over = data.calls > body.max_calls;
+    box.append(el("b", "", `${data.agents} agent${data.agents === 1 ? "" : "s"} · ${body.code ? "up to " : ""}${data.calls} model calls`));
+    if (over) box.append(` — over the call limit of ${body.max_calls}; raise it to run this`);
+    const lines = data.tree.slice(0, 14).map((row) => "  ".repeat(row.layer) + `${row.id}  ${row.provider}${row.model ? ":" + row.model : ""}`);
+    if (data.tree.length > 14) lines.push(`… and ${data.tree.length - 14} more`);
+    box.append("\n" + lines.join("\n"));
+  } catch (error) { box.textContent = "preview unavailable"; }
+}
+
+function setMode(next) {
+  mode = next; remember("mode", next);
+  document.querySelectorAll(".modes button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === next)));
+  document.querySelectorAll("[data-for]").forEach((node) => { node.hidden = node.dataset.for !== next; });
+  $("textlabel").textContent = next === "build" ? "The task" : "The question";
+  if (next === "swarm") { modelRows(); preview(); }
+}
+
+$("new").addEventListener("click", () => {
+  $("f-text").value = recall("text", ""); $("f-repo").value = recall("repo", "");
+  $("formerror").textContent = ""; setMode(recall("mode", "swarm")); $("dialog").showModal(); $("f-text").focus();
+});
+$("cancel").addEventListener("click", () => $("dialog").close());
+document.querySelectorAll(".modes button").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
+document.querySelectorAll(".presets button").forEach((b) => b.addEventListener("click", () => {
+  $("f-layers").value = b.dataset.layers; modelRows(); preview();
+}));
+$("f-layers").addEventListener("input", () => { modelRows(); previewSoon(); });
+["f-code", "f-maxcalls"].forEach((id) => $(id).addEventListener("input", previewSoon));
+
+$("form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  let body;
+  if (mode === "swarm") body = swarmBody();
+  else if (mode === "ask") body = { mode, text: $("f-text").value, agents: $("f-agents").value };
+  else body = { mode, text: $("f-text").value, repo: $("f-repo").value, agent: $("f-agent").value,
+    review: $("f-review").value, rounds: Number($("f-rounds").value), checks: $("f-checks").value, protect: $("f-protect").value };
+  remember("text", body.text); if (body.repo) remember("repo", body.repo);
+  (body.models || []).forEach((value, i) => remember("model" + i, value));
+  $("go").disabled = true; $("formerror").textContent = "";
+  try {
+    const response = await fetch("/api/start", { method: "POST", body: JSON.stringify(body),
+      headers: { "X-Team-Watch": "1", "Content-Type": "application/json" } });
+    const data = await response.json();
+    if (data.error) { $("formerror").textContent = data.error; return; }
+    known = new Set([...$("runs").options].map((o) => o.value)); followNewest = true;
+    $("dialog").close();
+    for (const delay of [300, 1000, 2000, 4000]) setTimeout(loadRuns, delay);
+  } catch (error) { $("formerror").textContent = "could not reach the local server"; }
+  finally { $("go").disabled = false; }
+});
+
 </script>
 </body>
 </html>

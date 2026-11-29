@@ -54,7 +54,7 @@ def call(url: str, *, method: str = "GET", headers: dict[str, str] | None = None
 
 def test_page_and_run_list(server: str, root: Path) -> None:
     status, page = call(server + "/")
-    assert status == 200 and "<title>team watch</title>" in page
+    assert status == 200 and "<title>team</title>" in page
     status, runs = call(server + "/api/runs")
     assert status == 200 and runs["root"] == str(root)
     assert [run["name"] for run in runs["runs"]] == ["20261129T150000Z-ask-aaaaaa"]
@@ -125,3 +125,59 @@ def test_watch_rejects_a_directory_that_is_not_a_run(
 ) -> None:
     assert cli.main(["watch", str(tmp_path), "--no-open"]) == 2
     assert "not a run directory" in capsys.readouterr().err
+
+
+def post(url: str, body: Any, headers: dict[str, str] | None = None) -> Any:
+    request = urllib.request.Request(
+        url, data=json.dumps(body).encode(), method="POST", headers=headers or {}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        return error.code, json.loads(error.read())
+
+
+PAGE = {"X-Team-Watch": "1"}
+
+
+def test_plan_reports_agents_and_calls_for_a_shape(server: str) -> None:
+    status, body = call(f"{server}/api/plan?layers=1,3&models=scripted+scripted&code=0")
+    assert status == 200
+    assert body["agents"] == 4
+    assert [row["id"] for row in body["tree"]][0] == "lead"
+    with_code = call(f"{server}/api/plan?layers=1,3&models=scripted+scripted&code=1")[1]
+    assert with_code["calls"] > body["calls"]
+    status, body = call(f"{server}/api/plan?layers=1,x")
+    assert status == 400 and body["error"]
+
+
+def test_start_runs_a_swarm_that_then_appears_in_the_run_list(server: str, root: Path) -> None:
+    before = {run["name"] for run in call(f"{server}/api/runs")[1]["runs"]}
+    request = {"mode": "swarm", "text": "What is 2 + 2?", "layers": "1", "models": ["scripted"]}
+    status, body = post(f"{server}/api/start", request, PAGE)
+    assert (status, body["started"]) == (200, True)
+    deadline = time.monotonic() + 20
+    new: set[str] = set()
+    while time.monotonic() < deadline and not new:
+        new = {run["name"] for run in call(f"{server}/api/runs")[1]["runs"]} - before
+        time.sleep(0.1)
+    assert new, (root / "_inbox" / body["log"]).read_text()
+    assert "What is 2 + 2?" in next((root / "_inbox").glob("*.md")).read_text()
+
+
+def test_start_needs_the_page_header_and_says_what_is_wrong(server: str, root: Path) -> None:
+    good = {"mode": "swarm", "text": "q", "layers": "1", "models": ["scripted"]}
+    assert post(f"{server}/api/start", good)[0] == 403
+    assert post(f"{server}/api/start", good, {**PAGE, "Host": "evil.example"})[0] == 403
+    for change, words in [
+        ({"text": " "}, "say what"),
+        ({"mode": "shell"}, "mode must be"),
+        ({"layers": "1,3,9", "models": ["scripted"] * 3, "max_calls": 5}, "call limit"),
+        ({"mode": "build", "repo": str(root / "missing"), "checks": "t=true"}, "not found"),
+        ({"mode": "build", "repo": str(root), "checks": ""}, "at least one check"),
+        ({"mode": "ask", "agents": "claude"}, "provider:model"),
+    ]:
+        status, body = post(f"{server}/api/start", {**good, **change}, PAGE)
+        assert status == 400 and words in body["error"], (change, body)
+    assert not list((root / "_inbox").glob("*.md")) if (root / "_inbox").exists() else True

@@ -5,7 +5,7 @@ this repository. It is short on purpose. If your advice would contradict it, eit
 or change it in the same commit as the code that makes it wrong. Leo should never have to
 reconcile two assistants.
 
-Last updated: 2026-11-29 18:50 UTC, by Claude.
+Last updated: 2026-11-29 19:30 UTC, by Claude.
 
 ## Rules for assistants
 
@@ -28,6 +28,7 @@ Last updated: 2026-11-29 18:50 UTC, by Claude.
 | Claude Code provider (`claude:sonnet`) | Working. |
 | Codex provider (`codex:gpt-6.2-astra`) | Working. `codex:default` also works. |
 | Cost estimates at API list prices | Working; Codex on Astra is about $0.05 per call minimum. |
+| Starting runs from the page (`team watch`, then **New run**) | New. Tested in a headless browser with scripted agents; not yet used on the Neo. |
 | `team build` loop (rounds, commits, branch) | Loop works. The check step was broken by the sandbox (fixed, see below) and has not yet been seen to pass live. |
 
 ## Results so far (6-site Heisenberg ring, exact E0 = -2.802776)
@@ -74,14 +75,16 @@ reported FAILING only because of the sandbox bug; the reviewer never ran.
 ## Next step for Leo (one thing)
 
 ```bash
-cd ~/team-swarm && source .venv/bin/activate && git pull
-team build examples/queue/briefs/presentable.md --repo ~/team-work/agentic-physics-bench \
-  --agent codex:gpt-6.2-astra --review claude:sonnet --protect "*.py" \
-  --check "shape=python3 -m agent_arena.portfolio_check"
+cd ~/team-swarm && source .venv/bin/activate && git pull && team watch
 ```
 
-Stop when it prints `PASSED` or `FAILING`, and paste the last fifteen lines to whichever
-assistant is helping. If it passes, the overnight run is:
+That is the only command. In the page: **New run** → **Build in a repo** → task: paste the
+text of `examples/queue/briefs/presentable.md` → repository `~/team-work/agentic-physics-bench`
+→ check `shape=python3 -m agent_arena.portfolio_check` → files it may not change `*.py` →
+**Start**. Stop when the run shows PASSED or FAILING and tell the assistant which.
+
+If it passes, the overnight run is still a command (queues and benchmarks are not on the page
+yet):
 
 ```bash
 team bench generate ~/fisher.json --family fisher --count 20 --seed 1
@@ -92,5 +95,5 @@ caffeinate -i sh -c 'team queue examples/queue/portfolio.toml; \
 
 ## Not built yet
 
-Matched-retry baseline in `team bench`; Gemini provider; start-and-dial controls on the watch
-page; swarm as a switch inside `team build`.
+Matched-retry baseline in `team bench`; Gemini provider; queue and bench on the page; swarm as
+a switch inside `team build`.
