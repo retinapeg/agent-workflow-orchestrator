@@ -3,17 +3,16 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [project]
-name = "adversarial-engineering-arena"
-version = "0.3.2"
-description = "A local, auditable competition harness for coding agents"
+name = "agent-workflow-orchestrator"
+version = "0.4.0"
+description = "Run coding agents in isolated worktrees; plain code decides what passes"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
-authors = [{ name = "Agent Arena contributors" }]
+authors = [{ name = "Leonard Aarons-Ditson" }]
 dependencies = []
 
 [project.optional-dependencies]
-control = ["fastapi==0.162.0", "uvicorn==0.54.0", "psutil==7.2.2", "httpx==0.28.1"]
 api = [
   "openai>=1.66",
   "anthropic>=0.77",
@@ -25,7 +24,6 @@ dev = [
 ]
 
 [project.scripts]
-agent-arena = "agent_arena.cli:main"
 team = "agent_arena.cli:main"
 
 [tool.hatch.build.targets.wheel]

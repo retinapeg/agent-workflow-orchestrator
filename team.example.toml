@@ -14,7 +14,7 @@ protected_paths = [
   ".github/workflows/**",
   "tests/acceptance/**",
 ]
-# Required for adaptive modes. Keep this list narrow and replace it for the target repository.
+# Paths workers may change. Keep this list narrow and replace it for the target repository.
 allowed_paths = ["src/**", "tests/**", "README.md"]
 # These patterns affect only untracked runtime/dependency artifacts in the private clone. Tracked
 # files and explicitly force-added files remain visible to policy checks and candidate diffs.
@@ -43,7 +43,7 @@ termination_grace_seconds = 5
 
 [engineers.codex]
 kind = "codex_cli"
-# Per invocation: team engineering/hackathon start ... --codex-model MODEL.
+# Per invocation: team hack|dev ... --codex-model MODEL.
 model = "gpt-6-astra"
 timeout_seconds = 1200
 max_output_tokens = 16000
@@ -54,7 +54,7 @@ max_output_tokens = 16000
 [engineers.claude]
 kind = "claude_cli"
 # Omit model to use the model configured in Claude Code, or set an exact model ID.
-# Per invocation: team engineering/hackathon start ... --claude-model MODEL.
+# Per invocation: team hack|dev ... --claude-model MODEL.
 timeout_seconds = 1200
 max_cost_usd = "5.00"
 # Optional exact CLI path:
