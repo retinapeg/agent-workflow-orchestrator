@@ -77,6 +77,15 @@ pre { margin: 0; padding: 12px 14px; font: 13px/1.5 var(--mono); white-space: pr
 .errorbox { border: 1px solid var(--bad); color: var(--bad); border-radius: 8px;
   padding: 10px 12px; margin-bottom: 12px; overflow-wrap: anywhere; }
 .empty { color: var(--muted); padding: 40px 20px; }
+#banner { display: none; padding: 9px 16px; background: var(--panel);
+  border-bottom: 1px solid var(--line); gap: 6px 20px; flex-wrap: wrap; align-items: baseline; }
+#banner.shown { display: flex; }
+#banner .final { font: 13px/1.4 var(--mono); overflow-wrap: anywhere; }
+.check { font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 999px;
+  border: 1px solid currentColor; }
+.check.PASS { color: var(--ok); } .check.FAIL { color: var(--bad); }
+.check.UNKNOWN { color: var(--run); }
+.note { color: var(--run); }
 @media (max-width: 760px) {
   main { grid-template-columns: 1fr; grid-template-rows: minmax(120px, 38%) 1fr; }
   #tree { border-right: 0; border-bottom: 1px solid var(--line); }
@@ -92,6 +101,7 @@ pre { margin: 0; padding: 12px 14px; font: 13px/1.5 var(--mono); white-space: pr
   <span class="spacer"></span>
   <button id="stop" disabled>Stop run</button>
 </header>
+<div id="banner"></div>
 <main>
   <nav id="tree" aria-label="Agents"></nav>
   <section id="detail"><p class="empty">No run selected.</p></section>
@@ -109,20 +119,20 @@ const el = (tag, cls, text) => {
 let run = null;          // name of the run being shown
 let offset = 0;          // byte offset into its event log
 let agents = new Map();  // id -> agent record, in first-seen order
-let runState = { started: null, finished: null, stopRequested: false };
+let runState = { started: null, finished: null, stopRequested: false, checks: [] };
 let selected = null;     // agent id shown on the right
 let pinned = false;      // true once the user has clicked an agent
 let timer = null;
 
 function resetRun(name) {
   run = name; offset = 0; agents = new Map(); selected = null; pinned = false;
-  runState = { started: null, finished: null, stopRequested: false };
+  runState = { started: null, finished: null, stopRequested: false, checks: [] };
   history.replaceState(null, "", "#" + encodeURIComponent(name));
 }
 
 function agent(id) {
   if (!agents.has(id)) {
-    agents.set(id, { id, parent: null, provider: "", model: "", system: "", task: "",
+    agents.set(id, { id, parent: null, role: "", provider: "", model: "", system: "", task: "",
       state: "waiting", parts: [], error: null, calls: [], cost: null, costMissing: [],
       duration: null, started: null });
   }
@@ -131,7 +141,14 @@ function agent(id) {
 
 function apply(event) {
   if (event.agent === "run") {
-    if (event.kind === "run_started") runState.started = event;
+    if (event.kind === "run_started") {
+      runState.started = event;
+      for (const planned of event.tree || []) {  // show the whole shape before anything runs
+        Object.assign(agent(planned.id), { parent: planned.parent || null, role: planned.role,
+          provider: planned.provider, model: planned.model });
+      }
+    }
+    if (event.kind === "check") runState.checks.push(event);
     if (event.kind === "run_finished") runState.finished = event;
     return;
   }
@@ -144,6 +161,8 @@ function apply(event) {
     a.parts.push({ text: event.text });
   } else if (event.kind === "tool") {
     a.parts.push({ tool: `· ${event.name} ${event.detail || ""}`.trimEnd() });
+  } else if (event.kind === "note") {
+    a.parts.push({ note: "! " + event.message });
   } else if (event.kind === "error") {
     a.error = event.message;
   } else if (event.kind === "agent_finished") {
@@ -200,7 +219,20 @@ function renderHeader() {
   const stats = $("stats");
   stats.replaceChildren();
   const stat = (label, value) => { const s = el("span"); s.append(label + " ", el("b", "", value)); stats.append(s); };
-  stat("agents", String(list.length));
+  const banner = $("banner");
+  banner.replaceChildren();
+  const done = runState.finished;
+  if (done && (done.final || runState.checks.length)) {
+    if (done.final) { const f = el("span"); f.append("Final answer  ", el("span", "final", done.final)); banner.append(f); }
+    for (const check of runState.checks) {
+      const chip = el("span", "check " + check.status, `${check.name}: ${check.status}`);
+      if (check.detail) chip.title = check.detail;
+      banner.append(chip);
+    }
+  }
+  banner.className = banner.childNodes.length ? "shown" : "";
+  stat("agents", String(list.filter((a) => a.role !== "plan").length));
+  if (count("waiting")) stat("waiting", String(count("waiting")));
   stat("running", String(count("running")));
   stat("done", String(count("done")));
   stat("failed", String(failed));
@@ -223,7 +255,7 @@ function renderTree() {
     row.style.setProperty("--depth", depthOf(a));
     row.append(el("span", "dot " + a.state));
     const name = el("span", "name", a.id);
-    name.append(el("span", "sub", [a.provider, a.model].filter(Boolean).join(" · ")));
+    name.append(el("span", "sub", [a.role, a.provider, a.model].filter(Boolean).join(" · ")));
     const live = a.state === "running" && a.started ? (Date.now() - a.started) / 1000 : a.duration;
     const bits = [secs(live)];
     if (a.cost != null) bits.push(usd(a.cost));
@@ -247,7 +279,7 @@ function renderDetail(force) {
     box.lastChild.id = "output";
     box.dataset.shown = "0";
   }
-  const facts = [a.state, [a.provider, a.model].filter(Boolean).join(" · ")];
+  const facts = [a.state, [a.role, a.provider, a.model].filter(Boolean).join(" · ")];
   if (a.parent) facts.push("asked by " + a.parent);
   if (a.duration != null) facts.push(secs(a.duration));
   if (a.calls.length) facts.push(`${inputOf(a.calls).toLocaleString()} in / ${sum(a.calls, "output").toLocaleString()} out tokens`);
@@ -261,7 +293,8 @@ function renderDetail(force) {
   const output = $("output");
   for (let i = Number(box.dataset.shown); i < a.parts.length; i += 1) {
     const part = a.parts[i];
-    output.append(part.tool ? el("span", "tool", "\n" + part.tool + "\n") : document.createTextNode(part.text));
+    output.append(part.tool ? el("span", "tool", "\n" + part.tool + "\n")
+      : part.note ? el("span", "note", part.note + "\n") : document.createTextNode(part.text));
   }
   box.dataset.shown = String(a.parts.length);
   if (stick) box.scrollTop = box.scrollHeight;
@@ -271,7 +304,8 @@ function render(force) {
   if (!pinned) {  // follow the action until the user picks an agent
     const list = [...agents.values()];
     const running = list.filter((a) => a.state === "running");
-    const pick = running[running.length - 1] || list[list.length - 1];
+    const started = list.filter((a) => a.state !== "waiting");
+    const pick = running[running.length - 1] || started[started.length - 1] || list[0];
     if (pick) selected = pick.id;
   }
   renderHeader(); renderTree(); renderDetail(force);

@@ -449,3 +449,17 @@ def test_bad_specs_are_rejected_before_anything_runs(log: EventLog) -> None:
     with pytest.raises(AgentError, match="unique"):
         run_agents(twins, log)
     assert events_of(log) == []
+
+
+def test_claude_thinking_is_marked_so_silence_does_not_look_like_a_hang(
+    tmp_path: Path, log: EventLog
+) -> None:
+    thinking = {
+        "type": "stream_event",
+        "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}},
+    }
+    events = [*CLAUDE_EVENTS[:2], thinking, *CLAUDE_EVENTS[2:]]
+    spec = AgentSpec("c1", "claude", "m", "q", executable=fake_cli(tmp_path, "claude", events))
+    assert run_agent(spec, log).ok
+    kinds = [(e["kind"], e.get("name")) for e in events_of(log, "c1")]
+    assert kinds[1] == ("tool", "thinking") and kinds[2][0] == "text"

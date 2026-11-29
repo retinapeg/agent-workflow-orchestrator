@@ -7,9 +7,9 @@ They review each other's diffs. Deterministic checks run in a fresh checkout of 
 scoring reads only those check results. A model's review can reject a candidate but can never rescue
 one that fails a required check.
 
-**Status: mid-rebuild (0.4.0).** Two build modes work today, and `team ask` runs Claude and GPT
-agents side by side through one streaming boundary. The swarm research mode and the live web view
-are not built yet; see [Roadmap](#roadmap).
+**Status: mid-rebuild (0.4.0).** Three things work today: `team swarm` (research agents in
+layers, scored by your own checks), `team watch` (a live local page for any run) and the two
+build modes, `team hack` and `team dev`. See [Roadmap](#roadmap) for what is next.
 
 ## Install
 
@@ -54,6 +54,65 @@ Useful options: `--parallel N` (agents running at once, default 3), `--system TE
 Cost is reported by the Claude Code CLI itself. For the other providers it is computed from a
 pricing table you supply (see `pricing.example.toml`); without one the cost is shown as unknown,
 never as zero.
+
+## Swarm: a research question worked in layers
+
+```bash
+team swarm examples/swarm/ring_question.md \
+  --layers 1,3,9 \
+  --models claude:LEAD_MODEL codex:SUBLEAD_MODEL claude:WORKER_A,codex:WORKER_B \
+  --check "energy=python3 examples/swarm/check_ring_energy.py {final}"
+```
+
+`--layers` is the whole shape: `1,3,9` is one lead, three sub-leads and nine workers. `1` is a
+single agent, the baseline every larger shape has to beat. Add `--dry-run` to see the tree and
+the number of model calls before spending anything.
+
+How a run goes:
+
+1. **Plan, top down.** Each agent with a team splits its task into one sub-task per member.
+2. **Work.** The bottom layer answers, in parallel.
+3. **Synthesise, bottom up.** Each agent with a team reads the reports, which it is told may be
+   wrong or disagree, and answers its own task. The lead ends with a `FINAL ANSWER:` line.
+4. **Check.** Your `--check` commands decide whether the answer is right: exit 0 is PASS, 1 is
+   FAIL, anything else is UNKNOWN. `{final}` is the path of a file holding the final-answer
+   line and `{answer}` the lead's full answer. No model ever marks a run correct.
+
+`--models` takes one entry per layer, lead first; the last entry covers the layers below it.
+A comma rotates models inside each team, so `claude:A,codex:B` gives every team both.
+
+Things to know before scaling up:
+
+- **Calls, not agents, cost money.** An agent with a team is called twice. `1,3,9` is 13 agents
+  and 17 calls; `1,10,100` is 111 agents and 122 calls. A run that needs more than `--max-calls`
+  (default 40) refuses to start.
+- **`--parallel`** caps model calls in flight (default 3). Subscription CLIs rate-limit quickly;
+  large shapes need the API providers.
+- **Swarm agents have no tools.** They reason; they cannot run code. In the one live trial so far
+  (see below) that was the binding limit, not the number of agents.
+- A failed member is reported to its lead as failed. A plan that does not come back as the
+  right number of sub-tasks falls back to giving each member the whole task, and says so in
+  the log.
+
+The exit code is 0 when every check passes, 1 when a check fails or is unknown, and 3 when the
+run was stopped or the lead failed. Each run directory holds `question.md`, `answer.md`,
+`final.txt` and `events.jsonl`.
+
+### What the first live trial showed (29 November 2026)
+
+The example question asks for the ground-state energy of the 6-site Heisenberg ring; the check
+computes the exact value, -2.802776 J, and compares.
+
+| Shape | Models | Result | Check |
+|---|---|---|---|
+| `1,3` (5 calls) | Sonnet lead, Haiku workers | The three workers reported -1.5, -2.6667 and -2.1850. The lead noticed they disagreed, said it would verify by running code, could not, and gave no final answer. Cost $0.53. | UNKNOWN |
+| `1` (1 call) | Sonnet | Thought for the full 10-minute limit and timed out with no answer. Cost not reported. | not run |
+
+Two runs are an anecdote, not a rate. What they do show: the orchestration worked (planning,
+parallel work, a lead that refused to trust conflicting reports, a check that refused to pass),
+and on a question that needs a real computation, agents without tools do not get there at either
+size. After the first run the prompts were changed to tell agents plainly that they have no
+tools. Giving workers a way to run code is the next thing that would move accuracy.
 
 ### Watch a run
 
@@ -100,6 +159,7 @@ team dev  task.md --repo . --config team.toml
 | Command | What it does |
 |---|---|
 | `team ask` | Send one question to several agents at once and watch them answer. |
+| `team swarm` | Research mode: agents in layers work one question, scored by your checks. |
 | `team watch` | Open a local page that shows a run live, with a stop button. |
 | `team hack` | Fast mode. One revision round and a 5-minute limit per agent phase by default. |
 | `team dev` | Careful mode. Two revision rounds and a 10-minute limit per agent phase by default. |
@@ -126,6 +186,7 @@ new branch for you to inspect and merge yourself.
 | `audit.py` | An append-only `events.jsonl` and a hashed manifest for every run. |
 | `agents.py` | The one model-call boundary: `run_agent` and `run_agents`, streaming into the event log. |
 | `events.py` | The append-only event log every run writes and every viewer reads. |
+| `swarm.py` | The layered plan, work, synthesise and check cycle. |
 | `runs.py`, `watch.py`, `watch.html` | Run directories, the stop signal, and the local watch page. |
 | `streams.py`, `pricing.py` | Turn each CLI's event stream into per-call token usage, and price it from a table you supply. |
 | `integration.py` | Materialise a winner into a new branch. |
@@ -142,8 +203,10 @@ More detail: [reference](docs/REFERENCE.md), [audit format](docs/AUDIT_FORMAT.md
 3. **Done: `team watch`.** A local page that shows the agent tree live, with each agent's
    output, the running cost and a stop button. The controls for layers and agent counts arrive
    with swarm mode.
-4. **`team swarm`.** Research mode: agents arranged in configurable layers (for example `[1, 3, 9]`),
-   mixing Claude and GPT models, scored by deterministic checks.
+4. **Done: `team swarm`.** Research mode: agents arranged in configurable layers (for example
+   `1,3,9`), mixing Claude and GPT models, scored by deterministic checks.
+   - Next: let workers run code in a sandbox, then `team bench` to run a question set at several
+     shapes and report accuracy and cost per shape.
 5. **Move `hack` and `dev` onto the new boundary.**
 
 ## Earlier work

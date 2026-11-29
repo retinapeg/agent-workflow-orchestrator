@@ -15,6 +15,8 @@ Event kinds
 ``text``             a chunk of the agent's answer, in the order it arrived
 ``tool``             the agent used a tool (name and a short detail)
 ``error``            something went wrong inside the agent
+``note``             something the orchestrator did that is worth knowing (not a failure)
+``check``            a deterministic check's name, status (PASS, FAIL, UNKNOWN) and detail
 ``agent_finished``   ok, final text, per-call usage, cost, duration
 ``run_finished``     run-level totals
 """
@@ -37,6 +39,8 @@ KINDS = frozenset(
         "text",
         "tool",
         "error",
+        "note",
+        "check",
         "agent_finished",
         "run_finished",
     }

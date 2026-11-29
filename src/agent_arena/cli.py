@@ -13,6 +13,7 @@ from typing import Any, cast
 
 from . import __version__
 from . import ask as ask_command
+from . import swarm as swarm_command
 from . import watch as watch_command
 from .audit import verify_manifest
 from .config import ArenaConfig, load_config, with_model_overrides
@@ -69,6 +70,11 @@ def _parser() -> argparse.ArgumentParser:
         "ask", help="send one question to several agents at once and watch them answer"
     )
     ask_command.add_arguments(ask)
+
+    swarm = commands.add_parser(
+        "swarm", help="research mode: agents in layers work one question, scored by checks"
+    )
+    swarm_command.add_arguments(swarm)
 
     watch = commands.add_parser("watch", help="open a local page that shows a run live")
     watch_command.add_arguments(watch)
@@ -231,6 +237,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "ask":
             return ask_command.run(args)
+        if args.command == "swarm":
+            return swarm_command.run(args)
         if args.command == "watch":
             return watch_command.run(args)
         if args.command in MODES:
