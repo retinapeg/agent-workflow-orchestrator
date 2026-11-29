@@ -5,7 +5,7 @@ this repository. It is short on purpose. If your advice would contradict it, eit
 or change it in the same commit as the code that makes it wrong. Leo should never have to
 reconcile two assistants.
 
-Last updated: 2026-11-29 19:30 UTC, by Claude.
+Last updated: 2026-11-29 20:00 UTC, by Claude.
 
 ## Rules for assistants
 
@@ -28,7 +28,8 @@ Last updated: 2026-11-29 19:30 UTC, by Claude.
 | Claude Code provider (`claude:sonnet`) | Working. |
 | Codex provider (`codex:gpt-6.2-astra`) | Working. `codex:default` also works. |
 | Cost estimates at API list prices | Working; Codex on Astra is about $0.05 per call minimum. |
-| Starting runs from the page (`team watch`, then **New run**) | New. Tested in a headless browser with scripted agents; not yet used on the Neo. |
+| Starting runs from the page (**New run**) | Page opens on the Neo. No real run started from it yet. |
+| `team app` / `team app --install` (own window, Team icon) | New, untested on macOS. |
 | `team build` loop (rounds, commits, branch) | Loop works. The check step was broken by the sandbox (fixed, see below) and has not yet been seen to pass live. |
 
 ## Results so far (6-site Heisenberg ring, exact E0 = -2.802776)
@@ -75,10 +76,12 @@ reported FAILING only because of the sandbox bug; the reviewer never ran.
 ## Next step for Leo (one thing)
 
 ```bash
-cd ~/team-swarm && source .venv/bin/activate && git pull && team watch
+cd ~/team-swarm && source .venv/bin/activate && git pull && team app --install
 ```
 
-That is the only command. In the page: **New run** → **Build in a repo** → task: paste the
+That is the last command: it adds a **Team** icon (Spotlight: type Team). `team app --install`
+is untested on macOS as of this commit; if the icon does nothing, `team app` in the terminal
+opens the same window and `~/.team/app.log` says why. In the window: **New run** → **Build in a repo** → task: paste the
 text of `examples/queue/briefs/presentable.md` → repository `~/team-work/agentic-physics-bench`
 → check `shape=python3 -m agent_arena.portfolio_check` → files it may not change `*.py` →
 **Start**. Stop when the run shows PASSED or FAILING and tell the assistant which.

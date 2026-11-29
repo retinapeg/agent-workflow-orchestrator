@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from . import __version__
+from . import app as app_command
 from . import ask as ask_command
 from . import bench as bench_command
 from . import build as build_command
@@ -94,8 +95,10 @@ def _parser() -> argparse.ArgumentParser:
         "watch", help="open the local page: start runs, watch them live, stop them"
     )
     watch_command.add_arguments(watch)
-    app = commands.add_parser("app", help="the same page as `team watch`")
-    watch_command.add_arguments(app)
+    app = commands.add_parser(
+        "app", help="the page in its own window; --install adds a Team icon (macOS)"
+    )
+    app_command.add_arguments(app)
 
     doctor = commands.add_parser("doctor", help="validate configuration and provider availability")
     doctor.add_argument("--config", default="team.toml")
@@ -263,8 +266,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return build_command.run_queue(args)
         if args.command == "bench":
             return bench_command.run(args)
-        if args.command in {"watch", "app"}:
+        if args.command == "watch":
             return watch_command.run(args)
+        if args.command == "app":
+            return app_command.run(args)
         if args.command in MODES:
             return _run_task(args, MODES[args.command])
         if args.command == "doctor":

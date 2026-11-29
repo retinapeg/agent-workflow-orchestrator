@@ -100,7 +100,7 @@ pre { margin: 0; padding: 12px 14px; font: 13px/1.5 var(--mono); white-space: pr
   font-weight: 600; cursor: pointer; }
 dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--panel);
   color: var(--ink); padding: 0; width: min(720px, calc(100vw - 32px));
-  max-height: calc(100vh - 32px); }
+  max-height: calc(100vh - 32px); overflow-y: auto; }
 dialog::backdrop { background: rgba(0, 0, 0, .45); }
 .form { padding: 18px 20px; display: grid; gap: 14px; }
 .form h2 { margin: 0; font-size: 17px; }
@@ -109,7 +109,7 @@ dialog::backdrop { background: rgba(0, 0, 0, .45); }
 .form input[type=text], .form input[type=number], .form textarea { font: 13px/1.4 var(--mono);
   color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
   padding: 7px 9px; width: 100%; }
-.form textarea { min-height: 96px; resize: vertical; font-family: var(--sans); font-size: 14px; }
+.form textarea { min-height: 72px; resize: vertical; font-family: var(--sans); font-size: 14px; }
 .modes, .presets, .row2, .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .modes button, .presets button { background: var(--bg); border: 1px solid var(--line);
   border-radius: 999px; padding: 5px 13px; cursor: pointer; }
@@ -117,13 +117,14 @@ dialog::backdrop { background: rgba(0, 0, 0, .45); }
   font-weight: 600; }
 .row2 { align-items: flex-end; }
 .row2 > label { flex: 1 1 180px; }
-.check { display: flex !important; grid-template-columns: none; align-items: center; gap: 8px;
+.check { border: 0; display: flex !important; grid-template-columns: none; align-items: center; gap: 8px;
   font-weight: 400 !important; }
 #preview { font: 12px/1.5 var(--mono); background: var(--code-bg); border: 1px solid var(--line);
   border-radius: 8px; padding: 9px 11px; white-space: pre-wrap; color: var(--muted); }
 #preview b { color: var(--ink); }
 #formerror { color: var(--bad); font-size: 13px; min-height: 18px; overflow-wrap: anywhere; }
-.actions { justify-content: flex-end; }
+.actions { justify-content: flex-end; position: sticky; bottom: 0; background: var(--panel);
+  padding: 10px 0 2px; }
 .actions button { border-radius: 6px; padding: 7px 16px; cursor: pointer; border: 1px solid var(--line);
   background: var(--bg); }
 .actions #go { background: var(--accent); color: #fff; border: 0; font-weight: 600; }
