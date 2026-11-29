@@ -95,6 +95,11 @@ def sandbox_profile(workdir: Path, home: Path, also: tuple[Path, ...] = ()) -> s
         "Library/Application Support",
     ):
         profile += f"(deny file-read* (subpath {json.dumps(str(home / name))}))"
+    # Tools that resolve their own path (Node does, before loading anything) stat every parent
+    # directory. A parent inside a denied tree must therefore stay stat-able, though not listable.
+    parents = sorted({str(parent) for path in working for parent in Path(path).parents})
+    for parent in parents:
+        profile += f"(allow file-read-metadata (literal {json.dumps(parent)}))"
     for path in working:
         profile += f"(allow file-read* file-write* (subpath {json.dumps(path)}))"
     return profile

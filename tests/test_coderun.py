@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -181,3 +182,14 @@ def test_planners_do_not_run_code_but_workers_and_leads_do(tmp_path: Path) -> No
 def test_call_count_is_the_upper_bound_with_code_rounds() -> None:
     root = build_tree([1, 3], parse_models(["scripted"], 2))
     assert count_calls(root) == 5 and count_calls(root, 2) == 4 * 3 + 1
+
+
+def test_sandbox_lets_tools_stat_the_parents_of_a_work_directory(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    work = home / ".team" / "runs" / "r1" / "work"
+    work.mkdir(parents=True)
+    profile = sandbox_profile(work, home)
+    denied = profile.index(json.dumps(str(home / ".team")))
+    for parent in (home / ".team", home / ".team" / "runs", home / ".team" / "runs" / "r1"):
+        rule = f"(allow file-read-metadata (literal {json.dumps(str(parent.resolve()))}))"
+        assert rule in profile and profile.index(rule) > denied

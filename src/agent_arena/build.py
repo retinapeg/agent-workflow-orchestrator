@@ -212,12 +212,24 @@ def run_build_checks(
 
 
 def probe_sandbox(job: BuildJob, worktree: Path, runner: ProcessRunner) -> None:
-    """Fail before any agent runs if the check sandbox cannot even list the work directory."""
+    """Fail before any agent runs if the check sandbox cannot use the work directory.
+
+    It lists the directory and stats each of its parents, which is what Node and other tools
+    do to resolve their own path before running anything.
+    """
     if not (job.sandbox_checks and sys.platform == "darwin" and Path(SANDBOX_EXEC).exists()):
         return
     scratch = worktree.parent / "tmp"
     scratch.mkdir(exist_ok=True)
-    argv = [SANDBOX_EXEC, "-p", sandbox_profile(worktree, Path.home(), (scratch,)), "/bin/ls", "."]
+    argv = [
+        SANDBOX_EXEC,
+        "-p",
+        sandbox_profile(worktree, Path.home(), (scratch,)),
+        "/bin/ls",
+        "-d",
+        ".",
+    ]
+    argv += [str(parent) for parent in worktree.resolve().parents]
     done = runner.run(
         argv,
         cwd=worktree,
