@@ -82,7 +82,7 @@ def test_invalid_model_override_is_rejected(arena_fixture: dict[str, Path], mode
         with_model_overrides(config, codex_model=model)
 
 
-@pytest.mark.parametrize("command", ["hack", "engineer"])
+@pytest.mark.parametrize("command", ["hack", "dev"])
 @pytest.mark.parametrize(
     ("codex_kind", "claude_kind"),
     [("codex_cli", "claude_cli"), ("openai_api", "anthropic_api")],
