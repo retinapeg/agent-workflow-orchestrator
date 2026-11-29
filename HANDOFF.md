@@ -5,7 +5,7 @@ this repository. It is short on purpose. If your advice would contradict it, eit
 or change it in the same commit as the code that makes it wrong. Leo should never have to
 reconcile two assistants.
 
-Last updated: 2026-11-29 20:30 UTC, by Claude.
+Last updated: 2026-11-29 20:50 UTC, by Claude.
 
 ## Rules for assistants
 
@@ -50,6 +50,13 @@ recomputed from `artifacts/first-run/predictions.csv.gz` by Claude and are corre
 reported FAILING only because of the sandbox bug; the reviewer never ran.
 
 ## Known issues
+
+- **Tonight (2026-11-29 19:39 UTC):** the DroneWatch replay job was reported FAILING though
+  Codex built `replay.html` and its tests pass outside the sandbox. Cause: the check sandbox
+  denied `stat` on `~/.team`, a parent of the work directory, and Node stats every parent
+  before loading a test (EPERM). Fixed by allowing metadata reads on the parents; the sandbox
+  self-test now covers it. **The fix is untested on macOS.** The work is on branch
+  `team/20261129T193645Z-build-7c5727` in `~/team-work/dronewatch`; no reviewer ran.
 
 - **Fixed in this commit:** build checks ran in a sandbox that denied reading `~/.team`, where
   the work directory lives, so every check failed with `PermissionError`. The work directory is
