@@ -1,0 +1,19 @@
+# Tonight's build work for the expiring Codex allowance. Run by tonight.sh.
+# Each job runs on its own branch of a fresh clone. Nothing is pushed or merged.
+
+[defaults]
+agent = "codex:gpt-6.2-astra"
+review = "claude:sonnet"
+rounds = 5
+timeout = 2400
+
+[[job]]
+name = "dronewatch-replay"
+repo = "~/team-work/dronewatch"
+task = "briefs/dronewatch_replay.md"
+checks = [
+  "replay=node --test tests/replay.test.cjs",
+  "dashboard=node --test tests/dashboard.test.cjs",
+  "camera=node --test tests/camera.test.cjs",
+]
+protect = ["dronewatch/*", "tests/*.py", "tests/camera.test.cjs", "tests/dashboard.test.cjs", "tests/diagnostics.test.cjs", "tests/operator.test.cjs"]

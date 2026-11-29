@@ -5,7 +5,7 @@ this repository. It is short on purpose. If your advice would contradict it, eit
 or change it in the same commit as the code that makes it wrong. Leo should never have to
 reconcile two assistants.
 
-Last updated: 2026-11-29 18:57 UTC, by Claude.
+Last updated: 2026-11-29 20:30 UTC, by Claude.
 
 ## Rules for assistants
 
@@ -75,22 +75,27 @@ reported FAILING only because of the sandbox bug; the reviewer never ran.
 
 ## Next step for Leo (one thing)
 
-The **Team** icon is installed in `~/Applications` and verified on the Neo: open it from
-Spotlight (type Team). No terminal command is needed. If the icon ever does nothing,
-`team app` in the terminal opens the same window and `~/.team/app.log` says why. In the window: **New run** → **Build in a repo** → task: paste the
-text of `examples/queue/briefs/presentable.md` → repository `~/team-work/agentic-physics-bench`
-→ check `shape=python3 -m agent_arena.portfolio_check` → files it may not change `*.py` →
-**Start**. Stop when the run shows PASSED or FAILING and tell the assistant which.
-
-If it passes, the overnight run is still a command (queues and benchmarks are not on the page
-yet):
+Tonight's Codex work follows the priorities GPT set on 2026-11-29 (DroneWatch 3D replay, then
+Agent Reliability Lab), with the Fisher benchmark last. It is one command, in Terminal:
 
 ```bash
-team bench generate ~/fisher.json --family fisher --count 20 --seed 1
-caffeinate -i sh -c 'team queue examples/queue/portfolio.toml; \
-  team bench run ~/fisher.json --shape 1 --shape 1,3 --shape 1,3,9 \
-  --models codex:gpt-6.2-astra --max-calls 500 --out ~/results-fisher/'
+cd ~/team-swarm && source .venv/bin/activate && git pull && caffeinate -i sh examples/queue/tonight.sh
 ```
+
+It clones `dronewatch` and `agent_reliability_lab` into `~/team-work` if missing, then runs:
+
+1. `team queue examples/queue/tonight.toml`: Codex builds `replay.html` in DroneWatch until
+   the node tests pass (including scrub-equals-play), then Claude reviews.
+2. The lab's own `cross_review_v2_codex.json` run (12 tasks, 3 repetitions, as configured) and
+   its analysis.
+3. `team bench` on 20 Fisher-zeros questions at shapes 1, 1,3 and 1,3,9.
+
+Each step runs even if the one before fails. Everything is logged to `~/tonight.log`. Nothing
+is pushed or merged. **Untested live:** `team queue` passing end to end, the lab's Codex run
+with today's Codex CLI, and `team bench`. In the morning, give `~/tonight.log` to an assistant.
+
+Gravity Gauntlet (Daytona compute) and Agentic Physics Bench V3 (needs Leo's approval to
+launch) are deliberately not in tonight's run.
 
 ## Not built yet
 
