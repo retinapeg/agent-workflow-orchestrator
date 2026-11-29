@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from . import __version__
+from . import ask as ask_command
 from .audit import verify_manifest
 from .config import ArenaConfig, load_config, with_model_overrides
 from .errors import ArenaError
@@ -62,6 +63,11 @@ def _parser() -> argparse.ArgumentParser:
     _add_run_arguments(hack)
     dev = commands.add_parser("dev", help="careful mode: two revision rounds, longer time limits")
     _add_run_arguments(dev)
+
+    ask = commands.add_parser(
+        "ask", help="send one question to several agents at once and watch them answer"
+    )
+    ask_command.add_arguments(ask)
 
     doctor = commands.add_parser("doctor", help="validate configuration and provider availability")
     doctor.add_argument("--config", default="team.toml")
@@ -219,6 +225,8 @@ def _open_path(path: Path, print_only: bool) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
+        if args.command == "ask":
+            return ask_command.run(args)
         if args.command in MODES:
             return _run_task(args, MODES[args.command])
         if args.command == "doctor":

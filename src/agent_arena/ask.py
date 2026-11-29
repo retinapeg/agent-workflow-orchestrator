@@ -1,0 +1,167 @@
+"""``team ask``: send one question to several agents at once and watch them answer.
+
+This is the smallest thing built on ``run_agents``: no layers, no checks. It exists to prove
+that Claude and GPT agents can run side by side through one boundary, with every step in one
+event log.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import secrets
+import sys
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, TextIO
+
+from .agents import PROVIDERS, AgentError, AgentResult, AgentSpec, run_agents
+from .errors import ArenaError
+from .events import RUN, EventLog
+from .pricing import PriceTable, default_pricing_path, load_price_table
+
+DEFAULT_RUN_ROOT = Path("~/.team/runs")
+
+
+def parse_agent(value: str, index: int, question: str, args: argparse.Namespace) -> AgentSpec:
+    """``provider:model`` -> a spec. ``scripted`` needs no model."""
+    provider, _, model = value.partition(":")
+    if provider not in PROVIDERS:
+        raise AgentError(f"--agent {value!r}: provider must be one of {', '.join(PROVIDERS)}")
+    if provider != "scripted" and not model:
+        raise AgentError(f"--agent {value!r}: write it as provider:model")
+    return AgentSpec(
+        agent_id=f"{provider}-{index}",
+        provider=provider,
+        model=model,
+        task=question,
+        system=args.system,
+        effort=args.effort,
+        timeout_seconds=args.timeout,
+        max_output_tokens=args.max_output_tokens,
+        cwd=Path.cwd(),
+    )
+
+
+def format_usd(value: str | None) -> str:
+    """Display form only; the event log keeps the exact figure."""
+    try:
+        return f"${Decimal(value):.4f}" if value else "cost unknown"
+    except InvalidOperation:
+        return "cost unknown"
+
+
+class LivePrinter:
+    """Print each agent's answer line by line as it arrives, labelled with the agent's id."""
+
+    def __init__(self, out: TextIO) -> None:
+        self._out = out
+        self._partial: dict[str, str] = {}
+
+    def __call__(self, event: dict[str, Any]) -> None:
+        agent, kind = event["agent"], event["kind"]
+        if kind == "agent_started":
+            self._line(agent, f"started · {event['provider']} · {event['model'] or 'no model'}")
+        elif kind == "text":
+            *lines, rest = (self._partial.get(agent, "") + event["text"]).split("\n")
+            self._partial[agent] = rest
+            for line in lines:
+                self._line(agent, line)
+        elif kind == "tool":
+            self._line(agent, f"· tool {event['name']} {event.get('detail', '')}".rstrip())
+        elif kind == "error":
+            self._line(agent, f"! {event['message']}")
+        elif kind == "agent_finished":
+            rest = self._partial.pop(agent, "")
+            if rest:  # the last line had no trailing newline
+                self._line(agent, rest)
+            cost = format_usd(event.get("cost_usd"))
+            state = "done" if event["ok"] else "FAILED"
+            self._line(agent, f"{state} · {event['duration_seconds']}s · {cost}")
+
+    def _line(self, agent: str, text: str) -> None:
+        print(f"[{agent}] {text}", file=self._out, flush=True)
+
+
+def _prices(path: str | None) -> PriceTable | None:
+    chosen = Path(path).expanduser() if path else default_pricing_path()
+    if not chosen.is_file():
+        if path:
+            raise ArenaError(f"pricing file not found: {chosen}")
+        return None
+    return load_price_table(chosen)
+
+
+def new_run_dir(root: Path, label: str) -> Path:
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    run_dir = root.expanduser() / f"{stamp}-{label}-{secrets.token_hex(3)}"
+    run_dir.mkdir(parents=True)
+    return run_dir
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("question", help="the question, or a path to a file containing it")
+    parser.add_argument(
+        "--agent",
+        action="append",
+        required=True,
+        metavar="PROVIDER:MODEL",
+        help=f"repeat once per agent; providers: {', '.join(PROVIDERS)}",
+    )
+    parser.add_argument("--system", default="", help="instructions given to every agent")
+    parser.add_argument("--parallel", type=int, default=3, help="agents running at once")
+    parser.add_argument("--effort", help="reasoning effort, passed to providers that take one")
+    parser.add_argument("--timeout", type=int, default=600, help="seconds per agent")
+    parser.add_argument("--max-output-tokens", type=int, default=8000)
+    parser.add_argument("--out", help=f"run directory root (default {DEFAULT_RUN_ROOT})")
+    parser.add_argument("--pricing", help="pricing TOML used to cost API and Codex calls")
+    parser.add_argument("--quiet", action="store_true", help="do not print the live stream")
+    parser.add_argument("--json", action="store_true", help="print the results as JSON")
+
+
+def run(args: argparse.Namespace, out: TextIO | None = None) -> int:
+    stream = out or sys.stdout
+    supplied = Path(args.question).expanduser()
+    question = supplied.read_text(encoding="utf-8") if supplied.is_file() else args.question
+    specs = [parse_agent(value, index, question, args) for index, value in enumerate(args.agent, 1)]
+    run_dir = new_run_dir(Path(args.out) if args.out else DEFAULT_RUN_ROOT, "ask")
+    listener = None if args.quiet or args.json else LivePrinter(stream)
+    with EventLog(run_dir / "events.jsonl", listener) as log:
+        log.emit(
+            RUN,
+            "run_started",
+            mode="ask",
+            agents=[spec.agent_id for spec in specs],
+            parallel=args.parallel,
+        )
+        results = run_agents(specs, log, parallel=args.parallel, prices=_prices(args.pricing))
+        log.emit(RUN, "run_finished", ok=all(result.ok for result in results))
+    _report(results, run_dir, stream, as_json=args.json)
+    return 0 if all(result.ok for result in results) else 3
+
+
+def _report(results: list[AgentResult], run_dir: Path, out: TextIO, *, as_json: bool) -> None:
+    if as_json:
+        payload = {
+            "run_dir": str(run_dir),
+            "agents": [
+                {
+                    "agent": result.agent_id,
+                    "ok": result.ok,
+                    "error": result.error,
+                    "text": result.text,
+                    "cost_usd": result.cost_usd,
+                    "duration_seconds": result.duration_seconds,
+                }
+                for result in results
+            ],
+        }
+        print(json.dumps(payload, indent=2), file=out)
+        return
+    print(file=out)
+    for result in results:
+        cost = format_usd(result.cost_usd)
+        state = "ok" if result.ok else f"FAILED ({result.error})"
+        print(f"{result.agent_id}: {state} · {result.duration_seconds}s · {cost}", file=out)
+    print(f"Event log: {run_dir / 'events.jsonl'}", file=out)

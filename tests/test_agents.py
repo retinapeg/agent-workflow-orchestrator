@@ -1,0 +1,451 @@
+from __future__ import annotations
+
+import json
+import stat
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from agent_arena.agents import (
+    AgentError,
+    AgentSpec,
+    claude_argv,
+    codex_argv,
+    run_agent,
+    run_agents,
+)
+from agent_arena.events import EventLog, read_events
+from agent_arena.pricing import load_price_table
+
+# --------------------------------------------------------------------------- fake CLIs
+
+FAKE_CLI = """#!{python}
+import json, sys, time
+prompt = sys.stdin.read()
+for event in json.loads({events!r}):
+    if event == "SLEEP":
+        time.sleep(30)
+        continue
+    if event == "ECHO_PROMPT":
+        event = {{"type": "item.completed", "item": {{"type": "agent_message", "text": prompt}}}}
+    print(json.dumps(event), flush=True)
+sys.exit({code})
+"""
+
+
+def fake_cli(tmp_path: Path, name: str, events: list[Any], code: int = 0) -> str:
+    path = tmp_path / name
+    path.write_text(FAKE_CLI.format(python=sys.executable, events=json.dumps(events), code=code))
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return str(path)
+
+
+def _delta(text: str) -> dict[str, Any]:
+    return {
+        "type": "stream_event",
+        "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}},
+    }
+
+
+USAGE = {"input_tokens": 10, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
+CLAUDE_EVENTS: list[Any] = [
+    {"type": "system", "subtype": "init", "model": "claude-test-1"},
+    {
+        "type": "stream_event",
+        "event": {
+            "type": "message_start",
+            "message": {
+                "model": "claude-test-1",
+                "id": "m1",
+                "usage": {**USAGE, "output_tokens": 1},
+            },
+        },
+    },
+    _delta("Four"),
+    _delta(".\nBecause 2+2"),
+    {
+        "type": "assistant",
+        "message": {
+            "model": "claude-test-1",
+            "id": "m1",
+            "content": [{"type": "text", "text": "Four.\nBecause 2+2"}],
+            "usage": {**USAGE, "output_tokens": 1},
+        },
+    },
+    {
+        "type": "stream_event",
+        "event": {"type": "message_delta", "usage": {**USAGE, "output_tokens": 9}},
+    },
+    {
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "num_turns": 1,
+        "total_cost_usd": 0.0042,
+        "usage": {**USAGE, "output_tokens": 9},
+        "result": "Four.\nBecause 2+2",
+    },
+]
+
+CODEX_EVENTS: list[Any] = [
+    {"type": "thread.started"},
+    {"type": "item.started", "item": {"type": "command_execution", "command": "ls"}},
+    {"type": "item.completed", "item": {"type": "agent_message", "text": "Four."}},
+    {
+        "type": "turn.completed",
+        "usage": {
+            "input_tokens": 100,
+            "cached_input_tokens": 20,
+            "cache_write_input_tokens": 0,
+            "output_tokens": 7,
+        },
+    },
+]
+
+
+@pytest.fixture
+def log(tmp_path: Path) -> EventLog:
+    return EventLog(tmp_path / "run" / "events.jsonl")
+
+
+def events_of(log: EventLog, agent: str | None = None) -> list[dict[str, Any]]:
+    return [e for e in read_events(log.path) if agent is None or e["agent"] == agent]
+
+
+# --------------------------------------------------------------------------- Claude Code CLI
+
+
+def test_claude_streams_text_and_reports_usage_and_cli_cost(tmp_path: Path, log: EventLog) -> None:
+    spec = AgentSpec(
+        "c1",
+        "claude",
+        "claude-test-1",
+        "What is 2+2?",
+        executable=fake_cli(tmp_path, "claude", CLAUDE_EVENTS),
+    )
+    result = run_agent(spec, log)
+    assert result.ok and result.error is None
+    assert result.text == "Four.\nBecause 2+2"
+    assert (result.cost_usd, result.cost_source) == ("0.0042", "cli")
+    assert result.calls[0]["output"] == 9  # the final count, not the message_start snapshot
+    seen = events_of(log, "c1")
+    assert [e["kind"] for e in seen] == ["agent_started", "text", "text", "agent_finished"]
+    assert "".join(e["text"] for e in seen if e["kind"] == "text") == result.text
+    assert seen[0]["task"] == "What is 2+2?" and seen[0]["provider"] == "claude"
+
+
+def test_claude_shows_whole_block_when_no_deltas_arrive(tmp_path: Path, log: EventLog) -> None:
+    events = [e for e in CLAUDE_EVENTS if "content_block_delta" not in json.dumps(e)]
+    spec = AgentSpec("c1", "claude", "m", "q", executable=fake_cli(tmp_path, "claude", events))
+    assert run_agent(spec, log).ok
+    assert [e["text"] for e in events_of(log) if e["kind"] == "text"] == ["Four.\nBecause 2+2"]
+
+
+def test_claude_failure_keeps_partial_text_and_names_the_reason(
+    tmp_path: Path, log: EventLog
+) -> None:
+    events = [*CLAUDE_EVENTS[:4]]  # dies mid-answer, no result event
+    spec = AgentSpec(
+        "c1", "claude", "m", "q", executable=fake_cli(tmp_path, "claude", events, code=7)
+    )
+    result = run_agent(spec, log)
+    assert not result.ok and "exited with code 7" in (result.error or "")
+    kinds = [e["kind"] for e in events_of(log)]
+    assert kinds == ["agent_started", "text", "text", "error", "agent_finished"]
+
+
+def test_claude_error_result_is_a_failure(tmp_path: Path, log: EventLog) -> None:
+    events = [
+        *CLAUDE_EVENTS[:-1],
+        {**CLAUDE_EVENTS[-1], "is_error": True, "subtype": "error_max_turns"},
+    ]
+    spec = AgentSpec("c1", "claude", "m", "q", executable=fake_cli(tmp_path, "claude", events))
+    result = run_agent(spec, log)
+    assert not result.ok and result.error == "Claude Code reported error_max_turns"
+
+
+def test_timeout_is_a_failure_not_an_exception(tmp_path: Path, log: EventLog) -> None:
+    spec = AgentSpec(
+        "c1",
+        "claude",
+        "m",
+        "q",
+        executable=fake_cli(tmp_path, "claude", [CLAUDE_EVENTS[2], "SLEEP"]),
+        timeout_seconds=1,
+    )
+    result = run_agent(spec, log)
+    assert not result.ok and "timed out" in (result.error or "")
+
+
+def test_claude_argv_follows_access(tmp_path: Path) -> None:
+    none = claude_argv(AgentSpec("a", "claude", "m", "q"))
+    assert none[none.index("--tools") + 1] == "" and "--allowedTools" not in none
+    assert none[none.index("--max-turns") + 1] == "2"
+    assert "--include-partial-messages" in none and "stream-json" in none
+    write = claude_argv(AgentSpec("a", "claude", "m", "q", access="write", cwd=tmp_path))
+    assert write[write.index("--tools") + 1] == "Read,Glob,Grep,Edit,Write"
+    assert write[write.index("--max-turns") + 1] == "40"
+    with pytest.raises(AgentError, match="needs a cwd"):
+        AgentSpec("a", "claude", "m", "q", access="read")
+
+
+# --------------------------------------------------------------------------- Codex CLI
+
+
+def test_codex_streams_messages_tools_and_usage(tmp_path: Path, log: EventLog) -> None:
+    table = tmp_path / "pricing.toml"
+    table.write_text(
+        'version = "t"\n[models."gpt-test"]\ninput_per_mtok = 2\ncache_read_per_mtok = 0.5\n'
+        'cache_write_per_mtok = 2\noutput_per_mtok = 10\nreasoning = "included_in_output"\n'
+        'source = "https://example.invalid"\nretrieved = "2026-11-29"\n'
+    )
+    spec = AgentSpec(
+        "g1",
+        "codex",
+        "gpt-test",
+        "What is 2+2?",
+        executable=fake_cli(tmp_path, "codex", CODEX_EVENTS),
+    )
+    result = run_agent(spec, log, prices=load_price_table(table))
+    assert result.ok and result.text == "Four."
+    assert result.calls[0]["input"] == 100 and result.calls[0]["cache_read"] == 20
+    assert result.cost_source == "table" and result.cost_usd is not None
+    kinds = [(e["kind"], e.get("name")) for e in events_of(log, "g1")]
+    assert kinds == [
+        ("agent_started", None),
+        ("tool", "shell"),
+        ("text", None),
+        ("agent_finished", None),
+    ]
+
+
+def test_cost_is_unknown_without_a_price_table(tmp_path: Path, log: EventLog) -> None:
+    spec = AgentSpec(
+        "g1", "codex", "gpt-test", "q", executable=fake_cli(tmp_path, "codex", CODEX_EVENTS)
+    )
+    result = run_agent(spec, log)
+    assert result.ok and result.cost_usd is None and result.cost_source is None
+    assert result.cost_missing == ["no pricing table"]
+
+
+def test_unpriced_model_says_why(tmp_path: Path, log: EventLog) -> None:
+    table = tmp_path / "pricing.toml"
+    table.write_text('version = "t"\n')
+    executable = fake_cli(tmp_path, "codex", CODEX_EVENTS)
+    spec = AgentSpec("g1", "codex", "gpt-test", "q", executable=executable)
+    result = run_agent(spec, log, prices=load_price_table(table))
+    assert result.cost_usd is None
+    assert result.cost_missing == ["call 1: model 'gpt-test' not in the pricing file"]
+    assert events_of(log)[-1]["cost_missing"] == result.cost_missing
+
+
+def test_cli_prompt_puts_system_text_before_the_task(tmp_path: Path, log: EventLog) -> None:
+    spec = AgentSpec(
+        "g1",
+        "codex",
+        "m",
+        "the task",
+        system="be brief",
+        executable=fake_cli(tmp_path, "codex", ["ECHO_PROMPT"]),
+    )
+    assert run_agent(spec, log).text == "be brief\n\nthe task\n"
+
+
+def test_codex_reported_failure(tmp_path: Path, log: EventLog) -> None:
+    events = [{"type": "turn.failed", "error": {"message": "usage limit reached"}}]
+    spec = AgentSpec("g1", "codex", "m", "q", executable=fake_cli(tmp_path, "codex", events))
+    result = run_agent(spec, log)
+    assert not result.ok and result.error == "Codex reported: usage limit reached"
+
+
+def test_codex_argv_sandbox_follows_access(tmp_path: Path) -> None:
+    read = codex_argv(AgentSpec("a", "codex", "m", "q"))
+    assert read[read.index("--sandbox") + 1] == "read-only" and read[-1] == "-"
+    write = codex_argv(AgentSpec("a", "codex", "m", "q", access="write", cwd=tmp_path))
+    assert write[write.index("--sandbox") + 1] == "workspace-write"
+    assert write[write.index("--cd") + 1] == str(tmp_path)
+
+
+def test_missing_executable_is_a_failed_agent(tmp_path: Path, log: EventLog) -> None:
+    spec = AgentSpec("c1", "claude", "m", "q", executable=str(tmp_path / "no-such-claude"))
+    result = run_agent(spec, log)
+    assert not result.ok and "FileNotFoundError" in (result.error or "")
+    assert events_of(log)[-1]["kind"] == "agent_finished"
+
+
+# --------------------------------------------------------------------------- API providers
+
+
+class _Stream:
+    def __init__(self, *, chunks: list[Any], final: Any) -> None:
+        self._chunks, self._final = chunks, final
+        self.text_stream = iter(chunks)
+
+    def __enter__(self) -> _Stream:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def __iter__(self) -> Any:
+        return iter(self._chunks)
+
+    def get_final_message(self) -> Any:
+        return self._final
+
+    def get_final_response(self) -> Any:
+        return self._final
+
+
+class _Endpoint:
+    def __init__(self, stream: _Stream) -> None:
+        self._stream = stream
+        self.payload: dict[str, Any] = {}
+
+    def stream(self, **payload: Any) -> _Stream:
+        self.payload = payload
+        return self._stream
+
+
+def test_anthropic_api_streams_and_records_usage(log: EventLog) -> None:
+    final = SimpleNamespace(
+        model="claude-test-1",
+        stop_reason="end_turn",
+        usage=SimpleNamespace(
+            input_tokens=12,
+            cache_read_input_tokens=3,
+            cache_creation_input_tokens=0,
+            output_tokens=5,
+        ),
+    )
+    endpoint = _Endpoint(_Stream(chunks=["Fo", "ur."], final=final))
+    spec = AgentSpec("a1", "anthropic", "claude-test-1", "2+2?", system="be brief")
+    result = run_agent(spec, log, client=SimpleNamespace(messages=endpoint))
+    assert result.ok and result.text == "Four."
+    call = result.calls[0]
+    assert (call["input"], call["cache_read"], call["output"]) == (12, 3, 5)
+    assert call["not_applicable"] == ["reasoning"]
+    assert endpoint.payload["system"] == "be brief"
+    assert endpoint.payload["messages"] == [{"role": "user", "content": "2+2?"}]
+    assert [e["text"] for e in events_of(log) if e["kind"] == "text"] == ["Fo", "ur."]
+
+
+def test_anthropic_cut_off_answer_is_a_failure_with_its_text(log: EventLog) -> None:
+    final = SimpleNamespace(model="m", stop_reason="max_tokens", usage=None)
+    client = SimpleNamespace(messages=_Endpoint(_Stream(chunks=["partial"], final=final)))
+    result = run_agent(
+        AgentSpec("a1", "anthropic", "m", "q", max_output_tokens=4), log, client=client
+    )
+    assert not result.ok and result.text == "partial"
+    assert result.error == "answer cut off at max_output_tokens=4"
+    assert result.calls[0]["output"] is None  # not reported -> null, never zero
+
+
+def test_openai_api_streams_and_records_usage(log: EventLog) -> None:
+    final = SimpleNamespace(
+        model="gpt-test",
+        status="completed",
+        usage=SimpleNamespace(
+            input_tokens=40,
+            output_tokens=9,
+            input_tokens_details=SimpleNamespace(cached_tokens=8, cache_write_tokens=0),
+            output_tokens_details=SimpleNamespace(reasoning_tokens=4),
+        ),
+    )
+    chunks = [
+        SimpleNamespace(type="response.created"),
+        SimpleNamespace(type="response.output_text.delta", delta="Fo"),
+        SimpleNamespace(type="response.output_text.delta", delta="ur."),
+    ]
+    endpoint = _Endpoint(_Stream(chunks=chunks, final=final))
+    spec = AgentSpec("o1", "openai", "gpt-test", "2+2?", system="be brief", effort="low")
+    result = run_agent(spec, log, client=SimpleNamespace(responses=endpoint))
+    assert result.ok and result.text == "Four."
+    call = result.calls[0]
+    assert (call["input"], call["cache_read"], call["output"], call["reasoning"]) == (40, 8, 9, 4)
+    assert call["input_includes_cache_read"] is True
+    assert endpoint.payload["instructions"] == "be brief"
+    assert endpoint.payload["reasoning"] == {"effort": "low"}
+
+
+def test_openai_incomplete_response_is_a_failure(log: EventLog) -> None:
+    final = SimpleNamespace(model="m", status="incomplete", usage=None)
+    client = SimpleNamespace(responses=_Endpoint(_Stream(chunks=[], final=final)))
+    result = run_agent(AgentSpec("o1", "openai", "m", "q"), log, client=client)
+    assert not result.ok and result.error == "OpenAI response status was 'incomplete'"
+
+
+def test_api_exception_is_a_failed_agent_not_a_crash(log: EventLog) -> None:
+    class Boom:
+        def stream(self, **_: Any) -> Any:
+            raise RuntimeError("rate limited")
+
+    result = run_agent(
+        AgentSpec("a1", "anthropic", "m", "q"), log, client=SimpleNamespace(messages=Boom())
+    )
+    assert not result.ok and result.error == "RuntimeError: rate limited"
+
+
+# --------------------------------------------------------------------------- many agents
+
+
+def test_run_agents_returns_in_order_and_interleaves_in_one_log(log: EventLog) -> None:
+    specs = [
+        AgentSpec(f"w{i}", "scripted", "", f"q{i}", script=("a", "b"), script_delay_seconds=0.02)
+        for i in range(6)
+    ]
+    results = run_agents(specs, log, parallel=6)
+    assert [r.agent_id for r in results] == [f"w{i}" for i in range(6)]
+    assert all(r.ok and r.text == "ab" for r in results)
+    seen = events_of(log)
+    assert [e["seq"] for e in seen] == list(range(1, len(seen) + 1))
+    assert len(seen) == 6 * 4
+    # with six running at once, no agent finishes before the last one has started
+    first_finish = next(i for i, e in enumerate(seen) if e["kind"] == "agent_finished")
+    assert sum(e["kind"] == "agent_started" for e in seen[:first_finish]) == 6
+
+
+def test_parallel_caps_how_many_run_at_once(log: EventLog) -> None:
+    running, peak, lock = 0, 0, threading.Lock()
+
+    class Slow:
+        def stream(self, **_: Any) -> Any:
+            nonlocal running, peak
+            with lock:
+                running += 1
+                peak = max(peak, running)
+            time.sleep(0.05)
+            with lock:
+                running -= 1
+            final = SimpleNamespace(model="m", stop_reason="end_turn", usage=None)
+            return _Stream(chunks=["x"], final=final)
+
+    specs = [AgentSpec(f"a{i}", "anthropic", "m", "q") for i in range(8)]
+    client = SimpleNamespace(messages=Slow())
+    results = run_agents(specs, log, parallel=2, clients={"anthropic": client})
+    assert all(r.ok for r in results) and peak == 2
+
+
+def test_one_failure_does_not_stop_the_others(tmp_path: Path, log: EventLog) -> None:
+    specs = [
+        AgentSpec("ok", "scripted", "", "q", script=("fine",)),
+        AgentSpec("bad", "claude", "m", "q", executable=str(tmp_path / "missing")),
+    ]
+    ok, bad = run_agents(specs, log, parallel=2)
+    assert ok.ok and ok.text == "fine" and not bad.ok
+
+
+def test_bad_specs_are_rejected_before_anything_runs(log: EventLog) -> None:
+    with pytest.raises(AgentError, match="unknown provider"):
+        AgentSpec("a", "gemini", "m", "q")
+    with pytest.raises(AgentError, match="model is required"):
+        AgentSpec("a", "claude", "", "q")
+    twins = [AgentSpec("a", "scripted", "", "q"), AgentSpec("a", "scripted", "", "q")]
+    with pytest.raises(AgentError, match="unique"):
+        run_agents(twins, log)
+    assert events_of(log) == []
