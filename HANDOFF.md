@@ -5,7 +5,7 @@ this repository. It is short on purpose. If your advice would contradict it, eit
 or change it in the same commit as the code that makes it wrong. Leo should never have to
 reconcile two assistants.
 
-Last updated: 2026-11-30 11:40 UTC, by Claude.
+Last updated: 2026-11-30 12:20 UTC, by Claude.
 
 ## Rules for assistants
 
@@ -114,7 +114,12 @@ and branch (`team/<run>-b1` ...). The first to pass wins; the rest stop after th
 round; every branch is kept. Tested with stand-in agents only, not yet live. A DroneWatch
 counter-UAS replay build using it was started by Leo around 11:40 UTC.
 
+`team bench run --retries K` (new, 2026-11-30): the matched-budget baseline. K independent
+single agents answer each question and the most common answer is scored. `examples/queue/
+matched.sh` runs K=37 and K=122 on the scale run's 12 questions, into `~/results-scale/`,
+so swarm and retries can be compared at equal call counts. Tested with stand-in agents only.
+
 ## Not built yet
 
-Matched-retry baseline in `team bench`; Gemini provider; queue and bench on the page; swarm as
+Gemini provider; queue and bench on the page; swarm as
 a switch inside `team build`.
