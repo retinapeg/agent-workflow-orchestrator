@@ -5,7 +5,7 @@ this repository. It is short on purpose. If your advice would contradict it, eit
 or change it in the same commit as the code that makes it wrong. Leo should never have to
 reconcile two assistants.
 
-Last updated: 2026-11-29 22:45 UTC, by Claude.
+Last updated: 2026-11-30 11:15 UTC, by Claude.
 
 ## Rules for assistants
 
@@ -80,32 +80,32 @@ reported FAILING only because of the sandbox bug; the reviewer never ran.
 - Codex model for tonight: `gpt-6.2-astra` (Leo's choice; the allowance expires 17:00 on
   2026-11-30).
 
-## State at 2026-11-29 22:45 UTC (seen on the Neo's Terminal windows)
+## Overnight results, read from the Neo at 2026-11-30 11:10 UTC by Claude
 
-- **Agent Reliability Lab:** finished. 35/36 episodes complete, 0 hidden-test failures, 0
-  reviewer flags (run `20261129T194549Z-99cc8e25-full`). A null result: the tasks are too easy
-  for `gpt-6-sol`. Section 9 of the generated summary states the opposite of the data
-  ("did not establish correctness" with 0/35 failures); that template needs fixing.
-- **Agentic Physics Bench V3, Codex port (GPT's launcher, `~/Projects/v3-codex-strict-run`):**
-  running the held-out phase, episode a-067, 134 calls made. Do not disturb it.
-- **Portfolio queue:** finished (results not yet read by an assistant).
-- **Fisher benchmark** (`~/results-fisher/`): running, 40 of 60 done.
-- **DroneWatch 3D replay:** Leo and Codex CLI rebuilt it as a replay of the seeded
-  `operator_demo` tracker run. Commit `e321259` on branch
-  `team/20261129T193645Z-build-7c5727` in `~/team-work/dronewatch`; not pushed.
+Everything finished. Nothing is pushed or merged in Leo's other repos.
+
+| Job | Outcome | Where |
+|---|---|---|
+| Agentic Physics Bench V3, Codex port (GPT's launcher) | Complete, exit 0: 240 held-out episodes, 420/420 calls | `~/Projects/v3-codex-strict-run/results/results_heldout.json` |
+| Fisher benchmark, 20 questions | shape 1: 19/20; 1,3: 20/20; 1,3,9: 20/20 | `~/results-fisher/report.md` |
+| Scale run, 12 harder questions | shape 1: 9/12 (1 wrong, 2 gave no number); 1,5,25: 12/12; 1,10,100: 12/12 (1,464 calls) | `~/results-scale/report.md` |
+| Portfolio queue | A round-1 branch in each of fleetcast, agentic-physics-bench, agent-context-router. Run logs and reviewer verdicts not yet read; READMEs not yet checked for invented numbers | `team/20261129T21*` branches in `~/team-work/` |
+| Agent Reliability Lab | 35/36 complete, 0 hidden failures, 0 flags (null result). `results/latest_*` modified, uncommitted | `~/team-work/agent_reliability_lab` |
+| DroneWatch 3D replay | Commit `e321259`, 67 node tests pass per Codex; not pushed; Leo has not yet confirmed how it looks | branch `team/20261129T193645Z-build-7c5727` |
+
+Reading the swarm numbers: one Codex agent is already right 75-95% of the time, and two of
+its three misses on the hard set were answers with no number, not wrong maths. Swarms were
+13x and 42x the calls. No matched-budget baseline (one agent retried N times) was run, so
+this does not yet show that a swarm beats spending the same calls on retries.
+
+V3 headline counts (analysis is GPT's): Arm A correct 179/180; tool requested in 27/36
+episodes of cell C_YES and 0 of 144 elsewhere. Arm B: 10 of 30 finite-form claims in each
+frame. This is a new Codex experiment, not the frozen Claude V3, and not comparable to it.
 
 ## Next step for Leo (one thing)
 
-Codex allowance expires 17:00 on 2026-11-30 with most of it unused. To use it on the scale
-question (1 agent versus 31 versus 111 on harder Fisher questions, about 1,900 calls):
-
-```bash
-cd ~/team-swarm && source .venv/bin/activate && git pull && caffeinate -i sh examples/queue/scale.sh
-```
-
-It waits for the running benchmark, then runs for a few hours. Untested live at these sizes.
-In the morning: read `~/results-fisher/` and `~/results-scale/` reports, the three portfolio
-branches, and V3's outcome.
+Open `~/team-work/dronewatch/replay.html` and decide whether it is good enough to push.
+Codex allowance expires 17:00 today.
 
 ## Not built yet
 
