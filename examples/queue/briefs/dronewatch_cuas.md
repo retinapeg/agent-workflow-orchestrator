@@ -1,10 +1,19 @@
-Turn `replay.html` into a counter-UAS operator replay that looks and behaves like the rest
-of DroneWatch, and keeps every run option the live preview offers.
+Turn `replay.html` into a 3D replay viewer that looks and behaves like the operator view in
+`preview.html`, and offers every run that view offers.
 
-Read first: `preview.html`, `index.html`, `TACTICAL_UI.md`, `dronewatch/api/preview.py`
-(`SENSOR_LOSS_MODES` and the track and path endpoints), `dronewatch/synthetic/`,
-`dronewatch/tracks/`, `dronewatch/domain/`, `docs/REPLAY.md`, `scripts/export_replay.py` and
-`tests/replay.test.cjs`.
+**Scope, read this first.** This is a viewer for a synthetic simulation that already exists
+in this repository. Every aircraft, sensor and site is simulated and the page says so. The
+task is display only: draw, in 3D, values that the repository's recordings already contain.
+Do not add or change any tracking, prioritisation, cueing, classification or engagement
+logic, and do not touch `dronewatch/`. If a field is not in the recordings, leave it out.
+
+The recordings are already in the repository: `site/api/` holds the preview output for both
+scenarios and every sensor-loss mode. Use those files as the data source, converting them
+with a script if the page needs another format. Do not regenerate what is already there.
+
+Read first: `preview.html` (the reference), `site/api/` and `scripts/build_site.py`,
+`dronewatch/api/preview.py` (`SENSOR_LOSS_MODES`), `docs/REPLAY.md`,
+`scripts/export_replay.py` and `tests/replay.test.cjs`.
 
 ## 1. Every run option, offline
 
@@ -23,29 +32,23 @@ same code the preview API calls, deterministically. Load a run when it is chosen
 work when the page is opened from disk, so load them as scripts, not with fetch). Keep
 `REPLAY.stateAt(t)` a pure function of the chosen run and time.
 
-## 2. Counter-UAS content, from the code only
+## 2. Show what the recordings contain
 
-Show what an operator at a protected site needs, using values the repository already
-computes. Look in `dronewatch/domain/` (threat, classification, groups, latency, track) and
-`dronewatch/tracks/` (attention, cueing, uncertainty, site) and use what the preview pipeline
-really produces for these runs:
+Display the same information the operator view in `preview.html` displays for the chosen
+run, read from the same recorded fields, and nothing it does not:
 
-- the protected site and its monitored radius, drawn to scale;
-- per track: status, priority, time since last update, and whether its position is measured
-  or predicted right now;
-- distance to the monitored boundary and closing speed, computed from the tracker's estimate
-  (not ground truth), with the formula stated in `docs/REPLAY.md`;
-- the sensor-loss window on the timeline and, during it, a clear visual difference between
-  measured and predicted tracks, with uncertainty growing;
-- camera cues and reacquisitions as timeline events and in the track list;
-- which track the attention logic ranks first at each moment, if the pipeline produces it;
-- a comparison strip: tracking error against ground truth over time for the chosen run, so
-  switching modes shows what each backup sensor buys.
+- the site and its monitored radius, to scale;
+- per contact: id, state tag and its seconds, range, band and motion word, and whether the
+  position is measured, predicted or last known, exactly as the recording says;
+- the R95 ellipses, flat on the ground under each estimate;
+- the sensor-loss window on the timeline, and the recorded camera cue wedge and
+  reacquisition events where the recording has them;
+- one addition for evaluation: a strip plotting position error of the recorded estimate
+  against the recorded ground truth over time, so switching modes shows what each backup
+  sensor buys. State the formula in `docs/REPLAY.md`.
 
-Do not invent a threat score, a classification, a radar coverage volume, or any figure the
-code does not produce. Do not add engagement, defeat or targeting features. Anything the
-operator might expect that the code cannot supply goes in `docs/REPLAY.md` under "Not shown".
-Everything is synthetic and must stay labelled SYNTHETIC.
+Anything an operator might expect that the recordings do not contain goes in
+`docs/REPLAY.md` under "Not shown". Keep the `SIMULATION · NOT LIVE` badge.
 
 ## 3. Look: the operator view in preview.html is the reference
 
