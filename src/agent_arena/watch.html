@@ -186,6 +186,7 @@ dialog::backdrop { background: rgba(0, 0, 0, .45); }
       <label>Reviewer <span class="hint">optional</span>
         <input type="text" id="f-review" value="claude:sonnet"></label>
       <label>Rounds <input type="number" id="f-rounds" value="4" min="1" max="20"></label>
+      <label>Builders at once <input type="number" id="f-builders" value="1" min="1" max="16"></label>
     </div>
     <label data-for="build" hidden>Checks that must pass <span class="hint">one per line, name=command</span>
       <textarea id="f-checks" style="min-height:60px;font-family:var(--mono);font-size:13px">tests=python3 -m pytest -q</textarea></label>
@@ -538,7 +539,7 @@ $("form").addEventListener("submit", async (event) => {
   if (mode === "swarm") body = swarmBody();
   else if (mode === "ask") body = { mode, text: $("f-text").value, agents: $("f-agents").value };
   else body = { mode, text: $("f-text").value, repo: $("f-repo").value, agent: $("f-agent").value,
-    review: $("f-review").value, rounds: Number($("f-rounds").value), checks: $("f-checks").value, protect: $("f-protect").value };
+    review: $("f-review").value, rounds: Number($("f-rounds").value), builders: Number($("f-builders").value), checks: $("f-checks").value, protect: $("f-protect").value };
   remember("text", body.text); if (body.repo) remember("repo", body.repo);
   (body.models || []).forEach((value, i) => remember("model" + i, value));
   $("go").disabled = true; $("formerror").textContent = "";

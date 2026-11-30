@@ -116,6 +116,7 @@ def command(root: Path, body: dict[str, Any], request: Path) -> list[str]:
         parse_agent(agent, "agent")
         argv += ["--repo", str(repo), "--agent", agent]
         argv += ["--rounds", str(_int(body, "rounds", 4, 1, 20))]
+        argv += ["--builders", str(_int(body, "builders", 1, 1, 16))]
         for check in checks:
             parse_check(check)
             argv += ["--check", check]
