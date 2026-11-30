@@ -27,10 +27,10 @@ offer the same choices, with no server:
 - the same aircraft counts and seeds preview.html offers, as far as file size allows. If you
   must limit them, keep seed 42 and every count, and say so in `docs/REPLAY.md`.
 
-Extend `scripts/export_replay.py` to generate one data file per combination by calling the
-same code the preview API calls, deterministically. Load a run when it is chosen (files must
-work when the page is opened from disk, so load them as scripts, not with fetch). Keep
-`REPLAY.stateAt(t)` a pure function of the chosen run and time.
+Extend `scripts/export_replay.py` to convert the recordings in `site/api/` into one data file
+per combination, deterministically. Load a run when it is chosen (files must work when the
+page is opened from disk, so load them as scripts, not with fetch). Keep `REPLAY.stateAt(t)`
+a pure function of the chosen run and time.
 
 ## 2. Show what the recordings contain
 
