@@ -22,6 +22,7 @@ import re
 import sys
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 from fractions import Fraction
@@ -380,6 +381,96 @@ def score(question: Question, result: SwarmResult) -> CheckResult:
     return CheckResult("exact", "PASS" if ok else "FAIL", detail)
 
 
+def vote(finals: list[str | None]) -> tuple[float | None, int, int]:
+    """The most common answer among independent attempts: (value, votes for it, valid votes).
+
+    An attempt votes only if its FINAL ANSWER line holds exactly one number. Answers are
+    compared to five decimal places. A tie goes to the answer that was given first, so the
+    result does not depend on anything but the attempts and their order.
+    """
+    tally: dict[float, list[int]] = {}
+    for index, final in enumerate(finals):
+        numbers = final_numbers(final)
+        if len(numbers) == 1:
+            tally.setdefault(round(numbers[0], 5), []).append(index)
+    if not tally:
+        return None, 0, 0
+    value, supporters = max(tally.items(), key=lambda item: (len(item[1]), -item[1][0]))
+    return value, len(supporters), sum(len(indexes) for indexes in tally.values())
+
+
+def retried(
+    question: Question,
+    attempts: int,
+    root: Node,
+    out_dir: Path,
+    settings: Settings,
+    parallel: int,
+) -> dict[str, Any]:
+    """One question answered by `attempts` independent single agents, then a plurality vote.
+
+    This is the matched-budget baseline for a swarm: the same number of model calls, spent on
+    plain repetition with no planning, no division of work and no synthesis.
+    """
+    started = time.monotonic()
+
+    def attempt(number: int) -> tuple[Any, Path]:
+        return execute(
+            question.text + ANSWER_FORMAT,
+            root,
+            [1],
+            out_dir / "runs",
+            settings,
+            scorer=scorer_for(question),
+            listener=None,
+            label=f"{question.id}-try{number:03d}",
+        )
+
+    with ThreadPoolExecutor(max_workers=max(1, parallel)) as pool:
+        done = list(pool.map(attempt, range(1, attempts + 1)))
+    results = [result for result, _ in done]
+    stopped = any(result.stopped for result in results)
+    answered = [result for result in results if result.ok]
+    value, votes, valid = vote([result.final for result in answered])
+    right_alone = sum(
+        1
+        for result in answered
+        if any(check.name == "exact" and check.status == "PASS" for check in result.checks)
+    )
+    if value is None:
+        status, detail = "UNKNOWN", "no attempt gave a single number"
+    else:
+        ok = abs(value - question.answer) <= question.tolerance
+        status = "PASS" if ok else "FAIL"
+        detail = (
+            f"voted {value:.6f} ({votes} of {valid} votes), exact {question.answer:.6f}; "
+            f"{right_alone} of {len(answered)} attempts right on their own"
+        )
+    costs = [result.cost_usd for result in answered]
+    return {
+        "question": question.id,
+        "kind": question.kind,
+        "sites": question.sites,
+        "shape": f"1x{attempts}",
+        "code": False,
+        "status": "STOPPED" if stopped else status,
+        "detail": detail,
+        "final": None if value is None else f"{value:.6f}",
+        "expected": question.answer,
+        "calls": sum(len(result.results) for result in results),
+        "failed_agents": len(results) - len(answered),
+        "attempts": attempts,
+        "attempts_answered": len(answered),
+        "attempts_right": right_alone,
+        "cost_usd": None
+        if not costs or any(cost is None for cost in costs)
+        else str(sum((Decimal(cost or "0") for cost in costs), Decimal(0))),
+        "cost_estimated": any(result.cost_estimated for result in answered),
+        "seconds": round(time.monotonic() - started, 1),
+        "run": done[0][1].name if done else "",
+    }
+
+
 def scorer_for(question: Question) -> Callable[[SwarmResult], CheckResult]:
     return lambda result: score(question, result)
 
@@ -529,6 +620,15 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     go = actions.add_parser("run", help="put every question to every shape, and score it")
     go.add_argument("questions", help="file written by `team bench generate`")
     go.add_argument(
+        "--retries",
+        action="append",
+        type=int,
+        default=[],
+        metavar="K",
+        help="repeat: also answer each question with K independent single agents and take "
+        "the most common answer. The matched-budget baseline for a swarm of K calls",
+    )
+    go.add_argument(
         "--shape", action="append", required=True, metavar="LAYERS", help="repeat: 1  1,3  1,3,9"
     )
     go.add_argument(
@@ -612,6 +712,10 @@ def _run(args: argparse.Namespace, stream: TextIO) -> int:
         shapes.append((",".join(map(str, layers)), layers, build_tree(layers, models)))
 
     out_dir = Path(args.out).expanduser()
+    if any(not 2 <= value <= 500 for value in args.retries):
+        raise ArenaError("--retries must be between 2 and 500")
+    if args.retries and args.code:
+        raise ArenaError("--retries cannot be combined with --code yet")
     done = {(row["question"], row["shape"], bool(row["code"])) for row in load_results(out_dir)}
     todo = [
         (question, shape)
@@ -619,10 +723,19 @@ def _run(args: argparse.Namespace, stream: TextIO) -> int:
         for question in questions
         if (question.id, shape[0], bool(args.code)) not in done
     ]
+    retry_todo = [
+        (question, attempts)
+        for attempts in args.retries
+        for question in questions
+        if (question.id, f"1x{attempts}", False) not in done
+    ]
     calls = sum(count_calls(shape[2], rounds) for _, shape in todo)
+    calls += sum(attempts for _, attempts in retry_todo)
     plan = (
-        f"{len(todo)} runs ({len(questions)} questions x {len(shapes)} shapes, "
-        f"{len(questions) * len(shapes) - len(todo)} already done), "
+        f"{len(todo) + len(retry_todo)} runs ({len(questions)} questions x "
+        f"{len(shapes) + len(args.retries)} {'setups' if args.retries else 'shapes'}, "
+        f"{len(questions) * (len(shapes) + len(args.retries)) - len(todo) - len(retry_todo)}"
+        " already done), "
         f"{'up to ' if rounds else ''}{calls} model calls, code {'on' if args.code else 'off'}"
     )
     if args.dry_run:
@@ -697,6 +810,26 @@ def _run(args: argparse.Namespace, stream: TextIO) -> int:
                 return 3
             continue
         errors = 0
+        with (out_dir / RESULTS_FILE).open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row) + "\n")
+    single = build_tree([1], parse_models(args.models[:1], 1))
+    for number, (question, attempts) in enumerate(retry_todo, start=1):
+        print(
+            f"\n[retries {number}/{len(retry_todo)}] {question.id} · {attempts} single agents",
+            file=stream,
+        )
+        row = retried(question, attempts, single, out_dir, settings, args.parallel)
+        print(f"  -> {row['status']} · {row['detail']}", file=stream)
+        if row["status"] == "STOPPED":
+            print("Stopped. Rerun the same command to carry on from here.", file=stream)
+            return 3
+        if row["attempts_answered"] < max(1, attempts // 2):
+            print(
+                "  not recorded: most attempts failed to run. Check the agent's usage limit, "
+                "then rerun the same command to carry on.",
+                file=stream,
+            )
+            return 3
         with (out_dir / RESULTS_FILE).open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row) + "\n")
     report = render_report(load_results(out_dir))

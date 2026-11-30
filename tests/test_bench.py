@@ -335,3 +335,38 @@ def test_runs_whose_agents_fail_are_not_recorded_as_answers(
     text = capsys.readouterr().out
     assert code == 3 and "Two runs in a row failed" in text
     assert load_results(out) == []  # nothing recorded, so a rerun tries them all again
+
+
+def test_vote_takes_the_most_common_single_number_and_breaks_ties_by_order() -> None:
+    from agent_arena.bench import vote
+
+    finals = ["FINAL ANSWER: 0.5", "FINAL ANSWER: 0.25", "FINAL ANSWER: 0.250001", None, "none"]
+    assert vote(finals) == (0.25, 2, 3)
+    assert vote(["FINAL ANSWER: 1", "FINAL ANSWER: 2"]) == (1.0, 1, 2)  # a tie: first given
+    assert vote(["FINAL ANSWER: 2", "FINAL ANSWER: 1"]) == (2.0, 1, 2)
+    assert vote(["FINAL ANSWER: 1 or 2", None]) == (None, 0, 0)  # two numbers is not a vote
+
+
+def test_retries_run_independent_single_agents_and_record_one_row_per_question(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    questions = make_questions(tmp_path, count=2)
+    out = tmp_path / "results"
+    base = ["bench", "run", str(questions), "--models", "scripted", "--out", str(out), "--quiet"]
+    assert cli.main([*base, "--shape", "1", "--retries", "3", "--dry-run"]) == 0
+    assert (
+        "4 runs (2 questions x 2 setups, 0 already done), 8 model calls" in capsys.readouterr().out
+    )
+    assert cli.main([*base, "--shape", "1", "--retries", "3"]) == 0
+    rows = [row for row in load_results(out) if row["shape"] == "1x3"]
+    assert [(r["question"], r["calls"], r["attempts_answered"]) for r in rows] == [
+        ("q001", 3, 3),
+        ("q002", 3, 3),
+    ]
+    assert all(row["status"] == "UNKNOWN" for row in rows)  # the scripted agent gives no number
+    assert len(list((out / "runs").iterdir())) == 2 + 6
+    assert "| `1x3` | off | 2 |" in (out / "report.md").read_text()
+    capsys.readouterr()
+    assert cli.main([*base, "--shape", "1", "--retries", "3"]) == 0  # nothing left to do
+    assert "0 runs" in capsys.readouterr().out
+    assert cli.main([*base, "--shape", "1", "--retries", "1"]) == 2

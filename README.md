@@ -119,7 +119,7 @@ team dev  task.md --repo . --config team.toml
 | `team build` | Keep an agent working in a repository until your checks pass. `--builders N` runs N attempts at once, each on its own branch, and keeps the one that passes in the fewest rounds. |
 | `team queue` | Run several builds one after another, for unattended work. |
 | `team swarm` | Research mode: agents in layers work one question, scored by your checks. |
-| `team bench` | Generate questions with exact answers, run them at several shapes, report accuracy and cost. |
+| `team bench` | Generate questions with exact answers, run them at several shapes, report accuracy and cost. `--retries K` adds the matched-budget baseline: K independent single agents and a plurality vote. |
 | `team app` | The page in its own window. `--install` adds a Team icon so no terminal is needed. |
 | `team watch` | The same page as a browser tab: start runs, watch them live, stop them. |
 | `team hack` | Fast mode. One revision round and a 5-minute limit per agent phase by default. |
