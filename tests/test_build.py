@@ -279,3 +279,29 @@ def test_sandbox_profile_allows_the_work_directory_even_under_a_denied_one() -> 
     )
     assert allow > deny  # later rules win
     assert '(subpath "/Users/someone/.team/runs/r1/tmp"))' in profile[deny:]
+
+
+def test_several_builders_work_at_once_and_one_that_passed_is_chosen(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_ON_SECOND_TRY)
+    code, result = build(repo, tmp_path, capsys, "--builders", "3", "--rounds", "3")
+    assert code == 0 and result["ok"] and "builders passed" in result["reason"]
+    branches = [line.strip() for line in sh(repo, "branch", "--list", "team/*").splitlines()]
+    assert len(branches) == 3 and {name[-3:] for name in branches} == {"-b1", "-b2", "-b3"}
+    assert result["branch"] in branches and len(result["attempts"]) == 3
+    assert sh(repo, "show", f"{result['branch']}:answer.txt") == "right"
+    started = {e["agent"] for e in events(result) if e["kind"] == "agent_started"}
+    assert {"b1.round-1", "b2.round-1", "b3.round-1"} <= started
+    checks = {e["name"] for e in events(result) if e["kind"] == "check"}
+    assert {"b1.answer", "b2.answer", "b3.answer"} <= checks
+    assert sh(repo, "status", "--porcelain") == ""
+    assert not list(Path(result["run_dir"]).glob("b*/work"))
+
+
+def test_no_builder_passing_is_reported_as_failing(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, ALWAYS_WRONG)
+    code, result = build(repo, tmp_path, capsys, "--builders", "2", "--rounds", "1")
+    assert code == 1 and not result["ok"] and "none of 2 builders passed" in result["reason"]

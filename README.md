@@ -116,7 +116,7 @@ team dev  task.md --repo . --config team.toml
 | Command | What it does |
 |---|---|
 | `team ask` | Send one question to several agents at once and watch them answer. |
-| `team build` | Keep an agent working in a repository until your checks pass. |
+| `team build` | Keep an agent working in a repository until your checks pass. `--builders N` runs N attempts at once, each on its own branch, and keeps the one that passes in the fewest rounds. |
 | `team queue` | Run several builds one after another, for unattended work. |
 | `team swarm` | Research mode: agents in layers work one question, scored by your checks. |
 | `team bench` | Generate questions with exact answers, run them at several shapes, report accuracy and cost. |

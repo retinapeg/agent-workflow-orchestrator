@@ -5,7 +5,7 @@ this repository. It is short on purpose. If your advice would contradict it, eit
 or change it in the same commit as the code that makes it wrong. Leo should never have to
 reconcile two assistants.
 
-Last updated: 2026-11-30 11:15 UTC, by Claude.
+Last updated: 2026-11-30 11:40 UTC, by Claude.
 
 ## Rules for assistants
 
@@ -106,6 +106,13 @@ frame. This is a new Codex experiment, not the frozen Claude V3, and not compara
 
 Open `~/team-work/dronewatch/replay.html` and decide whether it is good enough to push.
 Codex allowance expires 17:00 today.
+
+## New on 2026-11-30
+
+`team build --builders N`: N agents attempt the same task at once, each in its own worktree
+and branch (`team/<run>-b1` ...). The first to pass wins; the rest stop after their current
+round; every branch is kept. Tested with stand-in agents only, not yet live. A DroneWatch
+counter-UAS replay build using it was started by Leo around 11:40 UTC.
 
 ## Not built yet
 

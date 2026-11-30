@@ -91,6 +91,7 @@ class BuildJob:
     effort: str | None = None
     sandbox_checks: bool = True
     executable: str | None = None  # tests point this at a fake CLI
+    builders: int = 1  # agents attempting the task at once, each in its own worktree
 
 
 @dataclass
@@ -106,6 +107,7 @@ class BuildResult:
     checks: list[CheckResult] = field(default_factory=list)
     agent_results: list[AgentResult] = field(default_factory=list)
     files_changed: int = 0
+    attempts: list[BuildResult] = field(default_factory=list)  # every builder, when several ran
 
     @property
     def cost_usd(self) -> str | None:
@@ -166,6 +168,7 @@ def run_build_checks(
     log: EventLog | None,
     runner: ProcessRunner,
     round_number: int,
+    label: str = "",
 ) -> list[tuple[CheckResult, str]]:
     """Run every check in the worktree. Exit 0 is PASS; anything else, or a timeout, is FAIL."""
     sandbox = job.sandbox_checks and sys.platform == "darwin" and Path(SANDBOX_EXEC).exists()
@@ -201,7 +204,7 @@ def run_build_checks(
             log.emit(
                 RUN,
                 "check",
-                name=check.name,
+                name=label + check.name,
                 status=status,
                 detail=detail,
                 round=round_number,
@@ -282,6 +285,7 @@ def review(
     prices: PriceTable | None,
     round_number: int,
     results: list[AgentResult],
+    label: str = "",
 ) -> list[str]:
     """Findings that block acceptance. An empty list means approved (or the review was unusable)."""
     assert job.reviewer is not None
@@ -290,7 +294,7 @@ def review(
         diff = diff[:MAX_DIFF_CHARS] + "\n... [diff cut] ..."
     provider, model = job.reviewer
     spec = AgentSpec(
-        agent_id=f"review-{round_number}",
+        agent_id=f"{label}review-{round_number}",
         provider=provider,
         model=model,
         system=REVIEW_SYSTEM,
@@ -322,15 +326,29 @@ def run_build(
     listener: Listener | None = None,
     prices: PriceTable | None = None,
 ) -> BuildResult:
+    """Run the job. With several builders, each works in its own worktree and branch at once.
+
+    The winner is the builder that passed in the fewest rounds (the lowest number on a tie).
+    Once one passes, the others stop at the end of their current round. Every branch is kept.
+    """
     repo = Path(git(job.repo, "rev-parse", "--show-toplevel").strip())
     base = git(repo, "rev-parse", "HEAD").strip()
     run_dir = new_run_dir(run_root, "build")
-    branch = f"team/{run_dir.name}"
-    worktree = run_dir / "work"
-    git(repo, "worktree", "add", "-q", "-b", branch, str(worktree), base)
     name = job.name or repo.name
     runner = ProcessRunner()
-    result = BuildResult(name, False, "failing", "", 0, branch, base, run_dir)
+    count = max(1, job.builders)
+    labels = [""] if count == 1 else [f"b{number}." for number in range(1, count + 1)]
+    attempts: list[tuple[str, Path, BuildResult]] = []
+    for label in labels:
+        suffix = f"-{label[:-1]}" if label else ""
+        branch = f"team/{run_dir.name}{suffix}"
+        worktree = run_dir / label[:-1] / "work" if label else run_dir / "work"
+        worktree.parent.mkdir(parents=True, exist_ok=True)
+        git(repo, "worktree", "add", "-q", "-b", branch, str(worktree), base)
+        attempts.append(
+            (label, worktree, BuildResult(name, False, "failing", "", 0, branch, base, run_dir))
+        )
+    result = attempts[0][2]
     try:
         with EventLog(run_dir / EVENTS_FILE, listener) as log:
             log.emit(
@@ -339,9 +357,10 @@ def run_build(
                 mode="build",
                 name=name,
                 repo=str(repo),
-                branch=branch,
+                branch=result.branch,
                 base=base,
                 rounds=job.rounds,
+                builders=count,
                 task=job.task,
                 checks=[check.name for check in job.checks],
             )
@@ -353,39 +372,73 @@ def run_build(
                     message=f"{len(uncommitted)} uncommitted change(s) in {repo.name} are not "
                     "part of this build; it starts from the last commit.",
                 )
-            probe_sandbox(job, worktree, runner)
+            probe_sandbox(job, attempts[0][1], runner)
+            finished = threading.Event() if count > 1 else None
             with stoppable(run_dir, runner) as cancel:
-                pool = ThreadPoolExecutor(max_workers=1)
-                job_future = pool.submit(
-                    _rounds, job, worktree, base, log, runner, prices, cancel, result
-                )
+                pool = ThreadPoolExecutor(max_workers=count)
+                futures = [
+                    pool.submit(
+                        _rounds,
+                        job,
+                        worktree,
+                        base,
+                        log,
+                        runner,
+                        prices,
+                        cancel,
+                        attempt,
+                        label,
+                        finished,
+                    )
+                    for label, worktree, attempt in attempts
+                ]
                 try:
-                    job_future.result()
-                except KeyboardInterrupt:  # Ctrl-C: stop the agent, keep what it committed
+                    for future in futures:
+                        future.result()
+                except KeyboardInterrupt:  # Ctrl-C: stop the agents, keep what they committed
                     cancel_now(cancel, runner)
-                    job_future.result()
+                    for future in futures:
+                        future.result()
                 finally:
                     pool.shutdown()
                     if cancel.is_set():
-                        result.state, result.reason = "stopped", "stopped before it finished"
-            stat = git(repo, "diff", "--name-only", f"{base}..{branch}").splitlines()
-            result.files_changed = len(stat)
-            result.ok = result.state == "passed"
+                        for _, _, attempt in attempts:
+                            if attempt.state != "passed":
+                                attempt.state, attempt.reason = (
+                                    "stopped",
+                                    "stopped before it finished",
+                                )
+            for _, _, attempt in attempts:
+                changed = git(repo, "diff", "--name-only", f"{base}..{attempt.branch}")
+                attempt.files_changed = len(changed.splitlines())
+                attempt.ok = attempt.state == "passed"
+            passed = [attempt for _, _, attempt in attempts if attempt.ok]
+            if passed:
+                result = min(passed, key=lambda attempt: attempt.rounds_used)
+            if count > 1:
+                result.attempts = [attempt for _, _, attempt in attempts]
+                if passed:
+                    result.reason += f" · {len(passed)} of {count} builders passed"
+                else:
+                    result.reason = f"none of {count} builders passed · " + result.reason
+            spent = [item for _, _, attempt in attempts for item in attempt.agent_results]
+            total = BuildResult(name, False, "", "", 0, "", base, run_dir, agent_results=spent)
             log.emit(
                 RUN,
                 "run_finished",
                 ok=result.ok,
                 stopped=result.state == "stopped",
-                final=f"{result.state}: {result.reason} · branch {branch}",
+                final=f"{result.state}: {result.reason} · branch {result.branch}",
                 state=result.state,
                 rounds=result.rounds_used,
-                branch=branch,
+                branch=result.branch,
                 files_changed=result.files_changed,
-                cost_usd=result.cost_usd,
+                cost_usd=total.cost_usd,
             )
     finally:
-        # The branch keeps the work; the worktree directory is only scaffolding.
-        git(repo, "worktree", "remove", "--force", str(worktree), check=False)
+        # The branches keep the work; the worktree directories are only scaffolding.
+        for _, worktree, _ in attempts:
+            git(repo, "worktree", "remove", "--force", str(worktree), check=False)
     return result
 
 
@@ -398,6 +451,8 @@ def _rounds(
     prices: PriceTable | None,
     cancel: threading.Event,
     result: BuildResult,
+    label: str = "",
+    finished: threading.Event | None = None,
 ) -> None:
     provider, model = job.agent
     last_feedback = ""
@@ -406,9 +461,12 @@ def _rounds(
     for round_number in range(1, job.rounds + 1):
         if cancel.is_set():
             return
+        if finished is not None and finished.is_set():
+            result.reason = "stopped: another builder passed first"
+            return
         result.rounds_used = round_number
         spec = AgentSpec(
-            agent_id=f"round-{round_number}",
+            agent_id=f"{label}round-{round_number}",
             provider=provider,
             model=model,
             system=BUILD_SYSTEM,
@@ -441,16 +499,26 @@ def _rounds(
             result.state, result.reason = "agent_failed", outcome.error or "the agent failed"
             return
         runner.reset_cancellation()
-        checked = run_build_checks(job, worktree, log, runner, round_number)
+        checked = run_build_checks(job, worktree, log, runner, round_number, label)
         result.checks = [item for item, _ in checked]
         failing = [item.name for item, _ in checked if item.status != "PASS"]
         findings: list[str] = []
         if not failing and job.reviewer is not None:
             findings = review(
-                job, worktree, base, log, runner, prices, round_number, result.agent_results
+                job,
+                worktree,
+                base,
+                log,
+                runner,
+                prices,
+                round_number,
+                result.agent_results,
+                label,
             )
         if not failing and not findings:
             result.state, result.reason = "passed", f"all checks passed in round {round_number}"
+            if finished is not None:
+                finished.set()
             return
         # A check that fails with the very same output three rounds running, while the agent
         # keeps changing things, is usually one that cannot pass on this machine.
@@ -512,6 +580,14 @@ def add_build_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--rounds", type=int, default=4, help="attempts before giving up")
     parser.add_argument(
+        "--builders",
+        type=int,
+        default=1,
+        metavar="N",
+        help="agents attempting the task at once, each on its own branch; the one that "
+        "passes in the fewest rounds wins and the others stop (default 1)",
+    )
+    parser.add_argument(
         "--review",
         metavar="PROVIDER[:MODEL]",
         help="a second model that must approve once the checks pass (it cannot overrule them)",
@@ -551,6 +627,13 @@ def report(result: BuildResult, repo: Path, out: TextIO) -> None:
         print(f"  Look:   git -C {repo} diff {result.base[:10]}..{result.branch}", file=out)
         if result.ok:
             print(f"  Accept: git -C {repo} merge {result.branch}", file=out)
+    for number, attempt in enumerate(result.attempts, start=1):
+        won = "  <- chosen" if attempt is result else ""
+        print(
+            f"  builder {number}: {attempt.state} · {attempt.rounds_used} round(s) · "
+            f"{attempt.branch}{won}",
+            file=out,
+        )
     print(f"  Watch:  team watch {result.run_dir}", file=out)
 
 
@@ -566,6 +649,10 @@ def as_json(result: BuildResult) -> dict[str, Any]:
         "checks": {check.name: check.status for check in result.checks},
         "cost_usd": result.cost_usd,
         "run_dir": str(result.run_dir),
+        "attempts": [
+            {"branch": item.branch, "state": item.state, "rounds": item.rounds_used}
+            for item in result.attempts
+        ],
     }
 
 
@@ -583,9 +670,12 @@ def run(args: argparse.Namespace, out: TextIO | None = None) -> int:
         protect=tuple(args.protect),
         effort=args.effort,
         sandbox_checks=not args.unsandboxed_checks,
+        builders=args.builders,
     )
     if job.rounds < 1:
         raise ArenaError("--rounds must be at least 1")
+    if not 1 <= job.builders <= 16:
+        raise ArenaError("--builders must be between 1 and 16")
     listener = None if args.quiet or args.json else LivePrinter(stream)
     result = run_build(
         job,
@@ -632,6 +722,7 @@ def load_queue(path: Path) -> list[BuildJob]:
                 protect=tuple(str(value) for value in item.get("protect", [])),
                 effort=item.get("effort"),
                 sandbox_checks=bool(item.get("sandbox_checks", True)),
+                builders=int(item.get("builders", 1)),
             )
         )
     if not jobs:
