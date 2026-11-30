@@ -7,6 +7,16 @@ task is display only: draw, in 3D, values that the repository's recordings alrea
 Do not add or change any tracking, prioritisation, cueing, classification or engagement
 logic, and do not touch `dronewatch/`. If a field is not in the recordings, leave it out.
 
+**Why it exists.** DroneWatch is a defensive airspace-monitoring prototype for protecting
+civilians and sites from hostile drones, in particular fibre-optic guided drones. Those emit
+no radio control link, so radio-frequency detection and jamming do not help against them and
+a site has to rely on radar and cameras. That is why the simulation has a radar and an
+electro-optical camera and no RF sensor, and why its scenarios are about losing the radar
+and recovering contacts with the camera. The viewer should make that story clear: state in
+the page's help text and in `docs/REPLAY.md` that the simulated contacts are treated as
+RF-silent and that the display shows detection and tracking only. It has no defeat,
+engagement or targeting function and none is to be added.
+
 The recordings are already in the repository: `site/api/` holds the preview output for both
 scenarios and every sensor-loss mode. Use those files as the data source, converting them
 with a script if the page needs another format. Do not regenerate what is already there.
