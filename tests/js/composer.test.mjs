@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 
-import { addStep, composerGraph, connect, flowProposal, inspector, limitsHTML, removeStep, renameStep, template } from "../../src/agent_arena/stage/composer.mjs";
+import { addStep, composerGraph, connect, flowProposal, inspector, limitsHTML, pushHistory, removeStep, renameStep, template, undoHistory } from "../../src/agent_arena/stage/composer.mjs";
 import { layout } from "../../src/agent_arena/stage/layout.mjs";
 
 const engineer = () => JSON.parse(readFileSync(new URL("../../src/agent_arena/workflows/engineering.json", import.meta.url)));
@@ -106,4 +106,42 @@ test("step inspector escapes editable text, exposes only the model's efforts and
   assert.match(limitsHTML({}), /value="selective" selected/);
   assert.match(limitsHTML({}, false, "none"), /value="none" selected/);
   assert.doesNotMatch(limitsHTML({}, true), /name="context"/);
+  assert.match(limitsHTML({ calls: 12 }, true), /placeholder="Keep \(12\)"/);
+});
+
+test("flowProposal blocks conflicting or unconfirmed saved role instructions and carries revision", () => {
+  const spec = { task: "Test whether the swarm interface works.", limits: { calls: 10 }, nodes: [{ kind: "agent", id: "solve", model, instructions: "Solve x-1=0" }] };
+  const conflicted = flowProposal(
+    { spec, shape: { gates: [] }, needs_repo: false, revision: "rev-1234", conflicts: [{ step: "solve", source: 'saved · step "solve"', text: "Solve x-1=0" }] },
+    [model],
+  );
+  assert.equal(conflicted.ready, false);
+  assert.equal(conflicted.revision, "rev-1234");
+  assert.match(conflicted.problems[0], /Conflicting instruction.*Solve x-1=0/);
+
+  const ambiguous = flowProposal(
+    { spec, shape: { gates: [] }, needs_repo: false, ambiguous_roles: [{ step: "solve", source: 'saved · step "solve"', text: "Use SI units" }] },
+    [model],
+  );
+  assert.equal(ambiguous.ready, false);
+  assert.match(ambiguous.problems[0], /requires confirmation/);
+});
+
+test("undoHistory restores removed steps and all four disconnected edges", () => {
+  const spec = engineer();
+  const flow = { spec, history: [] };
+  const edgesBefore = structuredClone(spec.edges);
+  assert.equal(spec.edges.filter((e) => e.from === "tests" || e.to === "tests").length, 3);
+  // Add a fourth edge incident to tests so removing tests disconnects four edges, as in the audit.
+  const lint = addStep(spec, "check", "", "tests");
+  const withFour = structuredClone(spec);
+  pushHistory(flow, "step:tests");
+  removeStep(flow.spec, "tests");
+  assert.ok(!flow.spec.nodes.some((n) => n.id === "tests"));
+  assert.ok(!flow.spec.edges.some((e) => e.from === "tests" || e.to === "tests"));
+  const restored = undoHistory(flow);
+  assert.equal(restored.selected, "step:tests");
+  assert.deepEqual(flow.spec, withFour);
+  assert.ok(flow.spec.nodes.some((n) => n.id === lint.id));
+  assert.ok(edgesBefore.length > 0);
 });

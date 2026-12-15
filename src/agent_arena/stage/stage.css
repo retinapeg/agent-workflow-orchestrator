@@ -583,6 +583,14 @@ button.st-loop:hover { color: var(--st-fg); box-shadow: inset 0 0 0 0.5px var(--
 .st-wlimits { display: grid; gap: 0 8px; grid-template-columns: 1fr 1fr; }
 .st-wlimits .st-wfield { min-width: 0; margin: 4px 0; }
 .st-sheet [role=alert] { margin-top: 10px; overflow-wrap: anywhere; }
+.st-icard { border-radius: 14px; padding: 10px 13px 11px; font-size: 12px; line-height: 17px; max-height: 230px; overflow: auto; display: flex; flex-direction: column; gap: 6px; -webkit-user-select: text; user-select: text; }
+.st-icard.is-warm { box-shadow: 0 0 0 1px var(--st-warm), 0 10px 32px -10px var(--st-shadow2); }
+.st-icard.is-bad { box-shadow: 0 0 0 1px var(--st-bad), 0 10px 32px -10px var(--st-shadow2); }
+.st-icard-h { display: flex; align-items: center; gap: 7px; font-weight: 600; font-size: 12px; color: var(--st-fg); }
+.st-icard-b { white-space: pre-wrap; color: var(--st-fg); overflow-wrap: anywhere; }
+.st-icard-list { margin: 0; padding-left: 16px; color: var(--st-fg2); font-size: 11.5px; display: grid; gap: 2px; }
+.st-icard .st-prow { padding-top: 4px; margin-top: 0; }
+.st-btn.is-warn { background: var(--st-warm-soft); color: var(--st-warm-tx); font-weight: 600; }
 @media (max-width: 985px) {
   .st.has-ins .st-dock { flex-wrap: wrap; }
   .st.has-ins .st-saywrap { flex-basis: 100%; order: -1; }

@@ -261,7 +261,7 @@ function nodeHTML(box, context) {
       return `<div class="st-card st-answer${node.verified ? " is-verified" : ""}"><div class="st-ch">${ICON.doc}${node.verified ? "The answer, verified" : "The answer"}<em>${esc(node.by)}</em></div><p>${esc(node.text || (node.state === "stopped" ? "Stopped before an answer was written." : "No answer was written."))}</p>${checks ? `<div class="st-cks">${checks}</div>` : ""}${stamp}</div>`;
     }
     case "note": {
-      const actions = (node.actions || []).map((action) => `<button class="st-btn${action.main ? " is-main" : ""}" data-act="${esc(action.act)}">${esc(action.label)}</button>`).join("");
+      const actions = (node.actions || []).map((action) => `<button class="st-btn${action.main ? " is-main" : ""}${action.stop ? " is-stop" : ""}" data-act="${esc(action.act)}"${action.step ? ` data-step="${esc(action.step)}"` : ""}>${esc(action.label)}</button>`).join("");
       return `<div class="st-note${node.warm ? " is-warm" : ""}"><div class="st-nh">${ICON[node.icon] || ""}${esc(node.title)}</div><p>${esc(node.text)}</p>${actions ? `<div class="st-prow">${actions}</div>` : ""}</div>`;
     }
     case "review":
