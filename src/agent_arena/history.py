@@ -1,0 +1,331 @@
+"""What each run under the run root amounts to, for the page's lists and totals.
+
+The event log is the only record of a run (see ``events.py``). ``History`` reads each log once,
+keeps a running summary of it, and on later calls reads only the bytes appended since. Nothing
+is stored: throw the summaries away and they are rebuilt from the logs.
+
+A summary answers what the page's lists need without replaying the log in the browser: what
+kind of run it was, what was asked, whether it is still going, how it ended, and how much
+compute it used (model calls, tokens, cost, split by model).
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any
+
+from .events import RUN, being_written
+from .runs import EVENTS_FILE
+
+TITLE_CHARS = 140
+PREVIEW_CHARS = 400
+_COUNTED = ("calls", "input", "output", "priced", "unpriced")  # per-model tallies, from zero
+
+
+def _title(text: object) -> str:
+    """The first line with words in it, without Markdown heading marks."""
+    for line in str(text or "").splitlines():
+        line = line.strip().lstrip("#").strip()
+        if line:
+            return line[:TITLE_CHARS]
+    return ""
+
+
+def _money(value: object) -> Decimal | None:
+    """A cost as written in the log (a decimal string), or None when it is not known."""
+    if value in (None, ""):
+        return None
+    try:
+        return Decimal(str(value))
+    except InvalidOperation:
+        return None
+
+
+def _count(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _tokens_read(call: dict[str, Any]) -> int:
+    """Tokens the model read. Some providers report cached tokens apart from ``input``."""
+    total = _count(call.get("input"))
+    if not call.get("input_includes_cache_read"):
+        total += _count(call.get("cache_read")) + _count(call.get("cache_write"))
+    return total
+
+
+def _when(value: object) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(value)) if value else None
+    except ValueError:
+        return None
+
+
+class _Agent:
+    __slots__ = ("cost", "estimated", "priced", "role", "used")
+
+    def __init__(self) -> None:
+        self.role = ""
+        self.cost = Decimal(0)
+        self.used = False  # made at least one model call
+        self.priced = True  # False once one of its calls had no known cost
+        self.estimated = False  # some of the cost is an estimate at API list prices
+
+
+class Summary:
+    """One run, as far as its log has been read."""
+
+    def __init__(self, name: str) -> None:
+        parts = name.split("-")
+        self.name = name
+        self.mode = parts[1] if len(parts) >= 3 else ""  # 20261129T150000Z-ask-aaaaaa
+        self.title = ""
+        self.started: str | None = None
+        self.pid: int | None = None
+        self.ended: dict[str, Any] | None = None
+        self.project: dict[str, str] | None = None
+        self.branch = ""
+        self.base = ""
+        self.checks: dict[str, str] = {}
+        self.preview = ""
+        self.calls = 0
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.agent_seconds = 0.0
+        self._agents: dict[str, _Agent] = {}
+        self._models: dict[str, None] = {}  # provider:model as asked for, in first-seen order
+        self._usage: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _agent(self, agent_id: str) -> _Agent:
+        if agent_id not in self._agents:
+            self._agents[agent_id] = _Agent()
+        return self._agents[agent_id]
+
+    def _asked_for(self, spec: dict[str, Any]) -> None:
+        provider, model = str(spec.get("provider") or ""), str(spec.get("model") or "")
+        if provider:
+            self._models[f"{provider}:{model}" if model else provider] = None
+
+    def feed(self, event: dict[str, Any]) -> None:
+        kind = event.get("kind")
+        if event.get("agent") == RUN:
+            if kind == "run_started":
+                self._started(event)
+            elif kind == "run_resumed":  # carried on by a new process: it has not ended after all
+                self.ended = None
+                pid = event.get("pid")
+                self.pid = pid if isinstance(pid, int) and not isinstance(pid, bool) else None
+            elif kind == "check":
+                self.checks[str(event.get("name"))] = str(event.get("status"))
+            elif kind == "run_finished":
+                self.ended = event
+            return
+        agent = self._agent(str(event.get("agent")))
+        if kind == "agent_started":
+            self._asked_for(event)
+            if not self.title:  # `team ask` does not repeat the question at run level
+                self.title = _title(event.get("task"))
+        elif kind == "agent_finished":
+            self._finished(agent, event)
+
+    def _started(self, event: dict[str, Any]) -> None:
+        self.mode = str(event.get("mode") or self.mode)
+        self.started = str(event.get("time") or "") or None
+        pid = event.get("pid")
+        self.pid = pid if isinstance(pid, int) and not isinstance(pid, bool) else None
+        self.title = _title(event.get("question") or event.get("task")) or self.title
+        if event.get("repo"):
+            repo = str(event["repo"])
+            self.project = {"name": str(event.get("name") or Path(repo).name), "path": repo}
+        self.branch = str(event.get("branch") or "")
+        self.base = str(event.get("base") or "")
+        for planned in event.get("tree") or []:  # a swarm names its whole shape up front
+            if isinstance(planned, dict) and planned.get("id"):
+                self._agent(str(planned["id"])).role = str(planned.get("role") or "")
+                self._asked_for(planned)
+
+    def _finished(self, agent: _Agent, event: dict[str, Any]) -> None:
+        calls = [call for call in event.get("calls") or [] if isinstance(call, dict)]
+        cost = _money(event.get("cost_usd"))
+        self.agent_seconds += float(event.get("duration_seconds") or 0)
+        if not self.preview and event.get("ok") and event.get("text"):
+            self.preview = str(event["text"]).strip()[:PREVIEW_CHARS]
+        if calls:
+            agent.used = True
+            if cost is None:  # a partial sum would read as the full cost
+                agent.priced = False
+        if cost is not None:
+            agent.cost += cost
+            agent.estimated = agent.estimated or event.get("cost_source") == "table"
+        for index, call in enumerate(calls):
+            key = (str(call.get("provider") or ""), str(call.get("model") or ""))
+            row = self._usage.setdefault(key, {**dict.fromkeys(_COUNTED, 0), "cost": Decimal(0)})
+            row["calls"] += 1
+            row["input"] += _tokens_read(call)
+            row["output"] += _count(call.get("output"))
+            if index == 0:  # the cost is per answer, not per call: count it once
+                if cost is None:
+                    row["unpriced"] += 1
+                else:
+                    row["cost"] += cost
+                    row["priced"] += 1
+        self.calls += len(calls)
+        self.input_tokens += sum(_tokens_read(call) for call in calls)
+        self.output_tokens += sum(_count(call.get("output")) for call in calls)
+
+    def _outcome(self, state: str) -> str:
+        """Was the result verified? "done" alone does not say.
+
+        ``passed`` means something independent had to pass and did: a build's checks, a
+        workflow's gates, a swarm's check commands. ``unverified`` means it finished and
+        nothing had to.
+        """
+        ended = self.ended
+        if ended is None:
+            return state
+        if self.mode == "flow":
+            return str(ended.get("state") or state)
+        if state != "done":
+            return state
+        if self.mode == "build":
+            return "passed"
+        if not self.checks:
+            return "unverified"
+        return "passed" if all(status == "PASS" for status in self.checks.values()) else "failed"
+
+    def as_dict(self, *, live: bool, modified: float) -> dict[str, Any]:
+        ended = self.ended
+        if ended is None:
+            state = "running" if live else "interrupted"
+        elif ended.get("stopped"):
+            state = "stopped"
+        elif ended.get("state") == "unverified":  # a workflow that finished with no gate passed
+            state = "unverified"
+        else:
+            state = "done" if ended.get("ok") else "failed"
+        begun = _when(self.started)
+        if ended is not None:
+            finish = _when(ended.get("time"))
+        elif begun is not None:  # still going: up to now; cut short: up to its last write
+            finish = datetime.fromtimestamp(time.time() if live else modified, tz=begun.tzinfo)
+        else:
+            finish = None
+        seconds = max(0.0, (finish - begun).total_seconds()) if begun and finish else None
+        used = [agent for agent in self._agents.values() if agent.used]
+        priced = [agent for agent in used if agent.priced]
+        usage = [
+            {
+                "provider": provider,
+                "model": model,
+                "calls": row["calls"],
+                "input": row["input"],
+                "output": row["output"],
+                "cost_usd": str(row["cost"]) if row["priced"] else None,
+                "unpriced": row["unpriced"],
+            }
+            for (provider, model), row in self._usage.items()
+        ]
+        return {
+            "name": self.name,
+            "mode": self.mode,
+            "title": self.title,
+            "state": state,
+            "outcome": self._outcome(state),
+            "reason": (ended or {}).get("reason"),
+            # A workflow keeps a checkpoint, so one that did not finish can be carried on.
+            "resumable": self.mode == "flow"
+            and (state == "interrupted" or bool(ended and ended.get("resumable"))),
+            "ok": bool(ended and ended.get("ok")),
+            "started": self.started,
+            "finished": ended.get("time") if ended else None,
+            "modified": modified,
+            "pid": self.pid,
+            "seconds": None if seconds is None else round(seconds, 1),
+            "agent_seconds": round(self.agent_seconds, 1),
+            "agents": sum(1 for agent in self._agents.values() if agent.role != "plan"),
+            "calls": self.calls,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "cost_usd": str(sum((agent.cost for agent in priced), Decimal(0))) if priced else None,
+            "cost_estimated": any(agent.estimated for agent in priced),
+            "cost_unknown": len(used) - len(priced),
+            "final": (ended or {}).get("final"),
+            "checks": dict(self.checks),
+            "preview": self.preview,
+            "project": self.project,
+            "branch": str((ended or {}).get("branch") or self.branch),
+            "base": self.base,
+            "files_changed": (ended or {}).get("files_changed"),
+            "models": list(self._models),
+            "usage": usage,
+        }
+
+
+class History:
+    """Summaries of every run under one root, kept current by reading only what is new."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._lock = threading.Lock()
+        self._read: dict[str, tuple[int, Summary]] = {}  # run name -> (bytes read, summary)
+
+    def runs(self) -> list[dict[str, Any]]:
+        """Every run, newest first."""
+        if not self.root.is_dir():
+            return []
+        found: list[dict[str, Any]] = []
+        with self._lock:
+            seen = set()
+            for path in self.root.iterdir():
+                log = path / EVENTS_FILE
+                try:
+                    stat = log.stat()
+                except OSError:
+                    continue  # not a run directory
+                seen.add(path.name)
+                summary = self._refresh(path.name, log, stat.st_size)
+                live = summary.ended is None and being_written(log)
+                found.append(summary.as_dict(live=live, modified=stat.st_mtime))
+            for name in set(self._read) - seen:
+                del self._read[name]
+        return sorted(found, key=lambda run: run["name"], reverse=True)
+
+    def get(self, name: str) -> dict[str, Any] | None:
+        return next((run for run in self.runs() if run["name"] == name), None)
+
+    def by_pid(self, pid: int, not_before: str | None = None) -> dict[str, Any] | None:
+        """The run a process wrote. Process numbers are reused, so ``not_before`` narrows it."""
+        earliest = _when(not_before)
+        for run in self.runs():
+            begun = _when(run["started"])
+            if run["pid"] != pid or (earliest and begun and begun < earliest):
+                continue
+            return run
+        return None
+
+    def _refresh(self, name: str, log: Path, size: int) -> Summary:
+        offset, summary = self._read.get(name, (0, Summary(name)))
+        if size < offset:  # the log was replaced: start again
+            offset, summary = 0, Summary(name)
+        if size > offset:
+            try:
+                with log.open("rb") as handle:
+                    handle.seek(offset)
+                    data = handle.read(size - offset)
+            except OSError:
+                data = b""
+            end = data.rfind(b"\n") + 1  # a half-written last line waits for the next call
+            for line in data[:end].splitlines():
+                try:
+                    event = json.loads(line)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if isinstance(event, dict):
+                    summary.feed(event)
+            offset += end
+        self._read[name] = (offset, summary)
+        return summary

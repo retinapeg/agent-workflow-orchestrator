@@ -1,0 +1,420 @@
+"""Turn "what I want done" into a workflow the existing commands can run.
+
+The page asks one question: what do you want to accomplish? This module answers with a
+proposal: which of the tool's ways of working fits, which model does what, the most model calls
+it can make, and the exact request ``launch.start`` is given if the user presses Start.
+
+Nothing here calls a model and nothing is guessed about what the words mean. The proposal
+follows from three plain facts: whether a repository was chosen (then agents change code and
+tests judge it; otherwise they answer), which models are ready on this machine, and how the
+user wants them to work together:
+
+``solo``  one model does the work
+``pair``  one builds, another reviews
+``team``  one plans, several build at the same time on separate branches, each is reviewed by
+          a model from another provider, and whatever fails goes back to its builder
+
+Every one of those is a single ``team build`` (or, with no repository, ``team ask`` or
+``team swarm``), so the steps combine in one run rather than being separate modes.
+"""
+
+from __future__ import annotations
+
+import json
+import shlex
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from . import catalog, launch, projects, registry, workflows
+from .build import WRITERS, BuildJob, parse_agent, preflight
+from .errors import ArenaError
+from .swarm import parse_check
+
+STYLES = ("solo", "pair", "team")
+BUILD_FIRST = ("codex", "claude")  # who builds when both are ready: the cheaper builder first
+ROUNDS = 4
+UNTESTED = "untested=true"  # the check used when the user accepts review alone
+PREFLIGHT_SECONDS = 300
+
+
+def _provider(model: str) -> str:
+    return model.partition(":")[0]
+
+
+def ready_models() -> list[str]:
+    """One usual model for each provider a run started here could reach, builders first."""
+    ready = {item["id"] for item in catalog.providers() if item["ready"]}
+    return [usual_model(name) for name in BUILD_FIRST if name in ready]
+
+
+def usual_model(provider: str) -> str:
+    """The model a provider is used with unless another is named.
+
+    For Codex that is the one its own configuration starts with, so the app agrees with the
+    tool; for Claude Code, Sonnet.
+    """
+    if provider == "codex":
+        listed, default = registry.codex_models()
+        if default:
+            return f"codex:{default}"
+        return listed[0]["id"] if listed else "codex:default"
+    return "claude:sonnet"
+
+
+def can_import(python: str, module: str) -> bool:
+    """Does that interpreter have the module? Asked by running it, the only sure way."""
+    try:
+        done = subprocess.run(
+            [python, "-c", f"import {module}"], capture_output=True, timeout=15, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def _python_tests(repo: Path) -> list[str]:
+    """How to run a Python project's tests with an interpreter that can actually do it.
+
+    A build's checks run in a fresh checkout of the branch, where an untracked virtualenv does
+    not exist, so a project's own interpreter is named by its full path. `python3` is whatever
+    the runs started here will find first on their PATH.
+    """
+    own = repo / ".venv" / "bin" / "python"
+    interpreters = ([str(own)] if own.is_file() else []) + ["python3"]
+    for python in interpreters:
+        if can_import(python, "pytest"):
+            return [f"tests={shlex.quote(python)} -m pytest -q"]
+    # No pytest anywhere: the standard library's runner will do if the tests are written for it.
+    for folder in ("tests", "test"):
+        files = list((repo / folder).glob("test_*.py"))
+        if any("unittest" in file.read_text(encoding="utf-8", errors="replace") for file in files):
+            return [f"tests={shlex.quote(interpreters[0])} -m unittest discover -s {folder} -q"]
+    return []
+
+
+def detect_checks(repo: Path) -> list[str]:
+    """The command that tests this project, if its files say what that is and it can be run."""
+    config = ""
+    for name in ("pyproject.toml", "setup.cfg", "tox.ini"):
+        try:
+            config += (repo / name).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+    python_tests = any(repo.glob("test*/test_*.py")) or any(repo.glob("test_*.py"))
+    if (repo / "pytest.ini").is_file() or (repo / "conftest.py").is_file() or "pytest" in config:
+        python_tests = True
+    if python_tests:
+        found = _python_tests(repo)
+        if found:
+            return found
+    try:
+        scripts = json.loads((repo / "package.json").read_text(encoding="utf-8")).get("scripts")
+    except (OSError, ValueError, AttributeError):
+        scripts = None
+    script = scripts.get("test") if isinstance(scripts, dict) else None
+    if isinstance(script, str) and script.strip() and "no test specified" not in script:
+        return ["tests=npm test --silent"]
+    if (repo / "go.mod").is_file():
+        return ["tests=go test ./..."]
+    if (repo / "Cargo.toml").is_file():
+        return ["tests=cargo test"]
+    try:
+        makefile = (repo / "Makefile").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        makefile = ""
+    if any(line.startswith("test:") for line in makefile.splitlines()):
+        return ["tests=make test"]
+    return []
+
+
+def _lines(value: object) -> list[str]:
+    if isinstance(value, list):
+        return [str(item).strip() for item in value if str(item).strip()]
+    return [line.strip() for line in str(value or "").splitlines() if line.strip()]
+
+
+def _split(value: object) -> list[str]:
+    """Model names given as a list, or as text separated by commas or spaces."""
+    if isinstance(value, str):
+        value = value.replace(",", " ").split()
+    items = value if isinstance(value, list) else []
+    return [str(item).strip() for item in items if str(item).strip()]
+
+
+def _models(body: dict[str, Any]) -> list[str]:
+    """The models the user picked, or the usual ones. Each is ``provider:model``.
+
+    The order they come back in does not depend on the order they were picked in: builders
+    first (Codex before Claude, as the cheaper builder), then anything that can only advise.
+    """
+    chosen = _split(body.get("models"))
+    for model in chosen:
+        parse_agent(model, "model", ("claude", "codex", "anthropic", "openai", "scripted"))
+    unique = list(dict.fromkeys(chosen)) or ready_models()
+    rank = {name: place for place, name in enumerate(BUILD_FIRST)}
+    return sorted(unique, key=lambda model: rank.get(_provider(model), len(rank)))
+
+
+def _style(body: dict[str, Any], models: list[str]) -> str:
+    style = str(body.get("team") or "auto")
+    if style not in (*STYLES, "auto"):
+        raise ArenaError(f"team must be one of auto, {', '.join(STYLES)}")
+    if style == "auto":  # work together when there is someone to work with
+        return "pair" if len(models) > 1 else "solo"
+    return style
+
+
+def _stage(key: str, title: str, who: str, what: str) -> dict[str, str]:
+    return {"key": key, "title": title, "who": who, "what": what}
+
+
+def _names(models: list[str]) -> str:
+    if len(models) < 3:
+        return " and ".join(models)
+    return ", ".join(models[:-1]) + " and " + models[-1]
+
+
+# --------------------------------------------------------------------------- with a repository
+
+
+def _checks_for(root: Path, repo: Path, body: dict[str, Any]) -> tuple[list[str], str]:
+    """The checks to use and where they came from: the user, the last build here, the files."""
+    given = _lines(body.get("checks"))
+    if given:
+        return given, "your command"
+    for project in projects.load(root):
+        if project["path"] == str(repo) and project.get("checks"):
+            return _lines(project["checks"]), "as in the last build here"
+    found = detect_checks(repo)
+    return found, "found in the project" if found else "none"
+
+
+def prepare_workflow(root: Path, body: dict[str, Any]) -> dict[str, Any]:
+    """Resolve a built-in recipe without removing its gates or rewriting saved roles."""
+    name = str(body.get("name") or "")
+    entry = next((item for item in reversed(workflows.listing(root)) if item["name"] == name), None)
+    if entry is None:
+        raise ArenaError(f"unknown workflow {name!r}")
+    repo = str(body.get("repo") or "").strip()
+    spec = entry["spec"]
+    if entry["builtin"]:
+        checks = []
+        if any(n.get("command") == "$checks" for n in spec["nodes"]):
+            checks = _lines(body.get("checks"))
+            if not checks and repo:
+                checks, _ = _checks_for(root, Path(repo).expanduser().resolve(), body)
+            if not checks:
+                raise ArenaError("give this project a check written as name=command")
+            for line in checks:
+                parse_check(line)
+        spec = workflows.fill(spec, workflows.roles(_models(body)), checks)
+    return workflows.check(spec, str(body.get("text") or ""), repo)
+
+
+def _build(root: Path, body: dict[str, Any], text: str, models: list[str]) -> dict[str, Any]:
+    chosen = Path(str(body["repo"]).strip()).expanduser()
+    repo = projects.repository_root(chosen)
+    if repo is None:
+        raise ArenaError(
+            f"{chosen} is not a Git repository. Agents work on a branch of their own, so the "
+            "folder needs Git: run `git init` there and commit once."
+        )
+    writers = [model for model in models if _provider(model) in WRITERS]
+    if not writers:
+        raise ArenaError("to change code, pick at least one Claude Code or Codex model")
+    style = _style(body, models)
+    if style == "pair" and len(models) < 2:
+        style = "solo"
+    rounds = int(body.get("rounds") or ROUNDS)
+    builders = writers if style == "team" else writers[:1]
+    reviewers: list[str] = []
+    if style == "pair":
+        reviewers = [next(m for m in models if m != builders[0])]
+    elif style == "team":
+        reviewers = models
+    # The planner is the first model that is not the first builder: a second pair of eyes.
+    planner = ""
+    if style == "team":
+        planner = next((m for m in models if m != builders[0]), models[0])
+    # Customize: any of the three may be named outright ("" for the last two means nobody).
+    if _split(body.get("agent")):
+        builders = _split(body.get("agent"))
+        for model in builders:
+            parse_agent(model, "builder")
+    if "plan" in body:
+        planner = str(body["plan"] or "").strip()
+    if "review" in body:
+        reviewers = _split(body["review"])
+
+    checks, source = _checks_for(root, repo, body)
+    untested = bool(body.get("untested")) and not checks
+    problems: list[str] = []
+    if not text:
+        problems.append("Say what you want done.")
+    if untested and not reviewers:
+        problems.append(
+            "With no tests and no reviewer nothing would judge the work. Pick a second model or "
+            "give a test command."
+        )
+    elif not checks and not untested:
+        python_tests = any(repo.glob("test*/test_*.py")) or any(repo.glob("test_*.py"))
+        why = (
+            "This project has Python tests, but neither its own .venv nor python3 has pytest, "
+            "so they cannot be run from here."
+            if python_tests
+            else "No test command was found for this project."
+        )
+        problems.append(
+            f"{why} Give the command under Customize (written name=command), or choose to "
+            "rely on the review alone."
+        )
+    for check in checks:
+        parse_check(check)
+
+    stages = []
+    if planner:
+        stages.append(
+            _stage("plan", "Plan", planner, "reads the project and writes one plan for everyone")
+        )
+    if len(builders) > 1:
+        what = "each try it at the same time, on separate branches"
+    else:
+        what = "works on a branch of its own; your files are not touched"
+    stages.append(_stage("build", "Build", _names(builders), what))
+    if checks:
+        shown = "; ".join(check.partition("=")[2] for check in checks)
+        stages.append(_stage("test", "Test", source, f"must pass: {shown}"))
+    else:
+        stages.append(_stage("test", "Test", "none", "nothing is tested: the review decides"))
+    if reviewers:
+        who = "a model from the other provider" if len(reviewers) > 1 else reviewers[0]
+        stages.append(_stage("review", "Review", who, "must approve what passed the tests"))
+    stages.append(
+        _stage("improve", "Improve", f"up to {rounds} rounds", "failures go back to the builder")
+    )
+    stages.append(
+        _stage("result", "Result", "you", "the first attempt to pass waits on a branch for you")
+    )
+    per_round = 1 + (1 if reviewers else 0)
+    request = {
+        "mode": "build",
+        "text": text,
+        "repo": str(repo),
+        "agent": ",".join(builders),
+        "plan": planner,
+        "review": ",".join(reviewers),
+        "builders": len(builders),
+        "rounds": rounds,
+        "checks": "\n".join(checks or [UNTESTED]),
+        "protect": str(body.get("protect") or ""),
+    }
+    if isinstance(body.get("efforts"), dict) and body["efforts"]:
+        # Effort for a seat where it differs from the rest: plan, review, b1, b2, ...
+        request["efforts"] = {str(seat): str(level) for seat, level in body["efforts"].items()}
+    return {
+        "kind": "build",
+        "style": style,
+        "stages": stages,
+        "calls": (1 if planner else 0) + len(builders) * rounds * per_round,
+        "checks": {"lines": checks, "source": source, "untested": untested},
+        "problems": problems,
+        "request": request,
+        "repo": str(repo),
+    }
+
+
+# --------------------------------------------------------------------------- without one
+
+
+def _answer(body: dict[str, Any], text: str, models: list[str]) -> dict[str, Any]:
+    style = _style(body, models)
+    problems = [] if text else ["Say what you want done."]
+    models = sorted(models, key=lambda model: _provider(model) != "claude")  # Claude leads
+    if style == "team":  # a lead, and workers that take the models in turn
+        lead, workers = models[0], ",".join(models)
+        # Customize: either may be named outright.
+        if str(body.get("lead") or "").strip():
+            lead = str(body["lead"]).strip()
+            parse_agent(lead, "lead", ("claude", "codex", "anthropic", "openai", "scripted"))
+        if _split(body.get("workers")):
+            for model in _split(body["workers"]):
+                parse_agent(model, "worker", ("claude", "codex", "anthropic", "openai", "scripted"))
+            workers = ",".join(_split(body["workers"]))
+        layers = str(body.get("layers") or "1,3").replace(" ", "")
+        request: dict[str, Any] = {
+            "mode": "swarm",
+            "text": text,
+            "layers": layers,
+            "models": [lead, workers],
+            "code": body.get("code", True) is not False,
+            "parallel": 3,
+            "max_calls": 200,
+        }
+        shape = launch.plan(request)
+        team = shape["agents"] - 1
+        tools = ", and may run Python" if request["code"] else ""
+        stages = [
+            _stage("plan", "Plan", lead, "splits the question into parts"),
+            _stage("work", "Work", _names(models), f"{team} agents take a part each{tools}"),
+            _stage("result", "Answer", lead, "reads their reports and writes one answer"),
+        ]
+        return {
+            "kind": "swarm",
+            "style": style,
+            "stages": stages,
+            "calls": shape["calls"],
+            "problems": problems,
+            "request": request,
+            "tree": shape["tree"],  # who would be in it, for a picture of the team
+        }
+    asked = models if style == "pair" else models[:1]
+    what = "each answer on their own, side by side" if len(asked) > 1 else "answers"
+    return {
+        "kind": "ask",
+        "style": "pair" if len(asked) > 1 else "solo",
+        "stages": [_stage("work", "Answer", _names(asked), what)],
+        "calls": len(asked),
+        "problems": problems,
+        "request": {
+            "mode": "ask",
+            "text": text,
+            "agents": " ".join(asked),
+            **({"continue": str(body["continue"])} if body.get("continue") else {}),
+        },
+    }
+
+
+def propose(root: Path, body: dict[str, Any]) -> dict[str, Any]:
+    """The workflow that fits this request, ready to start or to adjust."""
+    text = str(body.get("text") or "").strip()
+    models = _models(body)
+    if not models:
+        raise ArenaError(
+            "No model is ready on this Mac. Install and sign in to Claude Code or Codex first."
+        )
+    with_repo = bool(str(body.get("repo") or "").strip())
+    plan = _build(root, body, text, models) if with_repo else _answer(body, text, models)
+    effort = str(body.get("effort") or "")
+    if effort:
+        plan["request"]["effort"] = effort
+    return {**plan, "models": models, "ready": not plan["problems"]}
+
+
+def try_checks(repo: str, checks: list[str]) -> list[dict[str, str]]:
+    """Run the checks on the project as it is now: no agent, no cost, nothing kept."""
+    top = projects.repository_root(Path(repo).expanduser())
+    if top is None:
+        raise ArenaError(f"{repo} is not a Git repository")
+    if not checks:
+        raise ArenaError("there is no check to try")
+    job = BuildJob(
+        repo=top,
+        task="",
+        agent=("codex", "default"),
+        checks=tuple(parse_check(line) for line in checks),
+        check_timeout=PREFLIGHT_SECONDS,
+    )
+    return [
+        {"name": item.name, "status": item.status, "detail": item.detail} for item in preflight(job)
+    ]

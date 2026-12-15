@@ -1,0 +1,11 @@
+1. morning, figures and "Ready" list: three statistic tiles over a 12-row table with twelve identical Keep pills; a report dashboard: one sentence, package names inline, Keep only on an opened package.
+2. night, pinned card: 180-high status grid, four Pause links, red "Stop everything", limits cut to "pyproj…"; a monitoring panel outweighing Sonnet's question: collapse to one line that opens.
+3. team as opened: sentence card, dock, suggestion and composer take 334 of 772 px; the "joined the conversation" line hides under the toolbar fade: open with the "Bring in a team" bubble visible.
+4. solo to team, Changes: the "4 files, not kept yet" strip and badge vanish when the team joins, Changes says "No changes yet", dock clock reads "11:-1": keep the strip until answered; fix the clock.
+5. inspector (Changes, take, Compare): code cut mid-word at the trailing edge; Compare squeezes two boxed tables into 160 px columns, with two tinted "Keep Take B": wrap code; make Compare a wide sheet.
+6. every moment, suggested reply: blue outlined box, blue text, up to 560 wide and two lines; a web chip competing with the tinted action: grey filled bubble, one line.
+7. every moment, type: off-scale sizes 10.12, 10.5, 11.04, 11.5; supporting text mostly 11 grey; light timestamps about 2.6:1: use 13, 12, 11 only.
+8. team and night, popovers: agent popover's avatar glyph sits off-centre; in dark, text behind shows through; several open left of their anchor: centre it, thicken the material, align to the pressed token.
+9. composer cast and sidebar: five avatars overlap 7 px with no ring, cutting glyphs; live row shows three for five; every earlier title truncated: add a ring; put the date under the title.
+10. new, solo, team, night: new names the project four times, lower 40% empty; "python -m unittest" beside the pass mark; Astra's quote has a coloured left bar; night repeats the "01:00" rule: drop the heading; fold the command; remove the bar.
+Keep: the receipt under a "to Astra" bubble: "Delivered, Astra will read this at its next step", then "Read 11:03".

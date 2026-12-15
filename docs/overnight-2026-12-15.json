@@ -1,0 +1,42 @@
+{
+  "command": ".venv/bin/python tools/stagecheck/endurance.py --seconds 28800",
+  "scope": "Disposable app home, real process and command checks, two local stand-in CLIs",
+  "exit_code": 0,
+  "began": "2026-12-14T23:36:54+00:00",
+  "finished": "2026-12-15T07:37:02+00:00",
+  "source": "a0c1a67eb7621bcc433383d90054eacbe4659b7bdb7675d324a011e40da6d95d",
+  "revision": "08f22895",
+  "result": "passed",
+  "elapsed_seconds": 28808.5,
+  "work_seconds": 28805.429,
+  "resumes": 1,
+  "checks": 16,
+  "stand_in_dispatches": [
+    "plan",
+    "build",
+    "review"
+  ],
+  "provider_calls": 0,
+  "events": 68,
+  "committed_build_reused": true,
+  "fresh_server_readback": true,
+  "progress": [
+    "Scratch app server closed. Interrupted the disposable worker during gate1.",
+    "New worker owns the run. Completed work remains committed.",
+    "2026-12-15T00:06:59+00:00 gates recorded 1 elapsed seconds 1804",
+    "2026-12-15T00:37:00+00:00 gates recorded 2 elapsed seconds 3606",
+    "2026-12-15T01:07:01+00:00 gates recorded 3 elapsed seconds 5407",
+    "2026-12-15T01:37:02+00:00 gates recorded 4 elapsed seconds 7208",
+    "2026-12-15T02:07:03+00:00 gates recorded 5 elapsed seconds 9009",
+    "2026-12-15T02:37:05+00:00 gates recorded 6 elapsed seconds 10810",
+    "2026-12-15T03:07:06+00:00 gates recorded 7 elapsed seconds 12611",
+    "2026-12-15T03:37:07+00:00 gates recorded 8 elapsed seconds 14412",
+    "2026-12-15T04:07:08+00:00 gates recorded 9 elapsed seconds 16213",
+    "2026-12-15T04:37:09+00:00 gates recorded 10 elapsed seconds 18015",
+    "2026-12-15T05:07:10+00:00 gates recorded 11 elapsed seconds 19816",
+    "2026-12-15T05:37:11+00:00 gates recorded 12 elapsed seconds 21617",
+    "2026-12-15T06:07:13+00:00 gates recorded 13 elapsed seconds 23418",
+    "2026-12-15T06:37:14+00:00 gates recorded 14 elapsed seconds 25220",
+    "2026-12-15T07:07:15+00:00 gates recorded 15 elapsed seconds 27021"
+  ]
+}

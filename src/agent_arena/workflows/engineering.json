@@ -1,0 +1,20 @@
+{
+  "name": "Engineering",
+  "about": "One plans, one builds, your tests judge, another reviews. What fails goes back to the builder.",
+  "nodes": [
+    {"id": "plan", "kind": "plan", "model": "$planner"},
+    {"id": "build", "kind": "build", "model": "$builder"},
+    {"id": "tests", "kind": "check", "command": "$checks"},
+    {"id": "review", "kind": "review", "model": "$reviewer"},
+    {"id": "deliver", "kind": "deliver"}
+  ],
+  "edges": [
+    {"from": "plan", "to": "build"},
+    {"from": "build", "to": "tests"},
+    {"from": "tests", "to": "review", "when": "pass"},
+    {"from": "tests", "to": "build", "when": "fail", "max": 3},
+    {"from": "review", "to": "deliver", "when": "approved"},
+    {"from": "review", "to": "build", "when": "refused", "max": 2}
+  ],
+  "limits": {"minutes": 90, "calls": 30}
+}

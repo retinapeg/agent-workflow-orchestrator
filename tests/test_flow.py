@@ -1,0 +1,1491 @@
+"""``team flow`` with stand-in agents: no model is called.
+
+Agents that only talk are the ``scripted`` provider, replaying what the test gives them. Agents
+that change files are a stand-in ``codex`` on the PATH, as in ``test_build.py``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_arena import cli, flow
+from agent_arena.errors import ArenaError
+from agent_arena.events import read_events
+from agent_arena.history import History
+from agent_arena.runs import post, request_stop
+
+PY = sys.executable
+FAKE_CODEX = '''#!{python}
+"""A stand-in for the Codex CLI: reads the prompt, edits files in the directory it is given."""
+import json, os, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+work = Path(args[args.index("--cd") + 1])
+prompt = sys.stdin.read()
+reply = "done"
+{behaviour}
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": reply}}}}))
+print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 1, "output_tokens": 1}}}}))
+'''
+RIGHT_ON_SECOND_TRY = """
+(work / "answer.txt").write_text("right" if "Why the work came back" in prompt else "wrong")
+"""
+RIGHT_AT_ONCE = """
+(work / "answer.txt").write_text("right")
+"""
+IS_RIGHT = f"{PY} -c \"import sys; sys.exit(open('answer.txt').read() != 'right')\""
+IS_42 = f"{PY} -c \"import sys; sys.exit(open('final.txt').read().strip() != '42')\""
+APPROVE = '{"approved": true, "findings": []}'
+
+
+def refuse(why: str) -> str:
+    return json.dumps({"approved": False, "findings": [why]})
+
+
+def sh(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True
+    ).stdout
+
+
+@pytest.fixture(autouse=True)
+def no_prices(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_PRICING_FILE", str(tmp_path / "no-pricing.toml"))
+    for key in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
+        monkeypatch.setenv(key, "Test")
+    for key in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.setenv(key, "test@localhost")
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    path = tmp_path / "project"
+    (path / "tests").mkdir(parents=True)
+    (path / "README.md").write_text("# project\n")
+    (path / "tests" / "test_it.py").write_text("def test_it():\n    assert True\n")
+    sh(path, "init", "-q", "-b", "main")
+    sh(path, "add", "-A")
+    sh(path, "commit", "-q", "-m", "start")
+    return path
+
+
+def install_codex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, behaviour: str) -> Path:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    fake = bin_dir / "codex"
+    fake.write_text(FAKE_CODEX.format(python=PY, behaviour=behaviour))
+    fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+    if str(bin_dir) not in os.environ["PATH"].split(os.pathsep):
+        monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return bin_dir
+
+
+def go(
+    tmp_path: Path, capsys: Any, spec: dict[str, Any], *extra: str
+) -> tuple[int, dict[str, Any]]:
+    path = tmp_path / "flow.json"
+    path.write_text(json.dumps(spec))
+    code = cli.main(["flow", str(path), "--out", str(tmp_path / "runs"), "--json", *extra])
+    return code, json.loads(capsys.readouterr().out)
+
+
+def resume(tmp_path: Path, capsys: Any, run_dir: str, *extra: str) -> tuple[int, dict[str, Any]]:
+    code = cli.main(
+        ["flow", "--resume", run_dir, "--out", str(tmp_path / "runs"), "--json", *extra]
+    )
+    return code, json.loads(capsys.readouterr().out)
+
+
+def events(result: dict[str, Any]) -> list[dict[str, Any]]:
+    return list(read_events(Path(result["run_dir"]) / "events.jsonl"))
+
+
+def steps(result: dict[str, Any]) -> list[tuple[str, str, int, str]]:
+    """Each finished step: its name, its take, which visit, and how it came out."""
+    return [
+        (e["step"], e["lane"], e["visit"], e["outcome"])
+        for e in events(result)
+        if e["kind"] == "step_finished"
+    ]
+
+
+def answer(*replies: str) -> dict[str, Any]:
+    return {"id": "answer", "kind": "agent", "model": "scripted", "script": list(replies)}
+
+
+LOOP = [
+    {"from": "answer", "to": "verify"},
+    {"from": "verify", "to": "answer", "when": "fail", "max": 2},
+    {"from": "verify", "to": "deliver", "when": "pass"},
+]
+
+
+# --------------------------------------------------------------------------- answers
+
+
+def test_one_agent_finishes_unverified_because_nothing_had_to_pass(
+    tmp_path: Path, capsys: Any
+) -> None:
+    spec = {"task": "What is six times seven?", "nodes": [answer("It is 42.\nFINAL ANSWER: 42")]}
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 4 and result["state"] == "unverified" and not result["ok"]
+    assert "nothing in this workflow had to pass" in result["reason"]
+    run_dir = Path(result["run_dir"])
+    assert "42" in (run_dir / "answer.md").read_text()
+    assert (run_dir / "final.txt").read_text() == "42\n"
+    log = events(result)
+    assert log[0]["kind"] == "run_started" and log[0]["mode"] == "flow"
+    assert log[0]["spec"]["nodes"][0] == {
+        "id": "answer",
+        "kind": "agent",
+        "model": "scripted:default",
+        "script": ["It is 42.\nFINAL ANSWER: 42"],
+    }
+    assert steps(result) == [("answer", "", 1, "pass")]
+    # everything the agent did says which step it belongs to
+    started = next(e for e in log if e["kind"] == "agent_started")
+    assert (started["agent"], started["step"], started["visit"]) == ("answer-1", "answer", 1)
+    assert log[-1]["kind"] == "run_finished" and log[-1]["state"] == "unverified"
+    assert [e["seq"] for e in log] == list(range(1, len(log) + 1))
+
+
+def test_a_failed_verification_sends_the_answer_back_and_then_it_is_verified(
+    tmp_path: Path, capsys: Any
+) -> None:
+    spec = {
+        "task": "What is six times seven?",
+        "nodes": [
+            answer("FINAL ANSWER: 41", "FINAL ANSWER: 42"),
+            {"id": "verify", "kind": "verify", "command": IS_42},
+            {"id": "deliver", "kind": "deliver"},
+        ],
+        "edges": LOOP,
+    }
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 0 and result["state"] == "passed" and result["ok"]
+    assert result["gates"] == {"verify": "pass"} and result["final"] == "42"
+    assert steps(result) == [
+        ("answer", "", 1, "pass"),
+        ("verify", "", 1, "fail"),
+        ("answer", "", 2, "pass"),
+        ("verify", "", 2, "pass"),
+        ("deliver", "", 1, "pass"),
+    ]
+    second = [e for e in events(result) if e["kind"] == "agent_started"][1]
+    assert "## Why it came back" in second["task"] and "Check `verify` failed" in second["task"]
+    assert "FINAL ANSWER: 41" in second["task"]  # it is shown what it said before
+    checks = [(e["name"], e["status"]) for e in events(result) if e["kind"] == "check"]
+    assert checks == [("verify", "FAIL"), ("verify", "PASS")]
+    facts = (Path(result["run_dir"]) / "summary.md").read_text()
+    assert "Verified: verify" in facts and "Still wrong: nothing known" in facts
+
+
+def test_a_loop_that_never_passes_ends_failed_after_its_last_time_round(
+    tmp_path: Path, capsys: Any
+) -> None:
+    spec = {
+        "task": "What is six times seven?",
+        "nodes": [
+            answer("FINAL ANSWER: 41"),
+            {"id": "verify", "kind": "verify", "command": IS_42},
+            {"id": "deliver", "kind": "deliver"},
+        ],
+        "edges": LOOP,
+    }
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 1 and result["state"] == "failed" and result["gates"] == {"verify": "fail"}
+    assert "verify was still failing after going back 2 time(s)" in result["reason"]
+    assert [s for s in steps(result) if s[0] == "verify"] == [
+        ("verify", "", n, "fail") for n in (1, 2, 3)
+    ]
+    assert result["resumable"]
+
+
+def test_a_model_can_be_the_verifier_and_a_verdict_that_cannot_be_read_is_not_a_pass(
+    tmp_path: Path, capsys: Any
+) -> None:
+    def spec(*verdicts: str) -> dict[str, Any]:
+        judge = {"id": "verify", "kind": "verify", "model": "scripted", "script": list(verdicts)}
+        return {
+            "task": "q",
+            "nodes": [answer("first", "second"), judge, {"id": "deliver", "kind": "deliver"}],
+            "edges": LOOP,
+        }
+
+    code, result = go(tmp_path, capsys, spec(refuse("the sign is wrong"), APPROVE))
+    assert code == 0 and result["state"] == "passed"
+    second = [
+        e for e in events(result) if e["agent"] == "answer-2" and e["kind"] == "agent_started"
+    ]
+    assert (
+        "verify did not approve" in second[0]["task"] and "the sign is wrong" in second[0]["task"]
+    )
+    asked = next(
+        e for e in events(result) if e["agent"] == "verify-1" and e["kind"] == "agent_started"
+    )
+    assert "## The answer to check\nfirst" in asked["task"] and "did not do it" in asked["system"]
+
+    code, result = go(tmp_path, capsys, spec("It all looks fine to me."))
+    assert code == 1 and result["state"] == "failed" and result["gates"] == {"verify": "fail"}
+    assert "gave no verdict that could be read" in result["reason"]
+    asked_twice = [e["agent"] for e in events(result) if e["kind"] == "agent_started"]
+    assert asked_twice == ["answer-1", "verify-1", "verify-1.again"]
+
+
+def test_a_gate_that_never_ran_leaves_the_run_unverified(tmp_path: Path, capsys: Any) -> None:
+    spec = {
+        "task": "q",
+        "nodes": [
+            answer("FINAL ANSWER: 42"),
+            {"id": "first", "kind": "verify", "command": IS_42},
+            {"id": "second", "kind": "verify", "command": IS_42},
+            {"id": "deliver", "kind": "deliver"},
+        ],
+        "edges": [
+            {"from": "answer", "to": "first"},
+            {"from": "first", "to": "deliver", "when": "pass"},
+            {"from": "first", "to": "second", "when": "fail"},
+            {"from": "second", "to": "deliver", "when": "pass"},
+        ],
+    }
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 4 and result["state"] == "unverified"
+    assert result["gates"] == {"first": "pass", "second": "not run"}
+    assert "second never ran" in result["reason"]
+
+
+def test_a_swarm_is_one_step_and_a_summary_can_follow(tmp_path: Path, capsys: Any) -> None:
+    spec = {
+        "task": "Is the ground state unique?",
+        "nodes": [
+            {
+                "id": "team",
+                "kind": "swarm",
+                "model": "scripted",
+                "workers": ["scripted", "scripted"],
+            },
+            {"id": "deliver", "kind": "deliver"},
+            {
+                "id": "morning",
+                "kind": "summary",
+                "model": "scripted",
+                "script": ["Delivered an answer; nothing checked it."],
+            },
+        ],
+        "edges": [{"from": "team", "to": "deliver"}, {"from": "deliver", "to": "morning"}],
+    }
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 4 and result["state"] == "unverified"
+    started = [e["agent"] for e in events(result) if e["kind"] == "agent_started"]
+    assert started[0] == "team-1:plan" and set(started[1:3]) == {"team-1.1", "team-1.2"}
+    assert started[3:] == ["team-1", "morning-1"]
+    assert all(e["step"] == "team" for e in events(result) if e["agent"].startswith("team-1"))
+    assert result["calls"] == 5 and result["summary"] == "Delivered an answer; nothing checked it."
+    record = next(
+        e for e in events(result) if e["agent"] == "morning-1" and e["kind"] == "agent_started"
+    )
+    assert (
+        "Verified: nothing" in record["task"]
+        and "## The answer that was delivered" in record["task"]
+    )
+
+
+# --------------------------------------------------------------------------- limits and carrying on
+
+
+def test_a_run_out_of_budget_is_carried_on_from_its_checkpoint_in_the_same_log(
+    tmp_path: Path, capsys: Any
+) -> None:
+    spec = {
+        "task": "q",
+        "nodes": [
+            answer("FINAL ANSWER: 41", "FINAL ANSWER: 42"),
+            {"id": "verify", "kind": "verify", "command": IS_42},
+            {"id": "deliver", "kind": "deliver"},
+        ],
+        "edges": LOOP,
+        "limits": {"calls": 1},
+    }
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 3 and result["state"] == "out of budget" and result["resumable"]
+    assert "limit of 1 agent calls" in result["reason"]
+    assert steps(result) == [("answer", "", 1, "pass"), ("verify", "", 1, "fail")]
+    before = len(events(result))
+    summary = History(tmp_path / "runs").get(Path(result["run_dir"]).name)
+    assert summary and summary["state"] == "stopped" and summary["outcome"] == "out of budget"
+    assert summary["resumable"]
+
+    # still out of budget unless it is given more
+    assert resume(tmp_path, capsys, result["run_dir"])[1]["state"] == "out of budget"
+    code, again = resume(tmp_path, capsys, result["run_dir"], "--limit", "calls=5")
+    assert code == 0 and again["state"] == "passed" and again["run_dir"] == result["run_dir"]
+    log = events(again)
+    assert [e["seq"] for e in log] == list(range(1, len(log) + 1))  # one log, numbered on
+    assert [e["kind"] for e in log].count("run_resumed") == 2 and len(log) > before
+    assert steps(again)[-3:] == [
+        ("answer", "", 2, "pass"),
+        ("verify", "", 2, "pass"),
+        ("deliver", "", 1, "pass"),
+    ]
+    summary = History(tmp_path / "runs").get(Path(result["run_dir"]).name)
+    assert summary and summary["state"] == "done" and summary["outcome"] == "passed"
+    assert cli.main(["flow", "--resume", result["run_dir"], "--out", str(tmp_path / "runs")]) == 2
+    assert "there is nothing to carry on" in capsys.readouterr().err
+
+
+def test_minutes_and_cycles_are_limits_too(tmp_path: Path, capsys: Any) -> None:
+    spec = {
+        "task": "q",
+        "nodes": [
+            answer("FINAL ANSWER: 41"),
+            {"id": "verify", "kind": "verify", "command": IS_42},
+            {"id": "deliver", "kind": "deliver"},
+        ],
+        "edges": [
+            {"from": "answer", "to": "verify"},
+            {"from": "verify", "to": "answer", "when": "fail", "max": 9},
+            {"from": "verify", "to": "deliver", "when": "pass"},
+        ],
+        "limits": {"cycles": 2},
+    }
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 3 and result["state"] == "out of budget"
+    assert "limit of 2 loop cycles" in result["reason"]
+    assert [s for s in steps(result) if s[0] == "answer"] == [
+        ("answer", "", n, "pass") for n in (1, 2, 3)
+    ]
+
+
+def test_an_agent_that_fails_outright_is_tried_once_more(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    flag = tmp_path / "failed-once"
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        f"""
+flag = Path({str(flag)!r})
+if not flag.exists():
+    flag.write_text("x")
+    sys.exit(7)
+reply = "FINAL ANSWER: 42"
+""",
+    )
+    spec = {"task": "q", "nodes": [{"id": "answer", "kind": "agent", "model": "codex"}]}
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 4 and result["final"] == "42" and result["calls"] == 2
+    tried = [e["agent"] for e in events(result) if e["kind"] == "agent_started"]
+    assert tried == ["answer-1", "answer-1.try2"]
+    assert any("trying again" in e["message"] for e in events(result) if e["kind"] == "note")
+
+
+def wait_for(what: str, test: Any, seconds: float = 30) -> Any:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        found = test()
+        if found:
+            return found
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+def only_run(tmp_path: Path) -> Path:
+    def found() -> Path | None:
+        runs = [p for p in (tmp_path / "runs").glob("*-flow-*") if (p / "events.jsonl").is_file()]
+        return runs[0] if runs else None
+
+    return wait_for("the run to appear", found)
+
+
+def test_stop_ends_a_working_run_cleanly_and_it_can_be_carried_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, "time.sleep(60)")
+    spec = {
+        "task": "q",
+        "nodes": [
+            answer("a first thought"),
+            {"id": "slow", "kind": "agent", "model": "codex"},
+            {"id": "verify", "kind": "verify", "model": "scripted", "script": [APPROVE]},
+        ],
+        "edges": [{"from": "answer", "to": "slow"}, {"from": "slow", "to": "verify"}],
+    }
+    path = tmp_path / "flow.json"
+    path.write_text(json.dumps(spec))
+    codes: list[int] = []
+    worker = threading.Thread(
+        target=lambda: codes.append(
+            cli.main(["flow", str(path), "--out", str(tmp_path / "runs"), "--json"])
+        )
+    )
+    worker.start()
+    run_dir = only_run(tmp_path)
+    wait_for(
+        "the slow step to start",
+        lambda: any(
+            e["kind"] == "agent_started" and e["agent"] == "slow-1"
+            for e in read_events(run_dir / "events.jsonl")
+        ),
+    )
+    began = time.monotonic()
+    request_stop(run_dir)
+    worker.join(timeout=30)
+    assert not worker.is_alive() and time.monotonic() - began < 20
+    result = json.loads(capsys.readouterr().out)
+    assert codes == [3] and result["state"] == "stopped" and result["resumable"]
+    assert steps(result) == [("answer", "", 1, "pass"), ("slow", "", 1, "stopped")]
+
+    install_codex(tmp_path, monkeypatch, 'reply = "a second thought"')
+    code, again = resume(tmp_path, capsys, str(run_dir))
+    assert code == 0 and again["state"] == "passed"
+    # the step that was cut short is done again as the same visit, not counted twice
+    assert steps(again)[-2:] == [("slow", "", 1, "pass"), ("verify", "", 1, "pass")]
+    checked = next(
+        e for e in events(again) if e["agent"] == "verify-1" and e["kind"] == "agent_started"
+    )
+    assert "a second thought" in checked["task"]
+
+
+# --------------------------------------------------------------------------- a repository
+
+
+def build_spec(repo: Path, **build: Any) -> dict[str, Any]:
+    return {
+        "task": "Write the right answer.",
+        "repo": str(repo),
+        "nodes": [
+            {"id": "plan", "kind": "plan", "model": "scripted", "script": ["Write answer.txt."]},
+            {"id": "build", "kind": "build", "model": "codex", **build},
+            {"id": "tests", "kind": "check", "command": IS_RIGHT},
+            {"id": "review", "kind": "review", "model": "scripted", "script": [APPROVE]},
+            {"id": "deliver", "kind": "deliver"},
+        ],
+        "edges": [
+            {"from": "plan", "to": "build"},
+            {"from": "build", "to": "tests"},
+            {"from": "tests", "to": "review", "when": "pass"},
+            {"from": "tests", "to": "build", "when": "fail", "max": 3},
+            {"from": "review", "to": "deliver", "when": "approved"},
+            {"from": "review", "to": "build", "when": "refused", "max": 2},
+        ],
+    }
+
+
+def test_plan_build_check_review_deliver_with_a_failing_check_that_loops(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_ON_SECOND_TRY)
+    head = sh(repo, "rev-parse", "HEAD")
+    code, result = go(tmp_path, capsys, build_spec(repo))
+    assert code == 0 and result["state"] == "passed" and result["files_changed"] == 1
+    assert result["gates"] == {"tests": "pass", "review": "pass"}
+    assert steps(result) == [
+        ("plan", "", 1, "pass"),
+        ("build", "b1", 1, "pass"),
+        ("tests", "b1", 1, "fail"),
+        ("build", "b1", 2, "pass"),
+        ("tests", "b1", 2, "pass"),
+        ("review", "b1", 1, "pass"),
+        ("deliver", "", 1, "pass"),
+    ]
+    run = Path(result["run_dir"]).name
+    assert result["branch"] == f"team/{run}"
+    # the work is on a branch of its own; the checked-out files and HEAD are untouched
+    assert sh(repo, "show", f"{result['branch']}:answer.txt") == "right"
+    assert not (repo / "answer.txt").exists() and sh(repo, "rev-parse", "HEAD") == head
+    assert sh(repo, "status", "--porcelain") == "" and sh(repo, "worktree", "list").count("\n") == 1
+    commits = sh(repo, "log", "--format=%s", f"main..{result['branch']}").split("\n")
+    assert commits[:2] == ["team flow: build, visit 2", "team flow: build, visit 1"]
+    started = {e["agent"]: e for e in events(result) if e["kind"] == "agent_started"}
+    assert list(started) == ["plan-1", "b1.build-1", "b1.build-2", "b1.review-1"]
+    first, second = started["b1.build-1"], started["b1.build-2"]
+    assert (
+        first["access"] == "write"
+        and "## Plan" in first["task"]
+        and "Write answer.txt." in first["task"]
+    )
+    assert "- tests:" in first["task"] and "Why the work came back" not in first["task"]
+    assert "Check `tests` failed (exit 1" in second["task"]
+    assert "+right" in started["b1.review-1"]["task"]  # the reviewer is shown the change
+    summary = History(tmp_path / "runs").get(run)
+    assert summary and summary["mode"] == "flow" and summary["state"] == "done"
+    assert summary["outcome"] == "passed" and summary["branch"] == result["branch"]
+    assert summary["checks"] == {"b1.tests": "PASS"} and summary["project"]["path"] == str(
+        repo.resolve()
+    )
+
+
+def test_a_workflow_can_begin_with_its_build_step(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+    spec = build_spec(repo)
+    spec["nodes"] = spec["nodes"][1:]  # no plan first
+    spec["edges"] = spec["edges"][1:]
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 0 and result["state"] == "passed"
+    assert steps(result)[0] == ("build", "b1", 1, "pass")
+
+
+def test_takes_work_at_once_on_branches_of_their_own_and_one_is_delivered(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+    spec = build_spec(repo, takes=2, models=["codex:one", "codex:two"])
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 0 and result["state"] == "passed"
+    run = Path(result["run_dir"]).name
+    assert result["branch"] in (f"team/{run}-b1", f"team/{run}-b2")
+    lanes = {lane["lane"]: lane for lane in result["lanes"]}
+    assert set(lanes) == {"b1", "b2"} and "parked" in {lane["state"] for lane in lanes.values()}
+    for lane in ("b1", "b2"):  # every branch is kept, whichever was delivered
+        assert sh(repo, "show", f"team/{run}-{lane}:answer.txt") == "right"
+    models = {e["agent"]: e["model"] for e in events(result) if e["kind"] == "agent_started"}
+    assert models["b1.build-1"] == "one" and models["b2.build-1"] == "two"
+    assert sh(repo, "worktree", "list").count("\n") == 1
+
+
+def test_a_refused_review_goes_back_to_the_builder_with_the_findings(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+    spec = build_spec(repo)
+    spec["nodes"][3]["script"] = [refuse("README invents a result"), APPROVE]
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 0 and result["state"] == "passed"
+    assert [s for s in steps(result) if s[0] == "review"] == [
+        ("review", "b1", 1, "fail"),
+        ("review", "b1", 2, "pass"),
+    ]
+    second = next(
+        e for e in events(result) if e["agent"] == "b1.build-2" and e["kind"] == "agent_started"
+    )
+    assert (
+        "review did not approve" in second["task"] and "README invents a result" in second["task"]
+    )
+
+
+def test_a_stronger_model_takes_over_after_repeated_failure(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_ON_SECOND_TRY)
+    spec = build_spec(repo, escalate=[{"after": 1, "model": "codex:stronger", "effort": "high"}])
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 0
+    used = [
+        (e["agent"], e["model"], e["effort"])
+        for e in events(result)
+        if e["kind"] == "agent_started" and ".build-" in e["agent"]
+    ]
+    assert used == [("b1.build-1", "default", None), ("b1.build-2", "stronger", "high")]
+    begun = [e for e in events(result) if e["kind"] == "step_started" and e["step"] == "build"]
+    assert [e["model"] for e in begun] == ["codex:default", "codex:stronger"]
+
+
+def split_spec(repo: Path, behaviour_check: str) -> dict[str, Any]:
+    plan = 'Two files.\n{"parts": ["Write a.txt holding A", "Write b.txt holding B"]}'
+    return {
+        "task": "Write a.txt and b.txt.",
+        "repo": str(repo),
+        "nodes": [
+            {"id": "plan", "kind": "plan", "model": "scripted", "script": [plan]},
+            {"id": "build", "kind": "build", "model": "codex", "takes": 2, "split": True},
+            {"id": "merge", "kind": "merge"},
+            {"id": "both", "kind": "check", "command": behaviour_check},
+            {"id": "deliver", "kind": "deliver"},
+        ],
+        "edges": [
+            {"from": "plan", "to": "build"},
+            {"from": "build", "to": "merge"},
+            {"from": "merge", "to": "both"},
+            {"from": "both", "to": "deliver", "when": "pass"},
+        ],
+    }
+
+
+def test_split_work_is_merged_and_the_merged_result_is_what_gets_checked(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        """
+part = prompt.split("## Your part")[1]
+name = "a.txt" if "a.txt" in part else "b.txt"
+(work / name).write_text(name[0].upper())
+""",
+    )
+    code, result = go(tmp_path, capsys, split_spec(repo, "test -f a.txt -a -f b.txt"))
+    assert code == 0 and result["state"] == "passed" and result["files_changed"] == 2
+    run = Path(result["run_dir"]).name
+    assert result["branch"] == f"team/{run}"
+    assert (
+        sh(repo, "show", f"team/{run}:a.txt") == "A"
+        and sh(repo, "show", f"team/{run}:b.txt") == "B"
+    )
+    assert ("merge", "", 1, "pass") in steps(result) and ("both", "m", 1, "pass") in steps(result)
+    parts = {
+        e["lane"]: e["job"]
+        for e in events(result)
+        if e["kind"] == "step_started" and e["step"] == "build"
+    }
+    assert parts == {"b1": "Write a.txt holding A", "b2": "Write b.txt holding B"}  # its actual job
+    states = {lane["lane"]: lane["state"] for lane in result["lanes"]}
+    assert states == {"b1": "merged", "b2": "merged", "m": "parked"}
+
+
+def test_takes_that_do_not_merge_end_the_run_and_say_which_files(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        """
+part = prompt.split("## Your part")[1]
+(work / "same.txt").write_text("A" if "a.txt" in part else "B")
+""",
+    )
+    code, result = go(tmp_path, capsys, split_spec(repo, "true"))
+    assert code == 1 and result["state"] == "failed"
+    assert "part-2 does not merge with the takes before it" in result["reason"]
+    assert "same.txt" in result["reason"] and sh(repo, "worktree", "list").count("\n") == 1
+
+
+def test_a_note_and_an_edit_sent_while_it_works_are_acted_on_and_answered(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_ON_SECOND_TRY)
+    run_dir = tmp_path / "runs" / "20260101T000000Z-flow-abcdef"
+    run_dir.mkdir(parents=True)
+    sent: dict[str, str] = {}
+
+    def listener(event: dict[str, Any]) -> None:
+        if event["kind"] == "step_finished" and event["step"] == "plan" and not sent:
+            sent["note"] = post(run_dir, "note", "all", "Use lower case.")["id"]
+            sent["edit"] = post(run_dir, "edit", "build", '{"effort": "high"}')["id"]
+            sent["bad"] = post(run_dir, "edit", "build", '{"takes": 3}')["id"]
+            sent["edge"] = post(run_dir, "edit", "tests>build", '{"max": 1}')["id"]
+
+    made = flow.validate(build_spec(repo))
+    base = sh(repo, "rev-parse", "HEAD").strip()
+    result = flow.execute(made, run_dir, repo=repo.resolve(), base=base, listener=listener)
+    assert result["state"] == "passed"
+    log = list(read_events(run_dir / "events.jsonl"))
+    receipts = {
+        e["re"]: (e["state"], e["message"]) for e in log if e["kind"] == "note" and e.get("re")
+    }
+    assert receipts[sent["edit"]] == ("applied", "build: effort is high from its next visit")
+    assert (
+        receipts[sent["bad"]][0] == "refused" and "takes cannot change" in receipts[sent["bad"]][1]
+    )
+    assert receipts[sent["edge"]] == ("applied", "tests to build: at most 1 times")
+    assert receipts[sent["note"]] == ("read", "Use lower case.")
+    builds = [e for e in log if e["kind"] == "agent_started" and ".build-" in e["agent"]]
+    assert [e["effort"] for e in builds] == ["high", "high"]
+    assert "Use lower case." in builds[0]["task"]
+    saved = json.loads((run_dir / "state.json").read_text())
+    assert saved["spec"]["nodes"][1]["effort"] == "high"  # the checkpoint carries the change
+
+
+def test_a_killed_run_is_carried_on_and_what_it_left_running_is_stopped_first(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    marker = tmp_path / "builder.pid"
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        f"""
+(work / "half.txt").write_text("half done")
+Path({str(marker)!r}).write_text(str(os.getpid()))
+time.sleep(300)
+""",
+    )
+    path = tmp_path / "flow.json"
+    path.write_text(json.dumps(build_spec(repo)))
+    process = subprocess.Popen(
+        [PY, "-m", "agent_arena", "flow", str(path), "--out", str(tmp_path / "runs"), "--quiet"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        wait_for("the builder to be at work", marker.exists)
+        builder = int(wait_for("its pid", lambda: marker.read_text().strip()))
+        process.send_signal(signal.SIGKILL)  # no chance to stop anything or write anything
+        process.wait(timeout=10)
+        run_dir = only_run(tmp_path)
+        os.kill(builder, 0)  # the builder it started is still going
+        summary = History(tmp_path / "runs").get(run_dir.name)
+        assert summary and summary["state"] == "interrupted" and summary["resumable"]
+
+        install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+        code, result = resume(tmp_path, capsys, str(run_dir))
+        assert code == 0 and result["state"] == "passed"
+        log = events(result)
+        resumed = next(e for e in log if e["kind"] == "run_resumed")
+        assert resumed["strays"] == 1 and resumed["pid"] == os.getpid()
+        with pytest.raises(ProcessLookupError):
+            os.kill(builder, 0)
+        assert [e["seq"] for e in log] == list(range(1, len(log) + 1))
+        # the plan was not made again; the build that was cut short was done again from clean
+        assert [e["agent"] for e in log if e["kind"] == "agent_started"] == [
+            "plan-1",
+            "b1.build-1",
+            "b1.build-1",
+            "b1.review-1",
+        ]
+        tree = sh(repo, "ls-tree", "-r", "--name-only", result["branch"])
+        assert "answer.txt" in tree and "half.txt" not in tree
+    finally:
+        if process.poll() is None:
+            process.kill()
+        with pytest.raises(OSError):
+            os.kill(int(marker.read_text()), signal.SIGKILL)
+
+
+def test_a_failed_run_is_carried_on_with_its_branch_and_its_commits_kept(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """Carrying on must never begin the takes again: that would throw the work away."""
+    count = 'n = len(list(work.glob("try-*"))) + 1\n(work / f"try-{n}").write_text("x")\n'
+    install_codex(tmp_path, monkeypatch, count + '(work / "answer.txt").write_text("wrong")')
+    spec = build_spec(repo)
+    spec["edges"][3]["max"] = 1
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 1 and result["state"] == "failed" and result["resumable"]
+    assert "tests was still failing after going back 1 time(s)" in result["reason"]
+    branch = f"team/{Path(result['run_dir']).name}"
+    tried = ["team flow: build, visit 2", "team flow: build, visit 1"]
+    assert sh(repo, "log", "--format=%s", f"main..{branch}").split("\n")[:2] == tried
+
+    # Carried on with a builder that gets it right: the loop may go round again, and what
+    # was committed before is still under the new work.
+    install_codex(tmp_path, monkeypatch, count + '(work / "answer.txt").write_text("right")')
+    code, again = resume(tmp_path, capsys, result["run_dir"])
+    assert code == 0 and again["state"] == "passed" and again["branch"] == branch
+    commits = sh(repo, "log", "--format=%s", f"main..{branch}").strip().split("\n")
+    assert commits == ["team flow: build, visit 3", *tried]
+    assert sh(repo, "show", f"{branch}:answer.txt") == "right"
+    files = sh(repo, "ls-tree", "-r", "--name-only", branch).split()
+    assert {"try-1", "try-2", "try-3"} <= set(files)
+    again_steps = steps(again)
+    assert again_steps.count(("plan", "", 1, "pass")) == 1  # not planned again
+    assert ("build", "b1", 3, "pass") in again_steps and ("tests", "b1", 4, "pass") in again_steps
+
+
+def test_one_take_can_be_stopped_and_the_other_is_delivered(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        """
+if "/b1/" in str(work):
+    time.sleep(60)
+(work / "answer.txt").write_text("right")
+""",
+    )
+    path = tmp_path / "flow.json"
+    path.write_text(json.dumps(build_spec(repo, takes=2)))
+    codes: list[int] = []
+    worker = threading.Thread(
+        target=lambda: codes.append(
+            cli.main(["flow", str(path), "--out", str(tmp_path / "runs"), "--json"])
+        )
+    )
+    worker.start()
+    run_dir = only_run(tmp_path)
+    wait_for(
+        "the first take to be building",
+        lambda: any(
+            e["kind"] == "agent_started" and e["agent"] == "b1.build-1"
+            for e in read_events(run_dir / "events.jsonl")
+        ),
+    )
+    post(run_dir, "stop", "b1")
+    worker.join(timeout=40)
+    assert not worker.is_alive()
+    result = json.loads(capsys.readouterr().out)
+    assert codes == [0] and result["state"] == "passed"
+    assert result["branch"] == f"team/{run_dir.name}-b2"
+    lanes = {lane["lane"]: (lane["state"], lane["reason"]) for lane in result["lanes"]}
+    assert lanes["b1"] == ("stopped", "stopped by you") and lanes["b2"][0] == "parked"
+    stopped = [e for e in events(result) if e["kind"] == "note" and e.get("re") == "stop"]
+    assert [(e["seat"], e["state"]) for e in stopped] == [("b1", "stopped")]
+
+
+# --------------------------------------------------------------------------- what is refused
+
+
+def check(spec: dict[str, Any]) -> str:
+    with pytest.raises(ArenaError) as caught:
+        flow.validate(spec)
+    return str(caught.value)
+
+
+def test_a_workflow_is_checked_before_anything_runs(tmp_path: Path) -> None:
+    one = [answer("x")]
+    assert "needs a task" in check({"task": " ", "nodes": one})
+    assert "unknown modle" in check(
+        {"task": "q", "nodes": [{"id": "a", "kind": "agent", "modle": "x"}]}
+    )
+    assert "needs a model" in check({"task": "q", "nodes": [{"id": "a", "kind": "agent"}]})
+    assert "kind must be one of" in check({"task": "q", "nodes": [{"id": "a", "kind": "magic"}]})
+    assert "step id 'b1'" in check({"task": "q", "nodes": [{"id": "b1", "kind": "deliver"}]})
+    assert "two steps are called answer" in check({"task": "q", "nodes": one * 2})
+    orphan = {"task": "q", "nodes": [*one, {"id": "deliver", "kind": "deliver"}]}
+    assert "deliver can never be reached" in check(orphan)
+    gate = {"id": "verify", "kind": "verify", "command": "true"}
+    always = {
+        "task": "q",
+        "nodes": [*one, gate],
+        "edges": [{"from": "answer", "to": "verify"}, {"from": "verify", "to": "answer"}],
+    }
+    assert "verify is a gate" in check(always)
+    branch = {
+        "task": "q",
+        "nodes": [*one, gate],
+        "edges": [{"from": "answer", "to": "verify", "when": "fail"}],
+    }
+    assert "has no failing outcome" in check(branch)
+    both = {"id": "verify", "kind": "verify", "command": "true", "model": "scripted"}
+    assert "give one of them" in check({"task": "q", "nodes": [*one, both]})
+    no_repo = {"task": "q", "nodes": [{"id": "build", "kind": "build", "model": "codex"}]}
+    assert "works in a repository" in check(no_repo)
+    assert "provider must be one of claude, codex" in check(
+        {"task": "q", "repo": ".", "nodes": [{"id": "build", "kind": "build", "model": "openai:x"}]}
+    )
+    assert "must end in a deliver step" in check({**no_repo, "repo": "."})
+    shadowed = {
+        "task": "q",
+        "nodes": [*one, gate, {"id": "deliver", "kind": "deliver"}],
+        "edges": [
+            {"from": "answer", "to": "verify"},
+            {"from": "verify", "to": "answer", "when": "fail"},
+            {"from": "verify", "to": "deliver", "when": "fail"},
+        ],
+    }
+    assert "can never be taken" in check(shadowed)
+    assert "limits: calls must be between" in check(
+        {"task": "q", "nodes": one, "limits": {"calls": 0}}
+    )
+    assert "limits: unknown hours" in check({"task": "q", "nodes": one, "limits": {"hours": 1}})
+
+
+def test_what_a_take_may_and_may_not_do_is_checked(repo: Path) -> None:
+    spec = build_spec(repo)
+    spec["edges"].append({"from": "review", "to": "plan", "when": "refused"})
+    spec["edges"][5]["max"] = 1
+    assert "a take can loop back as far as build, no further" in check(spec)
+    spec = build_spec(repo, split=True, takes=2)
+    assert "split shares the work out" in check(spec)
+    spec = build_spec(repo)
+    spec["nodes"].append({"id": "again", "kind": "build", "model": "codex", "takes": 2})
+    spec["edges"].append({"from": "review", "to": "again", "when": "refused"})
+    spec["edges"].append({"from": "again", "to": "tests"})
+    spec["edges"][5]["max"] = 1
+    assert "only the first build step (build) makes takes" in check(spec)
+
+
+def test_every_loop_is_bounded_and_the_file_can_be_checked_without_running(
+    repo: Path, tmp_path: Path, capsys: Any
+) -> None:
+    spec = build_spec(repo)
+    del spec["edges"][3]["max"]
+    made = flow.validate({**spec, "limits": {"rounds": 4}})
+    assert made.bounds["tests>build:fail"] == 4 and made.bounds["review>build:fail"] == 2
+    assert made.bounds["plan>build:pass"] is None and made.lanes == ("b1",)
+    assert flow.validate(made.spec).spec == made.spec  # what is kept can be read back
+    path = tmp_path / "flow.json"
+    path.write_text(json.dumps(spec))
+    assert cli.main(["flow", str(path), "--check-only"]) == 0
+    said = capsys.readouterr().out
+    assert "tests -> build when it fails, at most 3 times" in said
+    assert "ends passed only if tests, review pass" in said
+    assert not (tmp_path / "runs").exists()
+    path.write_text("{not json")
+    assert cli.main(["flow", str(path)]) == 2 and "not valid JSON" in capsys.readouterr().err
+
+
+def test_a_workflow_that_comes_with_the_tool_is_run_by_name_with_settings_of_your_own(
+    tmp_path: Path, capsys: Any
+) -> None:
+    argv = ["flow", "verified-answer", "--out", str(tmp_path / "runs"), "--json"]
+    assert cli.main(argv) == 2 and "needs a task" in capsys.readouterr().err
+    argv += ["--task", "What is six times seven?"]
+    argv += ["--set", "solve.model=scripted", "--set", 'solve.script=["FINAL ANSWER: 42"]']
+    argv += ["--set", "second.model=scripted", "--set", f"second.script=[{json.dumps(APPROVE)}]"]
+    assert cli.main([*argv, "--set", "nobody.model=scripted"]) == 2
+    assert "no step called nobody" in capsys.readouterr().err
+    assert cli.main(argv) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["state"] == "passed" and result["gates"] == {"second": "pass"}
+    assert result["final"] == "42"
+    assert cli.main(["flow", "no-such-workflow"]) == 2
+    assert "cannot read the workflow" in capsys.readouterr().err
+
+
+def test_the_tools_own_workflows_name_parts_and_each_part_goes_to_a_model_that_is_there() -> None:
+    from agent_arena import workflows
+
+    both = workflows.roles(["codex:astra", "claude:sonnet"])
+    assert (both["builder"], both["planner"], both["reviewer"]) == (
+        "codex:astra",
+        "claude:sonnet",
+        "claude:sonnet",
+    )  # whoever judges is from the other provider
+    assert (both["lead"], both["verifier"]) == ("claude:sonnet", "codex:astra")
+    assert both["builders"] == ["codex:astra", "claude:sonnet"] and len(both["workers"]) == 3
+    alone = workflows.roles(["claude:sonnet"])
+    assert alone["reviewer"] == alone["builder"] == "claude:sonnet"
+    assert alone["builders"] == ["claude:sonnet", "claude:sonnet"]  # two takes all the same
+    with pytest.raises(ArenaError, match="no model is ready"):
+        workflows.roles([])
+
+    named = {entry["name"]: entry for entry in workflows.built_in()}
+    assert {"engineering", "parallel", "swarm", "verified-answer"} <= set(named)
+    spec = named["parallel"]["spec"]
+    checks = ["tests=python3 -m pytest -q", "Lint it=ruff check ."]
+    made = flow.validate({**workflows.fill(spec, both, checks), "task": "t", "repo": "."})
+    assert [node.id for node in made.nodes.values()] == [
+        "plan",
+        "build",
+        "tests",
+        "lint-it",
+        "review",
+        "deliver",
+    ]
+    assert made.nodes["build"].takes == 2 and made.nodes["lint-it"].command == (
+        "ruff",
+        "check",
+        ".",
+    )
+    edges = {(e.source, e.target, e.when) for e in made.edges}
+    assert ("tests", "lint-it", "pass") in edges and ("lint-it", "review", "pass") in edges
+    assert ("tests", "build", "fail") in edges and ("lint-it", "build", "fail") in edges
+    # With nothing to test the work, the review is what stands between a build and delivery.
+    bare = flow.validate({**workflows.fill(spec, both, []), "task": "t", "repo": "."})
+    assert "tests" not in bare.nodes and ("build", "review", "pass") in {
+        (e.source, e.target, e.when) for e in bare.edges
+    }
+    for name in ("engineering", "swarm", "verified-answer"):  # each fills and passes the check
+        filled = workflows.fill(named[name]["spec"], both, ["tests=true"])
+        assert workflows.check(filled)["spec"]["nodes"]
+
+
+def test_a_template_run_from_a_terminal_must_be_given_the_projects_test_command(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    from agent_arena import recipe
+
+    monkeypatch.setattr(recipe, "ready_models", lambda: ["codex:default", "scripted"])
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+    argv = ["flow", "engineering", "--task", "Write the right answer.", "--repo", str(repo)]
+    argv += ["--out", str(tmp_path / "runs"), "--json"]
+    assert cli.main(argv) == 2
+    assert "give it with --set tests.command=" in capsys.readouterr().err
+    reply = f"review.script=[{json.dumps(APPROVE)}]"
+    assert cli.main([*argv, "--set", f"tests.command={IS_RIGHT}", "--set", reply]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["state"] == "passed" and result["gates"] == {"tests": "pass", "review": "pass"}
+    asked = {e["agent"]: e["provider"] for e in events(result) if e["kind"] == "agent_started"}
+    assert asked == {"plan-1": "scripted", "b1.build-1": "codex", "b1.review-1": "scripted"}
+
+
+# --------------------------------------------------------------------------- parts that need others
+#
+# The experiment an outside review ran on the December engine (snapshot d904230e), here on this
+# one. A repository holds schema version 1 and a fixed test that wants version 2 with a client
+# that agrees. Three parts: one changes the schema, one writes the client from the schema it can
+# see, one writes an unrelated note. Only the provider is a stand-in: the client really reads
+# the file in its own checkout.
+
+CONTRACT = (
+    "import unittest\n"
+    "class Contract(unittest.TestCase):\n"
+    "    def test_latest_schema(self):\n"
+    "        from schema import VERSION\n"
+    "        from client import EXPECTED\n"
+    "        self.assertEqual(VERSION, 2)\n"
+    "        self.assertEqual(EXPECTED, VERSION)\n"
+)
+THREE_WORKERS = """
+part = prompt.split("## Your part")[1]
+time.sleep(0.4)  # long enough that work done side by side is seen to overlap
+if "schema.py to version 2" in part:
+    (work / "schema.py").write_text("VERSION = 2\\n")
+elif "client.py" in part:
+    seen = int((work / "schema.py").read_text().split("=")[1])
+    (work / "client.py").write_text(f"EXPECTED = {seen}\\n")
+    reply = f"saw schema version {seen}"
+else:
+    (work / "notes.txt").write_text("Independent.\\n")
+"""
+
+
+@pytest.fixture
+def contract(tmp_path: Path) -> Path:
+    path = tmp_path / "contract"
+    (path / "tests").mkdir(parents=True)
+    (path / "schema.py").write_text("VERSION = 1\n")
+    (path / "tests" / "test_contract.py").write_text(CONTRACT)
+    (path / ".gitignore").write_text("__pycache__/\n")
+    sh(path, "init", "-q", "-b", "main")
+    sh(path, "add", "-A")
+    sh(path, "commit", "-q", "-m", "Schema v1 and a fixed acceptance test")
+    return path
+
+
+def contract_spec(repo: Path, client_needs: list[str]) -> dict[str, Any]:
+    parts = [
+        {"id": "schema", "task": "Set schema.py to version 2.", "files": ["schema.py"]},
+        {
+            "id": "client",
+            "task": "Write client.py: pin EXPECTED to the schema version you can see.",
+            "files": ["client.py"],
+            "context": ["schema.py"],
+            "depends_on": client_needs,
+        },
+        {"id": "notes", "task": "Write an unrelated note in notes.txt.", "files": ["notes.txt"]},
+    ]
+    plan = "Three parts.\n" + json.dumps({"parts": parts})
+    test = f"{PY} -m unittest discover -s tests -q"
+    return {
+        "task": "Make the client and the schema agree on version 2.",
+        "repo": str(repo),
+        "nodes": [
+            {"id": "plan", "kind": "plan", "model": "scripted", "script": [plan]},
+            {"id": "build", "kind": "build", "model": "codex", "takes": 3, "split": True},
+            {"id": "merge", "kind": "merge"},
+            {"id": "contract", "kind": "check", "command": test},
+            {"id": "deliver", "kind": "deliver"},
+        ],
+        "edges": [
+            {"from": "plan", "to": "build"},
+            {"from": "build", "to": "merge"},
+            {"from": "merge", "to": "contract"},
+            {"from": "contract", "to": "deliver", "when": "pass"},
+        ],
+        "limits": {"retries": 0},
+    }
+
+
+def build_times(result: dict[str, Any]) -> dict[str, tuple[str, str]]:
+    """When each take's build began and ended, by the name of its part."""
+    began: dict[str, str] = {}
+    spans: dict[str, tuple[str, str]] = {}
+    for e in events(result):
+        if e["kind"] == "step_started" and e["step"] == "build":
+            began[e["lane"]] = e["time"]
+        elif e["kind"] == "step_finished" and e["step"] == "build":
+            spans[e["lane"]] = (began[e["lane"]], e["time"])
+    names = {lane["lane"]: lane.get("part") or lane["lane"] for lane in result["lanes"]}
+    return {names[lane]: span for lane, span in spans.items()}
+
+
+def said_by(result: dict[str, Any], part: str) -> str:
+    lane = next(lane["lane"] for lane in result["lanes"] if lane.get("part") == part)
+    done = [
+        e
+        for e in events(result)
+        if e["kind"] == "agent_finished" and e["agent"].startswith(f"{lane}.")
+    ]
+    return str(done[-1]["text"])
+
+
+def test_a_part_that_reads_anothers_output_without_depending_on_it_gets_the_old_version(
+    contract: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, THREE_WORKERS)
+    code, result = go(tmp_path, capsys, contract_spec(contract, client_needs=[]))
+    # The client was shown the schema as it stood, and the fixed test caught it.
+    assert said_by(result, "client") == "saw schema version 1"
+    assert code == 1 and result["state"] == "failed" and result["gates"] == {"contract": "fail"}
+    assert not result["branch"]  # nothing stale was delivered
+    failed = next(e for e in events(result) if e["kind"] == "check" and e["status"] == "FAIL")
+    assert failed["name"] == "m.contract"
+    # It was said before any builder was started, naming both parts and the file.
+    log = events(result)
+    warned = [e for e in log if e["kind"] == "note" and e.get("warning") == "handoff"]
+    assert [(e["reader"], e["writer"], e["paths"]) for e in warned] == [
+        ("client", "schema", ["schema.py"])
+    ]
+    assert "add schema to client's depends_on" in warned[0]["message"]
+    first_builder = next(
+        e["seq"] for e in log if e["kind"] == "agent_started" and ".build-" in e["agent"]
+    )
+    assert warned[0]["seq"] < first_builder
+    # All three were side by side.
+    spans = build_times(result)
+    assert max(start for start, _ in spans.values()) < min(end for _, end in spans.values())
+
+
+def test_a_part_that_depends_on_another_starts_from_its_accepted_result_and_the_rest_overlap(
+    contract: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, THREE_WORKERS)
+    code, result = go(tmp_path, capsys, contract_spec(contract, client_needs=["schema"]))
+    assert said_by(result, "client") == "saw schema version 2"
+    assert code == 0 and result["state"] == "passed" and result["gates"] == {"contract": "pass"}
+    log = events(result)
+    assert not [e for e in log if e["kind"] == "note" and e.get("warning") == "handoff"]
+    spans = build_times(result)
+    # The independent part still ran beside the schema; the client waited for the schema.
+    assert max(spans["schema"][0], spans["notes"][0]) < min(spans["schema"][1], spans["notes"][1])
+    assert spans["client"][0] >= spans["schema"][1]
+    # It was released on the schema's recorded revision, and says which.
+    lanes = {lane.get("part"): lane for lane in result["lanes"] if lane.get("part")}
+    schema_tip = sh(contract, "rev-parse", lanes["schema"]["branch"]).strip()
+    assert lanes["client"]["based_on"] == {"schema": schema_tip}
+    released = next(e for e in log if e["kind"] == "note" and e.get("released") == "client")
+    assert released["based_on"] == {"schema": schema_tip}
+    assert sh(contract, "merge-base", "--is-ancestor", schema_tip, lanes["client"]["branch"]) == ""
+    run = Path(result["run_dir"]).name
+    assert sh(contract, "show", f"team/{run}:client.py") == "EXPECTED = 2\n"
+    assert sh(contract, "show", f"team/{run}:notes.txt") == "Independent.\n"
+
+
+def test_the_planner_is_asked_once_to_settle_an_open_handoff_and_a_plan_that_cannot_run_is_refused(
+    contract: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, THREE_WORKERS)
+    loose = contract_spec(contract, client_needs=[])["nodes"][0]["script"][0]
+    tight = contract_spec(contract, client_needs=["schema"])["nodes"][0]["script"][0]
+    spec = contract_spec(contract, client_needs=[])
+    spec["nodes"][0]["script"] = [loose, tight]
+    code, result = go(tmp_path, capsys, spec)
+    assert (
+        code == 0
+        and result["state"] == "passed"
+        and said_by(result, "client") == "saw schema version 2"
+    )
+    log = events(result)
+    asked = [e for e in log if e["kind"] == "agent_started" and e["agent"].startswith("plan-1")]
+    assert [e["agent"] for e in asked] == ["plan-1", "plan-1.again"]
+    assert "## What was wrong with the plan you gave" in asked[1]["task"]
+    assert "add schema to client's depends_on" in asked[1]["task"]
+    assert not [e for e in log if e["kind"] == "note" and e.get("warning") == "handoff"]
+
+    circle = json.loads(tight.split("\n", 1)[1])
+    circle["parts"][0]["depends_on"] = ["client"]
+    spec["nodes"][0]["script"] = ["A plan.\n" + json.dumps(circle)]
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 1 and "wait for each other in a circle" in result["reason"]
+    started = [e["agent"] for e in events(result) if e["kind"] == "agent_started"]
+    assert started == [
+        "plan-1",
+        "plan-1.again",
+    ]  # no builder was started for a plan that cannot run
+
+
+def test_a_part_whose_dependency_failed_is_never_started_and_the_rest_are_not_held_up(
+    contract: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    broken = THREE_WORKERS.replace(
+        '(work / "schema.py").write_text("VERSION = 2\\n")', "sys.exit(7)"
+    )
+    assert broken != THREE_WORKERS
+    install_codex(tmp_path, monkeypatch, broken)
+    code, result = go(tmp_path, capsys, contract_spec(contract, client_needs=["schema"]))
+    assert code == 1 and result["state"] == "failed"
+    lanes = {lane["part"]: lane for lane in result["lanes"]}
+    assert lanes["schema"]["state"] == "failed" and lanes["notes"]["state"] == "parked"
+    assert lanes["client"]["state"] == "failed" and lanes["client"]["builds"] == 0
+    assert "it needs schema, which did not finish" in lanes["client"]["reason"]
+    built = [
+        e["agent"]
+        for e in events(result)
+        if e["kind"] == "agent_started" and ".build-" in e["agent"]
+    ]
+    assert sorted(built) == ["b1.build-1", "b3.build-1"]  # the client's builder was never called
+
+
+def test_a_held_part_is_released_after_the_run_is_stopped_and_carried_on(
+    contract: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    slow = THREE_WORKERS.replace(
+        "time.sleep(0.4)", 'time.sleep(60 if "schema.py to version 2" in part else 0.1)'
+    )
+    install_codex(tmp_path, monkeypatch, slow)
+    path = tmp_path / "flow.json"
+    path.write_text(json.dumps(contract_spec(contract, client_needs=["schema"])))
+    codes: list[int] = []
+    worker = threading.Thread(
+        target=lambda: codes.append(
+            cli.main(["flow", str(path), "--out", str(tmp_path / "runs"), "--json"])
+        )
+    )
+    worker.start()
+    run_dir = only_run(tmp_path)
+    wait_for(
+        "the independent part to be done",
+        lambda: any(
+            e["kind"] == "step_finished" and e["lane"] == "b3"
+            for e in read_events(run_dir / "events.jsonl")
+        ),
+    )
+    request_stop(run_dir)
+    worker.join(timeout=30)
+    stopped = json.loads(capsys.readouterr().out)
+    assert codes == [3] and stopped["state"] == "stopped"
+    states = {lane["part"]: lane["state"] for lane in stopped["lanes"]}
+    assert states == {"schema": "stopped", "client": "held", "notes": "parked"}
+
+    install_codex(tmp_path, monkeypatch, THREE_WORKERS)
+    code, result = resume(tmp_path, capsys, str(run_dir))
+    assert (
+        code == 0
+        and result["state"] == "passed"
+        and said_by(result, "client") == "saw schema version 2"
+    )
+    built = [
+        e["agent"]
+        for e in events(result)
+        if e["kind"] == "agent_started" and ".build-" in e["agent"]
+    ]
+    assert built.count("b3.build-1") == 1  # what was finished is not done again
+
+
+def test_a_pass_counts_only_for_the_version_of_the_work_it_was_given(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """Tests pass, the review sends the work to a fixer, and the fixed work skips the tests."""
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        '(work / "answer.txt").write_text("right")\n'
+        '(work / "more.txt").write_text(str(len(prompt)))\n',
+    )
+    spec = build_spec(repo)
+    spec["nodes"].insert(4, {"id": "fix", "kind": "build", "model": "codex"})
+    spec["nodes"][3]["script"] = [refuse("tidy it"), APPROVE]
+    spec["edges"] = [
+        {"from": "plan", "to": "build"},
+        {"from": "build", "to": "tests"},
+        {"from": "tests", "to": "review", "when": "pass"},
+        {"from": "review", "to": "deliver", "when": "approved"},
+        {"from": "review", "to": "fix", "when": "refused", "max": 2},
+        {"from": "fix", "to": "review"},
+    ]
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 4 and result["state"] == "unverified" and not result["ok"]
+    assert result["gates"] == {"tests": "stale", "review": "pass"}
+    assert "tests passed an earlier version of the work, not the one delivered" in result["reason"]
+    # Sent back through the tests instead, the same work is verified.
+    spec["edges"][5] = {"from": "fix", "to": "tests"}
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 0 and result["gates"] == {"tests": "pass", "review": "pass"}
+
+
+def test_an_answer_changed_after_it_was_verified_is_not_called_verified(
+    tmp_path: Path, capsys: Any
+) -> None:
+    spec = {
+        "task": "q",
+        "nodes": [
+            answer("FINAL ANSWER: 42"),
+            {"id": "second", "kind": "verify", "model": "scripted", "script": [APPROVE]},
+            {"id": "polish", "kind": "agent", "model": "scripted", "script": ["FINAL ANSWER: 43"]},
+            {"id": "deliver", "kind": "deliver"},
+        ],
+        "edges": [
+            {"from": "answer", "to": "second"},
+            {"from": "second", "to": "polish", "when": "approved"},
+            {"from": "polish", "to": "deliver"},
+        ],
+    }
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 4 and result["state"] == "unverified" and result["final"] == "43"
+    assert result["gates"] == {"second": "stale"}
+
+
+def test_a_run_is_worked_by_one_process_at_a_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, "time.sleep(60)")
+    spec = {"task": "q", "nodes": [{"id": "slow", "kind": "agent", "model": "codex"}]}
+    path = tmp_path / "flow.json"
+    path.write_text(json.dumps(spec))
+    worker = threading.Thread(
+        target=lambda: cli.main(["flow", str(path), "--out", str(tmp_path / "runs"), "--json"])
+    )
+    worker.start()
+    try:
+        run_dir = only_run(tmp_path)
+        wait_for("the checkpoint", (run_dir / "state.json").is_file)
+        before = (run_dir / "events.jsonl").read_text()
+        # The friendly refusal: it can be seen to be going.
+        assert cli.main(["flow", "--resume", str(run_dir), "--out", str(tmp_path / "runs")]) == 2
+        assert "is still running" in capsys.readouterr().err
+        # And the one that holds whatever was seen: the claim itself cannot be taken twice.
+        with pytest.raises(ArenaError, match="is being run by another process"):
+            flow.execute(flow.validate({**spec, "task": "q"}), run_dir, repo=None, base="")
+        assert (run_dir / "events.jsonl").read_text().startswith(before)  # nothing was written
+    finally:
+        request_stop(only_run(tmp_path))
+        worker.join(timeout=30)
+    capsys.readouterr()
+    assert not worker.is_alive()
+
+
+def test_a_workflow_that_needs_a_tool_this_machine_lacks_is_refused_before_anything_is_spent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    empty = tmp_path / "empty-bin"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", f"{empty}{os.pathsep}/usr/bin{os.pathsep}/bin")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    spec = {
+        "task": "q",
+        "nodes": [
+            answer("x"),
+            {"id": "second", "kind": "verify", "model": "codex"},
+            {"id": "third", "kind": "verify", "model": "openai:gpt"},
+        ],
+        "edges": [
+            {"from": "answer", "to": "second"},
+            {"from": "second", "to": "third", "when": "pass"},
+        ],
+    }
+    path = tmp_path / "flow.json"
+    path.write_text(json.dumps(spec))
+    assert cli.main(["flow", str(path), "--out", str(tmp_path / "runs")]) == 2
+    said = capsys.readouterr().err
+    assert "cannot start here" in said and "second: the codex command is not installed" in said
+    assert "third: OPENAI_API_KEY is not set" in said
+    assert not (tmp_path / "runs").exists()  # no run was made, and no model was called
+
+
+def test_work_committed_just_before_a_kill_is_not_asked_for_or_committed_again(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        """
+if "## The change" in prompt:
+    time.sleep(60)
+(work / "answer.txt").write_text("right")
+""",
+    )
+    spec = build_spec(repo)
+    spec["nodes"][3] = {"id": "review", "kind": "review", "model": "codex"}
+    path = tmp_path / "flow.json"
+    path.write_text(json.dumps(spec))
+    worker = threading.Thread(
+        target=lambda: cli.main(["flow", str(path), "--out", str(tmp_path / "runs"), "--json"])
+    )
+    worker.start()
+    run_dir = only_run(tmp_path)
+    wait_for(
+        "the review to start",
+        lambda: any(
+            e["kind"] == "agent_started" and e["agent"] == "b1.review-1"
+            for e in read_events(run_dir / "events.jsonl")
+        ),
+    )
+    request_stop(run_dir)
+    worker.join(timeout=30)
+    capsys.readouterr()
+    # As if the kill had come after the build's commit and before that was written down.
+    saved = json.loads((run_dir / "state.json").read_text())
+    lane = saved["walkers"]["b1"]
+    assert lane["cursor"] == "review" and lane["builds"] == 1
+    lane.update(cursor="build", builds=0, visits={}, gates={}, judged={}, built_by=[])
+    (run_dir / "state.json").write_text(json.dumps(saved))
+
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        'review = "## The change" in prompt\n'
+        'reply = json.dumps({"approved": True, "findings": []}) if review else "again"\n'
+        'if not review:\n    (work / "answer.txt").write_text("written twice")\n',
+    )
+    # The interrupted dispatch was the last available call. Recognize the
+    # existing commit and run its checks without re-dispatching a builder.
+    code, limited = resume(
+        tmp_path, capsys, str(run_dir), "--limit", f"calls={saved['spent']['calls']}"
+    )
+    assert code == 3 and limited["state"] == "out of budget"
+    recovered = json.loads((run_dir / "state.json").read_text())["walkers"]["b1"]
+    assert recovered["cursor"] == "review" and recovered["built_by"] == ["codex:default"]
+    code, result = resume(tmp_path, capsys, str(run_dir), "--limit", "calls=10")
+    assert code == 0 and result["state"] == "passed"
+    assert result["independent"] == {"b1.review": False}
+    log = events(result)
+    assert [e["agent"] for e in log if e["kind"] == "agent_started"].count("b1.build-1") == 1
+    assert any(
+        "was already committed when the run was cut short" in e["message"]
+        for e in log
+        if e["kind"] == "note"
+    )
+    assert sh(repo, "show", f"{result['branch']}:answer.txt") == "right"
+    commits = sh(repo, "log", "--format=%s", f"main..{result['branch']}").strip().split("\n")
+    assert commits == ["team flow: build, visit 1"]
+
+
+def test_a_review_by_the_builders_own_provider_is_said_not_to_be_independent(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        """
+if "## The change" in prompt:
+    reply = json.dumps({"approved": True, "findings": []})
+else:
+    (work / "answer.txt").write_text("right")
+    (work / "extra.txt").write_text("not asked for")
+""",
+    )
+    spec = build_spec(repo)
+    spec["nodes"][3] = {"id": "review", "kind": "review", "model": "codex:other"}
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 0 and result["independent"] == {"b1.review": False}
+    assert result["lanes"][0]["built_by"] == ["codex:default"]
+    notes = [e for e in events(result) if e["kind"] == "note" and e.get("warning") == "review"]
+    assert len(notes) == 1 and "a second look, not an independent one" in notes[0]["message"]
+    spec["nodes"][3] = {"id": "review", "kind": "review", "model": "scripted", "script": [APPROVE]}
+    code, result = go(tmp_path, capsys, spec)
+    assert result["independent"] == {"b1.review": True}
+
+
+def test_a_part_that_writes_outside_what_it_declared_is_noticed(
+    contract: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    meddling = (
+        THREE_WORKERS
+        + '\nif "notes.txt" in part:\n    (work / "schema.py").write_text("VERSION = 2\\n")\n'
+    )
+    install_codex(tmp_path, monkeypatch, meddling)
+    code, result = go(tmp_path, capsys, contract_spec(contract, client_needs=["schema"]))
+    warned = [e for e in events(result) if e["kind"] == "note" and e.get("warning") == "undeclared"]
+    assert [(e["part"], e["paths"]) for e in warned] == [("notes", ["schema.py"])]
+    assert "which its part did not say it would write" in warned[0]["message"]
+
+
+def test_set_keeps_words_as_words(tmp_path: Path, capsys: Any) -> None:
+    spec = {"task": "q", "nodes": [answer("x"), {"id": "ok", "kind": "verify", "command": "false"}]}
+    spec["edges"] = [{"from": "answer", "to": "ok"}]
+    path = tmp_path / "flow.json"
+    path.write_text(json.dumps(spec))
+    argv = [
+        "flow",
+        str(path),
+        "--out",
+        str(tmp_path / "runs"),
+        "--json",
+        "--set",
+        "ok.command=true",
+    ]
+    assert cli.main(argv) == 0 and json.loads(capsys.readouterr().out)["gates"] == {"ok": "pass"}

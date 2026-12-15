@@ -1,0 +1,338 @@
+"""Spend, interruption and recursion with local replies. Never open a provider session."""
+
+# ruff: noqa: F811  (fixtures used by name)
+from __future__ import annotations
+
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_arena import flow
+from agent_arena.agents import AgentResult, AgentSpec, claude_argv
+from agent_arena.errors import ArenaError
+
+from .test_flow import (  # noqa: F401
+    APPROVE,
+    RIGHT_AT_ONCE,
+    answer,
+    build_spec,
+    events,
+    go,
+    install_codex,
+    no_prices,
+    repo,
+    resume,
+    sh,
+)
+
+
+def saved(result: dict[str, Any]) -> dict[str, Any]:
+    return json.loads((Path(result["run_dir"]) / "state.json").read_text())
+
+
+def judged(**limits: Any) -> dict[str, Any]:
+    return {
+        "task": "q",
+        "nodes": [
+            answer("42"),
+            {"id": "gate", "kind": "verify", "model": "scripted", "script": [APPROVE]},
+        ],
+        "edges": [{"from": "answer", "to": "gate"}],
+        "limits": limits,
+    }
+
+
+@pytest.mark.parametrize("amount", [0, -1, "Infinity", "NaN", "sNaN", True, "not a number"])
+def test_invalid_dollar_limit_never_reaches_a_provider(amount: Any) -> None:
+    with pytest.raises(ArenaError, match="usd"):
+        flow.validate(judged(usd=amount))
+
+
+def test_unpriceable_later_step_refused_before_the_first_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, "raise AssertionError('unreachable')")
+    spec = judged(usd=1)
+    spec["nodes"][1] = {"id": "gate", "kind": "verify", "model": "codex:unpriced"}
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 3 and result["state"] == "out of budget"
+    assert "codex:unpriced" in result["reason"] and result["calls"] == 0
+    assert not any(e["kind"] == "agent_started" for e in events(result))
+
+
+@pytest.mark.parametrize(
+    "cost,note",
+    [(None, None), ("NaN", None), ("-1", None), ("Infinity", None), ("0.1", "assumed rate")],
+)
+def test_missing_or_invalid_cost_on_a_passing_final_gate_survives_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, cost: str | None, note: str | None
+) -> None:
+    real = flow.run_agent
+
+    def priced(spec: AgentSpec, *args: Any, **kwargs: Any) -> AgentResult:
+        if spec.agent_id.startswith("gate"):
+            return AgentResult(
+                spec.agent_id, True, APPROVE, None, [{}], cost, "cli", cost_note=note
+            )
+        return real(spec, *args, **kwargs)
+
+    monkeypatch.setattr(flow, "run_agent", priced)
+    code, result = go(tmp_path, capsys, judged(usd=1))
+    assert code == 3 and result["state"] == "out of budget" and not result["ok"]
+    assert result["gates"] == {"gate": "pass"} and result["cost_usd"] is None
+    assert saved(result)["spent"]["unpriced"] == 1
+    code, again = resume(tmp_path, capsys, result["run_dir"], "--limit", "usd=1000")
+    assert code == 3 and "unknown cost" in again["reason"].lower() and again["calls"] == 2
+
+
+@pytest.mark.parametrize("source", [None, "estimate", "table"])
+def test_an_amount_without_verified_provenance_stops_the_next_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, source: str | None
+) -> None:
+    def unconfirmed(spec: AgentSpec, *args: Any, **kwargs: Any) -> AgentResult:
+        return AgentResult(spec.agent_id, True, "42", None, [{}], "0", source)
+
+    monkeypatch.setattr(flow, "run_agent", unconfirmed)
+    code, result = go(tmp_path, capsys, judged(usd=1))
+    assert code == 3 and result["calls"] == 1
+    assert "unknown cost" in result["reason"].lower()
+
+
+def test_a_finished_gate_cannot_hide_an_overrun_or_charge_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    budgets = []
+
+    def priced(spec: AgentSpec, *args: Any, **kwargs: Any) -> AgentResult:
+        budgets.append(spec.remaining_usd)
+        return AgentResult(spec.agent_id, True, APPROVE, None, cost_usd="0.30", cost_source="cli")
+
+    monkeypatch.setattr(flow, "run_agent", priced)
+    code, result = go(tmp_path, capsys, judged(usd="0.50", calls=2))
+    assert code == 3 and "exceeded" in result["reason"] and result["cost_usd"] == "0.60"
+    assert resume(tmp_path, capsys, result["run_dir"])[0] == 3
+    assert resume(tmp_path, capsys, result["run_dir"], "--limit", "usd=0.60")[0] == 0
+    assert budgets == ["0.50", "0.20"]
+
+
+def test_a_crash_after_claim_keeps_the_call_and_unknown_charge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    checkpoint = []
+    real = flow.run_agent
+
+    def capture(spec: AgentSpec, *args: Any, **kwargs: Any) -> AgentResult:
+        path = next((tmp_path / "runs").glob("*/state.json"))
+        checkpoint.append(json.loads(path.read_text()))
+        return real(spec, *args, **kwargs)
+
+    monkeypatch.setattr(flow, "run_agent", capture)
+    code, result = go(tmp_path, capsys, judged(calls=1, usd=1))
+    assert code == 3 and len(checkpoint) == 1
+    before = checkpoint[0]
+    assert before["spent"]["calls"] == before["spent"]["pending"] == 1
+    assert before["walkers"][""]["visits"] == {}
+    path = Path(result["run_dir"]) / "state.json"
+    path.write_text(json.dumps(before))
+    code, again = resume(tmp_path, capsys, result["run_dir"], "--limit", "calls=5")
+    assert code == 3 and "unknown cost" in again["reason"] and len(checkpoint) == 1
+    assert saved(again)["spent"]["pending"] == 0 and saved(again)["spent"]["unpriced"] == 1
+
+
+def test_unreported_model_cannot_be_promoted_to_known_cost_by_later_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    def estimate(spec: AgentSpec, *args: Any, **kwargs: Any) -> AgentResult:
+        return AgentResult(
+            spec.agent_id, True, "42", None, [{"model_source": "declared"}], "0.01", "table"
+        )
+
+    monkeypatch.setattr(flow, "run_agent", estimate)
+    code, result = go(tmp_path, capsys, judged(calls=1))
+    assert code == 3
+    code, again = resume(
+        tmp_path, capsys, result["run_dir"], "--limit", "calls=3", "--limit", "usd=1"
+    )
+    assert code == 3 and "unknown cost" in again["reason"] and again["calls"] == 1
+
+
+def test_retry_spends_its_own_slot_and_claude_gets_the_remaining_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    attempts = []
+
+    def fail(spec: AgentSpec, *args: Any, **kwargs: Any) -> AgentResult:
+        attempts.append((spec.agent_id, spec.remaining_usd))
+        return AgentResult(spec.agent_id, False, "", "network", cost_usd="0.01", cost_source="cli")
+
+    monkeypatch.setattr(flow, "run_agent", fail)
+    code, result = go(tmp_path, capsys, judged(usd="0.02", retries=3))
+    assert code == 3 and attempts == [("answer-1", "0.02"), ("answer-1.try2", "0.01")]
+    assert saved(result)["spent"]["pending"] == 0
+    argv = claude_argv(AgentSpec("a", "claude", "haiku", "q", remaining_usd="0.01"))
+    assert argv[argv.index("--max-budget-usd") + 1] == "0.01"
+
+
+def tree(**limits: Any) -> dict[str, Any]:
+    return {
+        "task": "q",
+        "limits": limits,
+        "nodes": [
+            {
+                "id": "team",
+                "kind": "swarm",
+                "model": "scripted",
+                "workers": ["scripted"],
+                "layers": [1, 2, 4],
+            },
+            {"id": "gate", "kind": "verify", "model": "scripted", "script": [APPROVE]},
+        ],
+        "edges": [{"from": "team", "to": "gate"}],
+    }
+
+
+def test_a_recursive_step_counts_every_plan_member_and_synthesis(
+    tmp_path: Path, capsys: Any
+) -> None:
+    code, result = go(tmp_path, capsys, tree(calls=9))
+    assert code == 3 and result["calls"] == 0 and "10 agent calls" in result["reason"]
+    code, result = go(tmp_path, capsys, tree(calls=11))
+    assert code == 0 and result["calls"] == 11
+    parents = {e["agent"]: e["parent"] for e in events(result) if e["kind"] == "agent_started"}
+    assert parents["team-1.1.1"] == "team-1.1" and parents["team-1.2.2"] == "team-1.2"
+    assert parents["team-1.2:plan"] == "team-1.2" and parents["team-1.2"] == "team-1"
+
+
+@pytest.mark.parametrize("layers", [[], [1], [2, 2], [1, 3, 2], [1, False], [1, 64, 64], [1] * 9])
+def test_malformed_or_unbounded_trees_are_refused(layers: list[Any]) -> None:
+    spec = tree()
+    spec["nodes"][0]["layers"] = layers
+    with pytest.raises(ArenaError):
+        flow.validate(spec)
+
+
+def test_hard_budget_serializes_nested_work_and_stops_at_first_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    active = maximum = 0
+    lock = threading.Lock()
+    dispatched = []
+
+    def measured(spec: AgentSpec, *args: Any, **kwargs: Any) -> AgentResult:
+        nonlocal active, maximum
+        with lock:
+            active += 1
+            maximum = max(active, maximum)
+            dispatched.append(spec.agent_id)
+            counter = len(dispatched)
+        time.sleep(0.02)
+        with lock:
+            active -= 1
+        return AgentResult(
+            spec.agent_id,
+            True,
+            '["one","two"]',
+            None,
+            [{}],
+            None if counter == 4 else "0.01",
+            "cli",
+        )
+
+    monkeypatch.setattr(flow, "run_agent", measured)
+    code, result = go(tmp_path, capsys, tree(usd=1, parallel=8))
+    assert code == 3 and maximum == 1 and len(dispatched) == result["calls"] == 4
+    assert "unknown cost" in result["reason"].lower()
+
+
+def test_a_sibling_checkpoint_keeps_the_last_finished_visit(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+    waiting = threading.Event()
+    allow = threading.Event()
+    snapshots = []
+    real_step = flow.Engine._step
+    real_save = flow.Engine._write_state
+
+    def step(engine: flow.Engine, w: flow.Walker, node: Any) -> tuple[str, str]:
+        if node.kind == "build" and w.lane == "b2":
+            assert waiting.wait(15)
+        result = real_step(engine, w, node)
+        if node.kind == "build" and w.lane == "b1":
+            waiting.set()
+            assert allow.wait(15)
+        return result
+
+    def save(engine: flow.Engine, data: dict[str, Any]) -> None:
+        real_save(engine, data)
+        second = data["walkers"].get("b2", {})
+        if waiting.is_set() and not allow.is_set() and second.get("cursor") == "tests":
+            snapshots.append(data["walkers"]["b1"])
+            allow.set()
+
+    monkeypatch.setattr(flow.Engine, "_step", step)
+    monkeypatch.setattr(flow.Engine, "_write_state", save)
+    code, _ = go(tmp_path, capsys, build_spec(repo, takes=2))
+    assert code == 0 and len(snapshots) == 1
+    assert snapshots[0]["cursor"] == "build" and snapshots[0]["builds"] == 0
+    assert "build" not in snapshots[0]["visits"]
+
+
+def test_quota_refusal_pauses_before_retry_or_swarm_fan_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    def refused(spec: AgentSpec, *args: Any, **kwargs: Any) -> AgentResult:
+        return AgentResult(spec.agent_id, False, "", "Codex reported: usage limit reached")
+
+    monkeypatch.setattr(flow, "run_agent", refused)
+    for spec in (tree(retries=4), judged(retries=4)):
+        code, result = go(tmp_path, capsys, spec)
+        assert code == 3 and result["calls"] == 1 and "usage limit" in result["reason"]
+        assert saved(result)["spent"]["quota_pause"] == result["reason"]
+        assert any(e.get("warning") == "quota" for e in events(result))
+
+
+def test_unknown_process_identity_keeps_the_ledger_and_refuses_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "children.json"
+    path.write_text('{"94":""}')
+    monkeypatch.setattr(flow, "_born", lambda pid: "")
+    signals = []
+    monkeypatch.setattr(flow.os, "killpg", lambda pid, action: signals.append(action))
+    with pytest.raises(ArenaError, match="cannot confirm"):
+        flow.Ledger(path).stop_strays()
+    assert signals and set(signals) == {0} and json.loads(path.read_text()) == {"94": ""}
+
+
+def test_dated_prices_are_frozen_across_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    prices = tmp_path / "rates.toml"
+
+    def write_table(rate: int) -> None:
+        prices.write_text(
+            f'[models.x]\nsource="fixture"\nretrieved="2026-12-01"\ninput_per_mtok={rate}\noutput_per_mtok=1\n'
+        )
+
+    write_table(2)
+    seen = []
+
+    def rate(spec: AgentSpec, *args: Any, **kwargs: Any) -> AgentResult:
+        seen.append(kwargs["prices"].models["x"]["input_per_mtok"])
+        return AgentResult(
+            spec.agent_id, True, APPROVE, None, [{"model_source": "reported"}], "0.1", "table"
+        )
+
+    monkeypatch.setattr(flow, "run_agent", rate)
+    code, first = go(tmp_path, capsys, judged(calls=1, usd=1), "--pricing", str(prices))
+    assert code == 3 and saved(first)["pricing"]["sha256"]
+    write_table(500)
+    code, second = resume(
+        tmp_path, capsys, first["run_dir"], "--limit", "calls=2", "--pricing", str(prices)
+    )
+    assert code == 0 and seen == [2, 2] and second["cost_usd"] == "0.2"

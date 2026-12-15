@@ -1,0 +1,204 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_arena import launch, recipe
+from agent_arena.errors import ArenaError
+
+from .conftest import git
+
+CODEX, CLAUDE = "codex:gpt-6.2-astra", "claude:sonnet"
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    path = tmp_path / "shop"
+    (path / "tests").mkdir(parents=True)
+    (path / "shop.py").write_text("def total(items):\n    return sum(items)\n")
+    (path / "tests" / "test_shop.py").write_text(
+        "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_it(self):\n        pass\n"
+    )
+    git(path, "init", "-q", "-b", "main")
+    git(path, "add", "-A")
+    git(path, "commit", "-q", "-m", "start")
+    return path
+
+
+@pytest.fixture(autouse=True)
+def both_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Claude Code and Codex installed; python3 without pytest (the stricter case)."""
+    ready = [{"id": "claude", "ready": True}, {"id": "codex", "ready": True}]
+    monkeypatch.setattr(recipe.catalog, "providers", lambda: ready)
+    monkeypatch.setattr(recipe, "can_import", lambda python, module: False)
+    usual = {"codex": CODEX, "claude": CLAUDE}
+    monkeypatch.setattr(recipe, "usual_model", lambda provider: usual[provider])
+
+
+def propose(tmp_path: Path, **body: Any) -> dict[str, Any]:
+    return recipe.propose(tmp_path / "runs", body)
+
+
+def titles(plan: dict[str, Any]) -> list[str]:
+    return [stage["title"] for stage in plan["stages"]]
+
+
+def test_with_a_repository_the_default_is_one_builder_and_a_reviewer(
+    tmp_path: Path, repo: Path
+) -> None:
+    plan = propose(tmp_path, text="Add a discount", repo=str(repo))
+    assert (plan["kind"], plan["style"], plan["ready"]) == ("build", "pair", True)
+    assert titles(plan) == ["Build", "Test", "Review", "Improve", "Result"]
+    request = plan["request"]
+    assert (request["agent"], request["review"], request["plan"]) == (CODEX, CLAUDE, "")
+    assert request["checks"] == "tests=python3 -m unittest discover -s tests -q"  # no pytest here
+    assert plan["checks"]["source"] == "found in the project" and plan["calls"] == 8
+    assert plan["models"] == [CODEX, CLAUDE] and Path(plan["repo"]).resolve() == repo.resolve()
+
+
+def test_a_team_plans_builds_in_parallel_and_is_reviewed_across_providers(
+    tmp_path: Path, repo: Path
+) -> None:
+    plan = propose(tmp_path, text="Add a discount", repo=str(repo), team="team", rounds=2)
+    assert titles(plan) == ["Plan", "Build", "Test", "Review", "Improve", "Result"]
+    request = plan["request"]
+    assert request["plan"] == CLAUDE  # a second pair of eyes: not the first builder
+    assert request["agent"] == f"{CODEX},{CLAUDE}" and request["builders"] == 2
+    assert request["review"] == f"{CODEX},{CLAUDE}"  # each is reviewed by the other provider
+    assert plan["calls"] == 1 + 2 * 2 * 2
+    # the order the models were picked in does not decide who builds
+    again = propose(tmp_path, text="x", repo=str(repo), team="team", models=[CLAUDE, CODEX])
+    assert again["request"]["agent"] == f"{CODEX},{CLAUDE}"
+    # Effort for a seat that differs is carried into the request and onto the command line.
+    assert "efforts" not in request
+    efforts = {"plan": "high", "b2": "low"}
+    tuned = propose(tmp_path, text="x", repo=str(repo), team="team", efforts=efforts)
+    assert tuned["request"]["efforts"] == efforts
+    argv = launch.command(tmp_path, tuned["request"], tmp_path / "request.md")
+    assert [argv[i + 1] for i, word in enumerate(argv) if word == "--effort-for"] == [
+        "plan=high",
+        "b2=low",
+    ]
+    with pytest.raises(ArenaError, match="a seat is plan, review"):
+        launch.command(tmp_path, {**tuned["request"], "efforts": {"lead": "high"}}, tmp_path)
+
+
+def test_solo_and_explicit_roles(tmp_path: Path, repo: Path) -> None:
+    solo = propose(tmp_path, text="x", repo=str(repo), team="solo")
+    assert titles(solo) == ["Build", "Test", "Improve", "Result"]
+    assert solo["request"]["review"] == ""
+    one = propose(tmp_path, text="x", repo=str(repo), models=CLAUDE)  # nobody to pair with
+    assert one["style"] == "solo" and one["request"]["agent"] == CLAUDE
+    custom = propose(
+        tmp_path, text="x", repo=str(repo), agent="claude:opus, claude:sonnet", plan="", review=""
+    )
+    assert custom["request"]["agent"] == "claude:opus,claude:sonnet"
+    assert custom["request"]["builders"] == 2 and custom["request"]["review"] == ""
+    with pytest.raises(ArenaError, match="provider must be one of"):
+        propose(tmp_path, text="x", repo=str(repo), agent="openai:gpt")  # cannot edit files
+    with pytest.raises(ArenaError, match="Claude Code or Codex"):
+        propose(tmp_path, text="x", repo=str(repo), models=["openai:gpt"])
+
+
+def test_checks_come_from_the_user_then_the_last_build_then_the_files(
+    tmp_path: Path, repo: Path
+) -> None:
+    root = tmp_path / "runs"
+    recipe.projects.remember(root, str(repo), {"checks": ["unit=make test"]})
+    remembered = propose(tmp_path, text="x", repo=str(repo))
+    assert remembered["checks"] == {
+        "lines": ["unit=make test"],
+        "source": "as in the last build here",
+        "untested": False,
+    }
+    mine = propose(tmp_path, text="x", repo=str(repo), checks="a=true\n\nb=false\n")
+    assert mine["checks"]["lines"] == ["a=true", "b=false"]
+    assert mine["checks"]["source"] == "your command"
+    with pytest.raises(ArenaError, match="name=command"):
+        propose(tmp_path, text="x", repo=str(repo), checks="just run the tests")
+
+
+def test_a_project_with_no_runnable_tests_needs_a_command_or_a_reviewer(
+    tmp_path: Path, repo: Path
+) -> None:
+    pytest_style = "def test_it():\n    assert True\n"
+    (repo / "tests" / "test_shop.py").write_text(pytest_style)
+    plan = propose(tmp_path, text="x", repo=str(repo))
+    assert not plan["ready"] and "cannot be run from here" in plan["problems"][0]
+    relying = propose(tmp_path, text="x", repo=str(repo), untested=True)
+    assert relying["ready"] and relying["request"]["checks"] == recipe.UNTESTED
+    assert "nothing is tested" in relying["stages"][1]["what"]
+    alone = propose(tmp_path, text="x", repo=str(repo), untested=True, team="solo")
+    assert not alone["ready"] and "nothing would judge" in alone["problems"][0]
+
+
+def test_detection_prefers_an_interpreter_that_has_pytest(
+    tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    own = repo / ".venv" / "bin" / "python"
+    own.parent.mkdir(parents=True)
+    own.write_text("")
+    monkeypatch.setattr(recipe, "can_import", lambda python, module: python == str(own))
+    assert recipe.detect_checks(repo) == [f"tests={own} -m pytest -q"]
+    monkeypatch.setattr(recipe, "can_import", lambda python, module: python == "python3")
+    assert recipe.detect_checks(repo) == ["tests=python3 -m pytest -q"]
+    node = tmp_path / "web"
+    node.mkdir()
+    (node / "package.json").write_text('{"scripts": {"test": "node --test"}}')
+    assert recipe.detect_checks(node) == ["tests=npm test --silent"]
+    (node / "package.json").write_text('{"scripts": {"build": "tsc"}}')
+    assert recipe.detect_checks(node) == []  # no test script is not a test command
+
+
+def test_without_a_repository_the_models_answer(tmp_path: Path) -> None:
+    both = propose(tmp_path, text="Why is the sky blue?")
+    assert (both["kind"], both["calls"]) == ("ask", 2)
+    asked = {"mode": "ask", "text": "Why is the sky blue?", "agents": f"{CLAUDE} {CODEX}"}
+    assert both["request"] == asked
+    solo = propose(tmp_path, text="Why?", team="solo")
+    assert solo["request"]["agents"] == CLAUDE  # Claude leads when it is there
+    swarm = propose(tmp_path, text="Why?", team="team", layers="1,2", code=False)
+    assert swarm["kind"] == "swarm" and titles(swarm) == ["Plan", "Work", "Answer"]
+    assert swarm["request"]["models"] == [CLAUDE, f"{CLAUDE},{CODEX}"]
+    assert swarm["request"]["code"] is False and swarm["calls"] == 4  # 3 agents and one plan
+    # The proposal says who would be in it, so the team can be drawn before it starts.
+    assert [(row["id"], row["role"]) for row in swarm["tree"]] == [
+        ("lead", "lead"),
+        ("lead.1", "worker"),
+        ("lead.2", "worker"),
+    ]
+    # The lead and the workers can each be named outright.
+    named = propose(tmp_path, text="Why?", team="team", layers="1,2", lead=CODEX, workers=[CLAUDE])
+    assert named["request"]["models"] == [CODEX, CLAUDE]
+    assert [row["provider"] for row in named["tree"]] == ["codex", "claude", "claude"]
+    with pytest.raises(ArenaError, match="lead"):
+        propose(tmp_path, text="Why?", team="team", lead="nobody:x")
+    assert not propose(tmp_path, text=" ")["ready"]
+
+
+def test_nothing_ready_and_bad_input_are_said_plainly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ArenaError, match="not a Git repository"):
+        propose(tmp_path, text="x", repo=str(tmp_path))
+    with pytest.raises(ArenaError, match="team must be one of"):
+        propose(tmp_path, text="x", team="crowd")
+    monkeypatch.setattr(recipe.catalog, "providers", lambda: [])
+    with pytest.raises(ArenaError, match="No model is ready"):
+        propose(tmp_path, text="x")
+
+
+def test_try_checks_runs_them_on_the_project_as_it_is(tmp_path: Path, repo: Path) -> None:
+    import sys
+
+    passing = f"ok={sys.executable} -c pass"
+    failing = f"no={sys.executable} -c \"import sys; sys.exit('broken on purpose')\""
+    results = recipe.try_checks(str(repo), [passing, failing])
+    assert [(item["name"], item["status"]) for item in results] == [("ok", "PASS"), ("no", "FAIL")]
+    assert "broken on purpose" in results[1]["detail"]
+    assert git(repo, "status", "--porcelain") == ""
+    assert git(repo, "worktree", "list").count("\n") == 0  # the scratch checkout is gone
+    with pytest.raises(ArenaError, match="no check"):
+        recipe.try_checks(str(repo), [])

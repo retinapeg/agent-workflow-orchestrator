@@ -40,7 +40,7 @@ from .errors import ArenaError, ProviderError
 from .events import RUN, EventLog, Listener
 from .pricing import PriceTable
 from .process import ProcessRunner, sanitized_environment
-from .providers.api import extract_json_object
+from .replies import extract_json_object
 from .runs import DEFAULT_RUN_ROOT, EVENTS_FILE, cancel_now, new_run_dir, stoppable
 
 FINAL_MARKER = "FINAL ANSWER:"
@@ -181,10 +181,12 @@ def parse_models(values: list[str], depth: int) -> list[list[tuple[str, str]]]:
     return parsed + [parsed[-1]] * (depth - len(parsed))
 
 
-def build_tree(layers: list[int], models: list[list[tuple[str, str]]]) -> Node:
+def build_tree(
+    layers: list[int], models: list[list[tuple[str, str]]], *, root_id: str = "lead"
+) -> Node:
     """Agents in a layer are shared out as evenly as possible among the layer above."""
     provider, model = models[0][0]
-    root = Node("lead", 0, None, provider, model)
+    root = Node(root_id, 0, None, provider, model)
     above = [root]
     for depth, size in enumerate(layers[1:], start=1):
         current: list[Node] = []
@@ -280,10 +282,12 @@ class Swarm:
         scripts: dict[str, tuple[str, ...]] | None = None,
         code: CodeRunner | None = None,
         code_rounds: int = 2,
+        dispatch: Callable[[AgentSpec], AgentResult] | None = None,
     ) -> None:
         if parallel < 1:
             raise ArenaError("--parallel must be at least 1")
         self.root, self.question, self.log = root, question, log
+        self._dispatch = dispatch
         self._gate = threading.BoundedSemaphore(parallel)
         self._runner = runner or ProcessRunner()
         self._prices, self._clients = prices, clients or {}
@@ -295,11 +299,13 @@ class Swarm:
         self._results: list[AgentResult] = []
         # CLI agents can read files where they start. An empty directory keeps them away
         # from whatever is beside the command, such as a file of exact answers.
-        self._agent_dir = Path(tempfile.mkdtemp(prefix="team-swarm-"))
+        self._agent_dir: Path
         self._results_lock = threading.Lock()
 
     def run(self) -> SwarmResult:
-        lead = self._solve(self.root, self.question)
+        with tempfile.TemporaryDirectory(prefix="team-swarm-") as scratch:
+            self._agent_dir = Path(scratch)
+            lead = self._solve(self.root, self.question)
         return SwarmResult(
             ok=lead.ok,
             stopped=self._cancel.is_set(),
@@ -324,13 +330,17 @@ class Swarm:
             script=self._script_for(agent_id),
         )
         with self._gate:  # held only while this one call runs, never while waiting on a team
-            result = run_agent(
-                spec,
-                self.log,
-                runner=self._runner,
-                prices=self._prices,
-                client=self._clients.get(node.provider),
-                cancel=self._cancel,
+            result = (
+                self._dispatch(spec)
+                if self._dispatch
+                else run_agent(
+                    spec,
+                    self.log,
+                    runner=self._runner,
+                    prices=self._prices,
+                    client=self._clients.get(node.provider),
+                    cancel=self._cancel,
+                )
             )
         with self._results_lock:
             self._results.append(result)
@@ -538,10 +548,6 @@ class Settings:
     prices: PriceTable | None = None
     code: CodeRunner | None = None
     code_rounds: int = 2
-    scripts: dict[str, tuple[str, ...]] | None = None  # scripted provider, for tests and demos
-
-
-Scorer = Callable[[SwarmResult], CheckResult]
 
 
 def code_runner_from(args: argparse.Namespace) -> CodeRunner | None:
@@ -576,13 +582,11 @@ def execute(
     settings: Settings,
     *,
     checks: Sequence[CheckSpec] = (),
-    scorer: Scorer | None = None,
     listener: Listener | None = None,
-    label: str = "swarm",
 ) -> tuple[SwarmResult, Path]:
     """Run one swarm to completion in a new run directory, check it, and finish its log."""
 
-    run_dir = new_run_dir(run_root, label)
+    run_dir = new_run_dir(run_root, "swarm")
     (run_dir / "question.md").write_text(question, encoding="utf-8")
     rounds = settings.code_rounds if settings.code else 0
     runner = ProcessRunner()
@@ -610,7 +614,6 @@ def execute(
                 effort=settings.effort,
                 timeout_seconds=settings.timeout_seconds,
                 max_output_tokens=settings.max_output_tokens,
-                scripts=settings.scripts,
                 code=settings.code,
                 code_rounds=settings.code_rounds,
             )
@@ -628,10 +631,6 @@ def execute(
         if result.ok and not result.stopped:
             runner.reset_cancellation()
             result.checks = run_checks(list(checks), run_dir, log, runner, settings.check_timeout)
-            if scorer is not None:
-                scored = scorer(result)
-                log.emit(RUN, "check", name=scored.name, status=scored.status, detail=scored.detail)
-                result.checks.append(scored)
         log.emit(
             RUN,
             "run_finished",

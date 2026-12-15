@@ -1,66 +1,84 @@
-# agent-workflow-orchestrator
+# Agent Workflow Orchestrator
 
-Run coding agents in isolated Git worktrees, and let plain code, not a model, decide what passes.
+The macOS app and its `team` command coordinate Claude Code and Codex on questions and
+engineering projects. Builders work on isolated branches. The engine checks the results
+against explicit gates before delivery.
 
-> **Assistants helping with this repository: read [HANDOFF.md](HANDOFF.md) first.** It holds the
-> current state, what is decided, and the one next step.
+> **Agents start here.** This desktop snapshot lives on `publish/one-desktop-app`.
+> GitHub's default branch `main` contains an earlier application. Read the
+> [working rules](AGENTS.md), then the [current handoff](HANDOFF.md).
+> The [capability matrix](docs/MATRIX.md) records evidence and the
+> [usability audit](docs/USABILITY.md) gives the next acceptance cases.
 
-Claude Code and Codex each build the same task in their own worktree cut from one frozen commit.
-They review each other's diffs. Deterministic checks run in a fresh checkout of every candidate, and
-scoring reads only those check results. A model's review can reject a candidate but can never rescue
-one that fails a required check.
-
-**Status: mid-rebuild (0.4.0).** What works today: `team swarm` (research agents in layers,
-optionally running code, scored by your own checks), `team bench` (accuracy and cost per swarm
-shape), `team watch` (a live local page for any run) and the two build modes, `team hack` and
-`team dev`. See [Roadmap](#roadmap) for what is next.
+The Stage window and `team flow` share one workflow engine. Stage runs editable graphs.
+It does not yet understand a request to design or change a graph. Confirm the project,
+role instructions, checks and applied limits before starting a run.
 
 ## Install
 
-```bash
-pip install -e '.[dev]'
-pytest -q
-```
-
-Python 3.11 or newer. The suite runs offline with scripted providers: no credentials and no model
-calls.
-
-## Try it without credentials
+From this branch, use Python 3.11 or newer. Create a virtual environment only if needed.
 
 ```bash
-python examples/offline/run_demo.py
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[dev]'
+env -u TEAM_LIVE python -m pytest -q
 ```
 
-This creates a throwaway repository, runs two scripted agents through a full build, review and
-check cycle, and prints the report and the audit directory.
+The default tests use stand-ins. The opt-in live tests require signed-in tools and consume
+allowance. See [AGENTS.md](AGENTS.md) before using them. To install the macOS application
+in `~/Applications`, run `team app --install` with the virtual environment active.
 
-## Start from the page, no commands
+## The application
 
-```bash
-team app --install     # once, on macOS: adds a Team icon to ~/Applications
-```
+Open **Agent Workflow Orchestrator** from Spotlight or the Dock. No terminal is needed.
 
-After that, open **Team** from Spotlight like any other application; no terminal is needed.
-`team app` opens the same window from a terminal, and `team watch` opens it as a browser tab.
-The window is Chrome showing a page served by this machine to this machine only.
+- Its screen is **the stage**: the agents of one piece of work as live tiles, grouped into takes
+  and teams. A strip on the left holds what is running or pinned, **History** holds everything
+  else, and a bar at the bottom is where you say what you want.
+- The window is a small native program (`macapp.swift`) that starts a local server
+  (`team app --serve`, `127.0.0.1` only) and shows its page. The server holds nothing that
+  matters: everything it shows is read from the run directories.
+- Choose Direct with **No project** for a question. With a project selected, Direct
+  proposes a build. Engineering, Parallel, Swarm and Continuous open
+  editable workflows. In Custom, add steps, select a step to edit its role and connections,
+  and set a limit on each loop. **Save** keeps the graph, commands and limits while leaving
+  out the top-level task and checkout. **Open** loads it for reuse. Check individual
+  roles for instructions that still refer to a previous task.
+- **Limits** controls minutes, calls, concurrency, retries, loops, USD and context for a
+  workflow. Choose **Apply** before **Validate** and reopen Limits to confirm the
+  values. In a build, enter one tracked file pattern per line to protect the original
+  checks. **Summary** shows gate results, reviewer independence and shared records by step.
+- **Continuous** starts a supervised build with up to 480 minutes and 60 calls. Other
+  workflows can opt in under Limits. It ends on success, an unrecovered failure, a stop or
+  a limit. The worker runs independently of the window. Its supervisor requests macOS
+  idle-sleep prevention and replaces a lost worker at most twice within the same deadline.
+  Keep the Mac powered on. Forced sleep suspends work and shutdown ends it. After an
+  interruption, use **Resume** on the workflow to continue from the last checkpoint.
+- The revision in the header identifies the server at startup. `/api/version` also gives
+  its full Git revision, source status and Python source hash. The model menu shows what
+  the installed tools list. Only **Check selected** makes probe calls. Each consumes
+  allowance. A requested model is confirmed only if the provider reports its identity.
+- The earlier page, with the queue and the usage totals, is still there at `/classic` (in the
+  stage's menu).
+- The application runs the checkout it was installed from, with that shell's `PATH`. Run
+  `team app --install` again after moving the checkout or changing your shell setup.
 
-In the window: Press **New run**, type the question or task, pick the kind of run
-(research swarm, ask several models, or build in a repository), set the shape and the models,
-and press **Start**. The page shows how many agents and model calls the shape means before you
-start, then follows the run live, with a stop button. It starts the same commands described
-below; nothing is available there that the command line lacks.
+## The commands
 
-The page listens on `127.0.0.1` only and refuses requests that do not come from itself.
+| Command | What it does |
+|---|---|
+| `team ask` | One question to one or several agents, side by side. `--continue RUN` carries a conversation on. |
+| `team swarm` | A lead splits a question among workers and writes one answer from their reports. `--code` lets them run Python in a sandbox; `--check` decides if the answer is right. |
+| `team build` | Keeps an agent working in a repository, on its own branch, until your checks pass. `--plan`, `--review` and `--builders N` add a planner, reviewers and parallel attempts. |
+| `team queue` | Several builds one after another, from a TOML file. |
+| `team flow` | A workflow of your own: steps, loops and gates, from a JSON file. See below. |
+| `team context` | Inspect, search, add, export, import or measure shared project records. |
+| `team app` | The application. `--install` builds it. |
+| `team watch` | The same page as a browser tab. |
+| `team worker` | Works through the page's queue. The page starts this itself. |
 
-## Ask several agents the same question
-
-```bash
-team ask "Is the ground state of the 6-site Heisenberg ring unique?" \
-  --agent claude:MODEL --agent codex:MODEL
-```
-
-Each `--agent` is `provider:model`. Every agent's answer prints as it arrives, labelled with the
-agent's id, and the whole run is written to one `events.jsonl`.
+Each agent is written `provider:model`:
 
 | Provider | Runs on | Needs |
 |---|---|---|
@@ -68,128 +86,107 @@ agent's id, and the whole run is written to one `events.jsonl`.
 | `codex` | Codex CLI | your ChatGPT sign-in |
 | `anthropic` | Anthropic API, billed per token | `ANTHROPIC_API_KEY` and `pip install -e '.[api]'` |
 | `openai` | OpenAI API, billed per token | `OPENAI_API_KEY` and `pip install -e '.[api]'` |
-| `scripted` | nothing; replays fixed text | nothing (write it as `--agent scripted`) |
+| `scripted` | nothing; replays fixed text | nothing (for tests) |
 
-Useful options: `--parallel N` (agents running at once, default 3), `--system TEXT`, `--effort`,
-`--timeout SECONDS`, `--pricing FILE`, `--json`.
+Builds start from committed files on separate local branches. Inspect the branch and
+diff before choosing to keep a result. The application does not push the branch.
 
-**Cost.** The Claude Code CLI reports its own cost. For everything else the tool estimates
-what the run would have cost on the API, from token counts and list prices, and marks it
-`≈$0.0123 at API prices`. A subscription run has no marginal cost; the estimate is there so runs
-can be compared.
+## Workflows
 
-- The prices ship in `src/agent_arena/prices.toml`, each with its source and the date it was
-  read. Copy it to `~/.agent-arena/pricing.toml`, or pass `--pricing`, to change or add models.
-- `codex:default` lets Codex pick its model. If its output does not name the model, the call is
-  priced as the table's assumed model and the figure says so
-  (`model not reported; priced as gpt-6.2-sol`). Pin it, for example `codex:gpt-6.2-astra`, to
-  remove the assumption.
-- A model with no price, or a call with a missing token count, is shown as cost unknown, never
-  as zero.
-
-### The event log
-
-Every model call in this project goes through `run_agent` in `agents.py`, and everything an agent
-does is appended to the run's `events.jsonl`, one JSON object per line:
-
-| `kind` | Carries |
-|---|---|
-| `run_started`, `run_finished` | run-level settings and outcome |
-| `agent_started` | provider, model, parent agent, and the system text and task as sent |
-| `text` | a chunk of the agent's answer, in arrival order |
-| `tool` | a tool the agent used |
-| `error` | what went wrong inside the agent |
-| `agent_finished` | ok, final text, per-call token usage, cost, duration |
-
-`seq` increases by one per event across the run, so a viewer can resume from the last number it saw.
-
-## Use it on a real repository
-
-Copy `team.example.toml` to `team.toml`, set the checks for your project, then:
+`team flow FILE.json` runs a graph of steps as one run. The steps are `plan`, `agent`, `swarm`,
+`build`, `check`, `review`, `verify`, `merge`, `deliver` and `summary`; each has its own model,
+effort and instructions. `check`, `review` and `verify` are gates: an edge out of one says
+whether it is taken on a pass or on a failure, which is how a failed test loops back to the
+builder, at most `max` times. `flow.py` starts with a whole example.
 
 ```bash
-team doctor --config team.toml                      # are the agent CLIs installed and signed in?
-team hack "Add a /health endpoint" --repo . --config team.toml
-team dev  task.md --repo . --config team.toml
+team flow verified-answer --task "..."      # comes with the tool: one model answers, another must verify
+team flow my.json --repo ~/code/shop        # a workflow of your own, on a repository
+team flow my.json --check-only              # check it and describe it; run nothing
+team flow my.json --set tests.command='pytest -q' --limit minutes=90
+team flow --resume RUN                      # carry on after a stop, a kill or a limit
 ```
 
-| Command | What it does |
-|---|---|
-| `team ask` | Send one question to several agents at once and watch them answer. |
-| `team build` | Keep an agent working in a repository until your checks pass. `--builders N` runs N attempts at once, each on its own branch, and keeps the one that passes in the fewest rounds. |
-| `team queue` | Run several builds one after another, for unattended work. |
-| `team swarm` | Research mode: agents in layers work one question, scored by your checks. |
-| `team bench` | Generate questions with exact answers, run them at several shapes, report accuracy and cost. `--retries K` adds the matched-budget baseline: K independent single agents and a plurality vote. |
-| `team app` | The page in its own window. `--install` adds a Team icon so no terminal is needed. |
-| `team watch` | The same page as a browser tab: start runs, watch them live, stop them. |
-| `team hack` | Fast mode. One revision round and a 5-minute limit per agent phase by default. |
-| `team dev` | Careful mode. Two revision rounds and a 10-minute limit per agent phase by default. |
-| `team doctor` | Validate the configuration and that each provider is available. |
-| `team status` | State of the latest run. |
-| `team results` | Report for the latest run. |
-| `team open winner\|report` | Open the winning patch or the report. |
-| `team verify RUN` | Verify the SHA-256 manifest of a run's audit directory. |
-| `team integrate RUN` | Create a new branch and worktree holding exactly the winning tree. |
+A run ends in one of five ways, kept apart: **passed** (every gate passed), **unverified**
+(it finished, and nothing had to pass), **failed**, **stopped**, **out of budget**. A model
+never decides which, and a verdict that cannot be read is not a pass. The run writes a
+checkpoint after every step, so one that stopped is carried on from where it was, in the same
+event log. `team flow` runs in the foreground. Launch through Stage for detached supervision.
 
-Both modes run the same checks and the same cross-provider review; they differ in how long and how
-many rounds the agents get. Nothing is ever pushed, and your checked-out branch is never written to. `team integrate` creates a
-new branch for you to inspect and merge yourself.
+A swarm step with `"layers": [1, 2, 4]` has one lead, two sub-leads and four leaves. Each
+lead plans and synthesises. Every dispatch, including nested calls and retries, uses the
+same run limits. A swarm needs a separate gate to produce a verified answer.
+
+**Shared context.** A repository workflow defaults to `"context": "selective"`. Choose
+`all` for all shareable project records or `none` to disable the store for this run.
+Private records are excluded from sharing and export. Claude and Codex can search,
+read and add records through MCP when the step has tool access. `team context measure RUN`
+reports characters prepared per step and provider token counts separately.
+
+**Cost.** Claude Code reports its own cost. For everything else the tool estimates what the run
+would have cost on the API, from token counts and the list prices in
+`src/agent_arena/prices.toml`, and marks it `≈$0.0123 at API prices`. A model with no price is
+shown as cost unknown, never as zero. To change prices, copy that file to
+`~/.agent-arena/pricing.toml` or pass `--pricing`.
+
+With `limits.usd`, the engine checks model prices before dispatch, reserves a call on
+disk and runs one agent at a time. It stops when a charge is missing, estimated from
+incomplete data, or uncertain after interruption. Increasing the limit cannot make an
+unknown charge known. Claude receives the remaining USD limit. A final in-flight call can
+overshoot. This controls API-equivalent spend between calls. It cannot cap subscription
+usage or guarantee a provider-side billing ceiling.
+
+## Where things are kept
+
+Runs live in `~/.team/runs/`, one folder each. A run's `events.jsonl` is the only record of what
+happened: every model call goes through `run_agent` in `agents.py`, and everything an agent does
+is appended there, one JSON object on each line, numbered by `seq`. Anything that shows a run
+(the stage, a terminal, a test) reads that file. `inbox.jsonl` in the same folder is what you
+told the run while it worked; an empty file called `STOP` stops it.
+
+Workflow checkpoints are in `state.json` and a short report is in `summary.md`. The run
+root also holds `_models.json` for local discovery and explicit checks, `_workflows/`
+for saved graphs and `_context/` for project records.
 
 ## What is in the box
 
 | Module | Job |
 |---|---|
-| `process.py` | Run a subprocess in its own process group with timeouts, output caps and clean termination. |
-| `gitops.py` | Private clone, one worktree per agent, a fresh detached worktree per check. |
-| `providers/` | Adapters for Claude Code CLI, Codex CLI, the Anthropic API and the OpenAI API, plus a scripted provider for tests. |
-| `evaluator.py`, `scoring.py` | Run the configured checks and benchmarks; pick the winner from those results alone. |
-| `orchestrator.py` | The build, review, revise and evaluate cycle. |
-| `audit.py` | An append-only `events.jsonl` and a hashed manifest for every run. |
-| `agents.py` | The one model-call boundary: `run_agent` and `run_agents`, streaming into the event log. |
-| `events.py` | The append-only event log every run writes and every viewer reads. |
-| `swarm.py` | The layered plan, work, synthesise and check cycle. |
-| `coderun.py` | Runs agent-written Python under limits, inside the macOS sandbox where there is one. |
-| `bench.py` | Question generators with exact answers, the benchmark runner and its report. |
-| `build.py` | The keep-going loop (`team build`) and the job queue (`team queue`). |
-| `runs.py`, `watch.py`, `watch.html` | Run directories, the stop signal, and the local watch page. |
-| `streams.py`, `pricing.py` | Turn each CLI's event stream into per-call token usage, and price it from a table you supply. |
-| `integration.py` | Materialise a winner into a new branch. |
+| `agents.py`, `streams.py`, `pricing.py` | The one place a model is called, the parsing of each tool's output, and what it cost. |
+| `events.py`, `runs.py`, `history.py` | The event log, run folders with their stop signal and inbox, and a summary of every run. |
+| `ask.py`, `swarm.py`, `build.py` | The three ways of working: side by side, a lead and a team, and build until the checks pass. |
+| `workflow.py`, `flow.py`, `workflows/` | A workflow as written down and the check that it can run; the engine that runs it (`team flow`); the workflows that come with the tool. |
+| `handoffs.py` | What the parts of shared-out work need from each other: which must wait for which, and where a plan leaves that unsaid. |
+| `coderun.py`, `process.py` | Run agent-written Python in the macOS sandbox, and run any process so it can be stopped cleanly. |
+| `registry.py`, `catalog.py` | Local discovery and the results of explicitly selected probes. |
+| `detached.py`, `awake.py` | Bounded worker recovery and idle-sleep prevention. |
+| `context.py`, `context_mcp.py` | Shared project records, export, import, measurement and MCP tools. |
+| `version.py` | Loaded backend revision and source hash. |
+| `launch.py`, `jobs.py`, `recipe.py` | Start a run from the page, the page's queue, and the workflow proposed for a request. |
+| `watch.py`, `stage/`, `watch.html` | The local server, the stage, and the earlier page. |
+| `sessions.py`, `projects.py` | The names, pins and groups you gave runs, and the repositories builds work in. |
+| `app.py`, `macapp.swift` | The installer and the native window. |
+| `replies.py` | Find the JSON in a model's reply. |
 
-More detail: [reference](docs/REFERENCE.md), [audit format](docs/AUDIT_FORMAT.md),
-[provider limits](docs/PROVIDER_LIMITS.md).
+Before a change is called done:
 
-## Roadmap
-
-1. **Done: clear the ground.** One command, one package name, the core only.
-2. **Done: one model boundary.** `run_agent` streams every agent's prompt, output and cost into
-   one event log. Checked live with Claude Code; Codex and the two APIs are tested against recorded
-   streams and still need a live run.
-3. **Done: `team watch`.** A local page that shows the agent tree live, with each agent's
-   output, the running cost and a stop button. The controls for layers and agent counts arrive
-   with swarm mode.
-4. **Done: `team swarm`.** Research mode: agents arranged in configurable layers (for example
-   `1,3,9`), mixing Claude and GPT models, scored by deterministic checks.
-   - Done: `--code` (agents run Python under limits, sandboxed on macOS) and `team bench`
-     (generated questions, exact scoring, accuracy and cost per shape).
-   - `--code` has now run live once (one Claude agent, macOS sandbox). Not yet run against
-     live models: `team bench`, a swarm with `--code`, and the Codex provider.
-5. **Partly done: the keep-going loop.** `team build` and `team queue` run on the new boundary.
-   Done: starting and dialling runs from the watch page.
-   Still to do: fold `hack` and `dev` into it as presets, swarm as a switch inside a build,
-   and Gemini as a provider.
+```bash
+ruff check src tests design && ruff format --check src tests design
+MYPYPATH=src mypy --config-file pyproject.toml src/agent_arena
+node --test tests/js
+pytest -q
+```
 
 ## Earlier work
 
-Until 0.3.2 this repository also held Autobuild (a phone-operated control plane with its own web
-app), a single-agent run mode with a cost ledger, adaptive multi-task loops and a synthetic campaign
-demo. All of it, including the recorded live-run evidence, is preserved at the
-[`archive/autobuild-v0.3.2`](../../tree/archive/autobuild-v0.3.2) branch. The earlier validation log is in
-[docs/VALIDATION.md](docs/VALIDATION.md).
+Earlier implementations remain in Git.
 
-The one recorded live Codex-versus-Claude contest is what motivated the controlled experiment in
-[agent_reliability_lab](https://github.com/retinapeg/agent_reliability_lab): Codex's review caught a
-Unicode lowercasing bug in Claude's first implementation, and Claude fixed it in revision. That is
-one observation, not a rate.
+- The two-agent contest, `team bench` and earlier queue examples are historical.
+  For the earlier code see the [snapshot base](https://github.com/retinapeg/agent-workflow-orchestrator/tree/765904e2c350028aa54aa514b8de737ea4e00f21).
+- [`archive/autobuild-v0.3.2`](https://github.com/retinapeg/agent-workflow-orchestrator/tree/archive/autobuild-v0.3.2) preserves Autobuild.
+- `refactor/desktop-swarm` at `9a10da8` supplied the dispatch accounting and source
+  identification patterns. `recovery/2026-12-12-history-101140` at `d904230e` supplied
+  worker supervision and idle-sleep handling. See HANDOFF.md for the integration decision.
 
 ## License
 

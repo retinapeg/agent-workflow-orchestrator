@@ -1,0 +1,28 @@
+STAGE: WHAT DOES NOT WORK (most severe first)
+
+1. All moments, bench "Several try it" / "A team of teams": dropped on a take, on Opus or on empty stage, each only shows a hint ("Drop it on a job…") even when dropped on exactly that: should change the arrangement, or not be drawn.
+2. Night: no control leads to morning, and cli allowed at night is "Needs you" again in morning: should have an in-app route and carry the answer.
+3. Morning, main action: send one package back, then keep the rest: button stays "Keep the other 1" and does nothing; "Review one by one" is also dead: should finish as "Kept 11".
+4. Team with Take B stopped (Take A chosen, kept): night shows "Take B · Kept"; the "Take A is chosen" card opens nothing.
+5. Team offer, "Start now": identical to "Start at 23:00".
+6. Team, "from the next round" changes never land: new pair member still "Joins from the next round" at outcome; reviewer seat stays "Opus reviews from the next round" though Astra approved; inspector Model swap stays "Sol takes over…" forever (also in new and on night leads); added Haiku still "starts when a take is chosen" after the choice.
+7. Team and night after "Stop everything": notes are still read and answered, and Astra's suggestion is still offered. Night has no "Carry on".
+8. Morning, "Work on it with Sonnet": "Keep all 12" disappears with no way back; a third message repeats the second reply verbatim.
+9. Morning, "Send it back with a note": no cancel on the card; a note addressed to selected Opus became Sol's units note.
+10. Night, note to a team lead: no receipt or change on stage, only in the inspector.
+11. New, after "Just you and me": every message, including "bring in the team", gets the import nudge.
+12. Unscripted questions get an off-topic "Noted…" (solo, night, morning); during Sonnet's offer the reply is not shown on its tile.
+13. Solo after model swap: tile says Opus, inspector and say bar say Sonnet.
+14. Team reached from new shows "Import speed · Earlier", which never happened.
+15. New: receipt time is blank ("Read at ").
+16. Night, first time mark: click does nothing. Morning headline never updates.
+
+PAGE ERRORS: none in any run.
+
+NEVER SETTLES: night loops indefinitely; qc coverage goes 79, 81, 83, then back to 79%.
+
+CLIPPED OR OVERLAPPING: open inspector covers reviewers, chosen place and the two right-hand night teams; zoomed or focused stage text runs under the toolbar readout and rooms strip, cut mid-word, with letters showing left of the strip; code lines in the Take B card are cut mid-token; hints sit on top of tile names.
+
+NOT TESTED: real hover (take "Stop" and team "Pause" are invisible until hovered), real mouse drags (synthetic pointer events only), light appearance.
+
+Pictures and logs were local to the design review and are excluded.

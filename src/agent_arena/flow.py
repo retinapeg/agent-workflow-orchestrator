@@ -1,0 +1,2544 @@
+"""``team flow``: run a workflow, a graph of steps, as one run.
+
+A workflow is a JSON file: what to do, where, the steps (``nodes``) and what follows what
+(``edges``)::
+
+    {
+      "task": "Add discount() to shop.py, with tests.",
+      "repo": "~/code/shop",
+      "nodes": [
+        {"id": "plan",    "kind": "plan",   "model": "claude:opus", "effort": "high"},
+        {"id": "build",   "kind": "build",  "model": "codex:gpt-6.3-astra", "takes": 2},
+        {"id": "tests",   "kind": "check",  "command": "python3 -m pytest -q"},
+        {"id": "review",  "kind": "review", "model": "claude:sonnet"},
+        {"id": "deliver", "kind": "deliver"}
+      ],
+      "edges": [
+        {"from": "plan",   "to": "build"},
+        {"from": "build",  "to": "tests"},
+        {"from": "tests",  "to": "review",  "when": "pass"},
+        {"from": "tests",  "to": "build",   "when": "fail", "max": 3},
+        {"from": "review", "to": "deliver", "when": "approved"},
+        {"from": "review", "to": "build",   "when": "refused", "max": 2}
+      ],
+      "limits": {"minutes": 60, "calls": 30}
+    }
+
+The steps
+---------
+``plan``     one model reads and writes a plan; every later step is given it
+``agent``    one model with a role of your own (``instructions``) and ``access`` none, read or write
+``swarm``    a team inside one step: the ``model`` leads, ``workers`` take a part each
+``build``    a model that changes code, in ``takes`` checkouts at once
+``check``    a ``command`` that must exit 0
+``review``   a model that reads the change and approves or refuses it
+``verify``   the same for any work, an answer included: a ``model``'s verdict or a ``command``
+``merge``    put the takes' branches together into one
+``deliver``  say what the run delivers: a branch, or an answer
+``summary``  a model writes the few lines someone reads afterwards
+
+``check``, ``review`` and ``verify`` are gates. An edge out of a gate says ``when`` it is taken:
+``pass`` (or ``approved``) or ``fail`` (or ``refused``). Any other step has one way on. An edge
+that closes a loop is taken at most ``max`` times (``limits.rounds`` when it does not say); of
+two edges for the same outcome the first that is not used up is taken, which is how a loop
+gives way to something else after its last time round.
+
+Takes
+-----
+With a repository, the first ``build`` step makes one checkout and branch for each take, and
+every step after it runs once in each, at the same time, until ``merge`` or ``deliver``. Without
+``merge`` the first take to reach ``deliver`` is the one delivered and the others stop. Your
+checked-out files are never touched and nothing is pushed. Without a repository there are no
+takes: steps hand their words on, and a ``verify`` step is what stands between an answer and
+calling it verified.
+
+How a run ends
+--------------
+``passed``         it finished and every gate in the workflow passed
+``unverified``     it finished, and nothing had to pass (or a gate never ran)
+``failed``         a step could not do its job, or a gate was still failing
+``stopped``        you stopped it
+``out of budget``  it reached a limit: minutes, calls, cycles or spend
+
+A model never decides this. A verdict that cannot be read is not a pass.
+
+Carrying on
+-----------
+After every step the run writes ``state.json``: where each take is, how often each loop has
+been round, what has been spent. ``team flow --resume RUN`` goes on from there after a stop, a
+kill or a limit, in the same event log. A step that was cut short is done again from the last
+commit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import copy
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import asdict, dataclass, field, replace
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any, TextIO
+
+from . import context as shared
+from . import handoffs, workflows
+from .agents import AgentResult, AgentSpec, quota_refusal, run_agent
+from .ask import LivePrinter, format_usd, load_prices
+from .build import (
+    BUILD_SYSTEM,
+    MAX_DIFF_CHARS,
+    MAX_NOTE_CHARS,
+    PLAN_SYSTEM,
+    REVIEW_SYSTEM,
+    WRITERS,
+    BuildJob,
+    Crew,
+    build_prompt,
+    changed_paths,
+    feedback,
+    git,
+    probe_sandbox,
+    restore_protected,
+    run_build_checks,
+    stop_one,
+)
+from .coderun import CodeRunner
+from .errors import ArenaError, ProviderError
+from .events import RUN, EventLog, Listener, being_written
+from .pricing import PriceTable
+from .process import ProcessResult, ProcessRunner
+from .replies import extract_json_object
+from .runs import (
+    DEFAULT_RUN_ROOT,
+    EVENTS_FILE,
+    STOP_FILE,
+    Inbox,
+    cancel_now,
+    new_run_dir,
+    read_inbox,
+    request_stop,
+    stoppable,
+)
+from .swarm import CheckSpec, Swarm, build_tree, count_calls, extract_final
+from .version import implementation_stamp
+from .workflow import (
+    GATES,
+    LIMIT_RANGES,
+    Flow,
+    Node,
+    budget_issue,
+    describe,
+    model_name,
+    only_known,
+    priceable,
+    shape,
+    validate,
+)
+
+TRUNK, MERGED = "", "m"  # the walk before the takes begin, and the one after they are merged
+INHERITED = "inherited"  # a gate judged on another walk, whose work this one took over
+# The tools that read a repository's AGENTS.md by themselves, as found by asking each one
+# (tests/test_live.py). The engine gives it to every other agent, so all work from one source.
+LOADS_AGENTS_MD: frozenset[str] = frozenset({"codex"})
+# The tools that were seen to call the shared record's MCP tools and add to it
+# (tests/test_live.py). Only these are given them in a workflow.
+CONTEXT_TOOLS_WORK: frozenset[str] = frozenset({"claude", "codex"})
+STATE_FILE = "state.json"
+CHILDREN_FILE = "children.json"
+TIMEOUTS = {"build": 1800, "check": 900, "verify": 900}  # seconds for one go; the rest get 600
+EDITABLE = ("model", "effort", "instructions", "timeout", "escalate")  # while a run works
+
+AGENT_SYSTEM = """\
+You are one member of a team working unattended. Nobody is available to answer questions, so \
+never ask one: make the most reasonable choice and say what you assumed. Do the task you are \
+given as rigorously as you can. Say plainly what you established, what you assumed and what \
+you are unsure of. Be exact and do not pad."""
+
+VERIFY_SYSTEM = """\
+You are checking a piece of work before it is accepted. You did not do it, and nobody checks \
+it after you. Do not take its claims on trust: recompute what can be recomputed, test what can \
+be tested, and look for what is wrong, unsupported or missing.
+
+Reply with only a JSON object: {"approved": true or false, "findings": ["...", "..."]}. \
+Approve only if you checked it yourself and found it right. Each finding must be specific \
+enough to act on."""
+
+SUMMARY_SYSTEM = """\
+You are writing the few lines someone reads in the morning about work that ran unattended. \
+From the record you are given, say in plain words and at most six short lines: what was \
+delivered, what was verified and how, and what is still wrong or unproven. Use only what the \
+record says. Do not praise, and do not guess."""
+
+DECISIONS_NOTE = """
+
+If the plan settles something that later work on this project must keep to (an interface, a \
+convention, a choice between alternatives), end with a heading `## Decisions` and list each \
+as one plain sentence on a line of its own. They are kept for whoever works on the project \
+next. Leave the heading out if there is nothing of the kind."""
+
+SPLIT_NOTE = """
+
+The work will be done by {count} engineers, each in a checkout of their own; their changes \
+are merged afterwards. After the plan, end your reply with a JSON object of the form
+{{"parts": [{{"id": "short-name", "task": "...", "files": ["path"], "context": ["path"], \
+"depends_on": ["id"]}}]}}
+holding exactly {count} parts: one self-contained part for each engineer, with everything \
+they need to know.
+- files: every file the part creates or changes. Two parts should not change the same file.
+- context: files the part needs to read and does not change.
+- depends_on: the parts whose finished work this part needs. A part starts from the accepted \
+result of the parts it depends on. Without that it starts from the repository as it is now, \
+at the same time as the others, and never sees what they are writing. So a part that reads a \
+file another part changes, and needs the new version, must depend on that part. Leave it \
+empty for a part that is independent: independent parts are done side by side."""
+
+
+# --------------------------------------------------------------------------- strays
+
+
+def _born(pid: int) -> str:
+    """When that process started, as the system tells it; empty if there is no such process."""
+    try:
+        done = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip()
+
+
+class Ledger:
+    """The processes a run has started and not yet seen end, written down beside it.
+
+    A run that is killed outright cannot stop its agents: each is a process group of its own
+    and carries on. Whoever carries the run on reads this and stops them first, so nothing is
+    still writing in a checkout that is about to be worked in again. A process is known by its
+    number and when it started, because numbers are reused.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+        self._live: dict[int, str] = {}
+
+    def add(self, pid: int) -> None:
+        with self._lock:
+            self._live[pid] = _born(pid)
+            self._write()
+
+    def drop(self, pid: int) -> None:
+        with self._lock:
+            self._live.pop(pid, None)
+            self._write()
+
+    def _write(self) -> None:
+        scratch = self.path.with_suffix(".tmp")
+        with contextlib.suppress(OSError):
+            scratch.write_text(json.dumps({str(pid): born for pid, born in self._live.items()}))
+            os.replace(scratch, self.path)
+
+    def stop_strays(self, grace: float = 5.0) -> int:
+        """Stop whatever an earlier process of this run left going. Returns how many."""
+        try:
+            left = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return 0
+        except (OSError, ValueError) as exc:
+            raise ArenaError("cannot read the previous run's process ledger") from exc
+        if not isinstance(left, dict):
+            raise ArenaError("invalid process ledger")
+
+        def ensure_gone(pid: int) -> None:
+            # Never signal an unidentifiable process or release a second writer.
+            for _ in range(6):
+                try:
+                    os.killpg(pid, 0)
+                except ProcessLookupError:
+                    return
+                except PermissionError:
+                    break
+                time.sleep(0.05)
+            raise ArenaError(f"cannot confirm that process group {pid} has stopped")
+
+        stopped = 0
+        for key, born in left.items():
+            pid = int(key) if str(key).isdigit() else 0
+            if not pid:
+                raise ArenaError("invalid process in previous run's ledger")
+            actual = _born(pid)
+            if not born or not actual:
+                ensure_gone(pid)
+                continue
+            if actual != born:
+                continue  # number reused
+            stopped += 1
+            for sign in (signal.SIGTERM, signal.SIGKILL):
+                with contextlib.suppress(OSError):
+                    os.killpg(pid, sign)  # each was started as the leader of its own group
+                deadline = time.monotonic() + grace
+                while time.monotonic() < deadline and _born(pid) == born:
+                    time.sleep(0.1)
+                if _born(pid) != born:
+                    break
+            ensure_gone(pid)
+        with self._lock:
+            self._write()
+        return stopped
+
+
+@dataclass(frozen=True)
+class Tracked(ProcessRunner):
+    """A runner that writes down each process it starts until that process has ended."""
+
+    ledger: Ledger | None = None
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        timeout_seconds: float,
+        max_output_bytes: int,
+        stdin_text: str | None = None,
+        env: Mapping[str, str] | None = None,
+        on_output: Callable[[str, bytes], None] | None = None,
+        on_start: Callable[[int], None] | None = None,
+    ) -> ProcessResult:
+        seen: list[int] = []
+
+        def started(pid: int) -> None:
+            seen.append(pid)
+            if self.ledger is not None:
+                self.ledger.add(pid)
+            if on_start is not None:
+                on_start(pid)
+
+        try:
+            return super().run(
+                argv,
+                cwd=cwd,
+                timeout_seconds=timeout_seconds,
+                max_output_bytes=max_output_bytes,
+                stdin_text=stdin_text,
+                env=env,
+                on_output=on_output,
+                on_start=started,
+            )
+        finally:
+            for pid in seen:
+                if self.ledger is not None:
+                    self.ledger.drop(pid)
+
+
+# --------------------------------------------------------------------------- the run
+
+
+@dataclass
+class Walker:
+    """One walk through the workflow: the trunk, one take, or the takes merged."""
+
+    lane: str
+    cursor: str | None  # the step it is at, or is about to do
+    # running, held (its dependencies are not accepted yet), waiting, parked, done, failed,
+    # stopped, broke (a limit), lost (another take got there first), merged
+    status: str = "running"
+    reason: str = ""
+    branch: str = ""
+    part: str = ""  # its share of the work, when the work was split
+    said: str = ""  # the latest answer on this walk, handed to the step after
+    feedback: str = ""  # why the last gate sent the work back
+    warned: str = ""
+    builds: int = 0
+    name: str = ""  # its part's own name in the plan, when the work was shared out
+    files: list[str] = field(default_factory=list)  # what its part said it would write
+    needs: list[str] = field(default_factory=list)  # takes that must be accepted before it starts
+    based_on: dict[str, str] = field(default_factory=dict)  # part -> the commit it started from
+    built_by: list[str] = field(default_factory=list)  # every model that changed the work here
+    judged: dict[str, str] = field(default_factory=dict)  # gate -> the version of the work it saw
+    visits: dict[str, int] = field(default_factory=dict)
+    taken: dict[str, int] = field(default_factory=dict)  # edge key -> times taken
+    gates: dict[str, str] = field(default_factory=dict)  # gate -> how it last came out
+    notes: list[str] = field(default_factory=list)
+
+
+def _decisions(text: str) -> list[str]:
+    """What a plan listed under a "Decisions" heading: what later work must keep to."""
+    found: list[str] = []
+    inside = False
+    for line in text.splitlines():
+        if re.match(r"\s*#{1,6}\s*decisions\b", line, re.IGNORECASE):
+            inside = True
+        elif inside and re.match(r"\s*#{1,6}\s", line):
+            break
+        elif inside:
+            item = re.sub(r"^\s*(?:[-*]|\d+[.)])\s+", "", line).strip().strip("*")
+            if item[:1] in ("{", "`"):  # the parts, or a code fence: the list has ended
+                break
+            if len(item) > 12:
+                found.append(item[:300])
+    return found[:12]
+
+
+def _part_text(part: dict[str, Any]) -> str:
+    """One part of shared-out work, as its builder is told it."""
+    lines = [str(part["task"]).strip(), ""]
+    if part.get("files"):
+        lines.append(f"Files this part writes: {', '.join(part['files'])}")
+    if part.get("context"):
+        lines.append(f"Files to read, not to change: {', '.join(part['context'])}")
+    needs = [*part.get("depends_on", []), *part.get("implied", [])]
+    if needs:
+        lines.append(
+            f"This checkout already holds the accepted work of: {', '.join(needs)}. Build on it."
+        )
+    return "\n".join(lines).strip()
+
+
+def _first_line(text: str, limit: int = 300) -> str:
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip()[:limit]
+    return ""
+
+
+def _read_verdict(result: AgentResult) -> tuple[bool, list[str]] | None:
+    """Approved or not, and why. None when the reply is not the verdict that was asked for."""
+    if not result.ok:
+        return None
+    try:
+        data = extract_json_object(result.text)
+    except ProviderError:
+        return None
+    if not isinstance(data.get("approved"), bool):
+        return None
+    found = data.get("findings")
+    findings = (
+        [str(item).strip() for item in found or [] if str(item).strip()]
+        if isinstance(found, list)
+        else []
+    )
+    if not data["approved"] and not findings:
+        findings = ["It was not approved, and no reason was given."]
+    return data["approved"], findings
+
+
+class Engine:
+    """One run of one workflow. See the module's description for what it does."""
+
+    def __init__(
+        self,
+        flow: Flow,
+        run_dir: Path,
+        log: EventLog,
+        *,
+        repo: Path | None,
+        base: str,
+        prices: PriceTable | None = None,
+        saved: dict[str, Any] | None = None,
+        supervisor_pid: int | None = None,
+        recovering: bool = False,
+    ) -> None:
+        self.flow, self.run_dir, self.log, self.prices = flow, run_dir, log, prices
+        self.pid, self.recovering = supervisor_pid or os.getpid(), recovering
+        self.repo, self.base = repo, base
+        self.resumed = saved is not None
+        saved = saved or {}
+        self.walkers: dict[str, Walker] = {
+            lane: Walker(**data) for lane, data in (saved.get("walkers") or {}).items()
+        } or {TRUNK: Walker(TRUNK, flow.start)}
+        self.context: dict[str, Any] = saved.get("context") or {
+            "plan": "",
+            "parts": [],
+            "summary": "",
+        }
+        self.spent: dict[str, Any] = saved.get("spent") or {
+            "calls": 0,
+            "seconds": 0.0,
+            "usd": "0",
+            "unpriced": 0,
+            "cycles": 0,
+        }
+        self.result: dict[str, Any] = saved.get("result") or {
+            "winner": "",
+            "branch": "",
+            "merged": "",
+            "files_changed": None,
+        }
+        self.mail: set[str] = set(saved.get("mail") or [])  # "reader|entry id" already dealt with
+        self._carried = float(self.spent.get("seconds") or 0.0)
+        self._began = time.monotonic()
+        self._lock = threading.RLock()
+        # A sibling can checkpoint while this lane is still in a provider or a
+        # gate. Keep its pre-step state until the outcome and cursor agree.
+        self._inflight: dict[str, dict[str, Any]] = {}
+        # A dollar ceiling allows just one in-flight price. Otherwise several
+        # parallel workers could all spend the same remaining balance.
+        self._gate = threading.BoundedSemaphore(
+            flow.limits.parallel if flow.limits.usd is None else 1
+        )
+        # Preserve the rates actually used, as in desktop-swarm's submission record.
+        self.pricing = saved.get("pricing")
+        if self.pricing:
+            self.prices = PriceTable(**self.pricing)
+        elif prices and prices.models:
+            self.pricing = json.loads(
+                json.dumps(
+                    {
+                        "models": prices.models,
+                        "version": prices.version,
+                        "sha256": prices.sha256,
+                        "assumed": prices.assumed,
+                    },
+                    default=str,
+                )
+            )
+        self._arrived = threading.Event()  # a take has reached deliver: the others may stop
+        self._broke = ""  # which limit was reached
+        # A lost response might have been billed. Never refund a claimed call.
+        self.spent["unpriced"] += self.spent.get("pending", 0)
+        self.spent["pending"] = 0
+        # Only deliberate, manual resume clears a provider refusal.
+        if recovering:
+            self._broke = self.spent.get("quota_pause", "")
+        else:
+            self.spent.pop("quota_pause", None)
+        if saved and saved.get("version", 1) < 2 and self.spent["calls"]:
+            # Old checkpoints didn't journal interrupted calls or distinguish
+            # assumed rates. They cannot establish a hard spending balance.
+            self.spent["unpriced"] = max(1, self.spent["unpriced"])
+        self.cancel = threading.Event()
+        self.inbox = Inbox(run_dir)
+        self.ledger = Ledger(run_dir / CHILDREN_FILE)
+        seats = (*flow.lanes, MERGED)
+        self.halts = {lane: threading.Event() for lane in seats}
+        self.runners = {lane: Tracked(ledger=self.ledger) for lane in (TRUNK, *seats)}
+        self.crew = Crew(members=tuple(self.runners.values()), stops=tuple(self.halts.values()))
+        # What the project has learned, for whichever agent needs it next (see context.py).
+        self.store: shared.Store | None = None
+        self.rules = ""
+        self.skills: list[dict[str, str]] = []
+        self._told: dict[str, str] = {}  # take -> what its current step was given from the record
+        if repo is not None and flow.context != "none":
+            self.store = shared.Store(shared.store_path(run_dir.parent, repo))
+            self.rules = shared.instructions(repo)
+            self.skills = shared.skills(repo)
+
+    # ------------------------------------------------------------------ start to finish
+
+    def run(self) -> dict[str, Any]:
+        # Refusing recovery must leave the previous writer's checkout intact.
+        strays = self.ledger.stop_strays() if self.resumed else 0
+        try:
+            self._open(strays)
+            with stoppable(self.run_dir, self.crew) as cancel:
+                self.cancel = cancel
+                pool = ThreadPoolExecutor(max_workers=1)
+                job = pool.submit(self._drive)
+                try:
+                    job.result()
+                except KeyboardInterrupt:  # Ctrl-C: stop the agents, then end the run properly
+                    cancel_now(cancel, self.crew)
+                    job.result()
+                finally:
+                    pool.shutdown()
+            return self._close()
+        finally:
+            self._tidy()
+
+    def _open(self, strays: int) -> None:
+        flow, run = self.flow, self.run_dir.name
+        if self.resumed:
+            if not self.recovering:
+                with contextlib.suppress(OSError):
+                    (self.run_dir / STOP_FILE).unlink()
+                self.inbox.take(lambda entry: True)  # the person explicitly asked to resume
+            again = sorted(
+                lane or "the start"
+                for lane, walker in self.walkers.items()
+                if walker.status in ("stopped", "broke", "failed")
+            )
+            self.log.emit(
+                RUN,
+                "run_resumed",
+                pid=self.pid,
+                implementation=implementation_stamp(),
+                again=again,
+                strays=strays,
+                limits=flow.spec["limits"],
+            )
+            if strays:
+                self.log.emit(
+                    RUN,
+                    "note",
+                    message=f"Stopped {strays} agent process(es) the earlier run had left going.",
+                )
+            takes = any(lane != TRUNK for lane in self.walkers)
+            for lane, walker in self.walkers.items():
+                if walker.status not in ("stopped", "broke", "failed"):
+                    continue
+                if walker.status == "failed":
+                    walker.taken = {}  # carried on by hand: its loops may go round again
+                at = flow.nodes.get(walker.cursor or "")
+                # The trunk failed because its takes did: it waits for them again. The takes
+                # and their branches are kept; they are never begun a second time.
+                waits = lane == TRUNK and takes and at is not None and at.kind == "build"
+                held = bool(walker.needs) and not walker.based_on  # it never got its checkout
+                walker.status = "waiting" if waits else "held" if held else "running"
+                walker.reason = ""
+            if any(
+                walker.status == "parked" and walker.cursor == flow.deliver and not flow.merge
+                for lane, walker in self.walkers.items()
+                if lane != TRUNK
+            ):
+                self._arrived.set()  # a take had already got there: the others need not go on
+        else:
+            self.log.emit(
+                RUN,
+                "run_started",
+                pid=self.pid,
+                implementation=implementation_stamp(),
+                mode="flow",
+                name=flow.name or (self.repo.name if self.repo else ""),
+                task=flow.task,
+                repo=str(self.repo) if self.repo else None,
+                branch=f"team/{run}" if flow.fork else "",
+                base=self.base,
+                spec=flow.spec,
+                shape=shape(flow),
+                bounds={key: most for key, most in flow.bounds.items() if most is not None},
+                lanes=list(flow.lanes),
+                checks=[node.id for node in flow.nodes.values() if node.kind == "check"],
+            )
+            self._note("objective", _first_line(flow.task), flow.task.strip())
+        if self.repo is not None:
+            if not self.resumed and changed_paths(self.repo):
+                self.log.emit(
+                    RUN,
+                    "note",
+                    message=f"Uncommitted changes in {self.repo.name} are not part of this run; "
+                    "it starts from the last commit.",
+                )
+            self._checkout(TRUNK, self.base, detach=True)
+            for lane, walker in self.walkers.items():
+                if lane != TRUNK and walker.branch and walker.status == "running":
+                    self._checkout(lane, walker.branch)
+        self._save()
+
+    def _drive(self) -> None:
+        if self._over(dispatch=False):
+            return
+        issue = budget_issue(self.flow, self.prices)
+        if issue:
+            self._broke = issue
+            return
+        trunk = self.walkers[TRUNK]
+        try:
+            while not (self.cancel.is_set() or self._broke):
+                if trunk.status == "running":
+                    self._advance(trunk)
+                    if trunk.status != "waiting":
+                        break
+                    continue
+                if trunk.status != "waiting":
+                    break
+                working = [
+                    walker
+                    for lane, walker in self.walkers.items()
+                    if lane != TRUNK and walker.status == "running"
+                ]
+                if not working and any(w.status == "held" for w in self.walkers.values()):
+                    working = self._release()  # carried on: what they needed was already there
+                if working:
+                    self._together(working)
+                elif not self._join(trunk):
+                    break
+        except (ArenaError, OSError) as exc:
+            trunk.status, trunk.reason = "failed", f"the run could not go on: {exc}"
+        self._save()
+
+    def _together(self, walkers: list[Walker]) -> None:
+        """The takes, each on a thread of its own. One can be stopped without the others.
+
+        As each comes to rest, any take that was held for it is released at once: it does not
+        wait for takes it has nothing to do with.
+        """
+
+        def walk(walker: Walker) -> None:
+            try:
+                self._advance(walker)
+            except (ArenaError, OSError) as exc:
+                walker.status, walker.reason = "failed", str(exc)
+
+        seats: dict[str, tuple[threading.Event, ProcessRunner]] = {
+            lane: (self.halts[lane], self.runners[lane]) for lane in self.flow.lanes
+        }
+        seats.update({w.lane: (self.halts[w.lane], self.runners[w.lane]) for w in walkers})
+        with ThreadPoolExecutor(max_workers=len(seats)) as pool, stop_one(self.inbox, seats):
+            working: dict[Future[None], Walker] = {pool.submit(walk, w): w for w in walkers}
+            while working:
+                done, _ = wait(working, return_when=FIRST_COMPLETED)
+                for future in done:
+                    working.pop(future)
+                    future.result()
+                if self.cancel.is_set() or self._broke:
+                    continue  # let what is running come to rest; start nothing new
+                for released in self._release():
+                    working[pool.submit(walk, released)] = released
+        self._save()
+
+    def _advance(self, w: Walker) -> None:
+        """Do this walk's steps until it ends, or has to wait for the others."""
+        while w.status == "running":
+            if w.cursor is None:
+                w.status = "done"
+                break
+            node = self.flow.nodes[w.cursor]
+            if w.lane == TRUNK and node.kind == "build":
+                self._fork(w, node)
+                break
+            if w.lane != TRUNK and node.kind in ("merge", "deliver"):
+                w.status = "parked"
+                self._accepted(w)
+                if node.kind == "deliver":
+                    self._arrived.set()
+                break
+            if self._halted(w, node):
+                break
+            self._read_mail(w)
+            node = self.flow.nodes[w.cursor]  # an edit may just have changed it
+            with self._lock:
+                self._inflight[w.lane] = asdict(w)
+            try:
+                outcome, detail = self._step(w, node)
+                with self._lock:
+                    self._route(w, node, outcome, detail)
+            finally:
+                with self._lock:
+                    # Never expose the new visit before its cursor has moved.
+                    self._inflight.pop(w.lane)
+            self._save()
+        self._save()
+
+    def _halted(self, w: Walker, node: Node) -> bool:
+        if self.cancel.is_set():
+            w.status, w.reason = "stopped", "stopped before it finished"
+        elif w.lane in self.halts and self.halts[w.lane].is_set():
+            w.status, w.reason = "stopped", "stopped by you"
+            self.log.emit(
+                RUN,
+                "note",
+                message="stopped by you",
+                re="stop",
+                seat=w.lane,
+                state="stopped",
+                what="stop",
+            )
+        elif self._over(node, dispatch=not (self.resumed and node.kind == "build")):
+            # A resumed builder may only need to recognize its prior commit.
+            # _dispatch always checks again before claiming a real call.
+            w.status, w.reason = "broke", self._broke
+        elif w.lane not in (TRUNK, MERGED) and not self.flow.merge and self._arrived.is_set():
+            w.status, w.reason = "lost", "stopped: another take got there first"
+        return w.status != "running"
+
+    def _stopping(self, w: Walker) -> bool:
+        return self.cancel.is_set() or (w.lane in self.halts and self.halts[w.lane].is_set())
+
+    # ------------------------------------------------------------------ budget
+
+    def _elapsed(self) -> float:
+        return self._carried + (time.monotonic() - self._began)
+
+    def _over(self, node: Node | None = None, *, dispatch: bool = True) -> bool:
+        """Has a limit been reached? Remembers which, so every walk stops for the same reason.
+
+        ``node`` is the step about to be done. A command calls no agent, so the limits on
+        calls and spend do not hold it back; the limit on time holds everything.
+        """
+        limits = self.flow.limits
+        calls_agent = dispatch and (node is None or bool(node.model))
+        with self._lock:
+            if self._broke:
+                return True
+            if self._elapsed() >= limits.minutes * 60:
+                self._broke = f"the limit of {limits.minutes} minutes was reached"
+            elif limits.usd is not None and self.spent["unpriced"]:
+                self._broke = (
+                    "An earlier call has unknown cost. The dollar limit cannot be enforced."
+                )
+            elif limits.usd is not None and Decimal(self.spent["usd"]) > limits.usd:
+                self._broke = f"the limit of ${limits.usd} was exceeded"
+            elif calls_agent and self.spent["calls"] >= limits.calls:
+                self._broke = f"the limit of {limits.calls} agent calls was reached"
+            elif (
+                calls_agent and limits.usd is not None and Decimal(self.spent["usd"]) >= limits.usd
+            ):
+                self._broke = f"the limit of ${limits.usd} was reached"
+            return bool(self._broke)
+
+    def _timeout(self, node: Node) -> int:
+        """Seconds one go at this step may take: its own limit, or what is left of the run's."""
+        usual = node.timeout or TIMEOUTS.get(node.kind, 600)
+        left = self.flow.limits.minutes * 60 - self._elapsed()
+        return int(max(1, min(usual, left)))
+
+    def _journal_spend(self) -> None:
+        """Persist the claim, never a half-finished step, before starting a provider.
+
+        As in desktop-swarm's GraphLedger.claim, an interrupted invocation consumes
+        its slot. The engine already has one writer per run, so the checkpoint is
+        also the ledger. Keep the last *completed* walkers until the step commits.
+        """
+        checkpoint = self.run_dir / STATE_FILE
+        data = json.loads(checkpoint.read_text(encoding="utf-8"))
+        self.spent["seconds"] = round(self._elapsed(), 3)
+        data["spent"] = self.spent
+        self._write_state(data)
+
+    def _dispatch(self, w: Walker, spec: AgentSpec, log: EventLog) -> AgentResult:
+        """One claim per attempt, including swarm plans, leaves, synthesis and retries."""
+        halt = self.halts.get(w.lane, self.cancel)
+        with self._gate:
+            with self._lock:
+                if self._over() or self._stopping(w):
+                    raise ArenaError(self._broke or "stopped before dispatch")
+                ceiling = self.flow.limits.usd
+                if ceiling is not None:
+                    if not priceable(spec.provider, spec.model, self.prices):
+                        self._broke = (
+                            f"Unknown cost for {spec.provider}:{spec.model}. "
+                            "No call made under the dollar limit."
+                        )
+                        raise ArenaError(self._broke)
+                    spec = replace(spec, remaining_usd=str(ceiling - Decimal(self.spent["usd"])))
+                left = max(1, int(self.flow.limits.minutes * 60 - self._elapsed()))
+                spec = replace(spec, timeout_seconds=min(spec.timeout_seconds, left))
+                self.spent["calls"] += 1
+                self.spent["pending"] += 1
+                self._journal_spend()
+            result: AgentResult | None = None
+            try:
+                result = run_agent(
+                    spec, log, runner=self.runners[w.lane], prices=self.prices, cancel=halt
+                )
+            finally:
+                self._settle(spec, result)
+            # A completed builder still restores protected files and commits its work.
+            # No new agent can dispatch once _broke is set. The verdict remains blocked.
+            return result
+
+    def _settle(self, spec: AgentSpec, result: AgentResult | None) -> None:
+        with self._lock:
+            self.spent["pending"] -= 1
+            cost: Decimal | None = None
+            if (
+                result is not None
+                and result.cost_usd is not None
+                and not result.cost_note
+                and not result.cost_missing
+                and (
+                    result.cost_source == "cli"
+                    or (
+                        result.cost_source == "table"
+                        and result.calls
+                        and all(c.get("model_source") == "reported" for c in result.calls)
+                    )
+                )
+            ):
+                with contextlib.suppress(InvalidOperation):
+                    candidate = Decimal(str(result.cost_usd))
+                    if candidate.is_finite() and candidate >= 0:
+                        cost = candidate
+            elif (
+                spec.provider == "scripted"
+                and result is not None
+                and not result.calls
+                and result.cost_usd is None
+                and not result.cost_missing
+                and not result.cost_note
+            ):
+                cost = Decimal(0)
+            if cost is None:
+                self.spent["unpriced"] += 1
+                if self.flow.limits.usd is not None:
+                    self._broke = (
+                        f"Unknown cost for {spec.agent_id}. Stopped to enforce the dollar limit."
+                    )
+                    self.log.emit(RUN, "note", message=self._broke)
+            else:
+                total = Decimal(self.spent["usd"]) + cost
+                self.spent["usd"] = str(total)
+                if self.flow.limits.usd is not None and total > self.flow.limits.usd:
+                    self._broke = f"the limit of ${self.flow.limits.usd} was exceeded"
+            if result and not result.ok and quota_refusal(result.error):
+                pause = f"{spec.provider} usage limit reached. Resume after the allowance resets."
+                self.spent["quota_pause"] = pause
+                self._broke = self._broke or pause
+                self.log.emit(RUN, "note", message=pause, warning="quota")
+            self._journal_spend()
+
+    # ------------------------------------------------------------------ places
+
+    def _dir(self, lane: str) -> Path:
+        return self.run_dir / "trunk" if lane == TRUNK else self.run_dir / lane / "work"
+
+    def _checkout(
+        self, lane: str, ref: str, *, detach: bool = False, create: bool = False, start: str = ""
+    ) -> None:
+        """A fresh checkout for this walk. Whatever an interrupted step left there goes.
+
+        ``create`` begins the branch ``ref``, at ``start`` or where the run began.
+        """
+        assert self.repo is not None
+        where = self._dir(lane)
+        git(self.repo, "worktree", "remove", "--force", str(where), check=False)
+        git(self.repo, "worktree", "prune", check=False)
+        where.parent.mkdir(parents=True, exist_ok=True)
+        if detach:
+            git(self.repo, "worktree", "add", "-q", "--detach", str(where), ref)
+        elif create:
+            git(self.repo, "worktree", "add", "-q", "-B", ref, str(where), start or self.base)
+        else:
+            git(self.repo, "worktree", "add", "-q", str(where), ref)
+
+    def _place(self, w: Walker, node: Node, visit: int) -> Path:
+        """Where a step works: its take's checkout, the trunk's, or a folder of its own."""
+        if self.repo is not None:
+            return self._dir(w.lane)
+        place = self.run_dir / "scratch" / f"{node.id}-{visit}"
+        place.mkdir(parents=True, exist_ok=True)
+        return place
+
+    def _tidy(self) -> None:
+        """The branches keep the work; the checkouts were only scaffolding."""
+        if self.repo is None:
+            return
+        for lane in (TRUNK, *self.flow.lanes, MERGED):
+            git(self.repo, "worktree", "remove", "--force", str(self._dir(lane)), check=False)
+
+    # ------------------------------------------------------------------ what was said to it
+
+    def _read_mail(self, w: Walker) -> None:
+        """Notes for this walk and edits for the workflow, each acted on once."""
+        with self._lock:
+            for entry in read_inbox(self.run_dir):
+                kind, to = entry.get("kind"), str(entry.get("to") or "")
+                value = str(entry.get("value") or "").strip()
+                if kind == "edit":
+                    key = f"|{entry['id']}"
+                    if key not in self.mail:
+                        self.mail.add(key)
+                        self._edit(entry, to, value)
+                elif kind == "note" and to in (w.lane or "trunk", "all"):
+                    key = f"{w.lane}|{entry['id']}"
+                    if key not in self.mail:
+                        self.mail.add(key)
+                        w.notes.append(value)
+                        self._receipt(entry, w.lane or "trunk", "read", value)
+
+    def _receipt(self, entry: dict[str, Any], seat: str, state: str, message: str) -> None:
+        self.log.emit(
+            RUN,
+            "note",
+            message=message,
+            re=entry.get("id"),
+            seat=seat,
+            state=state,
+            what=str(entry.get("kind")),
+        )
+
+    def _edit(self, entry: dict[str, Any], to: str, value: str) -> None:
+        """A change to a step, or to how often an edge may be taken. Checked like a workflow."""
+        try:
+            change = json.loads(value)
+            if not isinstance(change, dict) or not change:
+                raise ArenaError('an edit is a JSON object such as {"model": "claude:opus"}')
+            spec = copy.deepcopy(self.flow.spec)
+            if ">" in to:
+                source, _, target = to.partition(">")
+                only_known(change, {"max"}, "an edit to an edge")
+                found = [e for e in spec["edges"] if (e["from"], e["to"]) == (source, target)]
+                if not found:
+                    raise ArenaError(f"there is no edge from {source} to {target}")
+                for edge in found:
+                    edge["max"] = change["max"]
+                said = f"{source} to {target}: at most {change['max']} times"
+            else:
+                step = next((node for node in spec["nodes"] if node["id"] == to), None)
+                if step is None:
+                    raise ArenaError(f"there is no step called {to}")
+                refused = sorted(set(change) - set(EDITABLE))
+                if refused:
+                    raise ArenaError(
+                        f"{', '.join(refused)} cannot change while the run works; "
+                        f"{', '.join(EDITABLE)} can"
+                    )
+                for key, new in change.items():
+                    if new in (None, ""):
+                        step.pop(key, None)
+                    else:
+                        step[key] = new
+                said = f"{to}: " + ", ".join(
+                    f"{k} is {v or 'the default'}" for k, v in change.items()
+                )
+                said += " from its next visit"
+            self.flow = validate(spec)
+        except (ArenaError, ValueError) as exc:
+            self._receipt(entry, to, "refused", str(exc))
+        else:
+            self._receipt(entry, to, "applied", said)
+
+    def _missed_mail(self) -> None:
+        """Say so for anything left for the run that it never came to."""
+        answered = {key.partition("|")[2] for key in self.mail}
+        for entry in read_inbox(self.run_dir):
+            if entry.get("kind") in ("note", "edit") and entry["id"] not in answered:
+                self.mail.add(f"|{entry['id']}")
+                self._receipt(
+                    entry, str(entry.get("to") or ""), "missed", "not used: the run had finished"
+                )
+
+    # ------------------------------------------------------------------ one step
+
+    def _who(self, w: Walker, node: Node, visit: int) -> tuple[tuple[str, str] | None, str | None]:
+        """The model and effort for this visit: the take's own, then any escalation."""
+        model, effort = node.model, node.effort
+        if node.kind == "build" and node.models and w.lane[:1] == "b" and w.lane[1:].isdigit():
+            model = node.models[(int(w.lane[1:]) - 1) % len(node.models)]
+        for rule in node.escalate:
+            if visit > rule.after:
+                model, effort = rule.model or model, rule.effort or effort
+        return model, effort
+
+    def _step(self, w: Walker, node: Node) -> tuple[str, str]:
+        visit = w.visits.get(node.id, 0) + 1
+        model, effort = self._who(w, node, visit)
+        tags = {"step": node.id, "lane": w.lane, "visit": visit}
+        job = _first_line(w.part or node.instructions, 200)
+        given = self._known(w, node) if model is not None else None
+        self.log.emit(
+            RUN,
+            "step_started",
+            type=node.kind,
+            model=model_name(model),
+            effort=effort,
+            job=job,
+            **({"context": given} if given else {}),
+            **tags,
+        )
+        began = time.monotonic()
+        try:
+            outcome, detail = getattr(self, f"_do_{node.kind}")(
+                w, node, visit, self.log.tagged(**tags), model, effort
+            )
+        except (ArenaError, OSError) as exc:
+            outcome, detail = "error", str(exc)
+        if outcome != "stopped" and self._stopping(w):
+            outcome, detail = "stopped", ""
+        if outcome == "error" and self._over():
+            outcome, detail = "stopped", self._broke  # it was cut off by the limit, not by a fault
+        if node.kind in GATES and outcome in ("pass", "fail"):
+            several = w.lane not in (TRUNK, MERGED) and len(self.flow.lanes) > 1
+            who = f" for {w.name or w.lane}" if several else ""
+            self._note(
+                "verification",
+                f"{node.id} {'passed' if outcome == 'pass' else 'did not pass'}{who}",
+                detail if outcome == "pass" else (w.feedback or detail),
+                w=w,
+                paths=w.files,
+                revision=self._revision(w),
+                source={"step": node.id, "by": model_name(model) or "a command"},
+            )
+        self.log.emit(
+            RUN,
+            "step_finished",
+            type=node.kind,
+            outcome=outcome,
+            detail=detail[:600],
+            seconds=round(time.monotonic() - began, 1),
+            **tags,
+        )
+        return outcome, detail
+
+    def _known(self, w: Walker, node: Node) -> dict[str, Any] | None:
+        """Pick what this step is given from the project's record, and say what was picked.
+
+        Not the whole record: the entries that bear on this step (its files, the words of its
+        task, what was decided), within a budget. What this run wrote itself is left out; its
+        steps are told that directly. The text is kept for the step's prompt; what is returned
+        goes in the log, so what a run was told can be counted afterwards.
+        """
+        self._told.pop(w.lane, None)
+        if self.store is None:
+            return None
+        run = self.run_dir.name
+        records = [r for r in self.store.shared() if (r.get("source") or {}).get("run") != run]
+        if not records:
+            return None
+        if self.flow.context == "all":
+            chosen = records
+        else:
+            words = f"{self.flow.task}\n{node.instructions}\n{w.part}"
+            chosen = shared.select(records, words=words, paths=w.files)
+        text = shared.render(chosen, len(records))
+        if not text:
+            return None
+        self._told[w.lane] = text
+        return {
+            "ids": [record["id"] for record in chosen],
+            "sizes": {record["id"]: len(shared.line_of(record)) for record in chosen},
+            "chars": len(text),
+            "of": len(records),
+        }
+
+    def _note(
+        self, kind: str, title: str, body: str = "", *, w: Walker | None = None, **more: Any
+    ) -> None:
+        """Write something down in the project's record, with where it came from."""
+        if self.store is None:
+            return
+        source = {"run": self.run_dir.name, **(more.pop("source", None) or {})}
+        if w is not None and w.lane:
+            source["take"] = w.name or w.lane
+        with contextlib.suppress(ArenaError, OSError):  # the record must never stop the work
+            self.store.add(kind, title, body, source=source, **more)
+
+    def _accepted(self, w: Walker) -> None:
+        """A take has passed everything on its way: write down what it made and at which commit."""
+        if self.store is None or self.repo is None:
+            return
+        changed = git(self.repo, "diff", "--name-only", f"{self.base}..{w.branch}", check=False)
+        files = changed.split()
+        tip = self._revision(w)
+        what = w.part.splitlines()[0] if w.part else self.flow.task.strip().splitlines()[0]
+        self._note(
+            "handoff",
+            f"{w.name or 'The work'}: accepted at {tip[:8]}",
+            f"{what}\nChanged: {', '.join(files[:20]) or 'nothing'}\nOn branch {w.branch}.",
+            w=w,
+            paths=files[:64],
+            revision=tip,
+            source={"by": ", ".join(w.built_by)},
+        )
+
+    def _route(self, w: Walker, node: Node, outcome: str, detail: str) -> None:
+        """Where this walk goes after a step: along an edge, to its end, or nowhere."""
+        if outcome == "stopped":
+            self._halted(w, node)
+            if w.status == "running":  # neither stopped nor over a limit: it was cut off
+                w.status, w.reason = "stopped", detail or "stopped before it finished"
+            return
+        w.visits[node.id] = w.visits.get(node.id, 0) + 1
+        if outcome == "error":
+            w.status, w.reason = "failed", f"{node.id}: {detail}"
+            if node.kind in GATES:
+                w.gates[node.id] = "fail"
+                w.judged[node.id] = self._revision(w)
+            return
+        if node.kind in GATES:
+            w.gates[node.id] = outcome
+            w.judged[node.id] = self._revision(w)
+        for edge in self.flow.edges:
+            if (edge.source, edge.when) != (node.id, outcome):
+                continue
+            most = self.flow.bounds[edge.key]
+            if most is not None:
+                if w.taken.get(edge.key, 0) >= most:
+                    continue  # used up: the next edge for this outcome, if there is one
+                with self._lock:
+                    if self.spent["cycles"] >= self.flow.limits.cycles:
+                        self._broke = (
+                            f"the limit of {self.flow.limits.cycles} loop cycles was reached"
+                        )
+                        w.status, w.reason = "broke", self._broke
+                        return
+                    self.spent["cycles"] += 1
+                w.taken[edge.key] = w.taken.get(edge.key, 0) + 1
+            w.cursor = edge.target
+            return
+        leaving = [e for e in self.flow.edges if (e.source, e.when) == (node.id, outcome)]
+        if outcome == "pass":
+            w.cursor = None  # the end of the workflow, or of a loop that has been round enough
+            w.status = "done"
+        elif leaving:
+            times = self.flow.bounds[leaving[-1].key]
+            w.status = "failed"
+            w.reason = f"{node.id} was still failing after going back {times} time(s): {detail}"
+        else:
+            w.status, w.reason = "failed", f"{node.id} failed: {detail}"
+
+    def _call(
+        self, w: Walker, spec: AgentSpec, log: EventLog, *, retries: int | None = None
+    ) -> AgentResult:
+        """One agent, counted. One that fails outright is tried again, as the limits allow."""
+        tries = 1 + (self.flow.limits.retries if retries is None else retries)
+        spec = self._instructed(spec)
+        for attempt in range(1, tries + 1):
+            again = spec if attempt == 1 else _renamed(spec, f"{spec.agent_id}.try{attempt}")
+            result = self._dispatch(w, again, log)
+            failed_outright = not result.ok and not result.text.strip()
+            if not failed_outright or attempt == tries or self._stopping(w) or self._over():
+                break
+            if "timed out" in (result.error or ""):
+                break  # the same wait again would cost the same and likely end the same
+            log.emit(RUN, "note", message=f"{spec.agent_id} failed ({result.error}); trying again.")
+        return result
+
+    def _instructed(self, spec: AgentSpec) -> AgentSpec:
+        """The same agent with the project's own instructions and skills put before it.
+
+        One source (the repository's AGENTS.md and its SKILL.md files), given the same way to
+        every provider, so none depends on what its own tool happens to load. A tool that
+        loads AGENTS.md itself is not given it twice (``LOADS_AGENTS_MD``).
+        """
+        extra = []
+        if self.store is not None and spec.provider in CONTEXT_TOOLS_WORK and spec.access != "none":
+            spec = replace(
+                spec,
+                context_store=self.store.path,
+                context_tags=(("TEAM_RUN", self.run_dir.name), ("TEAM_STEP", spec.agent_id)),
+            )
+            extra.append(
+                "You can ask the project's shared record for more with the context_search and "
+                "context_get tools, and add what the next person should know with context_add."
+            )
+        if self.rules and (
+            spec.provider not in LOADS_AGENTS_MD
+            or not spec.cwd
+            or not (spec.cwd / "AGENTS.md").is_file()
+        ):
+            extra.append(f"## This project's standing instructions (AGENTS.md)\n{self.rules}\n")
+        skills = shared.render_skills(self.skills)
+        if skills:
+            extra.append(skills)
+        if not extra:
+            return spec
+        system = "\n\n".join(part for part in [spec.system.strip(), *extra] if part)
+        return AgentSpec(**{**asdict(spec), "system": system})
+
+    def _agent_id(self, w: Walker, node: Node, visit: int) -> str:
+        return f"{w.lane}.{node.id}-{visit}" if w.lane else f"{node.id}-{visit}"
+
+    def _script(self, node: Node, visit: int) -> tuple[str, ...]:
+        return (node.script[min(visit, len(node.script)) - 1],) if node.script else ()
+
+    def _brief(self, w: Walker, node: Node, heading: str = "The work so far") -> str:
+        """What an agent is told: the task, then what the run has learned since."""
+        parts = [f"## Task\n{self.flow.task.strip()}\n"]
+        if self._told.get(w.lane):
+            parts.append(self._told[w.lane])
+        plan = str(self.context.get("plan") or "").strip()
+        if plan and node.kind != "plan":
+            parts.append(f"## Plan\n{plan}\n")
+        if w.notes:
+            listed = "\n".join(f"- {note.strip()}" for note in w.notes)[:MAX_NOTE_CHARS]
+            parts.append(
+                "## From the person you are working for\nSent while the work was under way. "
+                f"Do what it says.\n\n{listed}\n"
+            )
+        if w.said.strip():
+            parts.append(f"## {heading}\n{w.said.strip()}\n")
+        if w.feedback.strip():
+            parts.append(
+                "## Why it came back\nThe work above was not accepted, for the reasons below. "
+                f"Put them right.\n\n{w.feedback.strip()}\n"
+            )
+        return "\n".join(parts)
+
+    def _access(self, node: Node, model: tuple[str, str], wanted: str) -> Any:
+        return wanted if model[0] in WRITERS else "none"
+
+    # ------------------------------------------------------------------ the kinds of step
+
+    def _do_plan(
+        self, w: Walker, node: Node, visit: int, log: EventLog, model: Any, effort: str | None
+    ) -> tuple[str, str]:
+        fork = self.flow.nodes[self.flow.fork] if self.flow.fork else None
+        split = fork.takes if fork is not None and fork.split else 0
+        system = PLAN_SYSTEM + (SPLIT_NOTE.format(count=split) if split else "")
+        if self.store is not None:
+            system += DECISIONS_NOTE
+        if node.instructions:
+            system += f"\n\n{node.instructions}"
+        task = self._brief(w, node)
+        if self.flow.checks:
+            listed = "\n".join(f"- {c.name}: `{' '.join(c.argv)}`" for c in self.flow.checks)
+            task += f"\n## Checks that must pass\n{listed}\n"
+        place = self._place(w, node, visit)
+        name = self._agent_id(w, node, visit)
+        kept: tuple[str, list[handoffs.Part]] | None = None  # the latest plan that can be run
+        wrong = ""
+        for attempt in (1, 2):
+            again = (
+                "\n## What was wrong with the plan you gave\n"
+                f"{wrong}\nGive the whole plan again with that put right.\n"
+                if wrong
+                else ""
+            )
+            result = self._call(
+                w,
+                AgentSpec(
+                    agent_id=name if attempt == 1 else f"{name}.again",
+                    provider=model[0],
+                    model=model[1],
+                    system=system,
+                    task=task + again,
+                    access=self._access(node, model, "read"),
+                    cwd=place,
+                    effort=effort,
+                    timeout_seconds=self._timeout(node),
+                    script=self._script(node, visit + attempt - 1),
+                ),
+                log,
+            )
+            if self.repo is not None:  # a planner is only asked to read: what it wrote is not work
+                git(place, "checkout", "-q", "--", ".", check=False)
+                git(place, "clean", "-fdq", check=False)
+            if self._stopping(w):
+                return "stopped", ""
+            if not result.ok or not result.text.strip():
+                if kept is None:
+                    return "error", result.error or "the planner wrote nothing"
+                break
+            if not split:
+                kept = (result.text, [])
+                break
+            # The work is being shared out: the parts must be runnable, and a part that reads
+            # what another writes should say whether it needs the new version.
+            try:
+                parts = handoffs.parse(extract_json_object(result.text).get("parts"), split)
+            except (ProviderError, ArenaError) as exc:
+                wrong = str(exc)
+            else:
+                kept = (result.text, parts)
+                wrong = "\n".join(f"- {open_.message}" for open_ in handoffs.handoffs(parts))
+            if not wrong or self._over(node):
+                break
+            if attempt == 1:
+                log.emit(RUN, "note", message=f"The plan was sent back to its planner: {wrong}")
+        if kept is None:
+            return "error", f"the plan could not be used: {wrong}"
+        text, parts = kept
+        self.context["plan"] = text
+        self.context["parts"] = [part.as_dict() for part in parts]
+        by = {"step": node.id, "by": model_name(model)}
+        touched = [path for part in parts for path in part.files]
+        self._note("plan", f"Plan: {_first_line(text, 200)}", text, paths=touched, source=by)
+        for decision in _decisions(text):
+            self._note("decision", decision, paths=touched, source=by)
+        for part in parts:
+            if part.implied:
+                first = ", ".join(part.implied)
+                log.emit(
+                    RUN,
+                    "note",
+                    message=f"Part {part.id} waits for {first}: they write the same file, "
+                    "and two versions of one file are not left to a merge.",
+                )
+        # Still open after the planner was asked: said plainly, and nothing is guessed. The
+        # check on the merged work is what stands between a stale read and delivery.
+        for open_ in handoffs.handoffs(parts):
+            log.emit(
+                RUN,
+                "note",
+                message=open_.message,
+                warning="handoff",
+                reader=open_.reader,
+                writer=open_.writer,
+                paths=list(open_.paths),
+            )
+        w.feedback = ""
+        return "pass", _first_line(text)
+
+    def _do_agent(
+        self, w: Walker, node: Node, visit: int, log: EventLog, model: Any, effort: str | None
+    ) -> tuple[str, str]:
+        place = self._place(w, node, visit)
+        access = self._access(node, model, node.access)
+        result = self._call(
+            w,
+            AgentSpec(
+                agent_id=self._agent_id(w, node, visit),
+                provider=model[0],
+                model=model[1],
+                system=node.instructions or AGENT_SYSTEM,
+                task=self._brief(w, node),
+                access=access,
+                cwd=place,
+                effort=effort,
+                timeout_seconds=self._timeout(node),
+                script=self._script(node, visit),
+            ),
+            log,
+        )
+        if self._stopping(w):
+            return "stopped", ""
+        changed = self._commit(w, node, visit) if w.lane != TRUNK and access == "write" else 0
+        if not result.ok and not changed:
+            return "error", result.error or "the agent failed"
+        w.said, w.feedback = result.text, ""
+        return "pass", extract_final(result.text) or _first_line(result.text)
+
+    def _do_swarm(
+        self, w: Walker, node: Node, visit: int, log: EventLog, model: Any, effort: str | None
+    ) -> tuple[str, str]:
+        layers = list(node.layers) or [1, len(node.workers)]
+        lead = build_tree(
+            layers,
+            [[model], *[list(node.workers) for _ in layers[1:]]],
+            root_id=self._agent_id(w, node, visit),
+        )
+        code = CodeRunner() if node.code else None
+        planned = count_calls(lead, 2 if code else 0)
+        left = self.flow.limits.calls - int(self.spent["calls"])
+        if planned > left:
+            with self._lock:
+                self._broke = (
+                    f"{node.id} can make {planned} agent calls and {left} are left of the "
+                    f"limit of {self.flow.limits.calls}"
+                )
+            return "stopped", self._broke
+        question = self._brief(w, node)
+        if node.instructions:
+            question += f"\n## How to go about it\n{node.instructions}\n"
+        swarm = Swarm(
+            lead,
+            question,
+            log,
+            parallel=self.flow.limits.parallel,
+            runner=self.runners[w.lane],
+            prices=self.prices,
+            cancel=self.halts.get(w.lane, self.cancel),
+            effort=effort,
+            timeout_seconds=self._timeout(node),
+            code=code,
+            dispatch=lambda spec: self._dispatch(w, self._instructed(spec), log),
+        )
+        result = swarm.run()
+        if self._stopping(w):
+            return "stopped", ""
+        if not result.ok or not result.answer.strip():
+            failed = next((one.error for one in reversed(result.results) if one.error), None)
+            return "error", f"the lead gave no answer ({failed or 'no reason given'})"
+        w.said, w.feedback = result.answer, ""
+        return "pass", result.final or _first_line(result.answer)
+
+    def _do_build(
+        self, w: Walker, node: Node, visit: int, log: EventLog, model: Any, effort: str | None
+    ) -> tuple[str, str]:
+        place = self._dir(w.lane)
+        job = BuildJob(repo=place, task=self.flow.task, agent=model, checks=self.flow.checks)
+        plan = str(self.context.get("plan") or "")
+        prompt = build_prompt(job, 1, "", plan, tuple(w.notes))
+        if self._told.get(w.lane):
+            prompt += f"\n{self._told[w.lane]}"
+        if w.part:
+            prompt += (
+                "\n## Your part\nOther engineers have the other parts, each in a checkout of "
+                "their own, and the parts are merged afterwards. Do this part and nothing "
+                f"else.\n\n{w.part}\n"
+            )
+        if w.said.strip() and not w.builds:
+            prompt += f"\n## From the step before\n{w.said.strip()}\n"
+        if w.feedback.strip() or w.warned:
+            prompt += (
+                f"\n## Why the work came back (visit {visit})\nYour earlier work is still in "
+                "this directory. It was not accepted, for the reasons below. Fix them.\n\n"
+                f"{w.feedback.strip()}\n{w.warned}"
+            )
+        elif w.builds:
+            prompt += (
+                f"\n## Visit {visit}\nYour earlier work is still in this directory, and what "
+                "was checked passed. Take it further.\n"
+            )
+        system = BUILD_SYSTEM + (f"\n\n{node.instructions}" if node.instructions else "")
+        subject = f"team flow: {node.id}, visit {visit}"
+        head = git(place, "rev-parse", "HEAD", check=False).strip()
+        own = head not in {self.base, *w.based_on.values()}  # not where this take started from
+        last = git(place, "log", "-1", "--format=%s", check=False).strip()
+        if self.resumed and own and last == subject:
+            # The run was cut short after this visit's work was committed and before that was
+            # written down. The work is there: it is not asked for, or committed, a second time.
+            log.emit(
+                RUN,
+                "note",
+                message=f"{node.id}, visit {visit}, was already committed when the run was "
+                "cut short; it is not done again.",
+            )
+            self._record_build(w, model)
+            return "pass", "already committed"
+        result = self._call(
+            w,
+            AgentSpec(
+                agent_id=self._agent_id(w, node, visit),
+                provider=model[0],
+                model=model[1],
+                system=system,
+                task=prompt,
+                access="write",
+                cwd=place,
+                effort=effort,
+                timeout_seconds=self._timeout(node),
+            ),
+            log,
+        )
+        if self._stopping(w):
+            return "stopped", ""
+        w.warned = ""
+        restored = restore_protected(place, self.base, self.flow.protect)
+        if restored:
+            names = ", ".join(restored[:8])
+            log.emit(
+                RUN, "note", message=f"Protected files were changed and have been put back: {names}"
+            )
+            w.warned = (
+                f"\nYou changed protected files ({names}). They have been restored and must "
+                "stay as they are.\n"
+            )
+        if w.files:  # its part said what it would write: say so if it wrote elsewhere
+            beyond = [
+                path for path in changed_paths(place) if not handoffs.overlap([path], w.files)
+            ]
+            if beyond:
+                log.emit(
+                    RUN,
+                    "note",
+                    message=f"{w.name or w.lane} changed {', '.join(beyond[:8])}, which its part "
+                    "did not say it would write. What the plan says about who needs whom may "
+                    "not hold.",
+                    warning="undeclared",
+                    part=w.name,
+                    paths=beyond[:32],
+                )
+        changed = self._commit(w, node, visit)
+        if not result.ok and not changed:
+            # Nothing was written, so going round again would fail the same way.
+            return "error", result.error or "the agent failed"
+        self._record_build(w, model)
+        return "pass", f"{changed} file(s) changed"
+
+    @staticmethod
+    def _record_build(w: Walker, model: tuple[str, str]) -> None:
+        w.builds += 1
+        w.feedback = ""
+        if model_name(model) not in w.built_by:
+            w.built_by.append(model_name(model))
+
+    def _commit(self, w: Walker, node: Node, visit: int) -> int:
+        place = self._dir(w.lane)
+        changed = changed_paths(place)
+        if changed:
+            git(place, "add", "-A")
+            git(place, "commit", "-q", "-m", f"team flow: {node.id}, visit {visit}")
+        return len(changed)
+
+    def _independent(self, w: Walker, node: Node, model: tuple[str, str], log: EventLog) -> None:
+        """Say so when whoever judges the work is from the provider that built some of it.
+
+        Every model that changed the work counts, not only the last: a provider that wrote an
+        earlier part of a change shares its assumptions.
+        """
+        built = {name.partition(":")[0] for name in w.built_by}
+        independent = model[0] not in built
+        self.result.setdefault("independent", {})[f"{w.lane}.{node.id}" if w.lane else node.id] = (
+            independent
+        )
+        if not independent:
+            log.emit(
+                RUN,
+                "note",
+                message=f"{node.id} is judged by {model[0]}, which also built this work "
+                f"({', '.join(w.built_by)}): a second look, not an independent one.",
+                warning="review",
+            )
+
+    def _command(
+        self, w: Walker, node: Node, visit: int, log: EventLog, place: Path, argv: tuple[str, ...]
+    ) -> tuple[str, str]:
+        """A command that must exit 0, run in the same sandbox as a build's checks."""
+        job = BuildJob(
+            repo=place,
+            task="",
+            agent=("codex", "default"),
+            checks=(CheckSpec(node.id, argv),),
+            check_timeout=self._timeout(node),
+            sandbox_checks=self.flow.sandbox_checks,
+        )
+        self.runners[w.lane].reset_cancellation()
+        checked = run_build_checks(
+            job, place, log, self.runners[w.lane], visit, f"{w.lane}." if w.lane else ""
+        )
+        if self._stopping(w):
+            return "stopped", ""
+        result, _ = checked[0]
+        if result.status == "PASS":
+            return "pass", result.detail
+        w.feedback = feedback(checked, [])
+        return "fail", result.detail
+
+    def _do_check(
+        self, w: Walker, node: Node, visit: int, log: EventLog, model: Any, effort: str | None
+    ) -> tuple[str, str]:
+        return self._command(w, node, visit, log, self._dir(w.lane), node.command)
+
+    def _judge(
+        self,
+        w: Walker,
+        node: Node,
+        visit: int,
+        log: EventLog,
+        model: tuple[str, str],
+        effort: str | None,
+        system: str,
+        task: str,
+        place: Path,
+        access: str,
+    ) -> tuple[str, str]:
+        """Ask for a verdict. One that cannot be read is asked for once more, then is no pass."""
+        name = self._agent_id(w, node, visit)
+        verdict = None
+        for attempt in (1, 2):
+            result = self._call(
+                w,
+                AgentSpec(
+                    agent_id=name if attempt == 1 else f"{name}.again",
+                    provider=model[0],
+                    model=model[1],
+                    system=system + (f"\n\n{node.instructions}" if node.instructions else ""),
+                    task=task,
+                    access=self._access(node, model, access),
+                    cwd=place,
+                    effort=effort,
+                    timeout_seconds=self._timeout(node),
+                    script=self._script(node, visit),
+                ),
+                log,
+                retries=0,
+            )
+            if self._stopping(w):
+                return "stopped", ""
+            verdict = _read_verdict(result)
+            if verdict is not None or self._over():
+                break
+            if attempt == 1:
+                why = result.error or "the reply was not the JSON that was asked for"
+                log.emit(
+                    RUN, "note", message=f"{node.id} gave no verdict ({why}); asking once more."
+                )
+        if verdict is None:
+            return "error", "gave no verdict that could be read, so nothing was approved"
+        approved, findings = verdict
+        if approved:
+            return "pass", "approved"
+        listed = "\n".join(f"- {finding}" for finding in findings)
+        w.feedback = f"### {node.id} did not approve\n{listed}"
+        return "fail", findings[0][:300]
+
+    def _diff(self, place: Path) -> str:
+        diff = git(place, "diff", f"{self.base}..HEAD")
+        return (
+            diff if len(diff) <= MAX_DIFF_CHARS else diff[:MAX_DIFF_CHARS] + "\n... [diff cut] ..."
+        )
+
+    def _asked_since(self, w: Walker) -> str:
+        if not w.notes:
+            return ""
+        listed = "\n".join(f"- {note.strip()}" for note in w.notes)[:MAX_NOTE_CHARS]
+        return (
+            "\n## Asked for since, by the same person\nThese were sent while the work was under "
+            f"way. They are part of the task; where they differ from it, they win.\n\n{listed}\n"
+        )
+
+    def _do_review(
+        self, w: Walker, node: Node, visit: int, log: EventLog, model: Any, effort: str | None
+    ) -> tuple[str, str]:
+        place = self._dir(w.lane)
+        self._independent(w, node, model, log)
+        task = (
+            f"## Task that was set\n{self.flow.task.strip()}\n{self._asked_since(w)}\n"
+            f"{self._told.get(w.lane, '')}\n"
+            f"## The change\n```diff\n{self._diff(place)}\n```"
+        )
+        return self._judge(w, node, visit, log, model, effort, REVIEW_SYSTEM, task, place, "read")
+
+    def _do_verify(
+        self, w: Walker, node: Node, visit: int, log: EventLog, model: Any, effort: str | None
+    ) -> tuple[str, str]:
+        in_take = self.repo is not None and w.lane != TRUNK
+        place = self._dir(w.lane) if in_take else self._place(w, node, visit)
+        if node.command:
+            if in_take:
+                return self._command(w, node, visit, log, place, node.command)
+            if self.repo is not None:  # before anything is built: a folder beside the checkout
+                place = self.run_dir / "scratch" / f"{node.id}-{visit}"
+                place.mkdir(parents=True, exist_ok=True)
+            answer, final = place / "answer.md", place / "final.txt"
+            answer.write_text(w.said, encoding="utf-8")
+            final.write_text((extract_final(w.said) or "") + "\n", encoding="utf-8")
+            argv = tuple(
+                part.replace("{answer}", str(answer)).replace("{final}", str(final))
+                for part in node.command
+            )
+            return self._command(w, node, visit, log, place, argv)
+        task = f"## Task that was set\n{self.flow.task.strip()}\n{self._asked_since(w)}\n"
+        task += f"{self._told.get(w.lane, '')}\n"
+        if in_take:
+            self._independent(w, node, model, log)
+            task += (
+                "## The work to check\nIt is in the current directory, a Git checkout. The "
+                f"change that was made:\n```diff\n{self._diff(place)}\n```"
+            )
+        else:
+            task += f"## The answer to check\n{w.said.strip() or '(nothing was written)'}\n"
+        return self._judge(
+            w, node, visit, log, model, effort, VERIFY_SYSTEM, task, place, node.access
+        )
+
+    def _do_deliver(
+        self, w: Walker, node: Node, visit: int, log: EventLog, model: Any, effort: str | None
+    ) -> tuple[str, str]:
+        branch = str(self.result.get("branch") or "")
+        if branch and self.repo is not None:
+            changed = git(self.repo, "diff", "--name-only", f"{self.base}..{branch}").splitlines()
+            self.result["files_changed"] = len(changed)
+            tip = git(self.repo, "rev-parse", branch).strip()
+            self._note(
+                "artifact",
+                f"Delivered on {branch} at {tip[:8]}",
+                f"{self.flow.task.strip().splitlines()[0]}\nChanged: {', '.join(changed[:20])}",
+                paths=changed[:64],
+                revision=tip,
+                source={"step": node.id},
+            )
+            return "pass", f"{len(changed)} file(s) changed, on {branch}"
+        if w.said.strip():
+            self._write_answer(w.said)
+            return "pass", extract_final(w.said) or _first_line(w.said)
+        return "error", "there is nothing to deliver: no step produced an answer or a change"
+
+    def _do_summary(
+        self, w: Walker, node: Node, visit: int, log: EventLog, model: Any, effort: str | None
+    ) -> tuple[str, str]:
+        task = (
+            f"## Task that was set\n{self.flow.task.strip()}\n\n## The run's own record\n"
+            + "\n".join(self._facts(*self._verdict(provisional=True)))
+            + "\n"
+        )
+        if not self.result.get("branch") and w.said.strip():
+            task += f"\n## The answer that was delivered\n{w.said.strip()}\n"
+        result = self._call(
+            w,
+            AgentSpec(
+                agent_id=self._agent_id(w, node, visit),
+                provider=model[0],
+                model=model[1],
+                system=SUMMARY_SYSTEM + (f"\n\n{node.instructions}" if node.instructions else ""),
+                task=task,
+                effort=effort,
+                timeout_seconds=self._timeout(node),
+                script=self._script(node, visit),
+            ),
+            log,
+        )
+        if self._stopping(w):
+            return "stopped", ""
+        if not result.ok or not result.text.strip():
+            return "error", result.error or "nothing was written"
+        self.context["summary"] = result.text.strip()
+        return "pass", _first_line(result.text)
+
+    # ------------------------------------------------------------------ takes
+
+    def _fork(self, trunk: Walker, node: Node) -> None:
+        """The takes begin: a checkout and a branch for each that depends on no other.
+
+        A take whose part depends on another's is held. It gets its checkout when what it
+        needs has been accepted, and starts from that (see ``_release``).
+        """
+        lanes = self.flow.lanes
+        parts = list(self.context.get("parts") or []) if node.split else []
+        lane_of = {str(part["id"]): lanes[index] for index, part in enumerate(parts[: len(lanes)])}
+        for index, lane in enumerate(lanes):
+            if lane in self.walkers:
+                continue  # it has its branch and its work already: never begun twice
+            run = self.run_dir.name
+            branch = f"team/{run}" if len(lanes) == 1 else f"team/{run}-{lane}"
+            part = parts[index] if index < len(parts) else None
+            needs = (
+                [lane_of[need] for need in [*part["depends_on"], *part["implied"]]] if part else []
+            )
+            if not needs:
+                self._checkout(lane, branch, create=True)
+            self.walkers[lane] = Walker(
+                lane,
+                node.id,
+                status="held" if needs else "running",
+                branch=branch,
+                said=trunk.said,
+                notes=list(trunk.notes),
+                part=_part_text(part) if part else "",
+                name=str(part["id"]) if part else "",
+                files=list(part["files"]) if part else [],
+                needs=list(dict.fromkeys(needs)),
+            )
+        trunk.status = "waiting"
+        if parts:
+            self.log.emit(
+                RUN,
+                "note",
+                message="The work was shared out: "
+                + "; ".join(
+                    f"{w.name}"
+                    + (
+                        f" (after {', '.join(self.walkers[n].name for n in w.needs)})"
+                        if w.needs
+                        else ""
+                    )
+                    for w in (self.walkers[lane] for lane in lanes)
+                ),
+                shared=[
+                    {"lane": lane, "part": w.name, "needs": w.needs, "files": w.files}
+                    for lane, w in ((lane, self.walkers[lane]) for lane in lanes)
+                ],
+            )
+        started = [lane for lane in lanes if self.walkers[lane].status == "running"]
+        if self.flow.checks and started:
+            probe = BuildJob(
+                repo=self._dir(started[0]),
+                task="",
+                agent=("codex", "default"),
+                checks=self.flow.checks,
+                sandbox_checks=self.flow.sandbox_checks,
+            )
+            probe_sandbox(probe, self._dir(started[0]), self.runners[TRUNK])
+        self._save()
+
+    def _release(self) -> list[Walker]:
+        """Start each held take whose dependencies have been accepted, from their result.
+
+        "Accepted" is recorded, not announced: the take it needs has passed every gate on its
+        way and come to rest at the merge. The new take's branch begins at that take's commit
+        (with any others it needs merged in), and the commits are written down, so what it
+        was given is known afterwards. A take that needs one that failed cannot start.
+        """
+        assert self.repo is not None
+        started = []
+        with self._lock:
+            for lane, w in self.walkers.items():
+                if w.status != "held":
+                    continue
+                needed = [self.walkers[need] for need in w.needs]
+                down = next(
+                    (n for n in needed if n.status in ("failed", "stopped", "broke", "lost")), None
+                )
+                if down is not None:
+                    w.status = "failed"
+                    why = down.reason or down.status
+                    w.reason = f"it needs {down.name or down.lane}, which did not finish ({why})"
+                    continue
+                if not all(n.status in ("parked", "merged") for n in needed):
+                    continue
+                first, *others = needed
+                self._checkout(lane, w.branch, create=True, start=first.branch)
+                clash = ""
+                for other in others:
+                    clash = self._merge_into(
+                        self._dir(lane), other.branch, other.name or other.lane
+                    )
+                    if clash:
+                        break
+                if clash:
+                    w.status, w.reason = "failed", f"what it needs does not go together: {clash}"
+                    continue
+                w.based_on = {n.name or n.lane: self._revision(n) for n in needed}
+                w.built_by = list(dict.fromkeys(m for n in needed for m in n.built_by))
+                w.status = "running"
+                short = ", ".join(f"{name} at {sha[:8]}" for name, sha in w.based_on.items())
+                self.log.emit(
+                    RUN,
+                    "note",
+                    message=f"{w.name or lane} starts from the accepted work of {short}.",
+                    released=w.name or lane,
+                    lane=lane,
+                    based_on=w.based_on,
+                )
+                started.append(w)
+            if started or any(w.status == "failed" for w in self.walkers.values()):
+                self._save()
+        return started
+
+    def _merge_into(self, place: Path, branch: str, who: str) -> str:
+        """Merge a branch into the checkout at ``place``. Returns what clashed, or nothing."""
+        merged = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(place),
+                "merge",
+                "--no-ff",
+                "-q",
+                "-m",
+                f"team flow: merge {who}",
+                branch,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, **_GIT_IDENTITY},
+        )
+        if merged.returncode == 0:
+            return ""
+        clash = git(place, "diff", "--name-only", "--diff-filter=U", check=False).split()
+        git(place, "merge", "--abort", check=False)
+        return f"{who} does not merge with the takes before it" + (
+            f": both changed {', '.join(clash[:8])}" if clash else ""
+        )
+
+    def _join(self, trunk: Walker) -> bool:
+        """The takes have all come to rest: merge them, or deliver one. False if neither can be."""
+        flow = self.flow
+        takes = [self.walkers[lane] for lane in flow.lanes if lane in self.walkers]
+        carrier = (
+            self.walkers.get(str(self.result.get("merged") or ""))
+            if self.result.get("merged")
+            else None
+        )
+        winner: Walker | None = None
+        if carrier is not None:
+            if carrier.status != "parked":
+                trunk.status, trunk.reason = "failed", f"after the merge: {carrier.reason}"
+                return False
+            if carrier.cursor == flow.merge:  # a loop brought it round to the merge again
+                self._past_merge(carrier)
+                return True
+            winner = carrier
+        elif flow.merge:
+            short = [w for w in takes if w.status != "parked"]
+            if short:
+                why = "; ".join(f"{w.lane} {w.reason or w.status}" for w in short)
+                trunk.status, trunk.reason = "failed", f"{flow.merge} needs every take, and {why}"
+                return False
+            return self._merge(trunk, takes)
+        else:
+            arrived = [w for w in takes if w.status == "parked"]
+            if not arrived:
+                why = "; ".join(f"{w.lane}: {w.reason or w.status}" for w in takes)
+                trunk.status, trunk.reason = "failed", f"no take got to {flow.deliver} ({why})"
+                return False
+            winner = min(arrived, key=lambda w: (w.builds, w.lane))
+        self._inherit(trunk, self._current(winner))
+        trunk.said = winner.said or trunk.said
+        self.result.update(winner=winner.lane, branch=winner.branch)
+        trunk.cursor, trunk.status = flow.deliver, "running"
+        self._save()
+        return True
+
+    def _past_merge(self, carrier: Walker) -> None:
+        after = next((e.target for e in self.flow.edges if e.source == self.flow.merge), None)
+        carrier.cursor, carrier.status = after, "running"
+
+    def _merge(self, trunk: Walker, takes: list[Walker]) -> bool:
+        """Put the takes' branches together. A conflict ends the run: nothing guesses at one."""
+        assert self.repo is not None
+        node = self.flow.nodes[self.flow.merge]
+        visit = trunk.visits.get(node.id, 0) + 1
+        trunk.visits[node.id] = visit
+        tags = {"step": node.id, "lane": TRUNK, "visit": visit}
+        self.log.emit(RUN, "step_started", type="merge", model="", effort=None, job="", **tags)
+        began = time.monotonic()
+        outcome, detail = "pass", ""
+        if len(takes) == 1:
+            carrier = takes[0]
+            detail = "one take: nothing to merge"
+        else:
+            branch = f"team/{self.run_dir.name}"
+            self._checkout(MERGED, branch, create=True)
+            place = self._dir(MERGED)
+            for take in takes:
+                clash = self._merge_into(place, take.branch, take.name or take.lane)
+                if clash:
+                    outcome, detail = "error", clash
+                    break
+            carrier = Walker(MERGED, node.id, branch=branch, status="parked")
+            for take in takes:
+                self._inherit(carrier, self._current(take))
+                carrier.built_by = list(dict.fromkeys([*carrier.built_by, *take.built_by]))
+            if outcome == "pass":
+                detail = f"{len(takes)} takes merged on {branch}"
+        self.log.emit(
+            RUN,
+            "step_finished",
+            type="merge",
+            outcome=outcome,
+            detail=detail,
+            seconds=round(time.monotonic() - began, 1),
+            **tags,
+        )
+        if outcome != "pass":
+            trunk.status, trunk.reason = "failed", f"{node.id}: {detail}"
+            self._save()
+            return False
+        for take in takes:
+            if take is not carrier:
+                take.status = "merged"
+        self.walkers[carrier.lane] = carrier
+        self.result["merged"] = carrier.lane
+        self._past_merge(carrier)
+        self._save()
+        return True
+
+    # ------------------------------------------------------------------ the end
+
+    def _revision(self, w: Walker) -> str:
+        """The version of the work a walk holds now: its branch's commit, or its answer."""
+        if self.repo is not None and w.branch:
+            with contextlib.suppress(ArenaError):
+                return git(self.repo, "rev-parse", "--verify", "-q", w.branch).strip()
+        return hashlib.sha256(w.said.encode()).hexdigest()[:16]
+
+    def _current(self, w: Walker) -> dict[str, str]:
+        """How each gate stands on this walk's work as it is now.
+
+        A pass counts only for the version it was given. If the work has changed since (a
+        later step rebuilt it and the walk did not go back through the gate), the pass is
+        ``stale``: something was verified, but not this.
+        """
+        now = self._revision(w)
+        return {
+            gate: "stale" if how == "pass" and w.judged.get(gate) not in (now, INHERITED) else how
+            for gate, how in w.gates.items()
+        }
+
+    def _inherit(self, into: Walker, source: dict[str, str]) -> None:
+        """Take over gates judged on another walk: a take that was delivered or merged."""
+        for gate, how in source.items():
+            both = (how, into.gates.get(gate))
+            into.gates[gate] = "fail" if "fail" in both else "stale" if "stale" in both else how
+            into.judged[gate] = INHERITED
+
+    def _gates(self) -> dict[str, str]:
+        """Each gate in the workflow and how it stands on what was delivered."""
+        seen = self._current(self.walkers[TRUNK])
+        if not self.result.get("winner"):
+            # Nothing was delivered. Say which gate stopped it, wherever it was judged.
+            for lane, walker in self.walkers.items():
+                if lane != TRUNK:
+                    seen.update(
+                        {gate: "fail" for gate, how in walker.gates.items() if how == "fail"}
+                    )
+        return {gate: seen.get(gate, "not run") for gate in self.flow.gates}
+
+    def _verdict(self, provisional: bool = False) -> tuple[str, str]:
+        trunk = self.walkers[TRUNK]
+        if self.cancel.is_set():
+            return "stopped", "stopped before it finished"
+        if self._over(dispatch=False):
+            return "out of budget", self._broke
+        takes = [self.walkers[lane] for lane in self.flow.lanes if lane in self.walkers]
+        if trunk.status == "failed":
+            if takes and all(w.status == "stopped" for w in takes):
+                return "stopped", "every take was stopped"
+            return "failed", trunk.reason
+        if trunk.status != "done" and not provisional:
+            return "failed", trunk.reason or f"it ended at {trunk.cursor} without finishing"
+        gates = self._gates()
+        failing = [gate for gate, how in gates.items() if how == "fail"]
+        unrun = [gate for gate, how in gates.items() if how == "not run"]
+        stale = [gate for gate, how in gates.items() if how == "stale"]
+        if failing:
+            return "failed", f"finished with {', '.join(failing)} failing"
+        if not gates:
+            return "unverified", "finished; nothing in this workflow had to pass"
+        if stale:
+            return "unverified", (
+                f"finished, but {', '.join(stale)} passed an earlier version of the work, "
+                "not the one delivered"
+            )
+        if unrun:
+            return "unverified", f"finished, but {', '.join(unrun)} never ran"
+        return "passed", f"every gate passed ({', '.join(gates)})"
+
+    def _cost(self) -> str | None:
+        """What it cost, where every call that ran had a known cost; otherwise not known."""
+        if not self.spent["calls"] or self.spent["unpriced"]:
+            return None
+        return str(self.spent["usd"])
+
+    def _facts(self, state: str, reason: str) -> list[str]:
+        """What was delivered, what was verified and what is still wrong, from the record."""
+        branch = str(self.result.get("branch") or "")
+        trunk = self.walkers[TRUNK]
+        if branch:
+            files = self.result.get("files_changed")
+            delivered = f"branch {branch}" + (
+                f" ({files} file(s) changed)" if files is not None else ""
+            )
+        elif trunk.said.strip():
+            delivered = "an answer (answer.md)"
+        else:
+            delivered = "nothing"
+        gates = self._gates()
+        verified = [gate for gate, how in gates.items() if how == "pass"]
+        wrong = [f"{gate} is failing" for gate, how in gates.items() if how == "fail"]
+        wrong += [f"{gate} never ran" for gate, how in gates.items() if how == "not run"]
+        for lane in self.flow.lanes:
+            take = self.walkers.get(lane)
+            if take is not None and take.status == "failed":
+                wrong.append(f"take {lane}: {take.reason}")
+        if state in ("failed", "stopped", "out of budget"):
+            wrong.insert(0, reason)
+        minutes, seconds = divmod(int(self._elapsed()), 60)
+        return [
+            f"State: {state} ({reason})",
+            f"Delivered: {delivered if state in ('passed', 'unverified') or branch else 'nothing'}",
+            f"Verified: {', '.join(verified) if verified else 'nothing'}",
+            f"Still wrong: {'; '.join(dict.fromkeys(wrong)) if wrong else 'nothing known'}",
+            f"Spent: {self.spent['calls']} agent call(s) · {format_usd(self._cost(), True)} · "
+            f"{minutes}m {seconds}s",
+        ]
+
+    def _write_answer(self, text: str) -> None:
+        (self.run_dir / "answer.md").write_text(text, encoding="utf-8")
+        (self.run_dir / "final.txt").write_text(
+            (extract_final(text) or "") + "\n", encoding="utf-8"
+        )
+
+    def _close(self) -> dict[str, Any]:
+        state, reason = self._verdict()
+        trunk = self.walkers[TRUNK]
+        branch = str(self.result.get("branch") or "")
+        if not branch and trunk.said.strip():
+            self._write_answer(trunk.said)
+        facts = self._facts(state, reason)
+        words = str(self.context.get("summary") or "")
+        (self.run_dir / "summary.md").write_text(
+            (f"{words}\n\n" if words else "") + "\n".join(f"- {line}" for line in facts) + "\n",
+            encoding="utf-8",
+        )
+        self._missed_mail()
+        gates = self._gates()
+        if branch:
+            final = f"{state}: {reason} · branch {branch}"
+        else:
+            final = extract_final(trunk.said) or _first_line(trunk.said) or f"{state}: {reason}"
+        outcome = {
+            "ok": state == "passed",
+            "stopped": state in ("stopped", "out of budget"),
+            "state": state,
+            "reason": reason,
+            "final": final,
+            "branch": branch,
+            "files_changed": self.result.get("files_changed"),
+            "cost_usd": self._cost(),
+            "calls": self.spent["calls"],
+            "seconds": round(self._elapsed(), 1),
+            "gates": gates,
+            "facts": facts,
+            "summary": words,
+            "resumable": state in ("stopped", "out of budget", "failed"),
+            "lanes": [
+                {
+                    "lane": lane,
+                    "state": walker.status,
+                    "reason": walker.reason,
+                    "branch": walker.branch,
+                    "builds": walker.builds,
+                    "part": walker.name,
+                    "needs": walker.needs,
+                    "based_on": walker.based_on,
+                    "built_by": walker.built_by,
+                }
+                for lane, walker in self.walkers.items()
+                if lane != TRUNK
+            ],
+            "independent": self.result.get("independent") or {},
+        }
+        self.log.emit(RUN, "run_finished", **outcome)
+        self._save({"state": state, "reason": reason})
+        return {**outcome, "run_dir": str(self.run_dir), "answer": "" if branch else trunk.said}
+
+    def _save(self, ended: dict[str, Any] | None = None) -> None:
+        """The checkpoint: enough to carry the run on from the step it was at."""
+        with self._lock:
+            self.spent["seconds"] = round(self._elapsed(), 3)
+            data = {
+                "version": 2,
+                "owner": os.getpid(),
+                "run": self.run_dir.name,
+                "spec": self.flow.spec,
+                "repo": str(self.repo) if self.repo else None,
+                "base": self.base,
+                "walkers": {
+                    lane: self._inflight.get(lane) or asdict(walker)
+                    for lane, walker in self.walkers.items()
+                },
+                "context": self.context,
+                "spent": self.spent,
+                "pricing": self.pricing,
+                "result": self.result,
+                "mail": sorted(self.mail),
+                "ended": ended,
+            }
+            self._write_state(data)
+
+    def _write_state(self, data: dict[str, Any]) -> None:
+        scratch = self.run_dir / (STATE_FILE + ".tmp")
+        scratch.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+        os.replace(scratch, self.run_dir / STATE_FILE)
+
+
+_GIT_IDENTITY = {
+    "GIT_AUTHOR_NAME": os.environ.get("GIT_AUTHOR_NAME", "team flow"),
+    "GIT_AUTHOR_EMAIL": os.environ.get("GIT_AUTHOR_EMAIL", "team-flow@localhost"),
+    "GIT_COMMITTER_NAME": os.environ.get("GIT_COMMITTER_NAME", "team flow"),
+    "GIT_COMMITTER_EMAIL": os.environ.get("GIT_COMMITTER_EMAIL", "team-flow@localhost"),
+}
+
+
+def _renamed(spec: AgentSpec, agent_id: str) -> AgentSpec:
+    return AgentSpec(**{**asdict(spec), "agent_id": agent_id})
+
+
+# --------------------------------------------------------------------------- command line
+
+
+class FlowPrinter(LivePrinter):
+    """The live stream, with a line as each step begins and ends."""
+
+    def __call__(self, event: dict[str, Any]) -> None:
+        kind = event["kind"]
+        if kind == "step_started":
+            lane = f" · {event['lane']}" if event.get("lane") else ""
+            again = f" · visit {event['visit']}" if event.get("visit", 1) > 1 else ""
+            who = f" · {event['model']}" if event.get("model") else ""
+            self._line("flow", f"> {event['step']} ({event['type']}){lane}{again}{who}")
+        elif kind == "step_finished":
+            lane = f" · {event['lane']}" if event.get("lane") else ""
+            detail = f": {event['detail']}" if event.get("detail") else ""
+            self._line("flow", f"< {event['step']}{lane} {event['outcome']}{detail}")
+        elif kind == "run_resumed":
+            self._line("flow", "carrying on from the checkpoint")
+        elif kind not in ("run_started", "run_finished"):
+            super().__call__(event)
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "spec",
+        nargs="?",
+        help="the workflow: a JSON file, or the name of one that comes with the tool",
+    )
+    parser.add_argument("--task", help="what to do; replaces the task in the file")
+    parser.add_argument("--repo", help="the Git repository to work in; replaces the file's")
+    parser.add_argument(
+        "--resume",
+        metavar="RUN",
+        help="carry on a run that was stopped, was killed, failed or ran out of budget "
+        "(its folder or its name)",
+    )
+    parser.add_argument(
+        "--set",
+        dest="settings",
+        action="append",
+        default=[],
+        metavar="STEP.KEY=VALUE",
+        help="change one thing about one step of the file's workflow, such as "
+        "tests.command='pytest -q' or build.model=claude:opus; repeatable",
+    )
+    parser.add_argument(
+        "--limit",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="minutes, calls, parallel, rounds, cycles, retries or usd; replaces the "
+        "workflow's own. Repeatable, and how a run that ran out is given more",
+    )
+    parser.add_argument(
+        "--check-only", action="store_true", help="check the workflow and describe it; run nothing"
+    )
+    parser.add_argument("--out", help=f"run directory root (default {DEFAULT_RUN_ROOT})")
+    parser.add_argument("--pricing", help="pricing TOML used to cost Codex calls")
+    parser.add_argument("--quiet", action="store_true", help="do not print the live stream")
+    parser.add_argument("--json", action="store_true", help="print the result as JSON")
+
+
+def _with_limits(spec: dict[str, Any], values: list[str]) -> dict[str, Any]:
+    if not values:
+        return spec
+    limits = dict(spec.get("limits") or {})
+    for value in values:
+        name, sep, number = value.partition("=")
+        if not sep or name.strip() not in (*LIMIT_RANGES, "usd"):
+            raise ArenaError(f"--limit {value!r}: write it as name=value, such as minutes=90")
+        try:
+            limits[name.strip()] = number if name.strip() == "usd" else int(number)
+        except ValueError as exc:
+            raise ArenaError(f"--limit {value!r}: the value must be a number") from exc
+    return {**spec, "limits": limits}
+
+
+def _with_settings(spec: dict[str, Any], values: list[str]) -> dict[str, Any]:
+    """``--set step.key=value``: a saved workflow, used again with something of its own."""
+    for value in values:
+        target, sep, new = value.partition("=")
+        step, dot, key = target.strip().partition(".")
+        if not sep or not dot or not key:
+            raise ArenaError(f"--set {value!r}: write it as step.key=value")
+        listed = spec.get("nodes")
+        nodes = listed if isinstance(listed, list) else []
+        node = next((n for n in nodes if isinstance(n, dict) and n.get("id") == step), None)
+        if node is None:
+            raise ArenaError(f"--set {value!r}: the workflow has no step called {step}")
+        if key in ("command", "model", "effort", "instructions", "access"):
+            node[key] = new  # always words, even when they would read as JSON: `true`
+            continue
+        try:
+            node[key] = json.loads(new)  # a number, true, or a list
+        except ValueError:
+            node[key] = new
+    return spec
+
+
+def load(wanted: str, root: Path) -> dict[str, Any]:
+    """The workflow in that file, or of that name: one of yours, or one that comes with the tool."""
+    path = Path(wanted).expanduser()
+    if not path.is_file():
+        named = workflows.find(root.expanduser(), wanted)
+        if named is not None:
+            return copy.deepcopy(named)
+    try:
+        spec = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ArenaError(f"cannot read the workflow {wanted}: {exc.strerror or exc}") from exc
+    except ValueError as exc:
+        raise ArenaError(f"{path.name} is not valid JSON: {exc}") from exc
+    if not isinstance(spec, dict):
+        raise ArenaError(f"{path.name}: a workflow is a JSON object")
+    return spec
+
+
+def _played(spec: dict[str, Any]) -> dict[str, Any]:
+    """A workflow that names parts to be played ($builder, $reviewer, ...) with models in them.
+
+    The tool's own workflows leave the models to the machine they run on. Its test command
+    they leave to the project, so that has to be given.
+    """
+    text = json.dumps(spec)
+    if '"$' not in text:
+        return spec
+    from .recipe import ready_models  # (recipe reads the installed tools; nothing else here does)
+
+    filled = workflows.fill(spec, workflows.roles(ready_models()))
+    for node in filled.get("nodes") or []:
+        if isinstance(node, dict) and node.get("command") == "$checks":
+            raise ArenaError(
+                f"this workflow leaves the command that tests the project to you: give it with "
+                f"--set {node.get('id')}.command='...'"
+            )
+    return filled
+
+
+def find_run(root: Path, wanted: str) -> Path:
+    """A run that can be carried on: it has a checkpoint and nothing is writing it now."""
+    run_dir = Path(wanted).expanduser()
+    if not (run_dir / STATE_FILE).is_file():
+        run_dir = root.expanduser() / Path(wanted).name
+    if not (run_dir / STATE_FILE).is_file():
+        raise ArenaError(f"--resume {wanted}: no workflow run with a checkpoint is there")
+    if being_written(run_dir / EVENTS_FILE):
+        raise ArenaError(f"{run_dir.name} is still running; stop it first")
+    return run_dir.resolve()
+
+
+@contextlib.contextmanager
+def _claimed(run_dir: Path) -> Iterator[None]:
+    """Hold this run for one process, for as long as it works on it.
+
+    Looking to see whether a run is going and then starting it leaves a gap two processes can
+    both get through. Taking a lock does not: the second is refused, and the system gives the
+    lock back if its holder dies.
+    """
+    with (run_dir / "run.lock").open("a", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ArenaError(
+                f"{run_dir.name} is being run by another process; stop that first"
+            ) from exc
+        lock.truncate(0)
+        lock.write(f"{os.getpid()}\n")
+        lock.flush()
+        yield
+
+
+def missing(flow: Flow) -> list[str]:
+    """What this workflow needs that this machine does not have, said before anything is spent.
+
+    A step that names a model needs that model's tool installed (or, for the billed
+    providers, its key). Found at the start, it costs nothing; found at the step, it costs
+    every step before it.
+    """
+    wanted: dict[str, list[str]] = {}
+    for node in flow.nodes.values():
+        models = [node.model, *node.models, *node.workers, *(rule.model for rule in node.escalate)]
+        for model in models:
+            if model is not None and node.id not in wanted.setdefault(model[0], []):
+                wanted[model[0]].append(node.id)
+    keys = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
+    problems = []
+    for provider, steps in wanted.items():
+        where = ", ".join(steps)
+        if provider in ("claude", "codex") and shutil.which(provider) is None:
+            problems.append(f"{where}: the {provider} command is not installed or not on the PATH")
+        elif provider in keys and not os.environ.get(keys[provider]):
+            problems.append(f"{where}: {keys[provider]} is not set")
+    return problems
+
+
+@contextlib.contextmanager
+def _ends_on_terminate(run_dir: Path) -> Iterator[None]:
+    """While the run works, ``kill`` (SIGTERM) asks it to stop cleanly and keep its checkpoint."""
+    previous = None
+    with contextlib.suppress(ValueError):  # not the main thread (a test): leave signals alone
+        previous = signal.signal(signal.SIGTERM, lambda *_: request_stop(run_dir))
+    try:
+        yield
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+
+
+def execute(
+    flow: Flow,
+    run_dir: Path,
+    *,
+    repo: Path | None,
+    base: str,
+    listener: Listener | None = None,
+    prices: PriceTable | None = None,
+    saved: dict[str, Any] | None = None,
+    supervisor_pid: int | None = None,
+    recover_owner: int | None = None,
+) -> dict[str, Any]:
+    """Run the workflow in ``run_dir`` (new, or one being carried on) to its end."""
+    with _claimed(run_dir):
+        if saved is not None:
+            current = json.loads((run_dir / STATE_FILE).read_text(encoding="utf-8"))
+            if current != saved:
+                raise ArenaError("the checkpoint changed before this resume could claim it")
+        if recover_owner is not None and (
+            saved is None
+            or saved.get("owner") != recover_owner
+            or saved.get("ended") is not None
+            or (run_dir / STOP_FILE).exists()
+        ):
+            raise ArenaError("automatic recovery refused: ownership changed or the run stopped")
+        with EventLog(run_dir / EVENTS_FILE, listener) as log, _ends_on_terminate(run_dir):
+            engine = Engine(
+                flow,
+                run_dir,
+                log,
+                repo=repo,
+                base=base,
+                prices=prices,
+                saved=saved,
+                supervisor_pid=supervisor_pid,
+                recovering=recover_owner is not None,
+            )
+            return engine.run()
+
+
+def report(result: dict[str, Any], out: TextIO) -> None:
+    print(f"\n{result['state'].upper()} · {result['reason']}", file=out)
+    for line in result["facts"][1:]:
+        print(f"  {line}", file=out)
+    if result.get("summary"):
+        print(f"\n{result['summary']}\n", file=out)
+    if result["branch"]:
+        print(f"  Branch: {result['branch']}", file=out)
+    elif result.get("answer"):
+        print(f"  Answer: {Path(result['run_dir']) / 'answer.md'}", file=out)
+    if result["resumable"]:
+        print(f"  Carry on: team flow --resume {result['run_dir']}", file=out)
+    print(f"  Watch:  team watch {result['run_dir']}", file=out)
+
+
+def run(
+    args: argparse.Namespace,
+    out: TextIO | None = None,
+    *,
+    supervisor_pid: int | None = None,
+    new_dir: Path | None = None,
+    recover_owner: int | None = None,
+) -> int:
+    stream = out or sys.stdout
+    root = Path(args.out) if args.out else DEFAULT_RUN_ROOT
+    saved: dict[str, Any] | None = None
+    run_dir: Path | None = None  # a new run gets its folder only once it is known it can start
+    if args.resume:
+        run_dir = find_run(root, args.resume)
+        saved = json.loads((run_dir / STATE_FILE).read_text(encoding="utf-8"))
+        assert saved is not None
+        ended = (saved.get("ended") or {}).get("state")
+        if ended in ("passed", "unverified"):
+            raise ArenaError(f"{run_dir.name} finished ({ended}); there is nothing to carry on")
+        flow = validate(_with_limits(saved["spec"], args.limit))
+        repo = Path(saved["repo"]) if saved.get("repo") else None
+        base = str(saved.get("base") or "")
+    else:
+        if not args.spec:
+            raise ArenaError("give a workflow file, or --resume RUN")
+        spec = _played(_with_settings(load(args.spec, root), args.settings))
+        if args.task:
+            supplied = Path(args.task).expanduser()
+            spec["task"] = supplied.read_text(encoding="utf-8") if supplied.is_file() else args.task
+        if args.repo:
+            spec["repo"] = args.repo
+        flow = validate(_with_limits(spec, args.limit))
+        if args.check_only:
+            print(f"{len(flow.nodes)} steps, starting at {flow.start}", file=stream)
+            print("\n".join(describe(flow)), file=stream)
+            return 0
+        repo, base = None, ""
+        if flow.repo is not None:
+            repo = Path(git(flow.repo, "rev-parse", "--show-toplevel").strip())
+            base = git(repo, "rev-parse", "HEAD").strip()
+    lacking = missing(flow)
+    if lacking:
+        raise ArenaError("this workflow cannot start here. " + "; ".join(lacking))
+    if run_dir is None:
+        run_dir = new_dir or new_run_dir(root, "flow")
+    listener = None if args.quiet or args.json else FlowPrinter(stream)
+    result = execute(
+        flow,
+        run_dir,
+        repo=repo,
+        base=base,
+        listener=listener,
+        prices=load_prices(args.pricing),
+        saved=saved,
+        supervisor_pid=supervisor_pid,
+        recover_owner=recover_owner,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2), file=stream)
+    else:
+        report(result, stream)
+    return {"passed": 0, "unverified": 4, "failed": 1}.get(result["state"], 3)

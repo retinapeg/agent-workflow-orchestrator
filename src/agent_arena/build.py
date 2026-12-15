@@ -13,6 +13,22 @@ So here the agent cannot ask and does not decide when it is finished:
 
 ``team queue`` runs several such jobs one after another from a TOML file, which is how to leave
 a night's work running.
+
+Several models can share one job, each doing what it is asked to and nothing else:
+
+- ``--plan MODEL``: that model reads the repository once and writes a plan; every builder gets it.
+- ``--agent A,B`` with ``--builders N``: the builders take the listed models in turn, each on
+  its own branch, at the same time. The first to pass wins; every branch is kept.
+- ``--review A,B``: each builder's passing work is reviewed by a listed model from a different
+  provider than the builder's, when there is one.
+
+Each round is a fresh session for the builder. What carries over is the work in its directory
+and the reasons it was not accepted; the command-line session itself is not resumed.
+
+A build can be spoken to while it works, through its inbox (see ``runs.py``). A builder looks
+there before each round: a note is put in front of it from then on, a change of effort, model
+or reviewer applies from that round, and ``stop`` ends that one builder at once. Work that
+passes while a note is still unread goes round once more, so the note is not lost.
 """
 
 from __future__ import annotations
@@ -40,15 +56,27 @@ from .coderun import SANDBOX_EXEC, sandbox_profile
 from .errors import ArenaError, ProviderError
 from .events import RUN, EventLog, Listener
 from .pricing import PriceTable
-from .process import ProcessRunner, sanitized_environment
-from .providers.api import extract_json_object
-from .runs import DEFAULT_RUN_ROOT, EVENTS_FILE, cancel_now, new_run_dir, stoppable
+from .process import ProcessRunner, ProcessTerminationError, sanitized_environment
+from .replies import extract_json_object
+from .runs import (
+    DEFAULT_RUN_ROOT,
+    EVENTS_FILE,
+    POLL_SECONDS,
+    Inbox,
+    cancel_now,
+    new_run_dir,
+    stoppable,
+)
 from .swarm import CheckResult, CheckSpec, parse_check
 
 WRITERS = ("claude", "codex")  # the providers that can edit files
 CHECK_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "VIRTUAL_ENV")
 MAX_FEEDBACK_CHARS = 6000
 MAX_DIFF_CHARS = 60_000
+MAX_NOTE_CHARS = 4000
+# Every level either tool takes. Which of them a given model takes is the registry's to say
+# (registry.py); the tools themselves refuse one they do not know.
+EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 
 BUILD_SYSTEM = """\
 You are working unattended in the Git checkout in the current directory. Nobody is available to \
@@ -64,6 +92,14 @@ may run them yourself if you can.
 edit the check commands' own files unless the task tells you to.
 - Prefer finishing what exists over adding new things. Keep the change as small as the task \
 allows."""
+
+PLAN_SYSTEM = """\
+You are planning a change that other engineers will then make, unattended, in the Git checkout \
+in the current directory. Read what you need to, then write the plan they will work from.
+
+Keep it short and concrete: what to change and in which files, in what order, the edge cases \
+that matter, and how the checks below will come to pass. Do not write the code and do not \
+change any file. If the task is unclear, say which assumption you are making."""
 
 REVIEW_SYSTEM = """\
 You are reviewing another engineer's change before it is accepted. The automated checks already \
@@ -92,6 +128,36 @@ class BuildJob:
     sandbox_checks: bool = True
     executable: str | None = None  # tests point this at a fake CLI
     builders: int = 1  # agents attempting the task at once, each in its own worktree
+    team: tuple[tuple[str, str], ...] = ()  # the builders' models in turn; empty: all `agent`
+    planner: tuple[str, str] | None = None  # writes one plan before the first round
+    reviewers: tuple[tuple[str, str], ...] = ()  # choices of reviewer; empty: just `reviewer`
+    efforts: tuple[tuple[str, str], ...] = ()  # (seat, effort) for a seat that differs
+
+    def effort_for(self, seat: str) -> str | None:
+        """Effort for ``plan``, ``review`` or a builder (``b1``, ``b2``, ...).
+
+        A builder or the planner without one of its own takes the job's. A reviewer has only
+        ever had what is set for it by name, so that stays true.
+        """
+        own = dict(self.efforts).get(seat)
+        return own if own or seat == "review" else self.effort
+
+    def builder(self, index: int) -> tuple[str, str]:
+        """The model the builder at this position (from 0) works with."""
+        return self.team[index % len(self.team)] if self.team else self.agent
+
+    def reviewer_of(self, builder: tuple[str, str]) -> tuple[str, str] | None:
+        """Who reviews that builder: a model from another provider when one is on offer."""
+        choices = self.reviewers or ((self.reviewer,) if self.reviewer else ())
+        for choice in choices:
+            if choice[0] != builder[0]:
+                return choice
+        return choices[0] if choices else None
+
+    def fake_cli(self, provider: str) -> str | None:
+        """Tests stand a fake CLI in for the builders' providers; nobody else gets it."""
+        builders = {self.builder(index)[0] for index in range(max(1, self.builders))}
+        return self.executable if provider in builders else None
 
 
 @dataclass
@@ -119,6 +185,62 @@ class BuildResult:
     @property
     def cost_estimated(self) -> bool:
         return any(result.cost_source == "table" for result in self.agent_results)
+
+
+@dataclass(frozen=True)
+class Crew(ProcessRunner):
+    """The run's runner, and one for each builder so that a single builder can be stopped.
+
+    Stopping the crew stops everybody; stopping one member leaves the others working.
+    """
+
+    members: tuple[ProcessRunner, ...] = ()
+    stops: tuple[threading.Event, ...] = ()  # each builder's own "stop", set before it is killed
+
+    def cancel_all(self) -> None:
+        failures = []
+        for stopped in self.stops:
+            stopped.set()
+        for runner in self.members:
+            try:
+                runner.cancel_all()
+            except ProcessTerminationError as exc:
+                failures.append(str(exc))
+        try:
+            super().cancel_all()
+        except ProcessTerminationError as exc:
+            failures.append(str(exc))
+        if failures:
+            raise ProcessTerminationError("; ".join(failures))
+
+
+def seat_of(label: str) -> str:
+    """A builder's name in the inbox and in ``efforts``: ``b1`` for the only builder too."""
+    return label[:-1] or "b1"
+
+
+@contextlib.contextmanager
+def stop_one(
+    inbox: Inbox, seats: dict[str, tuple[threading.Event, ProcessRunner]]
+) -> Iterator[None]:
+    """While the builders work, act at once on a ``stop`` left for one of them."""
+    finished = threading.Event()
+
+    def watch() -> None:
+        while not finished.wait(POLL_SECONDS):
+            for entry in inbox.take(lambda e: e.get("kind") == "stop" and e.get("to") in seats):
+                stopped, runner = seats[str(entry["to"])]
+                stopped.set()
+                with contextlib.suppress(ProcessTerminationError):
+                    runner.cancel_all()
+
+    watcher = threading.Thread(target=watch, name="seat-stop-watcher", daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        finished.set()
+        watcher.join()
 
 
 # --------------------------------------------------------------------------- git
@@ -264,9 +386,55 @@ def feedback(results: list[tuple[CheckResult, str]], findings: list[str]) -> str
 # --------------------------------------------------------------------------- the loop
 
 
-def build_prompt(job: BuildJob, round_number: int, last_feedback: str) -> str:
-    checks = "\n".join(f"- {check.name}: `{' '.join(check.argv)}`" for check in job.checks)
-    prompt = f"## Task\n{job.task.strip()}\n\n## Checks that must pass\n{checks}\n"
+def checks_listed(job: BuildJob) -> str:
+    return "\n".join(f"- {check.name}: `{' '.join(check.argv)}`" for check in job.checks)
+
+
+def make_plan(
+    job: BuildJob,
+    worktree: Path,
+    log: EventLog,
+    runner: ProcessRunner,
+    prices: PriceTable | None,
+    cancel: threading.Event,
+) -> AgentResult:
+    """One read-only call, before any builder starts. Its text goes to every builder."""
+    assert job.planner is not None
+    provider, model = job.planner
+    spec = AgentSpec(
+        agent_id="plan",
+        provider=provider,
+        model=model,
+        system=PLAN_SYSTEM,
+        task=f"## Task\n{job.task.strip()}\n\n## Checks that must pass\n{checks_listed(job)}\n",
+        access="read" if provider in WRITERS else "none",
+        cwd=worktree,
+        effort=job.effort_for("plan"),
+        timeout_seconds=job.timeout_seconds,
+        executable=job.fake_cli(provider),
+    )
+    return run_agent(spec, log, runner=runner, prices=prices, cancel=cancel)
+
+
+def build_prompt(
+    job: BuildJob,
+    round_number: int,
+    last_feedback: str,
+    plan: str = "",
+    notes: tuple[str, ...] = (),
+) -> str:
+    prompt = f"## Task\n{job.task.strip()}\n\n## Checks that must pass\n{checks_listed(job)}\n"
+    if plan.strip():
+        prompt += (
+            "\n## Plan\nWritten for you before any work began. Follow it where it helps; "
+            f"the checks decide.\n\n{plan.strip()}\n"
+        )
+    if notes:
+        listed = "\n".join(f"- {note.strip()}" for note in notes)[:MAX_NOTE_CHARS]
+        prompt += (
+            "\n## From the person you are working for\nSent while the work was under way. Do "
+            f"what it says; where it disagrees with the plan, it wins.\n\n{listed}\n"
+        )
     if round_number > 1:
         prompt += (
             f"\n## Round {round_number} of {job.rounds}\nYour earlier work is still in this "
@@ -286,30 +454,52 @@ def review(
     round_number: int,
     results: list[AgentResult],
     label: str = "",
+    reviewer: tuple[str, str] | None = None,
+    cancel: threading.Event | None = None,
+    notes: tuple[str, ...] = (),
 ) -> list[str]:
-    """Findings that block acceptance. An empty list means approved (or the review was unusable)."""
-    assert job.reviewer is not None
+    """Findings that block acceptance. An empty list means approved (or the review was unusable).
+
+    ``notes`` are what the person told the builder while it worked. The reviewer is shown them
+    as part of what was asked, or it would send back work for doing what it was told.
+    """
+    chosen = reviewer or job.reviewer
+    assert chosen is not None
     diff = git(worktree, "diff", f"{base}..HEAD")
     if len(diff) > MAX_DIFF_CHARS:
         diff = diff[:MAX_DIFF_CHARS] + "\n... [diff cut] ..."
-    provider, model = job.reviewer
+    provider, model = chosen
+    asked = ""
+    if notes:
+        listed = "\n".join(f"- {note.strip()}" for note in notes)[:MAX_NOTE_CHARS]
+        asked = (
+            "\n## Asked for since, by the same person\nThese were sent to the author while the "
+            f"work was under way. They are part of the task; where they differ from it, they win."
+            f"\n\n{listed}\n"
+        )
     spec = AgentSpec(
         agent_id=f"{label}review-{round_number}",
         provider=provider,
         model=model,
         system=REVIEW_SYSTEM,
-        task=f"## Task that was set\n{job.task.strip()}\n\n## The change\n```diff\n{diff}\n```",
+        task=(
+            f"## Task that was set\n{job.task.strip()}\n{asked}\n"
+            f"## The change\n```diff\n{diff}\n```"
+        ),
         access="read" if provider in WRITERS else "none",
         cwd=worktree,
+        effort=job.effort_for("review"),
         timeout_seconds=job.timeout_seconds,
-        executable=job.executable if provider == job.agent[0] else None,
+        executable=job.fake_cli(provider),
     )
-    outcome = run_agent(spec, log, runner=runner, prices=prices)
+    outcome = run_agent(spec, log, runner=runner, prices=prices, cancel=cancel)
     results.append(outcome)
     try:
         verdict = extract_json_object(outcome.text) if outcome.ok else None
     except ProviderError:
         verdict = None
+    if cancel is not None and cancel.is_set():
+        return []
     if verdict is None or not isinstance(verdict.get("approved"), bool):
         log.emit(RUN, "note", message="The review could not be read; the checks decide alone.")
         return []
@@ -335,9 +525,14 @@ def run_build(
     base = git(repo, "rev-parse", "HEAD").strip()
     run_dir = new_run_dir(run_root, "build")
     name = job.name or repo.name
-    runner = ProcessRunner()
     count = max(1, job.builders)
     labels = [""] if count == 1 else [f"b{number}." for number in range(1, count + 1)]
+    own = {seat_of(label): (threading.Event(), ProcessRunner()) for label in labels}
+    runner = Crew(
+        members=tuple(pair[1] for pair in own.values()),
+        stops=tuple(pair[0] for pair in own.values()),
+    )
+    inbox = Inbox(run_dir)
     attempts: list[tuple[str, Path, BuildResult]] = []
     for label in labels:
         suffix = f"-{label[:-1]}" if label else ""
@@ -363,6 +558,13 @@ def run_build(
                 builders=count,
                 task=job.task,
                 checks=[check.name for check in job.checks],
+                team=[":".join(job.builder(index)) for index in range(count)],
+                planner=":".join(job.planner) if job.planner else None,
+                reviewers=[
+                    ":".join(item) for item in job.reviewers or filter(None, [job.reviewer])
+                ],
+                effort=job.effort,
+                efforts=dict(job.efforts),
             )
             uncommitted = changed_paths(repo)
             if uncommitted:
@@ -374,7 +576,22 @@ def run_build(
                 )
             probe_sandbox(job, attempts[0][1], runner)
             finished = threading.Event() if count > 1 else None
+            planning: list[AgentResult] = []
             with stoppable(run_dir, runner) as cancel:
+                plan = ""
+                if job.planner is not None:
+                    planned = make_plan(job, attempts[0][1], log, runner, prices, cancel)
+                    planning.append(planned)
+                    plan = planned.text if planned.ok else ""
+                    if not plan.strip() and not cancel.is_set():
+                        log.emit(
+                            RUN,
+                            "note",
+                            message="No plan could be made; the builders work from the task alone.",
+                        )
+                    # A planner is only asked to read. Whatever it wrote anyway is not the work.
+                    git(attempts[0][1], "checkout", "-q", "--", ".", check=False)
+                    git(attempts[0][1], "clean", "-fdq", check=False)
                 pool = ThreadPoolExecutor(max_workers=count)
                 futures = [
                     pool.submit(
@@ -383,18 +600,23 @@ def run_build(
                         worktree,
                         base,
                         log,
-                        runner,
+                        own[seat_of(label)][1],
                         prices,
                         cancel,
                         attempt,
                         label,
                         finished,
+                        job.builder(index),
+                        plan,
+                        inbox,
+                        own[seat_of(label)][0],
                     )
-                    for label, worktree, attempt in attempts
+                    for index, (label, worktree, attempt) in enumerate(attempts)
                 ]
                 try:
-                    for future in futures:
-                        future.result()
+                    with stop_one(inbox, own):
+                        for future in futures:
+                            future.result()
                 except KeyboardInterrupt:  # Ctrl-C: stop the agents, keep what they committed
                     cancel_now(cancel, runner)
                     for future in futures:
@@ -415,13 +637,17 @@ def run_build(
             passed = [attempt for _, _, attempt in attempts if attempt.ok]
             if passed:
                 result = min(passed, key=lambda attempt: attempt.rounds_used)
+            else:
+                # One builder stopped by hand does not make the whole run a stopped one.
+                went_on = [one for _, _, one in attempts if one.state != "stopped"]
+                result = went_on[0] if went_on else result
             if count > 1:
                 result.attempts = [attempt for _, _, attempt in attempts]
                 if passed:
                     result.reason += f" · {len(passed)} of {count} builders passed"
                 else:
                     result.reason = f"none of {count} builders passed · " + result.reason
-            spent = [item for _, _, attempt in attempts for item in attempt.agent_results]
+            spent = planning + [item for _, _, one in attempts for item in one.agent_results]
             total = BuildResult(name, False, "", "", 0, "", base, run_dir, agent_results=spent)
             log.emit(
                 RUN,
@@ -434,6 +660,18 @@ def run_build(
                 branch=result.branch,
                 files_changed=result.files_changed,
                 cost_usd=total.cost_usd,
+                attempts=[
+                    {
+                        "builder": label[:-1] or "b1",
+                        "agent": ":".join(job.builder(index)),
+                        "state": one.state,
+                        "reason": one.reason,
+                        "rounds": one.rounds_used,
+                        "branch": one.branch,
+                        "files_changed": one.files_changed,
+                    }
+                    for index, (label, _, one) in enumerate(attempts)
+                ],
             )
     finally:
         # The branches keep the work; the worktree directories are only scaffolding.
@@ -453,33 +691,147 @@ def _rounds(
     result: BuildResult,
     label: str = "",
     finished: threading.Event | None = None,
+    agent: tuple[str, str] | None = None,
+    plan: str = "",
+    inbox: Inbox | None = None,
+    stopped: threading.Event | None = None,
 ) -> None:
-    provider, model = job.agent
+    """One builder's rounds, then an answer for anything left for it that it never came to."""
+    try:
+        _work(
+            job,
+            worktree,
+            base,
+            log,
+            runner,
+            prices,
+            cancel,
+            result,
+            label,
+            finished,
+            agent,
+            plan,
+            inbox,
+            stopped,
+        )
+    finally:
+        seat = seat_of(label)
+        if stopped is not None and stopped.is_set() and not cancel.is_set():
+            # Said at once, so a watcher need not wait for the run to end to know.
+            log.emit(
+                RUN,
+                "note",
+                message="stopped by you",
+                re="stop",
+                seat=seat,
+                state="stopped",
+                what="stop",
+            )
+        left = (
+            inbox.take(lambda e: e.get("to") in (seat, "all") and e.get("kind") != "stop", seat)
+            if inbox
+            else []
+        )
+        for entry in left:
+            log.emit(
+                RUN,
+                "note",
+                message="not used: it had finished before its next round",
+                re=entry.get("id"),
+                seat=seat,
+                state="missed",
+                what=str(entry.get("kind")),
+                round=result.rounds_used,
+            )
+
+
+def _work(
+    job: BuildJob,
+    worktree: Path,
+    base: str,
+    log: EventLog,
+    runner: ProcessRunner,
+    prices: PriceTable | None,
+    cancel: threading.Event,
+    result: BuildResult,
+    label: str,
+    finished: threading.Event | None,
+    agent: tuple[str, str] | None,
+    plan: str,
+    inbox: Inbox | None,
+    stopped: threading.Event | None,
+) -> None:
+    provider, model = agent or job.agent
+    reviewer = job.reviewer_of((provider, model))
+    seat = seat_of(label)
+    effort = job.effort_for(seat)
+    halt = stopped or threading.Event()
+    notes: list[str] = []
     last_feedback = ""
     previous: dict[str, str] = {}
     repeats: dict[str, int] = {}
+
+    def mine(entry: dict[str, Any]) -> bool:
+        return entry.get("to") in (seat, "all") and entry.get("kind") != "stop"
+
+    def stop_here() -> bool:
+        if halt.is_set() and not cancel.is_set():
+            result.state, result.reason = "stopped", "stopped by you"
+        return halt.is_set() or cancel.is_set()
+
     for round_number in range(1, job.rounds + 1):
-        if cancel.is_set():
+        if stop_here():
             return
         if finished is not None and finished.is_set():
             result.reason = "stopped: another builder passed first"
             return
+        # What was asked of this builder since its last round applies from this one.
+        for entry in inbox.take(mine, seat) if inbox else []:
+            kind, value = str(entry.get("kind")), str(entry.get("value") or "").strip()
+            applied, said = "applied", ""
+            try:
+                if kind == "note":
+                    notes.append(value)
+                    applied, said = "read", value
+                elif kind == "effort":
+                    if value and value not in EFFORTS:
+                        raise ArenaError(f"effort must be one of {', '.join(EFFORTS)}")
+                    effort = value or None
+                    said = f"effort is {value or 'the default'} from round {round_number}"
+                elif kind == "model":
+                    provider, model = parse_agent(value, "model")
+                    said = f"{provider}:{model} builds from round {round_number}"
+                elif kind == "reviewer":
+                    reviewer = parse_agent(value, "reviewer", PROVIDERS[:4]) if value else None
+                    said = f"{value or 'nobody'} reviews from round {round_number}"
+            except ArenaError as exc:
+                applied, said = "refused", str(exc)
+            log.emit(
+                RUN,
+                "note",
+                message=said,
+                re=entry.get("id"),
+                seat=seat,
+                state=applied,
+                what=kind,
+                round=round_number,
+            )
         result.rounds_used = round_number
         spec = AgentSpec(
             agent_id=f"{label}round-{round_number}",
             provider=provider,
             model=model,
             system=BUILD_SYSTEM,
-            task=build_prompt(job, round_number, last_feedback),
+            task=build_prompt(job, round_number, last_feedback, plan, tuple(notes)),
             access="write",
             cwd=worktree,
-            effort=job.effort,
+            effort=effort,
             timeout_seconds=job.timeout_seconds,
             executable=job.executable,
         )
-        outcome = run_agent(spec, log, runner=runner, prices=prices, cancel=cancel)
+        outcome = run_agent(spec, log, runner=runner, prices=prices, cancel=halt)
         result.agent_results.append(outcome)
-        if cancel.is_set():
+        if stop_here():
             return
         restored = restore_protected(worktree, base, job.protect)
         if restored:
@@ -503,7 +855,9 @@ def _rounds(
         result.checks = [item for item, _ in checked]
         failing = [item.name for item, _ in checked if item.status != "PASS"]
         findings: list[str] = []
-        if not failing and job.reviewer is not None:
+        if stop_here():
+            return
+        if not failing and reviewer is not None:
             findings = review(
                 job,
                 worktree,
@@ -514,8 +868,37 @@ def _rounds(
                 round_number,
                 result.agent_results,
                 label,
+                reviewer,
+                halt,
+                tuple(notes),
             )
+            if stop_here():
+                return
         if not failing and not findings:
+            unread = inbox is not None and inbox.waiting(
+                lambda entry: mine(entry) and entry.get("kind") == "note", seat
+            )
+            if unread and round_number < job.rounds:
+                # It passes, but the person has since asked for something: one more round.
+                last_feedback = (
+                    "### The checks pass, and one thing remains\nA note for you arrived while "
+                    'you were working. It is under "From the person you are working for" '
+                    "above. Do what it asks and keep the checks passing."
+                )
+                result.state, result.reason = "failing", "passing, with a note still to read"
+                continue
+            if unread and inbox is not None:
+                for entry in inbox.take(lambda e: mine(e) and e.get("kind") == "note", seat):
+                    log.emit(
+                        RUN,
+                        "note",
+                        message="not read: the work passed in its last round",
+                        re=entry.get("id"),
+                        seat=seat,
+                        state="missed",
+                        what="note",
+                        round=round_number,
+                    )
             result.state, result.reason = "passed", f"all checks passed in round {round_number}"
             if finished is not None:
                 finished.set()
@@ -551,10 +934,37 @@ def _rounds(
 
 
 def parse_agent(value: str, flag: str, allowed: tuple[str, ...] = WRITERS) -> tuple[str, str]:
-    provider, _, model = value.partition(":")
+    provider, _, model = value.strip().partition(":")
     if provider not in allowed:
         raise ArenaError(f"{flag} {value!r}: provider must be one of {', '.join(allowed)}")
     return provider, model or "default"
+
+
+def parse_agents(
+    value: str | list[str], flag: str, allowed: tuple[str, ...] = WRITERS
+) -> tuple[tuple[str, str], ...]:
+    """One model, or several separated by commas (a TOML list works too)."""
+    parts = value if isinstance(value, list) else str(value).split(",")
+    return tuple(parse_agent(str(part), flag, allowed) for part in parts if str(part).strip())
+
+
+def parse_efforts(values: list[str] | dict[str, Any], flag: str) -> tuple[tuple[str, str], ...]:
+    """``plan=high`` and the like, as pairs. A seat is plan, review or b1, b2, ..."""
+    pairs = (
+        list(values.items())
+        if isinstance(values, dict)
+        else [tuple(part.strip() for part in str(value).partition("=")[::2]) for value in values]
+    )
+    out = []
+    for seat, level in pairs:
+        seat, level = str(seat), str(level)
+        known = seat in ("plan", "review") or (seat[:1] == "b" and seat[1:].isdigit())
+        if not known:
+            raise ArenaError(f"{flag} {seat!r}: a seat is plan, review, or a builder such as b1")
+        if level not in EFFORTS:
+            raise ArenaError(f"{flag} {seat}={level!r}: effort is one of {', '.join(EFFORTS)}")
+        out.append((seat, level))
+    return tuple(out)
 
 
 def read_task(value: str, base: Path | None = None) -> str:
@@ -569,7 +979,16 @@ def add_build_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("task", help="what to do, or a path to a file describing it")
     parser.add_argument("--repo", default=".", help="the Git repository to work in")
     parser.add_argument(
-        "--agent", default="codex", metavar="PROVIDER[:MODEL]", help="codex or claude"
+        "--agent",
+        default="codex",
+        metavar="PROVIDER[:MODEL][,...]",
+        help="codex or claude; several separated by commas are shared out among the builders, "
+        "one builder each at least",
+    )
+    parser.add_argument(
+        "--plan",
+        metavar="PROVIDER[:MODEL]",
+        help="a model that reads the repository and writes one plan for every builder first",
     )
     parser.add_argument(
         "--check",
@@ -589,8 +1008,9 @@ def add_build_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--review",
-        metavar="PROVIDER[:MODEL]",
-        help="a second model that must approve once the checks pass (it cannot overrule them)",
+        metavar="PROVIDER[:MODEL][,...]",
+        help="a second model that must approve once the checks pass (it cannot overrule them); "
+        "given several, each builder is reviewed by one from another provider when there is one",
     )
     parser.add_argument(
         "--protect",
@@ -602,6 +1022,14 @@ def add_build_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--timeout", type=int, default=1800, help="seconds per agent round")
     parser.add_argument("--check-timeout", type=int, default=900, help="seconds per check")
     parser.add_argument("--effort", help="reasoning effort, passed to the agent")
+    parser.add_argument(
+        "--effort-for",
+        action="append",
+        default=[],
+        metavar="SEAT=LEVEL",
+        help="effort for one seat where it differs: plan, review, or a builder (b1, b2, ...); "
+        "repeatable, e.g. --effort-for plan=high --effort-for b2=low",
+    )
     parser.add_argument(
         "--unsandboxed-checks",
         action="store_true",
@@ -658,19 +1086,27 @@ def as_json(result: BuildResult) -> dict[str, Any]:
 
 def run(args: argparse.Namespace, out: TextIO | None = None) -> int:
     stream = out or sys.stdout
+    team = parse_agents(args.agent, "--agent")
+    reviewers = parse_agents(args.review, "--review", PROVIDERS[:4]) if args.review else ()
+    if not team:
+        raise ArenaError("--agent needs at least one model")
     job = BuildJob(
         repo=Path(args.repo).expanduser(),
         task=read_task(args.task),
-        agent=parse_agent(args.agent, "--agent"),
+        agent=team[0],
         checks=tuple(parse_check(value) for value in args.check),
         rounds=args.rounds,
         timeout_seconds=args.timeout,
         check_timeout=args.check_timeout,
-        reviewer=parse_agent(args.review, "--review", PROVIDERS[:4]) if args.review else None,
+        reviewer=reviewers[0] if reviewers else None,
         protect=tuple(args.protect),
         effort=args.effort,
         sandbox_checks=not args.unsandboxed_checks,
-        builders=args.builders,
+        builders=max(args.builders, len(team)),  # every model named gets a builder
+        team=team,
+        planner=parse_agent(args.plan, "--plan", PROVIDERS[:4]) if args.plan else None,
+        reviewers=reviewers,
+        efforts=parse_efforts(args.effort_for, "--effort-for"),
     )
     if job.rounds < 1:
         raise ArenaError("--rounds must be at least 1")
@@ -706,23 +1142,28 @@ def load_queue(path: Path) -> list[BuildJob]:
         if missing:
             raise ArenaError(f"{path.name}: job {index} is missing {', '.join(missing)}")
         review_value = item.get("review")
+        team = parse_agents(item.get("agent", "codex"), "agent")
+        reviewers = parse_agents(review_value, "review", PROVIDERS[:4]) if review_value else ()
+        plan_value = item.get("plan")
         jobs.append(
             BuildJob(
                 repo=Path(str(item["repo"])).expanduser(),
                 task=read_task(str(item["task"]), path.parent),
-                agent=parse_agent(str(item.get("agent", "codex")), "agent"),
+                agent=team[0],
                 checks=tuple(parse_check(str(value)) for value in item["checks"]),
                 name=str(item.get("name", "")),
                 rounds=int(item.get("rounds", 4)),
                 timeout_seconds=int(item.get("timeout", 1800)),
                 check_timeout=int(item.get("check_timeout", 900)),
-                reviewer=parse_agent(str(review_value), "review", PROVIDERS[:4])
-                if review_value
-                else None,
+                reviewer=reviewers[0] if reviewers else None,
                 protect=tuple(str(value) for value in item.get("protect", [])),
                 effort=item.get("effort"),
                 sandbox_checks=bool(item.get("sandbox_checks", True)),
-                builders=int(item.get("builders", 1)),
+                builders=max(int(item.get("builders", 1)), len(team)),
+                team=team,
+                planner=parse_agent(str(plan_value), "plan", PROVIDERS[:4]) if plan_value else None,
+                reviewers=reviewers,
+                efforts=parse_efforts(item.get("efforts", {}), "efforts"),
             )
         )
     if not jobs:

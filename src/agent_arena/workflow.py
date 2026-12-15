@@ -1,0 +1,714 @@
+"""A workflow as it is written down, and the check that it can be run.
+
+``validate`` takes the plain JSON of a workflow (see ``flow.py`` for what one looks like and
+what its steps mean) and returns it as a ``Flow``, or raises ``ArenaError`` saying what is wrong
+in words the person who wrote it can act on. Nothing here runs anything, so the same check
+serves the command line, the page that composes workflows, and a run that is being edited
+while it works.
+
+What the check holds a workflow to:
+
+- every step can be reached from the first one, which is where a run starts;
+- a gate (``check``, ``review``, ``verify``) says where a pass goes and where a failure goes;
+  no other step has a failing outcome to branch on;
+- every loop ends: the edge that closes one is taken at most ``max`` times;
+- with a repository, the first ``build`` step is where the takes begin, a take may loop back
+  as far as that step and no further, and the run ends in ``deliver``.
+"""
+
+from __future__ import annotations
+
+import re
+import shlex
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any
+
+from .agents import PROVIDERS
+from .build import EFFORTS, WRITERS, parse_agent
+from .errors import ArenaError
+from .pricing import PriceTable
+from .swarm import CheckSpec, parse_layers
+
+KINDS = (
+    "plan",
+    "agent",
+    "swarm",
+    "build",
+    "check",
+    "review",
+    "verify",
+    "merge",
+    "deliver",
+    "summary",
+)
+GATES = ("check", "review", "verify")
+STATES = ("passed", "unverified", "failed", "stopped", "out of budget")
+WHEN = {"always": "pass", "pass": "pass", "approved": "pass", "fail": "fail", "refused": "fail"}
+ACCESS = ("none", "read", "write")
+CONTEXT = ("selective", "all", "none")
+MAX_NODES, MAX_TAKES, MAX_WORKERS, MAX_TEXT = 40, 16, 16, 20_000
+MAX_SWARM_DEPTH, MAX_SWARM_SIZE = 8, 128
+ID = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+RESERVED = re.compile(r"all|run|trunk|m|b[0-9]+")
+
+_COMMON = {"model", "effort", "instructions", "timeout", "script"}
+OPTIONS: dict[str, frozenset[str]] = {
+    "plan": frozenset(_COMMON | {"escalate"}),
+    "agent": frozenset(_COMMON | {"escalate", "access"}),
+    "swarm": frozenset({"model", "effort", "instructions", "timeout", "workers", "code", "layers"}),
+    "build": frozenset(
+        {"model", "effort", "instructions", "timeout", "escalate", "takes", "models", "split"}
+    ),
+    "check": frozenset({"command", "timeout"}),
+    "review": frozenset(_COMMON | {"escalate"}),
+    "verify": frozenset(_COMMON | {"escalate", "access", "command"}),
+    "merge": frozenset(),
+    "deliver": frozenset(),
+    "summary": frozenset(_COMMON),
+}
+
+
+@dataclass(frozen=True)
+class Limits:
+    minutes: int = 120  # of working time, counted across every time the run is carried on
+    calls: int = 60  # times an agent may be started
+    parallel: int = 3  # agents working at once
+    rounds: int = 3  # times an edge that closes a loop is taken, when the edge does not say
+    cycles: int = 30  # loop edges taken in the whole run
+    retries: int = 1  # times an agent that fails outright is tried again
+    usd: Decimal | None = None  # spend, at API list prices, where the price is known
+
+
+LIMIT_RANGES = {
+    "minutes": (1, 100_000),
+    "calls": (1, 100_000),
+    "parallel": (1, 16),
+    "rounds": (1, 50),
+    "cycles": (1, 10_000),
+    "retries": (0, 5),
+}
+
+
+@dataclass(frozen=True)
+class Escalation:
+    after: int  # from the visit after this many, use ...
+    model: tuple[str, str] | None
+    effort: str | None
+
+
+@dataclass(frozen=True)
+class Node:
+    id: str
+    kind: str
+    model: tuple[str, str] | None = None
+    effort: str | None = None
+    instructions: str = ""
+    timeout: int = 0  # seconds for one go; 0 means the usual for its kind
+    access: str = "read"  # agent, verify
+    takes: int = 1  # build
+    models: tuple[tuple[str, str], ...] = ()  # build: the takes' models in turn
+    split: bool = False  # build: each take does one part of the plan
+    workers: tuple[tuple[str, str], ...] = ()  # swarm
+    layers: tuple[int, ...] = ()  # lead, sub-leads and workers at each depth
+    code: bool = False  # swarm: its agents may run Python
+    command: tuple[str, ...] = ()  # check, verify
+    escalate: tuple[Escalation, ...] = ()
+    script: tuple[str, ...] = ()  # the scripted provider's reply for each visit (tests)
+
+
+@dataclass(frozen=True)
+class Edge:
+    source: str
+    target: str
+    when: str  # "pass" or "fail"
+    max: int | None
+
+    @property
+    def key(self) -> str:
+        return f"{self.source}>{self.target}:{self.when}"
+
+
+@dataclass(frozen=True)
+class Flow:
+    name: str
+    task: str
+    repo: Path | None
+    nodes: dict[str, Node]
+    edges: tuple[Edge, ...]
+    limits: Limits
+    protect: tuple[str, ...]
+    sandbox_checks: bool
+    # How much of the project's shared record each agent is given: what bears on its step
+    # ("selective"), all of it ("all"), or nothing, with nothing written either ("none").
+    context: str
+    start: str
+    fork: str  # the build step where the takes begin; "" when nothing is built
+    merge: str
+    deliver: str
+    bounds: dict[str, int | None]  # edge key -> how often it may be taken
+    spec: dict[str, Any]  # the same workflow as plain JSON, as checked
+
+    @property
+    def lanes(self) -> tuple[str, ...]:
+        takes = self.nodes[self.fork].takes if self.fork else 0
+        return tuple(f"b{number}" for number in range(1, takes + 1))
+
+    @property
+    def gates(self) -> tuple[str, ...]:
+        return tuple(node.id for node in self.nodes.values() if node.kind in GATES)
+
+    @property
+    def checks(self) -> tuple[CheckSpec, ...]:
+        """The commands that must pass, to tell a builder what its work is held to."""
+        return tuple(
+            CheckSpec(node.id, node.command) for node in self.nodes.values() if node.command
+        )
+
+
+def only_known(raw: Mapping[str, Any], allowed: frozenset[str] | set[str], what: str) -> None:
+    unknown = sorted(set(raw) - set(allowed))
+    if unknown:
+        raise ArenaError(f"{what}: unknown {', '.join(unknown)}")
+
+
+def _whole(value: object, what: str, low: int, high: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ArenaError(f"{what} must be a whole number")
+    if not low <= value <= high:
+        raise ArenaError(f"{what} must be between {low} and {high}")
+    return value
+
+
+def _words(value: object, what: str) -> str:
+    if not isinstance(value, str):
+        raise ArenaError(f"{what} must be text")
+    if len(value) > MAX_TEXT:
+        raise ArenaError(f"{what} is too long")
+    return value
+
+
+def model_name(model: tuple[str, str] | None) -> str:
+    return ":".join(model) if model else ""
+
+
+def priceable(provider: str, model: str, prices: PriceTable | None) -> bool:
+    """Can an exact price be available? Actual usage still has to be settled after each call."""
+    if provider in ("scripted", "claude"):  # local replay or metered by the CLI
+        return True
+    rates = prices.models.get(model) if prices and model != "default" else None
+    if not rates:
+        return False
+    for key in ("input_per_mtok", "output_per_mtok"):
+        try:
+            rate = Decimal(str(rates.get(key)))
+        except InvalidOperation:
+            return False
+        if not rate.is_finite() or rate < 0:
+            return False
+    return True
+
+
+def budget_issue(flow: Flow, prices: PriceTable | None) -> str:
+    """Use the same preflight for Stage and the engine, including every escalation."""
+    if flow.limits.usd is not None:
+        for node in flow.nodes.values():
+            for model in (
+                node.model,
+                *node.models,
+                *node.workers,
+                *(r.model for r in node.escalate),
+            ):
+                if model and not priceable(*model, prices):
+                    return (
+                        f"Unknown cost for {model_name(model)}. "
+                        "No call made under the dollar limit."
+                    )
+    return ""
+
+
+def _models(value: object, what: str) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, list) or not value:
+        raise ArenaError(f"{what} must be a list of models, each written provider:model")
+    return tuple(parse_agent(_words(item, what), what, PROVIDERS) for item in value)
+
+
+def _node(raw: object) -> tuple[Node, dict[str, Any]]:
+    """One step, checked, and the same step as plain JSON."""
+    if not isinstance(raw, dict):
+        raise ArenaError("each step is an object with an id and a kind")
+    node_id, kind = raw.get("id"), raw.get("kind")
+    if not isinstance(node_id, str) or not ID.fullmatch(node_id) or RESERVED.fullmatch(node_id):
+        raise ArenaError(
+            f"step id {node_id!r}: use lower-case letters, digits, - and _, starting with a "
+            "letter (all, run, trunk, m and b1, b2, ... are taken)"
+        )
+    where = f"step {node_id}"
+    if kind not in KINDS:
+        raise ArenaError(f"{where}: kind must be one of {', '.join(KINDS)}")
+    only_known(raw, OPTIONS[kind] | {"id", "kind"}, f"{where} ({kind})")
+    out: dict[str, Any] = {"id": node_id, "kind": kind}
+    fields: dict[str, Any] = {}
+
+    if raw.get("model"):
+        allowed = WRITERS if kind == "build" else PROVIDERS
+        fields["model"] = parse_agent(_words(raw["model"], f"{where}: model"), where, allowed)
+        out["model"] = model_name(fields["model"])
+    if raw.get("command"):
+        try:
+            fields["command"] = tuple(shlex.split(_words(raw["command"], f"{where}: command")))
+        except ValueError as exc:
+            raise ArenaError(f"{where}: command: {exc}") from exc
+        out["command"] = shlex.join(fields["command"])
+    if kind == "verify":
+        if bool(fields.get("model")) == bool(fields.get("command")):
+            raise ArenaError(
+                f"{where}: a verify step is a model that gives a verdict or a command that "
+                "must exit 0; give one of them"
+            )
+    elif kind == "check":
+        if not fields.get("command"):
+            raise ArenaError(f"{where}: a check needs a command, which must exit 0 to pass")
+    elif "model" in OPTIONS[kind] and not fields.get("model"):
+        raise ArenaError(f"{where}: a {kind} step needs a model, written provider:model")
+
+    if raw.get("effort"):
+        if raw["effort"] not in EFFORTS:
+            raise ArenaError(f"{where}: effort is one of {', '.join(EFFORTS)}")
+        fields["effort"] = out["effort"] = raw["effort"]
+    if raw.get("instructions"):
+        text = _words(raw["instructions"], f"{where}: instructions").strip()
+        fields["instructions"] = out["instructions"] = text
+    if raw.get("timeout"):
+        fields["timeout"] = out["timeout"] = _whole(raw["timeout"], f"{where}: timeout", 10, 86_400)
+    if "access" in raw:
+        if raw["access"] not in ACCESS:
+            raise ArenaError(f"{where}: access is one of {', '.join(ACCESS)}")
+        fields["access"] = out["access"] = raw["access"]
+    model = fields.get("model")
+    if model and model[0] in ("anthropic", "openai") and kind in ("agent", "verify"):
+        if fields.get("access", "read") != "none" and "access" in raw:
+            raise ArenaError(f"{where}: the API providers have no tools; set access to none")
+        fields["access"] = "none"
+    if "takes" in raw:
+        fields["takes"] = out["takes"] = _whole(raw["takes"], f"{where}: takes", 1, MAX_TAKES)
+    if raw.get("models"):
+        fields["models"] = tuple(
+            parse_agent(_words(item, f"{where}: models"), where, WRITERS)
+            for item in (raw["models"] if isinstance(raw["models"], list) else [raw["models"]])
+        )
+        out["models"] = [model_name(item) for item in fields["models"]]
+    if raw.get("split"):
+        fields["split"] = out["split"] = True
+    if kind == "swarm":
+        fields["workers"] = _models(raw.get("workers"), f"{where}: workers")
+        if len(fields["workers"]) > MAX_WORKERS:
+            raise ArenaError(f"{where}: at most {MAX_WORKERS} workers")
+        out["workers"] = [model_name(item) for item in fields["workers"]]
+        if "layers" in raw:
+            layers = raw["layers"]
+            if not isinstance(layers, list) or not 2 <= len(layers) <= MAX_SWARM_DEPTH:
+                raise ArenaError(
+                    f"{where}: layers needs 2 to {MAX_SWARM_DEPTH} levels including the lead"
+                )
+            sizes = [_whole(n, f"{where}: layer size", 1, MAX_SWARM_SIZE) for n in layers]
+            if sum(sizes) > MAX_SWARM_SIZE:
+                raise ArenaError(f"{where}: at most {MAX_SWARM_SIZE} agents in a swarm")
+            fields["layers"] = tuple(parse_layers(",".join(map(str, sizes))))
+            out["layers"] = sizes
+        if raw.get("code"):
+            fields["code"] = out["code"] = True
+    if raw.get("script"):
+        script = raw["script"] if isinstance(raw["script"], list) else [raw["script"]]
+        fields["script"] = tuple(_words(item, f"{where}: script") for item in script)
+        out["script"] = list(fields["script"])
+    if raw.get("escalate"):
+        rules, listed = [], []
+        if not isinstance(raw["escalate"], list):
+            raise ArenaError(f"{where}: escalate is a list such as [{{after: 2, model: ...}}]")
+        for rule in raw["escalate"]:
+            if not isinstance(rule, dict):
+                raise ArenaError(f"{where}: each escalate entry is an object")
+            only_known(rule, {"after", "model", "effort"}, f"{where}: escalate")
+            after = _whole(rule.get("after"), f"{where}: escalate after", 1, 50)
+            allowed = WRITERS if kind == "build" else PROVIDERS
+            stronger = (
+                parse_agent(_words(rule["model"], where), where, allowed)
+                if rule.get("model")
+                else None
+            )
+            level = rule.get("effort") or None
+            if level is not None and level not in EFFORTS:
+                raise ArenaError(f"{where}: escalate effort is one of {', '.join(EFFORTS)}")
+            if stronger is None and level is None:
+                raise ArenaError(f"{where}: an escalate entry names a model, an effort or both")
+            rules.append(Escalation(after, stronger, level))
+            listed.append(
+                {
+                    "after": after,
+                    **({"model": model_name(stronger)} if stronger else {}),
+                    **({"effort": level} if level else {}),
+                }
+            )
+        order = sorted(range(len(rules)), key=lambda index: rules[index].after)
+        fields["escalate"] = tuple(rules[index] for index in order)
+        out["escalate"] = [listed[index] for index in order]
+    return Node(id=node_id, kind=kind, **fields), out
+
+
+def _limits(raw: object) -> tuple[Limits, dict[str, Any]]:
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ArenaError("limits is an object such as {minutes: 60, calls: 30}")
+    only_known(raw, set(LIMIT_RANGES) | {"usd"}, "limits")
+    values: dict[str, Any] = {
+        name: _whole(raw[name], f"limits: {name}", low, high)
+        for name, (low, high) in LIMIT_RANGES.items()
+        if name in raw
+    }
+    if raw.get("usd") is not None:
+        try:
+            values["usd"] = Decimal(str(raw["usd"]))
+        except InvalidOperation as exc:
+            raise ArenaError("limits: usd must be a number of dollars") from exc
+        if not values["usd"].is_finite() or not values["usd"] > 0:
+            raise ArenaError("limits: usd must be more than nothing")
+    limits = Limits(**values)
+    out = {name: getattr(limits, name) for name in LIMIT_RANGES}
+    if limits.usd is not None:
+        out["usd"] = str(limits.usd)
+    return limits, out
+
+
+def _reach(start: str, edges: Sequence[Edge], stop_at: frozenset[str] = frozenset()) -> set[str]:
+    """Every step that can be got to from ``start``. Steps in ``stop_at`` are not gone past."""
+    seen, waiting = {start}, [start]
+    while waiting:
+        here = waiting.pop()
+        if here in stop_at and here != start:
+            continue
+        for edge in edges:
+            if edge.source == here and edge.target not in seen:
+                seen.add(edge.target)
+                waiting.append(edge.target)
+    return seen
+
+
+def _order(start: str, edges: Sequence[Edge]) -> list[str]:
+    """The steps in the order a walk from ``start`` first meets them."""
+    seen, waiting = [start], [start]
+    while waiting:
+        here = waiting.pop(0)
+        for edge in edges:
+            if edge.source == here and edge.target not in seen:
+                seen.append(edge.target)
+                waiting.append(edge.target)
+    return seen
+
+
+def validate(spec: object) -> Flow:
+    """Check a workflow and return it ready to run. Raises ArenaError saying what is wrong."""
+    if not isinstance(spec, dict):
+        raise ArenaError("a workflow is a JSON object with a task, nodes and edges")
+    only_known(
+        spec,
+        {
+            "name",
+            "about",
+            "task",
+            "repo",
+            "nodes",
+            "edges",
+            "limits",
+            "protect",
+            "sandbox_checks",
+            "overnight",
+            "context",
+        },
+        "the workflow",
+    )
+    task = _words(spec.get("task") or "", "task")
+    if not task.strip():
+        raise ArenaError("the workflow needs a task: say what is to be done")
+    repo = Path(str(spec["repo"])).expanduser() if spec.get("repo") else None
+    raw_nodes = spec.get("nodes")
+    if not isinstance(raw_nodes, list) or not raw_nodes:
+        raise ArenaError("the workflow needs nodes: a list of steps")
+    if len(raw_nodes) > MAX_NODES:
+        raise ArenaError(f"a workflow has at most {MAX_NODES} steps")
+    nodes: dict[str, Node] = {}
+    listed = []
+    for raw in raw_nodes:
+        node, plain = _node(raw)
+        if node.id in nodes:
+            raise ArenaError(f"two steps are called {node.id}")
+        nodes[node.id] = node
+        listed.append(plain)
+
+    raw_edges = spec.get("edges") or []
+    if not isinstance(raw_edges, list):
+        raise ArenaError("edges is a list such as [{from: build, to: tests}]")
+    edges: list[Edge] = []
+    for raw in raw_edges:
+        if not isinstance(raw, dict):
+            raise ArenaError("each edge is an object with from and to")
+        only_known(raw, {"from", "to", "when", "max"}, "an edge")
+        source, target = raw.get("from"), raw.get("to")
+        for end in (source, target):
+            if end not in nodes:
+                raise ArenaError(f"an edge names {end!r}, which is not a step")
+        assert isinstance(source, str) and isinstance(target, str)
+        if source == target:
+            raise ArenaError(f"an edge cannot go from {source} to itself")
+        word = str(raw.get("when") or "always")
+        if word not in WHEN:
+            raise ArenaError(f"{source} to {target}: when is one of {', '.join(WHEN)}")
+        kind = nodes[source].kind
+        if kind in GATES and word == "always":
+            raise ArenaError(
+                f"{source} is a gate, so the edge to {target} must say when it is taken: "
+                "pass or fail (approved or refused)"
+            )
+        if kind not in GATES and WHEN[word] == "fail":
+            raise ArenaError(
+                f"{source} ({kind}) has no failing outcome to branch on: if it cannot do its "
+                "job the run ends there. Only check, review and verify pass or fail"
+            )
+        most = (
+            None
+            if raw.get("max") is None
+            else _whole(raw["max"], f"{source} to {target}: max", 1, 50)
+        )
+        edge = Edge(source, target, WHEN[word], most)
+        if any(other.key == edge.key for other in edges):
+            raise ArenaError(f"there are two edges from {source} to {target} for the same outcome")
+        edges.append(edge)
+
+    limits, limits_out = _limits(spec.get("limits"))
+    protect = spec.get("protect") or []
+    if not isinstance(protect, list) or not all(isinstance(item, str) for item in protect):
+        raise ArenaError("protect is a list of file patterns such as tests/*")
+
+    start = next(iter(nodes))
+    missed = [name for name in nodes if name not in _reach(start, edges)]
+    if missed:
+        raise ArenaError(
+            f"{', '.join(missed)} can never be reached from {start}, the first step. Connect "
+            "or remove them"
+        )
+    # Of two edges for one outcome, the first that is not used up is taken: so every edge
+    # before the last must be able to be used up.
+    for edge in edges:
+        later = [o for o in edges if (o.source, o.when) == (edge.source, edge.when)]
+        if edge is not later[-1] and edge.max is None:
+            raise ArenaError(
+                f"{edge.source} to {later[-1].target} can never be taken: the edge to "
+                f"{edge.target} comes first and has no max"
+            )
+    # Every loop ends: the edge that closes one (it leads back to a step met earlier on the
+    # way from the start) may be taken only so many times. Going round any loop takes one.
+    met = {name: place for place, name in enumerate(_order(start, edges))}
+    bounds = {
+        edge.key: edge.max
+        if edge.max is not None
+        else (
+            limits.rounds
+            if met[edge.target] <= met[edge.source] and edge.source in _reach(edge.target, edges)
+            else None
+        )
+        for edge in edges
+    }
+
+    def only(kind: str) -> str:
+        found = [node.id for node in nodes.values() if node.kind == kind]
+        if len(found) > 1:
+            raise ArenaError(f"a workflow has one {kind} step; this one has {', '.join(found)}")
+        return found[0] if found else ""
+
+    merge, deliver = only("merge"), only("deliver")
+    builds = [name for name in _order(start, edges) if nodes[name].kind == "build"]
+    fork = builds[0] if builds else ""
+    if repo is None:
+        for node in nodes.values():
+            if node.kind in ("build", "check", "review", "merge"):
+                raise ArenaError(
+                    f"step {node.id} ({node.kind}) works in a repository, and this workflow "
+                    "has none. Give it a repo, or use agent and verify for an answer"
+                )
+    elif not fork:
+        for node in nodes.values():
+            if node.kind in ("check", "review", "merge"):
+                raise ArenaError(
+                    f"step {node.id} ({node.kind}) has nothing to look at: no build step "
+                    "changes anything"
+                )
+    for name in builds[1:]:
+        if nodes[name].takes != 1 or nodes[name].models or nodes[name].split:
+            raise ArenaError(
+                f"only the first build step ({fork}) makes takes; {name} works in whichever "
+                "take reaches it, so it cannot set takes, models or split"
+            )
+    if fork:
+        if not deliver:
+            raise ArenaError("a workflow that builds must end in a deliver step")
+        # (When the build step comes first there is nothing before it.)
+        before = set() if start == fork else _reach(start, edges, frozenset({fork})) - {fork}
+        during = _reach(fork, edges, frozenset({deliver}))
+        if deliver not in during:
+            raise ArenaError(f"{deliver} cannot be reached from {fork}")
+        for name in sorted(before):
+            if name in during:
+                raise ArenaError(
+                    f"{name} comes before the takes begin and is also reached from inside "
+                    f"them: a take can loop back as far as {fork}, no further"
+                )
+            if nodes[name].kind not in ("plan", "agent", "swarm", "verify", "summary"):
+                raise ArenaError(
+                    f"step {name} ({nodes[name].kind}) comes before {fork}, when nothing has "
+                    "been built yet"
+                )
+        for name in sorted(during):
+            if nodes[name].kind in ("plan", "summary"):
+                raise ArenaError(
+                    f"step {name} ({nodes[name].kind}) is inside the takes; put it before "
+                    f"{fork} or after {deliver}"
+                )
+        if merge and deliver in _reach(fork, edges, frozenset({merge})) - {merge}:
+            raise ArenaError(
+                f"some way from {fork} reaches {deliver} without going through {merge}"
+            )
+        head = nodes[fork]
+        if head.split and (
+            head.takes < 2 or not merge or "plan" not in {nodes[n].kind for n in before}
+        ):
+            raise ArenaError(
+                f"step {fork}: split shares the work out, so it needs at least 2 takes, a "
+                "plan step before it and a merge step after"
+            )
+    if deliver:
+        for name in sorted(_reach(deliver, edges) - {deliver}):
+            if nodes[name].kind != "summary":
+                raise ArenaError(f"only a summary can follow {deliver}; {name} cannot")
+    inside = _reach(fork, edges, frozenset({deliver})) if fork else set()
+    for node in nodes.values():
+        writes = node.access == "write"
+        if node.kind == "verify" and writes and node.id in inside:
+            raise ArenaError(f"step {node.id}: a verifier must not change the work it checks")
+        if node.kind == "agent" and writes and repo is not None and node.id not in inside:
+            raise ArenaError(
+                f"step {node.id}: only steps inside the takes change the repository; before "
+                f"{fork or 'a build step'} an agent may read"
+            )
+
+    out: dict[str, Any] = {"name": _words(spec.get("name") or "", "name").strip(), "task": task}
+    if spec.get("about"):  # a line saying what the workflow is for, shown where it is chosen
+        out["about"] = _words(spec["about"], "about").strip()
+    if repo is not None:
+        out["repo"] = str(repo)
+    out["nodes"] = listed
+    out["edges"] = [
+        {
+            "from": edge.source,
+            "to": edge.target,
+            "when": edge.when if nodes[edge.source].kind in GATES else "always",
+            **({"max": edge.max} if edge.max is not None else {}),
+        }
+        for edge in edges
+    ]
+    out["limits"] = limits_out
+    if protect:
+        out["protect"] = list(protect)
+    if spec.get("sandbox_checks") is False:
+        out["sandbox_checks"] = False
+    if "overnight" in spec and not isinstance(spec["overnight"], bool):
+        raise ArenaError("overnight must be true or false")
+    if spec.get("overnight"):
+        out["overnight"] = True
+    shared = spec.get("context") or "selective"
+    if shared not in CONTEXT:
+        raise ArenaError(f"context is one of {', '.join(CONTEXT)}")
+    if shared != "selective":
+        out["context"] = shared
+    return Flow(
+        name=out["name"],
+        task=task,
+        repo=repo,
+        nodes=nodes,
+        edges=tuple(edges),
+        limits=limits,
+        protect=tuple(protect),
+        sandbox_checks=spec.get("sandbox_checks") is not False,
+        context=shared,
+        start=start,
+        fork=fork,
+        merge=merge,
+        deliver=deliver,
+        bounds=bounds,
+        spec=out,
+    )
+
+
+def shape(flow: Flow) -> dict[str, Any]:
+    """Where each step stands, for whoever draws the workflow. Worked out once, here.
+
+    ``before`` are the steps ahead of the takes (all of them when nothing is built), ``each``
+    the steps every take does, ``joined`` the steps on the takes merged, ``after`` what
+    follows delivery. ``bounds`` is how often each edge that closes a loop may be taken.
+    """
+    order = _order(flow.start, flow.edges)
+    ends = frozenset({flow.deliver}) if flow.deliver else frozenset()
+    during = _reach(flow.fork, flow.edges, ends) - ends if flow.fork else set()
+    joined = _reach(flow.merge, flow.edges, ends) - ends - {flow.merge} if flow.merge else set()
+    after = _reach(flow.deliver, flow.edges) - {flow.deliver} if flow.deliver else set()
+    return {
+        "start": flow.start,
+        "fork": flow.fork,
+        "merge": flow.merge,
+        "deliver": flow.deliver,
+        "before": [n for n in order if n not in during and n not in after and n != flow.deliver],
+        "each": [n for n in order if n in during and n not in joined and n != flow.merge],
+        "joined": [n for n in order if n in joined],
+        "after": [n for n in order if n in after],
+        "lanes": list(flow.lanes),
+        "gates": list(flow.gates),
+        "bounds": {key: most for key, most in flow.bounds.items() if most is not None},
+    }
+
+
+def describe(flow: Flow) -> list[str]:
+    """The workflow in words, a line for each step and each edge."""
+    lines = []
+    for node in flow.nodes.values():
+        who = model_name(node.model) or " ".join(node.command)
+        extra = [f"effort {node.effort}"] if node.effort else []
+        if node.kind == "build" and node.takes > 1:
+            extra.append(f"{node.takes} takes" + (", a part each" if node.split else ""))
+        if node.workers:
+            extra.append(f"{len(node.workers)} workers")
+        if node.escalate:
+            extra.append("escalates")
+        lines.append(f"  {node.id:<14} {node.kind:<8} {' · '.join([who, *extra]).strip(' ·')}")
+    for edge in flow.edges:
+        gate = flow.nodes[edge.source].kind in GATES
+        when = f" when it {'passes' if edge.when == 'pass' else 'fails'}" if gate else ""
+        most = flow.bounds[edge.key]
+        lines.append(
+            f"  {edge.source} -> {edge.target}{when}"
+            + (f", at most {most} time{'s' if most != 1 else ''}" if most else "")
+        )
+    limits = flow.limits
+    spend = f" · ${limits.usd} at most" if limits.usd is not None else ""
+    lines.append(
+        f"  limits: {limits.minutes} minutes · {limits.calls} agent calls · "
+        f"{limits.parallel} at once{spend}"
+    )
+    gates = ", ".join(flow.gates)
+    lines.append(
+        f"  ends passed only if {gates} pass"
+        if gates
+        else "  nothing has to pass, so it can only end unverified"
+    )
+    return lines

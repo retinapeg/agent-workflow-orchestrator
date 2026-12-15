@@ -1,44 +1,78 @@
-"""`team app`: the page in its own window, and an icon to start it without a terminal.
+"""`team app`: the page as an application, started from Spotlight or the Dock with no terminal.
 
 The page is still served from this machine to this machine only. This module only changes how
-it is opened: in a window of its own with no tabs or address bar, and, after
-``team app --install``, from an icon in ~/Applications.
+it is opened:
+
+``team app --install``  builds *Agent Workflow Orchestrator* in ~/Applications. It is a small
+                        native window (``macapp.swift``, compiled once with Apple's Command
+                        Line Tools) that starts the page server and shows the page. Where the
+                        Swift compiler is missing, the icon opens the page in a browser window.
+``team app --serve``    what that window runs: the page server alone. It prints ``READY <url>``
+                        and stops when the window that started it goes away.
+``team app``            the page in a browser window of its own, from a terminal.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import plistlib
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
 import urllib.request
 import webbrowser
+from http.server import ThreadingHTTPServer
+from importlib import resources
 from pathlib import Path
+from typing import Any
 
-from . import watch
+from . import registry, watch
 from .errors import ArenaError
 from .runs import DEFAULT_RUN_ROOT
 
-APP_NAME = "Team"
+APP_NAME = "Agent Workflow Orchestrator"
+BUNDLE_ID = "local.agent-workflow-orchestrator"
+EXECUTABLE = "AgentWorkflowOrchestrator"  # the file in Contents/MacOS; no spaces on purpose
+LEGACY_NAME, LEGACY_ID = "Team", "local.team.app"  # what --install made before the rename
 BROWSERS = ("Google Chrome", "Microsoft Edge", "Brave Browser", "Chromium")
+TOOL_FOLDERS = ("$HOME/.local/bin", "/opt/homebrew/bin", "/usr/local/bin")  # always searched
+ICON_POINTS = (16, 32, 128, 256, 512)  # each also at twice the size, as macOS expects
+LSREGISTER = (
+    "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
+    "LaunchServices.framework/Support/lsregister"
+)
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--root", help=f"where runs are kept (default {DEFAULT_RUN_ROOT})")
     parser.add_argument("--port", type=int, default=watch.DEFAULT_PORT)
     parser.add_argument(
-        "--install", action="store_true", help="add a Team icon to ~/Applications (macOS)"
+        "--install", action="store_true", help=f"build {APP_NAME} in ~/Applications (macOS)"
+    )
+    parser.add_argument(
+        "--dock", action="store_true", help="with --install: also keep the icon in the Dock"
+    )
+    parser.add_argument(
+        "--serve", action="store_true", help="serve the page only; the application runs this"
     )
 
 
 def is_ours(port: int) -> bool:
-    """Is this tool's page already being served on that port?"""
+    """Is this version of the page already being served on that port?"""
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/runs", timeout=2) as reply:
-            return "runs" in json.loads(reply.read())
+            data = json.loads(reply.read())
     except (OSError, ValueError):
         return False
+    if not isinstance(data, dict):
+        return False
+    return data.get("app") == watch.APP_ID and data.get("api") == watch.API_VERSION
 
 
 def window_command(url: str, applications: Path = Path("/Applications")) -> list[str] | None:
@@ -57,54 +91,261 @@ def open_window(url: str) -> None:
         webbrowser.open(url)
 
 
-def install(python: str, folder: Path, log: Path) -> Path:
-    """Write a small application that starts `team app` with no terminal."""
-    bundle = folder / f"{APP_NAME}.app"
-    macos = bundle / "Contents" / "MacOS"
-    macos.mkdir(parents=True, exist_ok=True)
-    script = macos / APP_NAME
-    quoted = python.replace("'", "'\\''")
-    script.write_text(
+# --------------------------------------------------------------------------- the server alone
+
+
+def _stop_with_parent(server: ThreadingHTTPServer) -> None:
+    """Block until standard input closes (the window has gone), then stop serving."""
+    with contextlib.suppress(OSError, ValueError):
+        sys.stdin.buffer.read()
+    server.shutdown()
+
+
+def _parent_holds_stdin() -> bool:
+    try:
+        return stat.S_ISFIFO(os.fstat(sys.stdin.fileno()).st_mode)
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def serve(root: Path, port: int) -> int:
+    """The page server behind the application's window.
+
+    Prints ``READY <url>`` once the page can be loaded. If its standard input is a pipe, it
+    stops when the pipe closes: the window holds the other end, so the server never outlives it.
+    The window always gets a server of its own, even when the page is already being served
+    (say by `team app` in a terminal), so that nothing else decides how long its page lives.
+    """
+    root.mkdir(parents=True, exist_ok=True)
+    try:
+        server = watch.make_server(root, port)
+    except OSError:  # something else has the usual port: any free one will do
+        server = watch.make_server(root, 0)
+    # Local discovery only. Starting the installed app must never spend a model call.
+    try:
+        registry.discover(root)
+    except OSError as exc:
+        print(f"Model discovery could not be saved: {exc}", file=sys.stderr)
+    print(f"READY http://127.0.0.1:{server.server_address[1]}/", flush=True)
+    if _parent_holds_stdin():
+        threading.Thread(target=_stop_with_parent, args=(server,), daemon=True).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+# --------------------------------------------------------------------------- the application
+
+
+def _quote(text: str) -> str:
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def launcher(python: str, log: Path, command: str, path: list[str]) -> str:
+    """The shell script that starts ``python -m agent_arena <command>`` with no terminal."""
+    inherited = "".join(f"{_quote(folder)}:" for folder in path)
+    usual = ":".join(TOOL_FOLDERS)
+    # The window reads the server's standard output, so there only errors go to the log.
+    output = "" if "--serve" in command else " >&2"
+    return (
         "#!/bin/sh\n"
-        f"mkdir -p '{log.parent}'\n"
-        'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"\n'
-        f"exec '{quoted}' -m agent_arena app >> '{log}' 2>&1\n",
-        encoding="utf-8",
+        "# Written by `team app --install`; run that again rather than editing this.\n"
+        f"mkdir -p {_quote(str(log.parent))}\n"
+        f"exec 2>> {_quote(str(log))}  # from here on, whatever goes wrong is in the log\n"
+        "# A program started from the Dock gets a bare PATH. This is the PATH of the terminal\n"
+        "# that installed the application, so runs and checks find the same tools (claude,\n"
+        "# codex, python3) as they do when started from that terminal.\n"
+        f'export PATH={inherited}"{usual}:$PATH"\n'
+        'export LANG="${LANG:-en_US.UTF-8}"\n'
+        "# Optional: put API keys for the billed providers in this file, as `export NAME=value`.\n"
+        '[ -f "$HOME/.team/env" ] && . "$HOME/.team/env"\n'
+        f"exec {_quote(python)} -m agent_arena {command}{output}\n"
     )
-    script.chmod(0o755)
-    info = {
+
+
+def shell_path() -> list[str]:
+    """The folders on this shell's PATH that exist, in order, each once."""
+    folders: dict[str, None] = {}
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        if folder.startswith("/") and os.path.isdir(folder):
+            folders[folder] = None
+    return list(folders)
+
+
+def _quietly(command: list[str], **options: Any) -> bool:
+    """Run a helper program; True if it worked. Its absence is not an error."""
+    try:
+        done = subprocess.run(command, capture_output=True, timeout=600, check=False, **options)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def build_window(target: Path) -> bool:
+    """Compile the native window. False where there is no Swift compiler or it fails."""
+    compiler = shutil.which("swiftc")
+    if sys.platform != "darwin" or compiler is None:
+        return False
+    with tempfile.TemporaryDirectory(prefix="team-app-") as scratch:
+        source = Path(scratch) / "main.swift"
+        source.write_bytes(resources.files("agent_arena").joinpath("macapp.swift").read_bytes())
+        command = [compiler, "-O", "-swift-version", "5", "-o", str(target), str(source)]
+        try:
+            done = subprocess.run(
+                command, capture_output=True, text=True, timeout=600, check=False, cwd=scratch
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"The window could not be compiled: {exc}", file=sys.stderr)
+            return False
+    if done.returncode != 0:
+        print("The window could not be compiled:", file=sys.stderr)
+        print("\n".join(done.stderr.strip().splitlines()[-12:]), file=sys.stderr)
+        return False
+    return True
+
+
+def make_icon(window: Path, folder: Path) -> bool:
+    """Ask the compiled window to draw its icon, then pack the sizes macOS wants."""
+    with tempfile.TemporaryDirectory(prefix="team-icon-") as scratch:
+        drawing = Path(scratch) / "icon.png"
+        iconset = Path(scratch) / "AppIcon.iconset"
+        iconset.mkdir()
+        if not _quietly([str(window), "--icon", str(drawing)]):
+            return False
+        for points in ICON_POINTS:
+            for scale, suffix in ((1, ""), (2, "@2x")):
+                size = str(points * scale)
+                out = iconset / f"icon_{points}x{points}{suffix}.png"
+                if not _quietly(["sips", "-z", size, size, str(drawing), "--out", str(out)]):
+                    return False
+        packed = folder / "AppIcon.icns"
+        return _quietly(["iconutil", "-c", "icns", str(iconset), "-o", str(packed)])
+
+
+def _bundle_id(bundle: Path) -> str | None:
+    try:
+        info = plistlib.loads((bundle / "Contents" / "Info.plist").read_bytes())
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return None
+    return str(info.get("CFBundleIdentifier")) if isinstance(info, dict) else None
+
+
+def install(python: str, folder: Path, log: Path, *, native: bool = True) -> Path:
+    """Build the application in ``folder``, replacing a copy this command made earlier."""
+    bundle = folder / f"{APP_NAME}.app"
+    if bundle.exists():
+        if _bundle_id(bundle) != BUNDLE_ID:  # never delete something this command did not make
+            raise ArenaError(f"{bundle} exists and is not this application; move it away first")
+        shutil.rmtree(bundle)
+    macos, extras = bundle / "Contents" / "MacOS", bundle / "Contents" / "Resources"
+    macos.mkdir(parents=True)
+    extras.mkdir()
+    program = macos / EXECUTABLE
+    plist = bundle / "Contents" / "Info.plist"
+    # Marked as ours before anything slow happens, so an interrupted install can be run again.
+    plist.write_bytes(plistlib.dumps({"CFBundleIdentifier": BUNDLE_ID}))
+    info: dict[str, Any] = {
         "CFBundleName": APP_NAME,
         "CFBundleDisplayName": APP_NAME,
-        "CFBundleIdentifier": "local.team.app",
-        "CFBundleExecutable": APP_NAME,
+        "CFBundleIdentifier": BUNDLE_ID,
+        "CFBundleExecutable": EXECUTABLE,
         "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": "1.0",
         "CFBundleVersion": "1",
-        "LSUIElement": True,  # the visible thing is the window, not this helper
+        "NSHighResolutionCapable": True,
+        "LSApplicationCategoryType": "public.app-category.developer-tools",
+        # The page is plain http on this machine's own address; allow exactly that.
+        "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
     }
-    (bundle / "Contents" / "Info.plist").write_bytes(plistlib.dumps(info))
+    folders = shell_path()
+    if native and build_window(program):
+        backend = extras / "backend"
+        backend.write_text(launcher(python, log, "app --serve", folders), encoding="utf-8")
+        backend.chmod(0o755)
+        if make_icon(program, extras):
+            info["CFBundleIconFile"] = "AppIcon"
+    else:  # no Swift compiler: the icon opens the page in a browser window instead
+        program.write_text(launcher(python, log, "app", folders), encoding="utf-8")
+        program.chmod(0o755)
+        info["LSUIElement"] = True  # the visible thing is the browser window, not this helper
+    plist.write_bytes(plistlib.dumps(info))
+    _quietly(["codesign", "--force", "--sign", "-", str(bundle)])  # ad hoc; tidy, not required
     return bundle
 
 
+def is_native(bundle: Path) -> bool:
+    return (bundle / "Contents" / "Resources" / "backend").is_file()
+
+
+def register(bundle: Path) -> None:
+    """Tell macOS the application is there now, rather than when it next looks."""
+    _quietly([LSREGISTER, "-f", str(bundle)])  # Launch Services: the Dock, Finder, `open -a`
+    _quietly(["mdimport", str(bundle)])  # Spotlight
+
+
+def pin_to_dock(bundle: Path) -> bool:
+    """Keep the icon in the Dock: the same as dragging it there. Restarts the Dock."""
+    try:
+        shown = subprocess.run(
+            ["defaults", "read", "com.apple.dock", "persistent-apps"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if bundle.name in shown or bundle.name.replace(" ", "%20") in shown:
+        return True  # already there
+    path = str(bundle).replace("&", "&amp;").replace("<", "&lt;")
+    tile = (
+        "<dict><key>tile-data</key><dict><key>file-data</key><dict>"
+        f"<key>_CFURLString</key><string>{path}</string>"
+        "<key>_CFURLStringType</key><integer>0</integer>"
+        "</dict></dict></dict>"
+    )
+    added = _quietly(["defaults", "write", "com.apple.dock", "persistent-apps", "-array-add", tile])
+    return added and _quietly(["killall", "Dock"])
+
+
 def run(args: argparse.Namespace) -> int:
+    root = Path(args.root or DEFAULT_RUN_ROOT).expanduser().resolve()
     if args.install:
         if sys.platform != "darwin":
             raise ArenaError("--install makes a macOS application; on this system run `team app`")
         home = Path.home()
         bundle = install(sys.executable, home / "Applications", home / ".team" / "app.log")
+        register(bundle)
         print(f"Installed {bundle}")
-        print("Open it from Spotlight (type Team) or Finder > Applications in your home folder.")
+        if not is_native(bundle):
+            print("No Swift compiler was found, so its icon opens the page in a browser window.")
+            print("For a window of its own: xcode-select --install, then run this again.")
+        print(f'Open it from Spotlight (type "{APP_NAME}") or from Applications in your home.')
+        if args.dock:
+            print("Added to the Dock." if pin_to_dock(bundle) else "Could not add it to the Dock.")
+        legacy = home / "Applications" / f"{LEGACY_NAME}.app"
+        if _bundle_id(legacy) == LEGACY_ID:
+            print(f"The earlier {LEGACY_NAME} icon is still at {legacy} and can be deleted.")
         return 0
+    if args.serve:
+        return serve(root, args.port)
     url = f"http://127.0.0.1:{args.port}/"
     if is_ours(args.port):  # already running: just bring up a window
         open_window(url)
         return 0
-    root = Path(args.root or DEFAULT_RUN_ROOT).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     try:
         server = watch.make_server(root, args.port)
     except OSError as exc:
-        raise ArenaError(f"cannot listen on port {args.port}: {exc.strerror or exc}") from exc
-    print(f"Team is running at {url}   (Ctrl-C to close)")
+        raise ArenaError(
+            f"cannot listen on port {args.port}: {exc.strerror or exc}. If an older copy of "
+            "this page is still open, close it and try again."
+        ) from exc
+    print(f"{APP_NAME} is running at {url}   (Ctrl-C to close)")
     open_window(url)
     try:
         server.serve_forever()

@@ -314,5 +314,16 @@ def test_agents_start_in_an_empty_directory_not_beside_the_answer_key(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "questions.json").write_text('{"answer": 42}')
-    swarm = Swarm(tree("1"), "q", EventLog(tmp_path / "run" / EVENTS_FILE))
-    assert swarm._agent_dir != tmp_path and list(swarm._agent_dir.iterdir()) == []
+    seen = []
+
+    def interrupted(spec: Any) -> Any:
+        assert spec.cwd != tmp_path and list(spec.cwd.iterdir()) == []
+        seen.append(spec.cwd)
+        raise ArenaError("interrupted swarm")
+
+    with EventLog(tmp_path / "run" / EVENTS_FILE) as log:
+        swarm = Swarm(tree("1"), "q", log, dispatch=interrupted)
+        with pytest.raises(ArenaError, match="interrupted swarm"):
+            swarm.run()
+    assert len(seen) == 1 and not seen[0].exists()
+    assert (tmp_path / "questions.json").is_file()

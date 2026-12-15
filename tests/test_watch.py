@@ -11,13 +11,15 @@ from typing import Any
 
 import pytest
 
-from agent_arena import cli
+from agent_arena import cli, watch
 from agent_arena.agents import STOPPED, AgentSpec, run_agents
 from agent_arena.errors import ArenaError
 from agent_arena.events import EventLog, read_events
 from agent_arena.process import ProcessRunner
 from agent_arena.runs import EVENTS_FILE, request_stop, stoppable
 from agent_arena.watch import make_server, read_chunk, resolve_run
+
+from .conftest import git
 
 
 @pytest.fixture
@@ -54,10 +56,13 @@ def call(url: str, *, method: str = "GET", headers: dict[str, str] | None = None
 
 def test_page_and_run_list(server: str, root: Path) -> None:
     status, page = call(server + "/")
-    assert status == 200 and "<title>team</title>" in page
+    assert status == 200 and "<title>Agent Workflow Orchestrator</title>" in page
     status, runs = call(server + "/api/runs")
     assert status == 200 and runs["root"] == str(root)
-    assert [run["name"] for run in runs["runs"]] == ["20261129T150000Z-ask-aaaaaa"]
+    assert (runs["app"], runs["api"]) == (watch.APP_ID, watch.API_VERSION)
+    [run] = runs["runs"]  # each run arrives already summarised
+    assert (run["name"], run["mode"], run["title"]) == ("20261129T150000Z-ask-aaaaaa", "ask", "q")
+    assert run["state"] == "interrupted" and run["models"] == ["scripted"]  # its writer is gone
 
 
 def test_events_are_read_incrementally_by_offset(server: str, root: Path) -> None:
@@ -181,3 +186,719 @@ def test_start_needs_the_page_header_and_says_what_is_wrong(server: str, root: P
         status, body = post(f"{server}/api/start", {**good, **change}, PAGE)
         assert status == 400 and words in body["error"], (change, body)
     assert not list((root / "_inbox").glob("*.md")) if (root / "_inbox").exists() else True
+
+
+def wait_for(what: str, test: Any, seconds: float = 30) -> Any:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        found = test()
+        if found:
+            return found
+        time.sleep(0.1)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+def test_a_started_run_is_found_by_its_pid_and_its_answer_can_be_read(server: str) -> None:
+    request = {"mode": "swarm", "text": "What is 2 + 2?", "layers": "1", "models": ["scripted"]}
+    status, started = post(f"{server}/api/start", request, PAGE)
+    assert status == 200 and isinstance(started["pid"], int)
+
+    def finished() -> Any:
+        runs = call(f"{server}/api/runs")[1]["runs"]
+        return next((r for r in runs if r["pid"] == started["pid"] and r["state"] == "done"), None)
+
+    run = wait_for("the run to finish", finished)
+    assert (run["mode"], run["title"], run["agents"]) == ("swarm", "What is 2 + 2?", 1)
+    status, answer = call(f"{server}/api/file?run={run['name']}&name=answer.md")
+    assert status == 200 and "scripted answer" in answer["text"] and not answer["truncated"]
+    for name in ("events.jsonl", "../secret", ""):
+        status, body = call(f"{server}/api/file?run={run['name']}&name={name}")
+        assert status == 400 and "readable files" in body["error"]
+    assert call(f"{server}/api/diff?run={run['name']}")[0] == 400  # not a build
+
+
+def test_diff_shows_what_a_build_changed_and_trusts_nothing_odd(
+    server: str, root: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    repo = tmp_path_factory.mktemp("project")
+    (repo / "a.txt").write_text("one\n")
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "start")
+    base = git(repo, "rev-parse", "HEAD")
+    name = "20261201T100000Z-build-aaaaaa"
+    git(repo, "checkout", "-q", "-b", f"team/{name}")
+    (repo / "a.txt").write_text("one\ntwo\n")
+    git(repo, "commit", "-q", "-am", "round 1")
+    git(repo, "checkout", "-q", "main")
+
+    def log_build(run: str, **fields: Any) -> None:
+        with EventLog(root / run / EVENTS_FILE) as log:
+            log.emit("run", "run_started", mode="build", repo=str(repo), **fields)
+
+    log_build(name, branch=f"team/{name}", base=base)
+    log_build("20261201T110000Z-build-bbbbbb", branch="--output=/tmp/x", base=base)
+    log_build("20261201T120000Z-build-cccccc", branch="team/deleted-since", base=base)
+
+    status, body = call(f"{server}/api/diff?run={name}")
+    assert status == 200 and "1 file changed" in body["stat"] and "+two" in body["diff"]
+    assert body["accept"].endswith(f"merge team/{name}") and base[:10] in body["look"]
+    status, body = call(f"{server}/api/diff?run=20261201T110000Z-build-bbbbbb")
+    assert status == 400 and "only a build" in body["error"]  # not a branch name we made
+    status, body = call(f"{server}/api/diff?run=20261201T120000Z-build-cccccc")
+    assert status == 400 and "no longer there" in body["error"]
+
+
+def test_queue_can_be_filled_held_and_run_from_the_page(server: str) -> None:
+    ask = {"mode": "ask", "agents": "scripted"}
+    assert post(f"{server}/api/queue", {"action": "hold"}, PAGE)[1]["held"] is True
+    for text in ("first", "second"):
+        status, queue = post(
+            f"{server}/api/queue", {"action": "add", "request": {**ask, "text": text}}, PAGE
+        )
+        assert status == 200
+    assert [item["state"] for item in queue["items"]] == ["waiting", "waiting"]
+    status, body = post(
+        f"{server}/api/queue", {"action": "add", "request": {**ask, "agents": "claude"}}, PAGE
+    )
+    assert status == 400 and "say what" in body["error"]
+    second = queue["items"][1]["id"]
+    queue = post(f"{server}/api/queue", {"action": "move", "id": second, "steps": -1}, PAGE)[1]
+    assert [item["title"] for item in queue["items"]] == ["second", "first"]
+    assert post(f"{server}/api/queue", {"action": "dance"}, PAGE)[0] == 400
+
+    assert post(f"{server}/api/queue", {"action": "resume"}, PAGE)[1]["held"] is False
+
+    def drained() -> Any:
+        state = call(f"{server}/api/queue")[1]
+        done = all(item["state"] == "done" for item in state["items"]) and not state["worker"]
+        return state if done else None
+
+    queue = wait_for("the queue to empty", drained)
+    assert all(item["run"] for item in queue["items"])
+    assert post(f"{server}/api/queue", {"action": "clear"}, PAGE)[1]["items"] == []
+
+
+def test_projects_can_be_added_listed_and_taken_off(
+    server: str, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    repo = tmp_path_factory.mktemp("shop")
+    (repo / "README.md").write_text("# shop\n")
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "start")
+    status, body = post(f"{server}/api/projects", {"action": "add", "path": str(repo)}, PAGE)
+    assert status == 200
+    [project] = body["projects"]
+    assert (project["saved"], project["git"], project["branch"]) == (True, True, "main")
+    assert call(f"{server}/api/projects")[1]["projects"] == body["projects"]
+    status, body = post(f"{server}/api/projects", {"action": "add", "path": str(repo.parent)}, PAGE)
+    assert status == 400 and "not a Git repository" in body["error"]
+    status, body = post(
+        f"{server}/api/projects", {"action": "remove", "path": project["path"]}, PAGE
+    )
+    assert status == 200 and body["projects"] == [] and repo.is_dir()
+
+
+def test_models_lists_providers_and_names_to_offer(server: str) -> None:
+    status, body = call(f"{server}/api/models")
+    assert status == 200
+    assert [provider["id"] for provider in body["providers"]] == [
+        "claude",
+        "codex",
+        "anthropic",
+        "openai",
+    ]
+    assert all(isinstance(provider["ready"], bool) for provider in body["providers"])
+    # What does not work yet is said on the page, each with its reason.
+    planned = {item["name"]: item["why"] for item in body["not_yet"]}
+    assert {"Cloud runs with Codex", "Cloud runs with Claude", "Gemini"} <= set(planned)
+    assert all(len(why) > 20 for why in planned.values())
+    assert "claude:sonnet" in body["models"] and "scripted" not in body["models"]
+
+
+def test_only_the_page_can_change_things_and_only_listed_folders_open(
+    server: str, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[Path] = []
+    monkeypatch.setattr(watch, "reveal", opened.append)
+    for path in ("/api/queue", "/api/projects", "/api/open"):
+        assert post(server + path, {"action": "hold"})[0] == 403  # no page header
+        assert post(server + path, {}, {**PAGE, "Host": "evil.example"})[0] == 403
+    assert call(f"{server}/api/queue")[1]["held"] is False
+    name = "20261129T150000Z-ask-aaaaaa"
+    assert post(f"{server}/api/open", {"run": name}, PAGE) == (200, {"opened": True})
+    assert opened == [root / name]
+    for target in ({"project": "/etc"}, {"run": "../.."}, {"project": str(root)}):
+        status, body = post(f"{server}/api/open", target, PAGE)
+        assert status == 400 and body["error"]
+    assert opened == [root / name]
+
+
+def test_a_run_that_dies_before_it_starts_is_reported_with_its_reason(
+    server: str, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def crash(root: Path, body: dict[str, Any], **_: Any) -> dict[str, Any]:
+        inbox = root / "_inbox"
+        inbox.mkdir(exist_ok=True)
+        (inbox / "crash.log").write_text("Traceback (most recent call last):\nBoom: it broke\n")
+        return {"started": True, "mode": "ask", "log": "crash.log", "pid": 999_999, "exit": 1}
+
+    monkeypatch.setattr(watch.launch, "start", crash)
+    status, body = post(f"{server}/api/start", {"mode": "ask", "text": "q"}, PAGE)
+    assert status == 400 and "Boom: it broke" in body["error"]
+
+
+def test_an_objective_becomes_a_proposal_that_can_be_started_as_it_is(server: str) -> None:
+    status, plan = post(
+        f"{server}/api/propose", {"text": "What is 2 + 2?", "models": ["scripted"]}, PAGE
+    )
+    assert status == 200 and plan["ready"] and plan["kind"] == "ask"
+    assert [stage["title"] for stage in plan["stages"]] == ["Answer"] and plan["calls"] == 1
+    status, started = post(f"{server}/api/start", plan["request"], PAGE)  # accepted unchanged
+    assert status == 200
+
+    def finished() -> Any:
+        runs = call(f"{server}/api/runs")[1]["runs"]
+        return next((r for r in runs if r["pid"] == started["pid"] and r["state"] == "done"), None)
+
+    assert wait_for("the run to finish", finished)["title"] == "What is 2 + 2?"
+    assert post(f"{server}/api/propose", {"text": "x"})[0] == 403  # only the page may ask
+    status, body = post(f"{server}/api/propose", {"text": "x", "team": "crowd"}, PAGE)
+    assert status == 400 and "team must be" in body["error"]
+
+
+def test_diff_can_show_one_attempt_of_its_own_run_and_says_when_a_result_is_kept(
+    server: str, root: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    repo = tmp_path_factory.mktemp("attempts")
+    (repo / "a.txt").write_text("one\n")
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "start")
+    base = git(repo, "rev-parse", "HEAD")
+    name, other = "20261201T100000Z-build-aaaaaa", "20261201T110000Z-build-bbbbbb"
+    for branch, line in ((f"{name}-b1", "first"), (f"{name}-b2", "second"), (other, "theirs")):
+        git(repo, "checkout", "-q", "-b", f"team/{branch}", base)
+        (repo / "a.txt").write_text(f"one\n{line}\n")
+        git(repo, "commit", "-q", "-am", "round 1")
+    git(repo, "checkout", "-q", "main")
+    with EventLog(root / name / EVENTS_FILE) as log:
+        where = {"repo": str(repo), "base": base, "branch": f"team/{name}-b1"}
+        log.emit("run", "run_started", mode="build", **where)
+        log.emit("run", "run_finished", ok=True, stopped=False, branch=f"team/{name}-b1")
+
+    status, body = call(f"{server}/api/diff?run={name}")
+    assert status == 200 and "+first" in body["diff"] and body["kept"] is False
+    status, body = call(f"{server}/api/diff?run={name}&branch=team/{name}-b2")
+    assert status == 200 and "+second" in body["diff"] and body["branch"].endswith("-b2")
+    # Another run's branch, or anything that is not a branch of this run, is refused.
+    for odd in (f"team/{other}", "main", f"team/{name}x", "--output=/tmp/x"):
+        status, body = call(f"{server}/api/diff?run={name}&branch={odd}")
+        assert status == 400 and "does not belong to this run" in body["error"]
+    assert post(f"{server}/api/accept?run={name}", {}, PAGE)[0] == 200
+    assert call(f"{server}/api/diff?run={name}")[1]["kept"] is True
+    assert call(f"{server}/api/diff?run={name}&branch=team/{name}-b2")[1]["kept"] is False
+
+
+def test_a_working_build_can_be_told_things_and_only_things_it_can_act_on(
+    server: str, root: Path
+) -> None:
+    name = "20261201T100000Z-build-aaaaaa"
+    tell = f"{server}/api/tell"
+    with EventLog(root / name / EVENTS_FILE) as log:  # held open: the run is alive
+        log.emit("run", "run_started", mode="build", builders=2)
+        assert post(tell, {"run": name, "value": "hello"})[0] == 403  # only the page may
+        status, body = post(tell, {"run": name, "to": "b1", "value": "Use http.client."}, PAGE)
+        assert status == 200 and body["entry"]["kind"] == "note" and body["entry"]["to"] == "b1"
+        said = [
+            {"kind": "effort", "to": "b2", "value": "high"},
+            {"kind": "model", "to": "b1", "value": "claude:opus"},
+            {"kind": "reviewer", "to": "all", "value": "codex:gpt-6.2-astra"},
+            {"kind": "stop", "to": "b2"},
+        ]
+        for item in said:
+            assert post(tell, {"run": name, **item}, PAGE)[0] == 200, item
+        refused = [
+            ({"value": ""}, "nothing to say"),
+            ({"value": "x" * 5000}, "under 4000"),
+            ({"to": "plan", "value": "x"}, "who it is for"),
+            ({"to": "../b1", "value": "x"}, "who it is for"),
+            ({"kind": "shout", "value": "x"}, "kind must be"),
+            ({"kind": "effort", "to": "b1", "value": "enormous"}, "effort is one of"),
+            ({"kind": "model", "to": "b1", "value": "nobody:x"}, "provider must be"),
+            ({"kind": "model", "to": "all", "value": "claude:opus"}, "name the builder"),
+            ({"kind": "stop", "to": "all"}, "stop the run"),
+        ]
+        for item, why in refused:
+            status, body = post(tell, {"run": name, **item}, PAGE)
+            assert status == 400 and why in body["error"], (item, body)
+        status, body = call(f"{server}/api/inbox?run={name}")
+        kinds = [(entry["kind"], entry["to"], entry["value"]) for entry in body["entries"]]
+        assert status == 200 and kinds[0] == ("note", "b1", "Use http.client.")
+        assert [kind for kind, _, _ in kinds] == ["note", "effort", "model", "reviewer", "stop"]
+    # Once the run has gone there is nobody to tell, and an answer has no next round at all.
+    status, body = post(tell, {"run": name, "value": "x"}, PAGE)
+    assert status == 400 and "has finished" in body["error"]
+    answering = "20261201T110000Z-ask-bbbbbb"
+    with EventLog(root / answering / EVENTS_FILE) as log:
+        log.emit("run", "run_started", mode="ask")
+        status, body = post(tell, {"run": answering, "value": "x"}, PAGE)
+        assert status == 400 and "only a build" in body["error"]
+    assert call(f"{server}/api/inbox?run={answering}")[1] == {"entries": []}
+
+
+def test_a_working_workflow_takes_a_note_a_stop_for_one_take_or_an_edit_to_a_step(
+    server: str, root: Path
+) -> None:
+    name = "20261201T120000Z-flow-cccccc"
+    tell = f"{server}/api/tell"
+    with EventLog(root / name / EVENTS_FILE) as log:  # held open: the run is alive
+        log.emit("run", "run_started", mode="flow", task="x", lanes=["b1", "b2"])
+        said = [
+            {"value": "Use lower case."},
+            {"kind": "note", "to": "b2", "value": "Only you."},
+            {"kind": "stop", "to": "b1"},
+            {"kind": "edit", "to": "build", "value": '{"effort": "high"}'},
+            {"kind": "edit", "to": "tests>build", "value": '{"max": 1}'},
+        ]
+        for item in said:
+            assert post(tell, {"run": name, **item}, PAGE)[0] == 200, item
+        refused = [
+            ({"value": ""}, "nothing to say"),
+            ({"to": "../b1", "value": "x"}, "who it is for"),
+            ({"kind": "stop", "to": "all"}, "stop the run"),
+            ({"kind": "edit", "to": "build", "value": "effort high"}, "an edit is a JSON object"),
+            ({"kind": "edit", "to": "all", "value": '{"effort": "high"}'}, "names a step"),
+            ({"kind": "effort", "to": "b1", "value": "high"}, "a workflow takes a note"),
+        ]
+        for item, why in refused:
+            status, body = post(tell, {"run": name, **item}, PAGE)
+            assert status == 400 and why in body["error"], (item, body)
+        entries = call(f"{server}/api/inbox?run={name}")[1]["entries"]
+        assert [(e["kind"], e["to"]) for e in entries] == [
+            ("note", "all"),
+            ("note", "b2"),
+            ("stop", "b1"),
+            ("edit", "build"),
+            ("edit", "tests>build"),
+        ]
+
+
+def test_a_run_can_be_named_grouped_pinned_and_put_away_without_touching_it(
+    server: str, root: Path
+) -> None:
+    name = "20261129T150000Z-ask-aaaaaa"
+    log = (root / name / EVENTS_FILE).read_bytes()
+    mark = f"{server}/api/session"
+
+    def listed() -> dict[str, Any]:
+        (run,) = call(f"{server}/api/runs")[1]["runs"]
+        return {key: run[key] for key in ("label", "group", "pinned", "archived")}
+
+    assert listed() == {"label": "", "group": "", "pinned": False, "archived": False}
+    assert post(mark, {"run": name, "pinned": True})[0] == 403  # only the page may
+    status, body = post(mark, {"run": name, "label": "  Sky   colour ", "pinned": True}, PAGE)
+    assert status == 200 and body["session"]["label"] == "Sky colour"
+    assert post(mark, {"run": name, "group": "Physics"}, PAGE)[0] == 200
+    assert listed() == {
+        "label": "Sky colour",
+        "group": "Physics",
+        "pinned": True,
+        "archived": False,
+    }
+    # Putting a run away takes it off the working strip as well; nothing is deleted.
+    assert post(mark, {"run": name, "archived": True}, PAGE)[1]["session"]["pinned"] is False
+    assert listed()["archived"] is True and (root / name / EVENTS_FILE).read_bytes() == log
+    for odd, why in (
+        ({"run": name, "label": "x" * 200}, "under 140"),
+        ({"run": name, "pinned": "yes"}, "true or false"),
+        ({"run": name, "group": 7}, "must be text"),
+        ({"run": "../" + name, "pinned": True}, "bad run name"),
+        ({"run": "no-such-run", "pinned": True}, "no such run"),
+    ):
+        status, body = post(mark, odd, PAGE)
+        assert status == 400 and why in body["error"], odd
+    # Clearing everything leaves no trace of the run in the file, and a damaged file is survivable.
+    post(mark, {"run": name, "label": "", "group": "", "archived": False}, PAGE)
+    assert json.loads((root / "_sessions.json").read_text()) == {"sessions": {}}
+    (root / "_sessions.json").write_text("not json")
+    assert listed() == {"label": "", "group": "", "pinned": False, "archived": False}
+
+
+def test_the_stage_is_served_as_its_own_files_and_nothing_else(server: str) -> None:
+    def fetch(path: str) -> tuple[int, str, str, str]:
+        try:
+            with urllib.request.urlopen(server + path, timeout=5) as response:
+                headers = response.headers
+                policy = headers["Content-Security-Policy"]
+                return response.status, headers["Content-Type"], policy, response.read().decode()
+        except urllib.error.HTTPError as error:
+            return error.code, error.headers["Content-Type"], "", error.read().decode()
+
+    status, kind, policy, page = fetch("/")
+    assert status == 200 and kind.startswith("text/html") and "/stage/app.mjs" in page
+    assert fetch("/stage")[3] == page  # the same screen under its own name
+    # Scripts come only from this server: nothing inline, nothing from anywhere else.
+    assert "script-src 'self'" in policy and "script-src 'unsafe-inline'" not in policy
+    assert "default-src 'none'" in policy and "connect-src 'self'" in policy
+    assert fetch("/stage/")[0] == 200
+    for name, expected in watch.STAGE_FILES.items():
+        status, kind, _, body = fetch(f"/stage/{name}")
+        assert status == 200 and kind == expected and body.strip(), name
+    for odd in ("/stage/watch.py", "/stage/../watch.py", "/stage/%2e%2e/cli.py", "/stage/nope.mjs"):
+        assert fetch(odd)[0] == 404, odd
+    status, _, policy, page = fetch("/classic")  # the earlier page, with the policy it needs
+    assert status == 200 and "script-src 'unsafe-inline'" in policy and "<script>" in page
+
+
+def test_accept_moves_a_project_forward_only_when_that_is_all_it_takes(
+    server: str, root: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    repo = tmp_path_factory.mktemp("accepting")
+    (repo / "a.txt").write_text("one\n")
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "start")
+    base = git(repo, "rev-parse", "HEAD")
+
+    def build(name: str, passed: bool) -> str:
+        git(repo, "checkout", "-q", "-b", f"team/{name}", base)
+        (repo / "a.txt").write_text(f"one\n{name}\n")
+        git(repo, "commit", "-q", "-am", "round 1")
+        git(repo, "checkout", "-q", "main")
+        with EventLog(root / name / EVENTS_FILE) as log:
+            where = {"repo": str(repo), "base": base, "branch": f"team/{name}"}
+            log.emit("run", "run_started", mode="build", **where)
+            log.emit("run", "run_finished", ok=passed, stopped=False, branch=f"team/{name}")
+        return name
+
+    failed = build("20261201T100000Z-build-aaaaaa", passed=False)
+    first = build("20261201T110000Z-build-bbbbbb", passed=True)
+    second = build("20261201T120000Z-build-cccccc", passed=True)
+
+    assert post(f"{server}/api/accept?run={first}", {})[0] == 403  # only the page may accept
+    status, body = post(f"{server}/api/accept?run={failed}", {}, PAGE)
+    assert status == 400 and "did not pass" in body["error"]
+    status, body = post(f"{server}/api/accept?run={first}", {}, PAGE)
+    assert status == 200 and body["accepted"] and body["branch"] == "main"
+    assert (repo / "a.txt").read_text() == f"one\n{first}\n"  # the project now has the work
+    assert git(repo, "rev-parse", "HEAD") == git(repo, "rev-parse", f"team/{first}")
+    # The project has moved on, so the other result is no longer just a step forward.
+    status, body = post(f"{server}/api/accept?run={second}", {}, PAGE)
+    assert status == 400 and "moved on" in body["error"] and "nothing was changed" in body["error"]
+    assert (repo / "a.txt").read_text() == f"one\n{first}\n"
+    name = "20261129T150000Z-ask-aaaaaa"
+    assert post(f"{server}/api/accept?run={name}", {}, PAGE)[0] == 400  # not a build
+
+
+def test_a_workflow_result_is_kept_only_if_it_passed(
+    server: str, root: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    repo = tmp_path_factory.mktemp("flowing")
+    (repo / "a.txt").write_text("one\n")
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "start")
+    base = git(repo, "rev-parse", "HEAD")
+
+    def flow(name: str, state: str) -> str:
+        branch = f"team/{name}-b2"  # the take that was delivered, not the run's first branch
+        git(repo, "checkout", "-q", "-b", branch, base)
+        (repo / "a.txt").write_text(f"one\n{name}\n")
+        git(repo, "commit", "-q", "-am", "team flow: build, visit 1")
+        git(repo, "checkout", "-q", "main")
+        with EventLog(root / name / EVENTS_FILE) as log:
+            log.emit(
+                "run", "run_started", mode="flow", repo=str(repo), base=base, branch=f"team/{name}"
+            )
+            ended = {"ok": state == "passed", "stopped": False, "state": state, "branch": branch}
+            log.emit("run", "run_finished", reason="because", **ended)
+        return name
+
+    unverified = flow("20261201T100000Z-flow-aaaaaa", "unverified")
+    passed = flow("20261201T110000Z-flow-bbbbbb", "passed")
+    listed = {run["name"]: run for run in call(f"{server}/api/runs")[1]["runs"]}
+    assert (listed[unverified]["state"], listed[unverified]["outcome"]) == (
+        "unverified",
+        "unverified",
+    )
+    assert (listed[passed]["state"], listed[passed]["outcome"]) == ("done", "passed")
+    # Finished is not enough: nothing had to pass, so there is nothing to accept from here.
+    status, body = post(f"{server}/api/accept?run={unverified}", {}, PAGE)
+    assert status == 400 and "did not pass" in body["error"]
+    assert (repo / "a.txt").read_text() == "one\n"
+    status, body = post(f"{server}/api/accept?run={passed}", {}, PAGE)
+    assert status == 200 and body["result"] == f"team/{passed}-b2"
+    assert (repo / "a.txt").read_text() == f"one\n{passed}\n"
+    status, body = call(f"{server}/api/diff?run={passed}")  # its change can be looked at
+    assert status == 200 and body["branch"] == f"team/{passed}-b2" and body["kept"]
+
+
+def test_checks_are_tried_once_for_each_state_of_the_project(
+    server: str, monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    repo = tmp_path_factory.mktemp("trying")
+    (repo / "a.txt").write_text("one\n")
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "start")
+    calls: list[list[str]] = []
+
+    def tried(where: str, checks: list[str]) -> list[dict[str, str]]:
+        calls.append(checks)
+        return [{"name": "tests", "status": "PASS", "detail": "ok"}]
+
+    monkeypatch.setattr(watch.recipe, "try_checks", tried)
+    ask = {"repo": str(repo), "checks": ["tests=true"]}
+    for _ in range(2):
+        status, body = post(f"{server}/api/preflight", ask, PAGE)
+        assert status == 200 and body["checks"][0]["status"] == "PASS"
+    assert len(calls) == 1  # the second answer came from memory
+    (repo / "a.txt").write_text("two\n")
+    git(repo, "commit", "-q", "-am", "moved")
+    post(f"{server}/api/preflight", ask, PAGE)
+    assert len(calls) == 2  # the project changed: tried again
+    assert post(f"{server}/api/preflight", ask)[0] == 403
+
+
+def test_a_build_request_can_name_a_planner_several_builders_and_reviewers(root: Path) -> None:
+    from agent_arena import launch
+
+    body = {
+        "mode": "build",
+        "text": "t",
+        "repo": str(root),
+        "checks": "a=true",
+        "agent": "codex:x, claude:y",
+        "plan": "claude:z",
+        "review": ["claude:y", "codex:x"],
+        "builders": 2,
+    }
+    argv = launch.command(root, body, root / "request.md")
+    for flag, value in (("--agent", "codex:x,claude:y"), ("--plan", "claude:z")):
+        assert argv[argv.index(flag) + 1] == value
+    assert argv[argv.index("--review") + 1] == "claude:y,codex:x"
+    with pytest.raises(ArenaError, match="provider must be one of"):
+        launch.command(root, {**body, "agent": "openai:gpt"}, root / "request.md")
+    assert launch.build_settings(body)["agent"] == "codex:x,claude:y"
+
+
+# --------------------------------------------------------------------------- workflows
+
+
+def answer_flow(*replies: str, verdicts: tuple[str, ...] = ()) -> dict[str, Any]:
+    """A small workflow of stand-in agents: one answers, and optionally another must approve."""
+    nodes: list[dict[str, Any]] = [
+        {"id": "answer", "kind": "agent", "model": "scripted", "script": list(replies)}
+    ]
+    edges: list[dict[str, Any]] = []
+    if verdicts:
+        judge = {"id": "second", "kind": "verify", "model": "scripted", "script": list(verdicts)}
+        nodes += [judge, {"id": "deliver", "kind": "deliver"}]
+        edges = [
+            {"from": "answer", "to": "second"},
+            {"from": "second", "to": "answer", "when": "refused", "max": 2},
+            {"from": "second", "to": "deliver", "when": "approved"},
+        ]
+    return {"nodes": nodes, "edges": edges}
+
+
+YES = '{"approved": true, "findings": []}'
+NO = '{"approved": false, "findings": ["show the working"]}'
+
+
+def ended(server: str, pid: int) -> Any:
+    def found() -> Any:
+        runs = call(f"{server}/api/runs")[1]["runs"]
+        return next((r for r in runs if r["pid"] == pid and r["state"] != "running"), None)
+
+    return wait_for("the run to end", found)
+
+
+def test_a_workflow_is_checked_and_its_steps_placed_before_it_is_started(server: str) -> None:
+    check = f"{server}/api/flow/check"
+    assert post(check, {"spec": answer_flow("x")})[0] == 403  # only the page may
+    status, body = post(check, {"spec": answer_flow("x", verdicts=(YES,))}, PAGE)
+    assert status == 200 and body["spec"]["task"] == "" and not body["needs_repo"]
+    shape = body["shape"]
+    assert shape["before"] == ["answer", "second"] and shape["deliver"] == "deliver"
+    assert shape["gates"] == ["second"] and shape["bounds"] == {"second>answer:fail": 2}
+    assert shape["lanes"] == [] and shape["fork"] == ""
+    builds = {
+        "nodes": [
+            {"id": "build", "kind": "build", "model": "codex", "takes": 2},
+            {"id": "tests", "kind": "check", "command": "true"},
+            {"id": "deliver", "kind": "deliver"},
+        ],
+        "edges": [
+            {"from": "build", "to": "tests"},
+            {"from": "tests", "to": "build", "when": "fail"},
+            {"from": "tests", "to": "deliver", "when": "pass"},
+        ],
+    }
+    status, body = post(check, {"spec": builds, "text": "Fix it"}, PAGE)  # no repository yet
+    assert status == 200 and body["needs_repo"] and body["spec"]["task"] == "Fix it"
+    assert "repo" not in body["spec"] and body["shape"]["lanes"] == ["b1", "b2"]
+    assert body["shape"]["each"] == ["build", "tests"] and body["shape"]["fork"] == "build"
+    assert body["shape"]["bounds"] == {"tests>build:fail": 3}  # the loop's limit, by default
+    assert "budget_issue" not in body
+    status, body = post(check, {"spec": {**builds, "limits": {"usd": 1}}}, PAGE)
+    assert status == 200 and "Unknown cost for codex:default" in body["budget_issue"]
+    builds["edges"][1]["when"] = "always"
+    status, body = post(check, {"spec": builds}, PAGE)
+    assert status == 400 and "tests is a gate" in body["error"]
+    assert post(check, {"spec": "nonsense"}, PAGE)[0] == 400
+
+
+def test_workflows_are_listed_and_your_own_can_be_kept_and_taken_away(
+    server: str, root: Path
+) -> None:
+    listed = call(f"{server}/api/workflows")[1]["workflows"]
+    named = {entry["name"]: entry for entry in listed}
+    assert named["verified-answer"]["builtin"] and not named["verified-answer"]["needs_repo"]
+    assert named["verified-answer"]["title"] == "Verified answer"
+    keep = f"{server}/api/workflows"
+    mine = answer_flow("x", verdicts=(YES,))
+    assert post(keep, {"name": "mine", "spec": mine})[0] == 403
+    status, body = post(keep, {"name": "mine", "spec": mine}, PAGE)
+    assert status == 200 and [e["name"] for e in body["workflows"] if not e["builtin"]] == ["mine"]
+    kept = json.loads((root / "_workflows" / "mine.json").read_text())
+    assert kept["task"] == "" and [node["id"] for node in kept["nodes"]][0] == "answer"
+    refused = [
+        ({"name": "Mine!", "spec": mine}, "name a workflow"),
+        ({"name": "verified-answer", "spec": mine}, "comes with the tool"),
+        ({"name": "bad", "spec": {"nodes": [{"id": "a", "kind": "agent"}]}}, "needs a model"),
+        ({"name": "nobody", "action": "remove"}, "no workflow of yours"),
+    ]
+    for item, why in refused:
+        status, body = post(keep, item, PAGE)
+        assert status == 400 and why in body["error"], (item, body)
+    assert not (root / "_workflows" / "bad.json").exists()
+    status, body = post(keep, {"name": "mine", "action": "remove"}, PAGE)
+    assert status == 200 and all(entry["builtin"] for entry in body["workflows"])
+
+
+def test_a_workflow_is_started_from_the_page_and_one_out_of_budget_is_carried_on(
+    server: str, root: Path
+) -> None:
+    spec = answer_flow("first try", "second try", verdicts=(NO, YES))
+    request = {"mode": "flow", "text": "What is 2 + 2?", "spec": spec}
+    assert post(f"{server}/api/start", {**request, "text": ""}, PAGE)[0] == 400
+    status, body = post(f"{server}/api/start", {**request, "spec": {"nodes": []}}, PAGE)
+    assert status == 400 and "needs nodes" in body["error"]
+    limited = {**spec, "limits": {"calls": 2}}
+    status, started = post(f"{server}/api/start", {**request, "spec": limited}, PAGE)
+    assert status == 200 and started["mode"] == "flow"
+    run = ended(server, started["pid"])
+    assert (run["mode"], run["title"]) == ("flow", "What is 2 + 2?")
+    assert (run["state"], run["outcome"], run["resumable"]) == ("stopped", "out of budget", True)
+    written = json.loads(next((root / "_inbox").glob("*.json")).read_text())
+    assert written["task"] == "What is 2 + 2?" and written["limits"]["calls"] == 2
+
+    carry = f"{server}/api/resume?run={run['name']}"
+    assert post(carry, {})[0] == 403
+    status, again = post(carry, {"limits": {"calls": 9}}, PAGE)
+    assert status == 200 and again["run"] == run["name"]
+    done = ended(server, again["pid"])  # the same run, under the process that carried it on
+    assert (done["name"], done["state"], done["outcome"]) == (run["name"], "done", "passed")
+    assert not done["resumable"] and done["final"] == "second try"
+    status, body = post(carry, {}, PAGE)  # it has finished: there is nothing to carry on
+    assert status == 400 and "nothing to carry on" in body["error"]
+    ask = call(f"{server}/api/runs")[1]["runs"][-1]
+    status, body = post(f"{server}/api/resume?run={ask['name']}", {}, PAGE)
+    assert status == 400 and "only a workflow keeps its place" in body["error"]
+
+
+def test_a_workflow_can_wait_its_turn_in_the_queue(server: str) -> None:
+    request = {"mode": "flow", "text": "q", "spec": answer_flow("FINAL ANSWER: 4")}
+    status, queue = post(f"{server}/api/queue", {"action": "add", "request": request}, PAGE)
+    assert status == 200 and queue["items"][0]["mode"] == "flow"
+
+    def drained() -> Any:
+        state = call(f"{server}/api/queue")[1]
+        over = all(
+            item["state"] != "waiting" and item["state"] != "running" for item in state["items"]
+        )
+        return state if over and not state["worker"] else None
+
+    queue = wait_for("the queue to empty", drained)
+    assert queue["items"][0]["state"] == "unverified" and queue["items"][0]["run"]
+
+
+def test_version_is_frozen_when_the_backend_loads(
+    server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    status, first = call(server + "/api/version")
+    assert status == 200 and first["commit"] and len(first["python_source_sha256"]) == 64
+    assert not first["revision"] or first["commit"] == first["revision"][:8]
+    monkeypatch.setattr(watch, "implementation_stamp", lambda: {"commit": "different"})
+    assert call(server + "/api/version")[1] == first
+    assert call(server + "/stage/composer.mjs")[0] == 200
+
+
+def test_preparing_a_template_keeps_every_gate_and_saved_models(server: str, root: Path) -> None:
+    url = server + "/api/workflows/prepare"
+    body = {
+        "name": "continuous",
+        "text": "Build a feature",
+        "models": ["codex:test", "claude:test"],
+    }
+    assert post(url, body)[0] == 403
+    assert post(url, body, PAGE)[0] == 400
+    assert post(url, {**body, "checks": ["missing command"]}, PAGE)[0] == 400
+    assert post(url, {**body, "name": "absent"}, PAGE)[0] == 400
+    status, ready = post(
+        url, {**body, "checks": ["unit=python3 test.py", "lint=ruff check ."]}, PAGE
+    )
+    assert status == 200, ready
+    spec = ready["spec"]
+    assert spec["overnight"] and spec["limits"]["minutes"] == 480
+    assert ready["needs_repo"] and set(ready["shape"]["gates"]) == {"tests", "lint", "review"}
+    assert [n.get("model") for n in spec["nodes"] if "model" in n] == [
+        "claude:test",
+        "codex:test",
+        "claude:test",
+    ]
+    assert post(server + "/api/workflows", {"name": "mine", "spec": spec}, PAGE)[0] == 200
+    code, loaded = post(
+        url, {"name": "mine", "models": ["claude:replace"], "checks": ["try=false"]}, PAGE
+    )
+    assert code == 200 and loaded == ready
+    code, swarm = post(url, {**body, "name": "swarm"}, PAGE)
+    assert code == 200 and not swarm["needs_repo"] and swarm["shape"]["gates"] == ["second"]
+
+
+def test_model_checks_only_run_on_explicit_selection(
+    server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = server + "/api/models/refresh"
+    requested = []
+
+    def checked(root: Path, only: list[str]) -> dict[str, Any]:
+        requested.append(only)
+        return {"models": [{"id": "one"}, {"id": "two"}]}
+
+    monkeypatch.setattr(watch.registry, "refresh", checked)
+    assert post(url, {"only": ["one"]})[0] == 403
+    for body in ({}, {"only": []}, {"only": [""]}, {"only": None}, {"only": "one"}):
+        assert post(url, body, PAGE)[0] == 400
+    code, data = post(url, {"only": ["one"]}, PAGE)
+    assert code == 200 and requested == [["one"]] and len(data["registry"]["models"]) == 2
+
+
+def test_stage_shows_only_shared_current_records_for_that_project(server: str, root: Path) -> None:
+    from agent_arena import context
+
+    project = root / "project"
+    store = context.Store(context.store_path(root, project))
+    old = store.add("decision", "obsolete")
+    store.add("decision", "current", source={"by": "reviewer"}, supersedes=old["id"])
+    store.add("note", "mine", scope="private")
+    store.add("note", "latest", "two")
+    code, data = call(server + "/api/context?repo=" + str(project))
+    assert code == 200
+    assert [r["title"] for r in data["records"]] == ["latest", "current"]
+    assert data["records"][1]["source"] == "reviewer"
+    assert call(server + "/api/context?repo=" + str(project) + "-other")[1] == {"records": []}
+    assert call(server + "/api/context")[0] == 400

@@ -12,7 +12,25 @@ from pathlib import Path
 from typing import BinaryIO
 from weakref import WeakKeyDictionary
 
-from .models import ProcessResult
+
+@dataclass(frozen=True)
+class ProcessResult:
+    argv: tuple[str, ...]
+    cwd: str
+    exit_code: int | None
+    timed_out: bool
+    duration_seconds: float
+    stdout: str
+    stderr: str
+    stdout_total_bytes: int
+    stderr_total_bytes: int
+    stdout_truncated: bool
+    stderr_truncated: bool
+    termination: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.exit_code == 0 and not self.timed_out
 
 
 class ProcessTerminationError(RuntimeError):

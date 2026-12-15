@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Workflow Orchestrator</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/stage/stage.css">
+</head>
+<body>
+<div class="st" id="stage">
+  <div class="st-surface" data-el="surface">
+    <div class="st-world" data-el="world"><svg class="st-strokes" data-el="strokes" aria-hidden="true"></svg></div>
+  </div>
+  <div class="st-welcome" data-el="welcome" hidden></div>
+  <nav class="st-strip st-glass" aria-label="What you are working on">
+    <div class="st-piles" data-el="piles"></div>
+    <button class="st-plus" data-do="history" data-el="histbtn" title="History" aria-label="History"></button>
+    <button class="st-plus" data-do="new" data-el="newbtn" title="New room" aria-label="New room"></button>
+  </nav>
+  <aside class="st-hist st-glass" data-el="hist" aria-label="History" hidden></aside>
+  <header class="st-bar">
+    <button class="st-ib" data-do="sidebar" data-el="sidebtn" title="Hide or show the sidebar" aria-label="Hide or show the sidebar"></button>
+    <span data-el="lead" style="display:contents"></span>
+    <div class="st-title"><div class="st-t1" data-el="t1"></div><div class="st-t2" data-el="t2"></div></div>
+    <span class="st-gap"></span>
+    <span class="st-version" data-el="version" title="Server revision"></span>
+    <span class="st-read" data-el="read"></span>
+    <span data-el="actions" style="display:contents"></span>
+  </header>
+  <div class="st-dock">
+    <div class="st-bench st-glass" data-el="bench"></div>
+    <div class="st-saywrap">
+      <div class="st-slash st-glass" data-el="slash" hidden></div>
+      <div class="st-sug st-glass" data-el="sug" hidden></div>
+      <form class="st-say st-glass" data-el="say" autocomplete="off">
+        <span class="st-to" data-el="to"></span>
+        <input class="st-in" data-el="input" type="text" spellcheck="true" aria-label="Say something">
+        <button class="st-send" data-el="send" type="submit" aria-label="Send"></button>
+      </form>
+    </div>
+    <div class="st-zoom st-glass" data-el="zoom"></div>
+  </div>
+  <aside class="st-ins st-glass" data-el="ins" aria-label="Details"><div class="st-insb" data-el="insb"></div><div class="st-insf" data-el="insf"></div></aside>
+  <div class="st-over" data-el="over"></div>
+  <div data-el="sheet"></div>
+</div>
+<script type="module" src="/stage/app.mjs"></script>
+</body>
+</html>

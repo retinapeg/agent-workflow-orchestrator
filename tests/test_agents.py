@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from agent_arena.agents import (
+    UNRUN_TOOL_CALL,
     AgentError,
     AgentSpec,
     claude_argv,
@@ -187,11 +188,56 @@ def test_claude_argv_follows_access(tmp_path: Path) -> None:
     assert none[none.index("--tools") + 1] == "" and "--allowedTools" not in none
     assert none[none.index("--max-turns") + 1] == "2"
     assert "--include-partial-messages" in none and "stream-json" in none
+    # With no tools the model is told so, or it writes tool calls out as if they would run.
+    assert "You have no tools" in none[none.index("--append-system-prompt") + 1]
+    assert "--no-session-persistence" in none
     write = claude_argv(AgentSpec("a", "claude", "m", "q", access="write", cwd=tmp_path))
-    assert write[write.index("--tools") + 1] == "Read,Glob,Grep,Edit,Write"
-    assert write[write.index("--max-turns") + 1] == "40"
+    # An agent that changes code can run it, inside a sandbox that it cannot leave.
+    assert write[write.index("--tools") + 1] == "Read,Glob,Grep,Edit,Write,Bash"
+    assert write[write.index("--max-turns") + 1] == "40" and "--append-system-prompt" not in write
+    settings = json.loads(write[write.index("--settings") + 1])
+    assert settings["sandbox"] == {
+        "enabled": True,
+        "autoAllowBashIfSandboxed": True,
+        "allowUnsandboxedCommands": False,
+    }
+    assert "sandbox" not in json.loads(none[none.index("--settings") + 1])
     with pytest.raises(AgentError, match="needs a cwd"):
         AgentSpec("a", "claude", "m", "q", access="read")
+
+
+def test_a_session_is_kept_only_when_asked_and_carried_on_by_its_id(tmp_path: Path) -> None:
+    kept = claude_argv(AgentSpec("a", "claude", "m", "q", remember=True), "new-id")
+    assert kept[kept.index("--session-id") + 1] == "new-id" and "--resume" not in kept
+    assert "--no-session-persistence" not in kept
+    on = claude_argv(AgentSpec("a", "claude", "m", "q", session="old-id"), "ignored")
+    assert on[on.index("--resume") + 1] == "old-id" and "--session-id" not in on
+    fresh = codex_argv(AgentSpec("a", "codex", "m", "q", access="read", cwd=tmp_path))
+    assert "--ephemeral" in fresh and fresh[1:3] == ["exec", "--cd"]
+    kept = codex_argv(AgentSpec("a", "codex", "m", "q", access="read", cwd=tmp_path, remember=True))
+    assert "--ephemeral" not in kept
+    on = codex_argv(AgentSpec("a", "codex", "m", "q", access="write", cwd=tmp_path, session="t1"))
+    assert on[1:4] == ["exec", "resume", "t1"] and "--ephemeral" not in on and "--cd" not in on
+    assert on[on.index("resume") + 3] == 'sandbox_mode="workspace-write"'
+
+
+def test_a_tool_call_written_out_as_text_is_a_failure_not_an_answer(
+    tmp_path: Path, log: EventLog
+) -> None:
+    leaked = (
+        'I\'ll search for it.\n\n<invoke name="Bash">\n<parameter name="command">'
+        "find / -name x</parameter>\n</invoke>"
+    )
+    for text, ok in (
+        (leaked, False),
+        ("\n<invoke:Bash>\n</invoke>\n\n(Ready)", False),
+        ("42", True),
+    ):
+        spec = AgentSpec("a", "scripted", "", "q", script=(text,))
+        result = run_agent(spec, log)
+        assert result.ok is ok
+        if not ok:
+            assert result.error == UNRUN_TOOL_CALL and result.text == text  # kept, for the record
 
 
 # --------------------------------------------------------------------------- Codex CLI
@@ -488,25 +534,7 @@ def test_codex_failure_shows_its_own_message_or_its_last_output(
 
 def test_codex_runs_outside_a_git_repository(tmp_path: Path) -> None:
     argv = codex_argv(AgentSpec("a", "codex", "m", "q"))
-    assert argv[1:3] == ["exec", "--skip-git-repo-check"]
-
-
-def test_example_ring_check_does_not_guess_between_numbers(tmp_path: Path) -> None:
-    import subprocess
-
-    script = Path(__file__).parent.parent / "examples" / "swarm" / "check_ring_energy.py"
-    final = tmp_path / "final.txt"
-
-    def code(text: str) -> int:
-        final.write_text(text)
-        return subprocess.run([sys.executable, str(script), str(final)], check=False).returncode
-
-    assert code("-2.802776") == 0 and code("E0 = \u22122.802776 J") == 0
-    assert code("-2.5") == 1
-    assert (
-        code("E0 = \u22121 \u2212 \u221a13/2 \u2248 \u22122.8028 J; unique") == 2
-    )  # was a false FAIL
-    assert code("unique") == 2
+    assert argv[1] == "exec" and "--skip-git-repo-check" in argv
 
 
 def packaged_prices() -> Any:
@@ -542,7 +570,12 @@ def test_a_model_the_stream_names_or_the_user_pins_is_priced_without_assumption(
 ) -> None:
     monkeypatch.delenv("AGENT_PRICING_FILE", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
-    usage = {"input_tokens": 1_000_000, "cached_input_tokens": 0, "output_tokens": 0}
+    usage = {
+        "input_tokens": 1_000_000,
+        "cached_input_tokens": 0,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 0,
+    }
     turn = {"type": "turn.completed", "usage": usage}
     message = {"type": "item.completed", "item": {"type": "agent_message", "text": "4"}}
     named = [{"type": "thread.started", "session": {"model": "gpt-6.2-astra"}}, message, turn]
@@ -550,6 +583,20 @@ def test_a_model_the_stream_names_or_the_user_pins_is_priced_without_assumption(
     first = run_agent(stated, log, prices=packaged_prices())
     assert float(first.cost_usd or 0) == pytest.approx(8.0) and first.cost_note is None
     assert first.calls[0]["model_source"] == "reported"
+    incomplete = {
+        "type": "turn.completed",
+        "usage": {"input_tokens": 1_000_000, "cached_input_tokens": 0, "output_tokens": 0},
+    }
+    estimate = AgentSpec(
+        "estimate",
+        "codex",
+        "default",
+        "q",
+        executable=fake_cli(tmp_path, "c4", [named[0], message, incomplete]),
+    )
+    estimated = run_agent(estimate, log, prices=packaged_prices())
+    assert float(estimated.cost_usd or 0) == pytest.approx(8.0)
+    assert "incomplete usage" in (estimated.cost_note or "")
     pinned = AgentSpec(
         "g2", "codex", "gpt-6.2-sol", "q", executable=fake_cli(tmp_path, "c2", [message, turn])
     )

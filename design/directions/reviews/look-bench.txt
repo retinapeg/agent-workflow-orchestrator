@@ -1,0 +1,11 @@
+1. All moments, margin: a chat panel, not a margin. Timestamped cards stack in time order and scroll (solo, night after sending). The "line 88" note sits 180 points above line 88; Take B's review 370 above its line: place each note beside its line, show few, drop clock times.
+2. Solo to team, whole window: a cut, not growth. At once the title is renamed and the four files, the offer and every earlier note vanish: keep them; slide take bar and steps in around them.
+3. Night (also morning units, cli), centre: seven to nine code lines in an empty field, ringed by a 14-row status list, progress strip, key-value card and checklist. A run monitor: fill the centre with the change in its file, ready changes below.
+4. Team, "Tests, round 1" note: raw test identifiers, "FileNotFoundError: .almanac/uploads/a41c.json", byte counts: say what failed in plain words.
+5. Team, above the code: takes appear twice (sidebar, take bar); the bar reads as editor tabs: bar shows A, B, C with one mark each.
+6. Team, Compare: lines wrap mid-signature, numbers shrink, stat cards on top, margin gone, Compare becomes a solid black or white pill: no wrapping, same type, one-line headings, standard selected state.
+7. Solo and team, caret flag: covers code on the line above ("fi", "help=") and stays after work ends: move it clear of text; remove when idle.
+8. Solo, team, night, edges: notes and code sliced hard at top and bottom; Take B's review label reads "Astra line", number missing: soft fade, bottom inset, fix label.
+9. All moments, outlines: dashed borders on waiting block, suggestion and skipped-lines rule; identical grey note cards; morning cli shows two blue buttons: solid quiet tints, fewer boxes, one tinted action.
+10. Words, contrast: "the other family", "free worker", "main is clean", "Nothing is merged", "Kept on import-speed", a raw command in Today; in light, removed lines and idle avatars are faint: plain words; raise contrast.
+Keep: the decision placed on the code itself, "Allow these 6 lines" on the waiting block.

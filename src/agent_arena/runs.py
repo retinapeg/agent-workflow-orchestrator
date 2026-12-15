@@ -1,24 +1,41 @@
-"""Where runs live on disk, and how a run is asked to stop from outside its process.
+"""Where runs live on disk, and how a run is spoken to from outside its process.
 
 A run is a directory holding ``events.jsonl``. Anything that wants to stop it (the watch page,
 another terminal) creates an empty file called ``STOP`` in that directory. The running process
 notices within a fraction of a second, cancels its agents and finishes the event log normally.
+
+Anything else that is asked of a run while it works goes in its ``inbox.jsonl``, one JSON
+object on each line::
+
+    {"id": "9f2c1a7e", "time": "...", "kind": "note", "to": "b1", "value": "Use http.client."}
+
+``kind`` is ``note`` (words for an agent), ``effort`` or ``model`` (a setting for a seat),
+``reviewer`` (who reviews a seat's work), ``stop`` (stop that one seat) or ``edit`` (a change
+to one step of a workflow, as JSON). ``to`` names a seat (``b1``, ``b2``, ...), ``all``, or for
+an edit the step. Only the running process acts on the inbox, at the points
+where it can: a build reads it before each round. What it did with each entry is written to
+the event log as a ``note`` event carrying the entry's ``id`` in ``re``, so a reader can tell
+"delivered" (in the inbox) from "read" (answered in the log).
 """
 
 from __future__ import annotations
 
 import contextlib
+import json
 import secrets
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from .process import ProcessRunner, ProcessTerminationError
 
 DEFAULT_RUN_ROOT = Path("~/.team/runs")
 EVENTS_FILE = "events.jsonl"
 STOP_FILE = "STOP"
+INBOX_FILE = "inbox.jsonl"
+INBOX_KINDS = ("note", "effort", "model", "reviewer", "stop", "edit")
 POLL_SECONDS = 0.2
 
 
@@ -35,6 +52,75 @@ def request_stop(run_dir: Path) -> None:
 
 def stop_requested(run_dir: Path) -> bool:
     return (run_dir / STOP_FILE).exists()
+
+
+def post(run_dir: Path, kind: str, to: str, value: str = "") -> dict[str, Any]:
+    """Leave something in a run's inbox. Returns the entry as it was written."""
+    if kind not in INBOX_KINDS:
+        raise ValueError(f"unknown inbox kind: {kind}")
+    entry = {
+        "id": secrets.token_hex(4),
+        "time": datetime.now(UTC).isoformat(timespec="milliseconds"),
+        "kind": kind,
+        "to": to,
+        "value": value,
+    }
+    with (run_dir / INBOX_FILE).open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    return entry
+
+
+def read_inbox(run_dir: Path) -> list[dict[str, Any]]:
+    """Everything left for a run so far, oldest first. A half-written last line is skipped."""
+    try:
+        text = (run_dir / INBOX_FILE).read_text(encoding="utf-8")
+    except OSError:
+        return []
+    entries = []
+    for line in text.splitlines(keepends=True):
+        if not line.endswith("\n"):
+            break
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str):
+            entries.append(entry)
+    return entries
+
+
+class Inbox:
+    """A running process's view of its inbox: each reader is handed each entry once.
+
+    Something left for ``all`` reaches every reader, so what one has taken is kept apart from
+    what another has.
+    """
+
+    def __init__(self, run_dir: Path) -> None:
+        self.run_dir = run_dir
+        self._taken: set[tuple[str, str]] = set()
+        self._lock = threading.Lock()
+
+    def take(
+        self, wanted: Callable[[dict[str, Any]], bool], reader: str = ""
+    ) -> list[dict[str, Any]]:
+        """The entries ``wanted`` accepts that ``reader`` has not taken yet; now it has."""
+        with self._lock:
+            fresh = [
+                entry
+                for entry in read_inbox(self.run_dir)
+                if (reader, entry["id"]) not in self._taken and wanted(entry)
+            ]
+            self._taken.update((reader, entry["id"]) for entry in fresh)
+        return fresh
+
+    def waiting(self, wanted: Callable[[dict[str, Any]], bool], reader: str = "") -> bool:
+        """Is there something ``wanted`` accepts that ``reader`` has not taken yet?"""
+        with self._lock:
+            return any(
+                (reader, entry["id"]) not in self._taken and wanted(entry)
+                for entry in read_inbox(self.run_dir)
+            )
 
 
 def cancel_now(cancel: threading.Event, runner: ProcessRunner) -> None:

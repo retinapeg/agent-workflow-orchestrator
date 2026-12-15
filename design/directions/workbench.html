@@ -1,0 +1,2391 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><style>:root{color-scheme:light;padding:env(safe-area-inset-top,0px) 0 env(safe-area-inset-bottom,0px)}body{margin:0;font:14px system-ui,sans-serif}img{max-width:100%}[hidden]{display:none!important}</style></head><body>
+<title>Orchestrator Design Directions</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* Layout: one quiet bar with two switches (which direction, which moment of the story),
+   above a single Mac window, 1280 by 800, that scales to fit whatever space there is. */
+:root {
+  --hub-bg: #e6e6ea; --hub-bg-2: #dcdce2; --hub-fg: #1c1c1f; --hub-dim: #63636b; --hub-line: rgba(0, 0, 0, 0.12);
+  --hub-ctl: rgba(0, 0, 0, 0.065); --hub-ctl-on: #ffffff; --hub-ctl-on-fg: #111113; --hub-accent: #0a62e6;
+  --hub-shadow: rgba(20, 20, 40, 0.30); --hub-sheet: #f7f7f9; --hub-good: #1a7f4b; --hub-warn: #9a5b00;
+  /* The five models keep one colour everywhere. Warm is the Claude family, cool is the Codex family. */
+  --ag-opus: #b24a28; --ag-sonnet: #e07a2f; --ag-haiku: #d39a10; --ag-astra: #0f8a7e; --ag-sol: #4a69db;
+  --ag-opus-ink: #ffffff; --ag-sonnet-ink: #ffffff; --ag-haiku-ink: #2e2200; --ag-astra-ink: #ffffff; --ag-sol-ink: #ffffff;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --hub-bg: #17171a; --hub-bg-2: #1e1e23; --hub-fg: #f2f2f5; --hub-dim: #a0a0aa; --hub-line: rgba(255, 255, 255, 0.14);
+    --hub-ctl: rgba(255, 255, 255, 0.09); --hub-ctl-on: #5a5a63; --hub-ctl-on-fg: #ffffff; --hub-accent: #6aa5ff;
+    --hub-shadow: rgba(0, 0, 0, 0.62); --hub-sheet: #232328; --hub-good: #5fd08f; --hub-warn: #f0b45a;
+    --ag-opus: #dc7049; --ag-sonnet: #f29a55; --ag-haiku: #ecbd45; --ag-astra: #33b8a9; --ag-sol: #7d98f6;
+    --ag-opus-ink: #2a0f04; --ag-sonnet-ink: #2a1503; --ag-haiku-ink: #2e2200; --ag-astra-ink: #03211e; --ag-sol-ink: #0a1338;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --hub-bg: #17171a; --hub-bg-2: #1e1e23; --hub-fg: #f2f2f5; --hub-dim: #a0a0aa; --hub-line: rgba(255, 255, 255, 0.14);
+  --hub-ctl: rgba(255, 255, 255, 0.09); --hub-ctl-on: #5a5a63; --hub-ctl-on-fg: #ffffff; --hub-accent: #6aa5ff;
+  --hub-shadow: rgba(0, 0, 0, 0.62); --hub-sheet: #232328; --hub-good: #5fd08f; --hub-warn: #f0b45a;
+  --ag-opus: #dc7049; --ag-sonnet: #f29a55; --ag-haiku: #ecbd45; --ag-astra: #33b8a9; --ag-sol: #7d98f6;
+  --ag-opus-ink: #2a0f04; --ag-sonnet-ink: #2a1503; --ag-haiku-ink: #2e2200; --ag-astra-ink: #03211e; --ag-sol-ink: #0a1338;
+  color-scheme: dark;
+}
+html, body { height: 100%; }
+body {
+  background: var(--hub-bg); color: var(--hub-fg); overflow: hidden;
+  font: 13px/1.38 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+.hub { height: 100%; box-sizing: border-box; display: flex; flex-direction: column;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 0; }
+.hub-bar { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 18px; padding-block: 10px 8px; }
+.hub-name { font-weight: 600; letter-spacing: -0.01em; margin-right: 2px; white-space: nowrap; }
+.hub-seg { display: inline-flex; background: var(--hub-ctl); border-radius: 9px; padding: 2px; gap: 2px; min-width: 0; flex-wrap: wrap; }
+.hub-seg button { all: unset; box-sizing: border-box; cursor: pointer; padding: 4px 11px; border-radius: 7px; font: inherit; color: var(--hub-dim);
+  white-space: nowrap; line-height: 1.3; }
+.hub-seg button:hover { color: var(--hub-fg); }
+.hub-seg button[aria-pressed="true"] { background: var(--hub-ctl-on); color: var(--hub-ctl-on-fg); font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18); }
+.hub-seg button:focus-visible, .hub-plain:focus-visible { outline: 2px solid var(--hub-accent); outline-offset: 1px; }
+.hub-seg .hub-n { font-variant-numeric: tabular-nums; opacity: 0.6; margin-right: 5px; font-weight: 500; }
+.hub-gap { flex: 1 1 0; min-width: 0; }
+.hub-plain { all: unset; cursor: pointer; padding: 4px 10px; border-radius: 7px; color: var(--hub-dim); white-space: nowrap; }
+.hub-plain:hover, .hub-plain[aria-pressed="true"] { color: var(--hub-fg); background: var(--hub-ctl); }
+.hub-line { flex: none; display: flex; gap: 6px 14px; align-items: baseline; flex-wrap: wrap; color: var(--hub-dim); padding-bottom: 8px; min-height: 18px; }
+.hub-line b { color: var(--hub-fg); font-weight: 600; }
+.hub-stage { flex: 1 1 0; min-height: 0; position: relative; overflow: hidden; border-radius: 14px 14px 0 0; background: var(--hub-bg-2); }
+.hub-scaler { position: absolute; left: 50%; top: 50%; width: 1280px; height: 800px; margin: -400px 0 0 -640px; transform-origin: 50% 50%; }
+.awo-window { position: relative; width: 100%; height: 100%; border-radius: 18px; overflow: hidden; isolation: isolate;
+  box-shadow: 0 36px 90px -24px var(--hub-shadow), 0 0 0 0.5px var(--hub-line); background: var(--hub-sheet); }
+.awo-window > * { position: absolute; inset: 0; }
+.hub-small { position: absolute; left: 0; right: 0; bottom: 8px; text-align: center; color: var(--hub-dim); font-size: 12px; pointer-events: none; }
+/* The shared avatar: a filled circle in the model's colour with its own mark. */
+.awo-av { display: inline-grid; place-items: center; border-radius: 50%; flex: none; background: var(--awo-av-bg); color: var(--awo-av-ink); vertical-align: middle; }
+.awo-av svg { width: 62%; height: 62%; display: block; }
+/* About this direction, and the comparison */
+.hub-about { position: absolute; top: 12px; right: 12px; bottom: 12px; width: min(380px, calc(100% - 24px)); box-sizing: border-box; overflow: auto;
+  background: var(--hub-sheet); border-radius: 14px; box-shadow: 0 18px 50px -12px var(--hub-shadow), 0 0 0 0.5px var(--hub-line); padding: 18px 20px 20px; z-index: 5; }
+.hub-about h2 { font-size: 20px; line-height: 1.2; margin: 0 0 4px; letter-spacing: -0.02em; text-wrap: balance; }
+.hub-about h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--hub-dim); margin: 18px 0 6px; font-weight: 600; }
+.hub-about p { margin: 0 0 8px; }
+.hub-about ul { margin: 0; padding-left: 18px; display: grid; gap: 5px; }
+.hub-about .hub-centre { color: var(--hub-dim); }
+.hub-compare { position: absolute; inset: 0; overflow: auto; background: var(--hub-bg-2); padding: 26px clamp(16px, 4vw, 44px) 40px; box-sizing: border-box; }
+.hub-compare h2 { font-size: 26px; line-height: 1.2; letter-spacing: -0.02em; margin: 0 0 6px; text-wrap: balance; }
+.hub-compare .hub-lede { color: var(--hub-dim); max-width: 68ch; margin: 0 0 22px; font-size: 14px; }
+.hub-tablewrap { overflow-x: auto; }
+.hub-compare table { border-collapse: collapse; width: 100%; min-width: 760px; font-size: 13px; }
+.hub-compare th, .hub-compare td { text-align: left; vertical-align: top; padding: 11px 16px 11px 0; border-top: 0.5px solid var(--hub-line); }
+.hub-compare thead th { border-top: 0; font-size: 17px; letter-spacing: -0.01em; padding-bottom: 4px; }
+.hub-compare thead th small { display: block; font-weight: 400; font-size: 12px; color: var(--hub-dim); letter-spacing: 0; margin-top: 2px; }
+.hub-compare tbody th { font-weight: 600; width: 17%; color: var(--hub-dim); }
+.hub-compare td { width: 27.6%; }
+.hub-open { all: unset; cursor: pointer; color: var(--hub-accent); font-weight: 600; }
+.hub-open:hover { text-decoration: underline; }
+.hub-note { margin-top: 22px; padding: 14px 16px; border-radius: 12px; background: var(--hub-ctl); max-width: 86ch; }
+.hub-note b { font-weight: 600; }
+@media (max-width: 700px) { .hub-name { width: 100%; } .hub-seg button { padding: 4px 8px; } }
+</style>
+
+<div class="hub">
+  <div class="hub-bar">
+    <span class="hub-name">Three directions</span>
+    <div class="hub-seg" id="hub-concepts" role="group" aria-label="Direction"></div>
+    <div class="hub-seg" id="hub-scenes" role="group" aria-label="Moment in the story"></div>
+    <span class="hub-gap"></span>
+    <button class="hub-plain" id="hub-about-btn" type="button" aria-pressed="false">About this direction</button>
+  </div>
+  <div class="hub-line" id="hub-line"></div>
+  <div class="hub-stage" id="hub-stage">
+    <div class="hub-scaler" id="hub-scaler"><div class="awo-window" id="awo-window"></div></div>
+    <div class="hub-small" id="hub-small" hidden>Make this window wider to see the preview at full size.</div>
+    <aside class="hub-about" id="hub-about" hidden></aside>
+    <section class="hub-compare" id="hub-compare" hidden></section>
+  </div>
+</div>
+
+<script>
+/* The frame around the three previews. It owns the two switches, the scaled window and the address.
+   Each direction is a module that registers itself with AWO.register and draws inside the window. */
+(function () {
+  const AWO = (window.AWO = window.AWO || {});
+  AWO.concepts = [];
+  AWO.register = (def) => { AWO.concepts.push(def); };
+
+  // The shared marks for the five models, drawn on a 24 by 24 grid.
+  const MARKS = {
+    opus: '<circle cx="12" cy="12" r="7.2" fill="none" stroke="currentColor" stroke-width="2.2"/><circle cx="12" cy="12" r="2.6" fill="currentColor"/>',
+    sonnet: '<path d="M4.5 9.5c2.5-3 5-3 7.5 0s5 3 7.5 0M4.5 15.5c2.5-3 5-3 7.5 0s5 3 7.5 0" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>',
+    haiku: '<path d="M7.5 7h9M5 12h14M7.5 17h9" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"/>',
+    astra: '<path d="M12 3.2l2.1 6.7 6.7 2.1-6.7 2.1L12 20.8l-2.1-6.7L3.2 12l6.7-2.1z" fill="currentColor"/>',
+    sol: '<circle cx="12" cy="12" r="4.1" fill="currentColor"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+    you: '<circle cx="12" cy="8.6" r="3.6" fill="currentColor"/><path d="M4.8 20c.7-4 3.6-6 7.2-6s6.5 2 7.2 6" fill="currentColor"/>',
+  };
+  AWO.avatar = (id, size) => {
+    const px = size || 20, known = MARKS[id] ? id : "you";
+    const bg = known === "you" ? "var(--hub-dim)" : `var(--ag-${known})`, ink = known === "you" ? "var(--hub-bg)" : `var(--ag-${known}-ink)`;
+    const name = AWO.agents[known] ? AWO.agents[known].name : "You";
+    return `<span class="awo-av" role="img" aria-label="${name}" title="${name}" style="width:${px}px;height:${px}px;--awo-av-bg:${bg};--awo-av-ink:${ink}"><svg viewBox="0 0 24 24" aria-hidden="true">${MARKS[known]}</svg></span>`;
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const reduced = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let current = { concept: null, scene: "solo" }, instance = null, timers = null, scale = 1;
+
+  function fit() {
+    const stage = $("hub-stage"), w = stage.clientWidth, h = stage.clientHeight;
+    scale = Math.max(0.2, Math.min((w - 28) / 1280, (h - 28) / 800, 1.3));
+    $("hub-scaler").style.transform = `scale(${scale})`;
+    $("hub-small").hidden = scale >= 0.74;
+  }
+
+  function context(scene) {
+    const live = { timeouts: new Set(), intervals: new Set(), frames: new Set(), dead: false };
+    timers = live;
+    const win = $("awo-window");
+    return {
+      scene, story: AWO.story, agents: AWO.agents, efforts: AWO.efforts, scenes: AWO.sceneOrder, avatar: AWO.avatar,
+      get reduced() { return reduced(); },
+      // Ask to move to another moment of the story, as a person would from inside the app.
+      go(next) { if (!live.dead) select(current.concept, next, true); },
+      scale: () => scale,
+      // The window is scaled to fit, so turn screen positions into the window's own 1280 by 800 space.
+      local(event) { const box = win.getBoundingClientRect(); return { x: (event.clientX - box.left) / scale, y: (event.clientY - box.top) / scale }; },
+      rect(element) { const box = win.getBoundingClientRect(), r = element.getBoundingClientRect();
+        return { x: (r.left - box.left) / scale, y: (r.top - box.top) / scale, width: r.width / scale, height: r.height / scale }; },
+      // Timers that stop by themselves when the preview is switched away.
+      after(ms, fn) { const id = setTimeout(() => { live.timeouts.delete(id); if (!live.dead) fn(); }, ms); live.timeouts.add(id); return id; },
+      every(ms, fn) { const id = setInterval(() => { if (!live.dead) fn(); }, ms); live.intervals.add(id); return id; },
+      frame(fn) { const id = requestAnimationFrame((t) => { live.frames.delete(id); if (!live.dead) fn(t); }); live.frames.add(id); return id; },
+      cancel(id) { clearTimeout(id); clearInterval(id); live.timeouts.delete(id); live.intervals.delete(id); },
+    };
+  }
+  function unmount() {
+    if (timers) { timers.dead = true; timers.timeouts.forEach(clearTimeout); timers.intervals.forEach(clearInterval); timers.frames.forEach(cancelAnimationFrame); }
+    if (instance && instance.destroy) { try { instance.destroy(); } catch (error) { console.error(error); } }
+    instance = null; timers = null; $("awo-window").replaceChildren();
+  }
+
+  function select(conceptId, sceneId, fromInside) {
+    const scenes = AWO.sceneOrder.map((s) => s.id);
+    const scene = scenes.includes(sceneId) ? sceneId : "solo";
+    const comparing = conceptId === "compare";
+    const concept = comparing ? null : AWO.concepts.find((c) => c.id === conceptId) || AWO.concepts[0];
+    const sameConcept = !comparing && current.concept === concept.id && instance;
+    const from = current.scene;
+    current = { concept: comparing ? "compare" : concept.id, scene };
+    $("hub-compare").hidden = !comparing; $("hub-scaler").hidden = comparing;
+    $("hub-scenes").hidden = comparing; $("hub-about-btn").hidden = comparing;
+    if (comparing) { unmount(); $("hub-about").hidden = true; renderCompare(); }
+    else if (sameConcept) { if (from !== scene || !fromInside) instance.scene(scene, { from, inApp: Boolean(fromInside) }); }
+    else {
+      unmount();
+      const root = document.createElement("div");
+      root.className = "k-" + concept.id;
+      $("awo-window").append(root);
+      instance = concept.mount(root, context(scene)) || {};
+    }
+    paint();
+    const name = comparing ? "compare" : `${concept.id}-${scene}`;
+    try { if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name); } catch (error) { location.hash = name; }
+  }
+
+  function paint() {
+    const many = AWO.concepts.length > 1;
+    $("hub-concepts").hidden = !many;
+    $("hub-concepts").replaceChildren(...AWO.concepts.map((c, i) => seg(`<span class="hub-n">${i + 1}</span>${c.name}`, current.concept === c.id, () => select(c.id, current.scene))),
+      ...(many ? [seg("Compare", current.concept === "compare", () => select("compare", current.scene))] : []));
+    $("hub-scenes").replaceChildren(...AWO.sceneOrder.map((s) => seg(s.label, current.scene === s.id, () => select(current.concept, s.id))));
+    const concept = AWO.concepts.find((c) => c.id === current.concept), moment = AWO.sceneOrder.find((s) => s.id === current.scene);
+    $("hub-line").innerHTML = concept
+      ? `<span><b>${concept.name}</b> puts ${concept.centre} at the centre.</span><span>${moment.about}.</span><span>Sample project and people are invented.</span>`
+      : `<span>The same story, three ways. Pick the one that feels right.</span>`;
+    if (!$("hub-about").hidden) renderAbout();
+  }
+  function seg(html, on, act) {
+    const b = document.createElement("button");
+    b.type = "button"; b.innerHTML = html; b.setAttribute("aria-pressed", String(on)); b.addEventListener("click", act);
+    return b;
+  }
+  const list = (items) => `<ul>${(items || []).map((t) => `<li>${t}</li>`).join("")}</ul>`;
+  function renderAbout() {
+    const c = AWO.concepts.find((x) => x.id === current.concept);
+    if (!c) return;
+    const tries = (c.tries || {})[current.scene] || [];
+    $("hub-about").innerHTML = `<h2>${c.name}</h2><p class="hub-centre">${c.idea}</p>
+      ${tries.length ? `<h3>Try in this moment</h3>${list(tries)}` : ""}
+      <h3>Good at</h3>${list(c.good)}<h3>What it costs</h3>${list(c.costs)}`;
+  }
+  function renderCompare() {
+    const cs = AWO.concepts, rows = AWO.compareRows || [];
+    $("hub-compare").innerHTML = `<h2>The same story, three ways</h2>
+      <p class="hub-lede">Each direction plays one invented piece of work from a first question to an overnight run. They differ in what sits at the centre of the window.</p>
+      <div class="hub-tablewrap"><table><thead><tr><th></th>${cs.map((c) => `<th>${c.name}<small>${c.idea}</small></th>`).join("")}</tr></thead>
+      <tbody>${rows.map((r) => `<tr><th>${r.label}</th>${cs.map((c) => `<td>${(r.cells || {})[c.id] || ""}</td>`).join("")}</tr>`).join("")}
+      <tr><th></th>${cs.map((c) => `<td><button class="hub-open" type="button" data-open="${c.id}">Open ${c.name}</button></td>`).join("")}</tr></tbody></table></div>
+      ${AWO.compareNote ? `<div class="hub-note">${AWO.compareNote}</div>` : ""}`;
+    $("hub-compare").querySelectorAll("[data-open]").forEach((b) => b.addEventListener("click", () => select(b.dataset.open, current.scene)));
+  }
+
+  AWO.boot = () => {
+    $("hub-about-btn").addEventListener("click", () => {
+      const open = $("hub-about").hidden; $("hub-about").hidden = !open; $("hub-about-btn").setAttribute("aria-pressed", String(open));
+      if (open) renderAbout();
+    });
+    const read = () => {
+      const name = (location.hash || "").replace(/^#/, "");
+      if (name === "compare" && AWO.concepts.length > 1) return select("compare", current.scene);
+      const cut = name.lastIndexOf("-");
+      select(cut > 0 ? name.slice(0, cut) : name || (AWO.concepts[0] || {}).id, cut > 0 ? name.slice(cut + 1) : current.scene);
+    };
+    window.addEventListener("resize", fit);
+    window.addEventListener("hashchange", read);
+    fit(); read();
+  };
+})();
+</script>
+<script>
+/* The one sample story every concept plays, so the three are compared on interaction, not content.
+   Everything here is invented: the project "almanac", its code, its people and its numbers.
+
+   One piece of work that changes shape four times:
+     new      a new window on the project, before anything is asked
+     solo     everyday coding: a direct conversation with one agent, ending in a real change
+     team     the next request is bigger, so the same work grows into a team of models
+     night    the rest is left to run overnight as a team of teams (shown at 01:38, mid-run)
+     morning  07:12 the next day: what is ready, what needs you, what gave up
+*/
+(function () {
+  const AWO = (window.AWO = window.AWO || {});
+
+  /* ---------------------------------------------------------------- who can work */
+  // "name" is what a person says. "id" is how the story refers to them.
+  AWO.agents = {
+    opus:   { id: "opus",   name: "Claude Opus",   short: "Opus",   family: "Claude", note: "Thinks longest. Plans, leads and reviews." },
+    sonnet: { id: "sonnet", name: "Claude Sonnet", short: "Sonnet", family: "Claude", note: "The everyday partner. Builds and explains." },
+    haiku:  { id: "haiku",  name: "Claude Haiku",  short: "Haiku",  family: "Claude", note: "Quick and light. Tests and small jobs." },
+    astra:  { id: "astra",  name: "Codex Astra",   short: "Astra",  family: "Codex",  note: "Builds. Reviews Claude's work." },
+    sol:    { id: "sol",    name: "Codex Sol",     short: "Sol",    family: "Codex",  note: "Builds. Good at long mechanical changes." },
+  };
+  // Reasoning effort has three settings in the engine. Each concept may word them its own way.
+  AWO.efforts = [
+    { id: "low", name: "Light", note: "Fast. For small, clear jobs." },
+    { id: "medium", name: "Balanced", note: "The default." },
+    { id: "high", name: "Deep", note: "Slower and more careful. For plans and hard bugs." },
+  ];
+
+  /* ---------------------------------------------------------------- the project */
+  const project = {
+    name: "almanac",
+    path: "~/Code/almanac",
+    branch: "main",
+    about: "Imports weather-station readings, cleans them and syncs them to a shared archive.",
+    language: "Python",
+    tests: 128,
+    packages: ["ingest", "store", "units", "qc", "sync", "export", "api", "auth", "cli", "config", "schedule", "stations", "alerts", "plots"],
+    // What the app can truthfully know about a project before anything is asked (scene "new").
+    pulse: [
+      { kind: "state", title: "main is clean", detail: "Last commit yesterday at 18:20: “Add sample file for station 0417”." },
+      { kind: "tests", title: "128 tests pass", detail: "Last run this morning at 09:58. They take 6 seconds." },
+      { kind: "todo", title: "A note you left in the code", detail: "sync/uploader.py, line 88: “TODO: resume instead of starting again”.", start: "Make uploads resume instead of starting again." },
+      { kind: "slow", title: "The last import was slow", detail: "almanac import samples/station-0417.csv took 41 seconds yesterday.", start: "almanac import takes 41 seconds on a 200 MB station file. Why is it so slow?" },
+    ],
+    earlier: [
+      { title: "Units for the wind-gust columns", when: "Friday", with: ["sonnet"], last: "Kept: 2 files changed." },
+      { title: "Why is qc dropping night readings?", when: "Thursday", with: ["sonnet", "astra"], last: "It was the timezone of station 0388." },
+      { title: "Tidy the export formats", when: "Last week", with: ["opus", "astra", "sol"], last: "Ran overnight. 6 of 6 kept." },
+    ],
+  };
+
+  /* ---------------------------------------------------------------- changes shown as real code */
+  // t: " " unchanged, "+" added, "-" removed. Counts below match the lines exactly.
+  const L = (t, text) => ({ t, text });
+  const diffs = {
+    writer: {
+      file: "almanac/store/writer.py", added: 14, removed: 8,
+      hunks: [{ at: "@@ -1,19 +1,25 @@", lines: [
+        L(" ", '"""Write cleaned readings to the local store."""'),
+        L(" ", ""),
+        L(" ", "import sqlite3"),
+        L("+", "from itertools import batched"),
+        L(" ", ""),
+        L(" ", 'INSERT_READING = """'),
+        L(" ", "    INSERT INTO readings (station_id, taken_at, quantity, value, unit)"),
+        L(" ", "    VALUES (?, ?, ?, ?, ?)"),
+        L(" ", '"""'),
+        L("+", "BATCH_SIZE = 5_000"),
+        L(" ", ""),
+        L(" ", ""),
+        L("-", "def write_rows(conn: sqlite3.Connection, rows) -> int:"),
+        L("-", '    """Insert rows one at a time. Returns how many were written."""'),
+        L("-", "    written = 0"),
+        L("-", "    for row in rows:"),
+        L("-", "        conn.execute(INSERT_READING, row)"),
+        L("-", "        conn.commit()"),
+        L("-", "        written += 1"),
+        L("-", "    return written"),
+        L("+", "def write_rows(conn: sqlite3.Connection, rows) -> int:"),
+        L("+", '    """Insert rows in batches, one transaction per batch.'),
+        L("+", ""),
+        L("+", "    A batch either lands whole or not at all, so a crash never leaves"),
+        L("+", "    half a batch behind. Returns how many rows were written."),
+        L("+", '    """'),
+        L("+", "    written = 0"),
+        L("+", "    for batch in batched(rows, BATCH_SIZE):"),
+        L("+", "        with conn:  # commits on success, rolls back on error"),
+        L("+", "            conn.executemany(INSERT_READING, batch)"),
+        L("+", "        written += len(batch)"),
+        L("+", "    return written"),
+      ] }],
+    },
+    writerTest: {
+      file: "tests/store/test_writer.py", added: 10, removed: 0,
+      hunks: [{ at: "@@ -41,3 +41,13 @@ class WriterTests(unittest.TestCase):", lines: [
+        L(" ", "        self.assertEqual(count_readings(self.conn), 3)"),
+        L(" ", ""),
+        L("+", "    def test_failed_batch_leaves_nothing_behind(self):"),
+        L("+", "        rows = [good_row(i) for i in range(12_000)]"),
+        L("+", "        rows[7_500] = bad_row()  # value is NULL, so the insert must fail"),
+        L("+", ""),
+        L("+", "        with self.assertRaises(sqlite3.IntegrityError):"),
+        L("+", "            write_rows(self.conn, rows)"),
+        L("+", ""),
+        L("+", "        # the first batch landed whole; the broken one left nothing"),
+        L("+", "        self.assertEqual(count_readings(self.conn), 5_000)"),
+        L("+", ""),
+      ] }],
+    },
+    safeFlag: {
+      file: "almanac/cli/import_cmd.py", added: 6, removed: 1,
+      hunks: [
+        { at: "@@ -12,6 +12,11 @@ def add_arguments(parser):", lines: [
+          L(" ", '    parser.add_argument("path", type=Path, help="station file to import")'),
+          L("+", "    parser.add_argument("),
+          L("+", '        "--safe",'),
+          L("+", '        action="store_true",'),
+          L("+", '        help="commit every row; slower, for disks that drop writes",'),
+          L("+", "    )"),
+          L(" ", ""),
+        ] },
+        { at: "@@ -31,7 +36,7 @@ def run(args):", lines: [
+          L(" ", "    rows = read_station_file(args.path)"),
+          L("-", "    written = write_rows(conn, rows)"),
+          L("+", "    written = write_rows(conn, rows, safe=args.safe)"),
+          L(" ", '    print(f"{written:,} readings imported")'),
+        ] },
+      ],
+    },
+    uploader: {  // the winning take of the team scene, the heart of it
+      file: "almanac/sync/uploader.py", added: 19, removed: 6,
+      hunks: [{ at: "@@ -80,12 +80,25 @@", lines: [
+        L("-", "def upload(path: Path, archive_id: str, client: ArchiveClient) -> None:"),
+        L("-", '    """Send the whole file."""'),
+        L("-", "    # TODO: resume instead of starting again"),
+        L("-", '    with path.open("rb") as file:'),
+        L("-", "        client.put(archive_id, data=file)"),
+        L("-", "    client.finish(archive_id)"),
+        L("+", "CHUNK = 8 * 1024 * 1024  # 8 MB"),
+        L("+", ""),
+        L("+", ""),
+        L("+", "def upload(path: Path, archive_id: str, client: ArchiveClient) -> None:"),
+        L("+", '    """Send a file in chunks, carrying on from what the server already has."""'),
+        L("+", "    progress = Progress.load(archive_id)"),
+        L("+", "    have = client.bytes_received(archive_id)  # HEAD with a Range header"),
+        L("+", "    progress.forget_after(have)"),
+        L("+", ""),
+        L("+", '    with path.open("rb") as file:'),
+        L("+", "        file.seek(have)"),
+        L("+", "        while chunk := file.read(CHUNK):"),
+        L("+", "            client.put_range(archive_id, start=have, data=chunk)"),
+        L("+", "            have += len(chunk)"),
+        L("+", "            progress.confirm(have)  # on disk before we move on"),
+        L("+", ""),
+        L("+", "    client.finish(archive_id, sha256=file_digest(path))"),
+        L("+", "    progress.clear()"),
+        L(" ", ""),
+      ] }],
+    },
+    progressFix: {  // what the reviewer sent back, and the fix in round 2
+      file: "almanac/sync/progress.py", added: 4, removed: 1,
+      hunks: [{ at: "@@ -22,5 +22,8 @@ class Progress:", lines: [
+        L(" ", "    def confirm(self, offset: int) -> None:"),
+        L(" ", "        self.offset = offset"),
+        L("-", '        self._file.write_text(json.dumps({"offset": offset}))'),
+        L("+", '        with self._file.open("w") as out:'),
+        L("+", '            json.dump({"offset": offset}, out)'),
+        L("+", "            out.flush()"),
+        L("+", "            os.fsync(out.fileno())  # survive a crash right after a chunk"),
+      ] }],
+    },
+    astraDependency: {  // take A before it was steered
+      file: "almanac/sync/uploader.py", added: 3, removed: 0,
+      hunks: [{ at: "@@ -1,6 +1,9 @@", lines: [
+        L(" ", "from pathlib import Path"),
+        L(" ", ""),
+        L("+", "from requests_toolbelt import StreamingIterator"),
+        L("+", "from requests_toolbelt.multipart import encoder"),
+        L("+", ""),
+        L(" ", "from almanac.sync.client import ArchiveClient"),
+      ] }],
+    },
+    pyproject: {  // the one change the night run may not make without asking
+      file: "pyproject.toml", added: 6, removed: 0, protected: true,
+      hunks: [{ at: "@@ -38,3 +38,9 @@", lines: [
+        L(" ", '[tool.coverage.run]'),
+        L(" ", 'source = ["almanac"]'),
+        L(" ", ""),
+        L("+", "[tool.pytest.ini_options]"),
+        L("+", 'testpaths = ["tests"]'),
+        L("+", 'addopts = "-q --strict-markers"'),
+        L("+", "markers = ["),
+        L("+", '    "slow: needs the sample station files",'),
+        L("+", "]"),
+      ] }],
+    },
+    unitsOrder: {  // why one package gave up
+      file: "tests/units/test_tables.py", added: 0, removed: 0,
+      hunks: [{ at: "@@ class TableTests(unittest.TestCase):", lines: [
+        L(" ", "    def test_load_tables(self):"),
+        L(" ", "        tables.load()  # fills a module-level cache as a side effect"),
+        L(" ", "        self.assertEqual(len(tables.CACHE), 41)"),
+        L(" ", ""),
+        L(" ", "    def test_gust_conversion(self):"),
+        L(" ", "        # passes only if test_load_tables ran first"),
+        L(" ", '        self.assertAlmostEqual(convert(10, "kn", "m/s"), 5.144, places=3)'),
+      ] }],
+    },
+  };
+
+  /* ---------------------------------------------------------------- scene: solo */
+  const solo = {
+    title: "Import speed",
+    with: ["sonnet"], effort: "medium",
+    turns: [
+      { who: "you", at: "10:42", text: "almanac import takes 41 seconds on a 200 MB station file. Why is it so slow?" },
+      { who: "sonnet", at: "10:44", took: "1 min 52 s",
+        steps: [
+          { did: "Read", what: "almanac/ingest/reader.py" },
+          { did: "Read", what: "almanac/store/writer.py" },
+          { did: "Ran", what: "python -m cProfile -m almanac import samples/station-0417.csv", result: "41.2 s in total, 39.6 s of it inside commit()" },
+          { did: "Edited", what: "almanac/store/writer.py" },
+          { did: "Edited", what: "tests/store/test_writer.py" },
+          { did: "Ran", what: "python -m unittest", result: "129 tests pass" },
+        ],
+        finding: { label: "Where the 41.2 seconds went", parts: [
+          { name: "commit(), once per row", seconds: 39.6 }, { name: "reading the file", seconds: 1.1 }, { name: "everything else", seconds: 0.5 } ] },
+        text: "The reader is fine. The time goes in the writer: write_rows commits after every row, and this file has 1.9 million rows, so the disk is asked to sync 1.9 million times.\n\nI changed it to insert 5,000 rows per transaction. A batch either lands whole or not at all, and I added a test for exactly that.",
+        diffs: ["writer", "writerTest"],
+        checks: [ { name: "Tests", result: "129 pass", ok: true, detail: "python -m unittest, 6.4 s" }, { name: "Same import", result: "41.2 s → 3.4 s", ok: true, detail: "12 times faster on station-0417.csv" } ] },
+      { who: "you", at: "10:47", text: "Keep the row-by-row path behind a --safe flag. Some of the field laptops have disks that drop writes." },
+      { who: "sonnet", at: "10:48", took: "48 s",
+        steps: [ { did: "Edited", what: "almanac/cli/import_cmd.py" }, { did: "Edited", what: "almanac/store/writer.py" }, { did: "Ran", what: "python -m unittest", result: "130 tests pass" } ],
+        text: "Done. almanac import --safe commits each row as before. Without the flag it uses batches. One more test covers the flag.",
+        diffs: ["safeFlag"],
+        checks: [ { name: "Tests", result: "130 pass", ok: true, detail: "python -m unittest, 6.4 s" } ] },
+    ],
+    change: { branch: "import-speed", files: 4, added: 37, removed: 10, state: "Not kept yet. Your files are untouched until you keep it." },
+    // The request that outgrows one agent, and the agent saying so. This is the way into "team".
+    next: {
+      you: { who: "you", at: "10:52", text: "Good. Now the bigger problem: an upload that loses its connection starts again from zero. Make uploads resumable." },
+      offer: { who: "sonnet", at: "10:52", text: "That one reaches the sync client, the progress file and the retry rules, and there is more than one sensible way to do it. I would bring in a team: one model plans, three try it separately, the tests pick, and a model from the other family reviews the winner.", accept: "Bring in a team", decline: "Just you and me" },
+    },
+  };
+
+  /* ---------------------------------------------------------------- scene: team */
+  const team = {
+    title: "Resumable uploads",
+    request: solo.next.you.text,
+    // The workflow as a sentence a person could read aloud. Each part can be changed.
+    recipe: [
+      { step: "plan",   label: "Plan",   who: ["opus"], effort: "high", says: "Opus plans" },
+      { step: "build",  label: "Build",  pattern: "race", says: "three try it separately", takes: ["a", "b", "c"] },
+      { step: "tests",  label: "Tests",  says: "the tests pick", command: "python -m unittest tests.sync", count: 47 },
+      { step: "review", label: "Review", pattern: "other-family", says: "the other family reviews" },
+      { step: "rounds", label: "Rounds", says: "up to 3 rounds each", limit: 3 },
+    ],
+    plan: { by: "opus", effort: "high", took: "48 s", points: [
+      "The archive already accepts PUT with Content-Range, so nothing changes on the server.",
+      "Send the file in 8 MB chunks. After each one the server confirms, record the offset in .almanac/uploads/<id>.json.",
+      "On start, ask the server how many bytes it has and carry on from there, not from the progress file alone.",
+      "Finish with a SHA-256 of the whole file. If it does not match, re-send only the chunks that differ.",
+      "Tests to add: connection dropped mid-chunk, restart after a crash, checksum mismatch.",
+    ] },
+    takes: {
+      a: { id: "a", name: "Take A", by: ["astra"], effort: "medium", reviewer: "opus",
+        rounds: [
+          { n: 1, built: "4 min 10 s", tests: { passed: 44, of: 47, failing: [
+              { name: "test_resume_after_partial_chunk", why: "re-sent 8,388,608 bytes, expected 3,145,728" },
+              { name: "test_checksum_mismatch_resends_only_bad_chunk", why: "re-sent the whole file" },
+              { name: "test_progress_file_survives_restart", why: "FileNotFoundError: .almanac/uploads/a41c.json" } ] },
+            diff: "astraDependency" },
+          { n: 2, built: "3 min 05 s", tests: { passed: 47, of: 47 }, review: { by: "opus", approved: true, says: "Correct and well tested. It is 75 lines longer than it needs to be: the retry loop repeats the client's own." } },
+        ],
+        now: { round: 2, doing: "Rewriting the chunk loop with http.client", file: "almanac/sync/uploader.py" },
+        result: { state: "passed", round: 2, files: 6, added: 287, removed: 40 } },
+      b: { id: "b", name: "Take B", by: ["sonnet", "haiku"], effort: "medium", reviewer: "astra",
+        // A pattern inside a pattern: this take is itself a pair.
+        nested: { pattern: "pair", says: "Sonnet builds, Haiku writes the tests", roles: { sonnet: "builds", haiku: "writes the tests" } },
+        rounds: [
+          { n: 1, built: "3 min 40 s", tests: { passed: 47, of: 47 },
+            review: { by: "astra", approved: false, at: "almanac/sync/progress.py", line: 24,
+              says: "confirm() writes the progress file but never flushes it. A crash straight after a chunk is accepted loses that record, and the next start re-sends 8 MB. Flush and fsync before returning." } },
+          { n: 2, built: "1 min 15 s", tests: { passed: 47, of: 47 }, diff: "progressFix", review: { by: "astra", approved: true, says: "Fixed. The progress file is on disk before the next chunk starts." } },
+        ],
+        now: { round: 2, doing: "Waiting for Astra's second review", file: "almanac/sync/progress.py" },
+        result: { state: "chosen", round: 2, files: 5, added: 212, removed: 31, diff: "uploader" } },
+      c: { id: "c", name: "Take C", by: ["sol"], effort: "medium", reviewer: "opus",
+        rounds: [
+          { n: 1, built: "5 min 20 s", tests: { passed: 39, of: 47 } },
+          { n: 2, built: "4 min 02 s", tests: { passed: 41, of: 47 } },
+          { n: 3, built: "4 min 31 s", tests: { passed: 43, of: 47 } },
+        ],
+        now: { round: 2, doing: "Chasing an off-by-one in the last chunk", file: "almanac/sync/chunks.py" },
+        result: { state: "stopped", round: 3, why: "Used its 3 rounds. 43 of 47 tests pass." } },
+    },
+    // The scene opens here, mid-work.
+    clock: { opensAt: "11:01", elapsed: "8 min", calls: 11 },
+    // The four controls, each shown in use. A concept decides how they look and feel.
+    controls: {
+      steer: {  // step in on one agent while it works
+        to: "astra", text: "Don't add a dependency. Use http.client and Range headers from the standard library.",
+        receipt: "Astra will read this at its next step.", read: "Read at 11:02",
+        reply: "Understood. I am removing requests-toolbelt and using http.client.",
+        effect: { take: "a", doing: "Rewriting the chunk loop with http.client" } },
+      effort: { who: "astra", from: "medium", to: "high", note: "Applies from its next round." },
+      reassign: { step: "review", take: "b", from: "astra", to: "opus", note: "Opus reviews Take B from the next round." },
+      addTask: { text: "Write the upgrade note for people who run their own archive.", to: "haiku", note: "Haiku starts when a take is chosen." },
+      nest: { take: "b", pattern: "pair", says: "Take B is itself a pair: Sonnet builds, Haiku writes the tests." },
+      stopOne: { take: "c", says: "Stop Take C" },
+    },
+    outcome: { at: "11:07", took: "14 min", calls: 19, chosen: "b",
+      says: "Take B is chosen. It passed all 47 tests, the review found one real fault and it was fixed, and it is the smaller change.",
+      branch: "resumable-uploads", files: 5, added: 212, removed: 31,
+      alternatives: "Take A also passed, with 75 more lines. Take C was stopped after 3 rounds." },
+    next: {
+      you: { who: "you", at: "11:09", text: "Keep Take B. Tonight, move the whole test suite from unittest to pytest, all 14 packages, and get coverage to 85%. Ask me before touching CI or pyproject." },
+      offer: { who: "opus", at: "11:10", text: "That is 14 separate jobs with the same shape, so I would run it as teams. I split the packages between four small teams. Each package is converted, must pass its own tests and reach 85% coverage, and is reviewed by the other family. I stop at 07:00 or after 600 model calls, whichever comes first, and anything touching CI or pyproject waits for you.", accept: "Start at 23:00", alt: "Start now" },
+    },
+  };
+
+  /* ---------------------------------------------------------------- scenes: night and morning */
+  // One list of the 14 packages, with where each stood at 01:38 and how it ended.
+  const P = (name, team, by, night, end) => ({ name, team, by, night, end });
+  const packages = [
+    P("ingest",   1, "haiku", { state: "ready", at: "23:41", round: 1 },   { state: "ready", round: 1, tests: 31, cover: [84, 91], added: 188, removed: 240 }),
+    P("store",    1, "haiku", { state: "ready", at: "00:12", round: 1 },   { state: "ready", round: 1, tests: 23, cover: [88, 93], added: 120, removed: 171 }),
+    P("units",    1, "sol",   { state: "working", round: 3, doing: "Third try: two tests still depend on running order" }, { state: "gave-up", round: 3, at: "03:30" }),
+    P("qc",       1, "haiku", { state: "working", round: 2, doing: "Coverage is 79%. Writing tests for the night-reading filter" }, { state: "ready", round: 2, at: "02:20", tests: 38, cover: [71, 86], added: 264, removed: 150 }),
+    P("sync",     2, "sol",   { state: "ready", at: "00:48", round: 2 },   { state: "ready", round: 2, tests: 47, cover: [80, 88], added: 301, removed: 322 }),
+    P("export",   2, "haiku", { state: "ready", at: "00:31", round: 1 },   { state: "ready", round: 1, tests: 19, cover: [76, 87], added: 140, removed: 128 }),
+    P("api",      2, "sol",   { state: "working", round: 1, doing: "Converting 26 tests in tests/api" }, { state: "ready", round: 1, at: "01:52", tests: 26, cover: [83, 89], added: 175, removed: 201 }),
+    P("auth",     2, "haiku", { state: "waiting", round: 0 },               { state: "ready", round: 2, at: "03:58", tests: 17, cover: [69, 85], added: 132, removed: 96 }),
+    P("cli",      3, "haiku", { state: "needs-you", since: "01:12", round: 1, doing: "Wants to add 6 lines to pyproject.toml" }, { state: "needs-you", since: "01:12", round: 1, tests: 29, cover: [78, 86], added: 160, removed: 187 }),
+    P("config",   3, "haiku", { state: "ready", at: "23:58", round: 1 },   { state: "ready", round: 1, tests: 12, cover: [90, 94], added: 61, removed: 88 }),
+    P("schedule", 3, "haiku", { state: "waiting", round: 0 },               { state: "ready", round: 1, at: "02:47", tests: 21, cover: [82, 88], added: 118, removed: 140 }),
+    P("stations", 4, "sol",   { state: "ready", at: "01:20", round: 1 },   { state: "ready", round: 1, tests: 24, cover: [85, 90], added: 133, removed: 159 }),
+    P("alerts",   4, "haiku", { state: "working", round: 1, doing: "Converting setUp and tearDown into fixtures" }, { state: "ready", round: 3, at: "05:12", tests: 22, cover: [74, 86], added: 197, removed: 143 }),
+    P("plots",    4, "sol",   { state: "waiting", round: 0 },               { state: "ready", round: 1, at: "04:41", tests: 15, cover: [61, 85], added: 210, removed: 77 }),
+  ];
+  const teams = [
+    { id: 1, name: "Data in",      lead: "sonnet", workers: ["haiku", "haiku", "sol"],  packages: ["ingest", "store", "units", "qc"] },
+    { id: 2, name: "Data out",     lead: "astra",  workers: ["sol", "sol", "haiku"],    packages: ["sync", "export", "api", "auth"] },
+    { id: 3, name: "Command line", lead: "sonnet", workers: ["haiku", "haiku"],         packages: ["cli", "config", "schedule"] },
+    { id: 4, name: "Extras",       lead: "astra",  workers: ["sol", "haiku"],           packages: ["stations", "alerts", "plots"] },
+  ];
+  const night = {
+    title: "Tests to pytest",
+    request: team.next.you.text,
+    lead: { who: "opus", effort: "high" },
+    // A pattern inside a pattern inside a pattern, readable as a sentence.
+    shape: "Opus leads four teams. Each team lead hands out packages. Each package is converted, tested, measured and reviewed, up to 3 rounds.",
+    perPackage: [ { step: "convert", label: "Convert" }, { step: "tests", label: "Its tests pass" }, { step: "cover", label: "Coverage 85% or more" }, { step: "review", label: "Reviewed by the other family" } ],
+    limits: { until: "07:00", calls: 600, rounds: 3, ask: [".github/", "pyproject.toml"] },
+    teams, packages,
+    now: { time: "01:38", started: "23:00", calls: 212, ready: 6, working: 4, needsYou: 1, waiting: 3, cover: [81.2, 83.9] },
+    needsYou: { package: "cli", since: "01:12", from: "sonnet", text: "The cli tests need a pytest marker for the slow sample files. Registering it means 6 new lines in pyproject.toml, which you asked me not to touch without you. The cli branch is ready apart from that. The rest of the team has moved on.", diff: "pyproject", approve: "Allow these 6 lines", refuse: "No, find another way" },
+    log: [
+      { at: "23:00", who: "opus", text: "Split 14 packages between 4 teams." },
+      { at: "23:41", who: "haiku", text: "ingest is ready. 31 tests, coverage 84% to 91%.", package: "ingest" },
+      { at: "23:58", who: "haiku", text: "config is ready.", package: "config" },
+      { at: "00:12", who: "haiku", text: "store is ready.", package: "store" },
+      { at: "00:31", who: "haiku", text: "export is ready.", package: "export" },
+      { at: "00:48", who: "sol", text: "sync is ready after 2 rounds. Sonnet sent it back once: a fixture left a temporary folder behind.", package: "sync" },
+      { at: "01:12", who: "sonnet", text: "cli needs you: it wants to add 6 lines to pyproject.toml.", package: "cli", needsYou: true },
+      { at: "01:20", who: "sol", text: "stations is ready.", package: "stations" },
+    ],
+    // What can be done to a run like this while it works.
+    controls: {
+      noteToLead: { text: "If plots gets expensive, skip it and tell me why.", receipt: "Opus will read this at its next step.", reply: "Noted. I will give plots one round and stop there if it is not close." },
+      pauseTeam: { team: 4, says: "Pause Extras" },
+      raiseLimit: { from: 600, to: 800, says: "Allow up to 800 model calls" },
+      stopAll: { says: "Stop everything", note: "Finished packages stay ready. Nothing is merged." },
+    },
+  };
+  const morning = {
+    title: "Tests to pytest",
+    time: "07:12", finished: "05:12", took: "6 h 12 min", calls: 418, callLimit: 600,
+    headline: "12 of 14 packages are ready. 1 needs you. 1 gave up.",
+    cover: [81.2, 86.4],
+    says: "Nothing is merged. The 12 ready changes are on their own branches, pytest/ingest to pytest/plots, each passing its tests at 85% coverage or more and reviewed by the other family.",
+    by: "opus",
+    packages, teams,
+    laterLog: [
+      { at: "01:52", who: "sol", text: "api is ready.", package: "api" },
+      { at: "02:20", who: "haiku", text: "qc is ready after 2 rounds. 9 new tests took coverage from 71% to 86%.", package: "qc" },
+      { at: "02:47", who: "haiku", text: "schedule is ready.", package: "schedule" },
+      { at: "03:30", who: "sonnet", text: "units gave up after 3 rounds.", package: "units", gaveUp: true },
+      { at: "03:58", who: "haiku", text: "auth is ready after 2 rounds.", package: "auth" },
+      { at: "04:41", who: "sol", text: "plots is ready.", package: "plots" },
+      { at: "05:12", who: "haiku", text: "alerts is ready after 3 rounds. A test that depended on the clock now freezes it.", package: "alerts" },
+      { at: "05:12", who: "opus", text: "Wrote the summary and stopped. 418 of 600 model calls used." },
+    ],
+    needsYou: night.needsYou,
+    gaveUp: { package: "units", by: "sol", lead: "sonnet", rounds: 3, diff: "unitsOrder",
+      text: "Two tests in units only pass when test_load_tables has run first, because it fills a cache as a side effect. unittest ran them in that order by accident. pytest does not promise to. The honest fix is in almanac/units/tables.py, which is not test code, so I stopped instead of loosening the tests.",
+      actions: { takeOver: "Work on it with Sonnet", sendBack: "Send it back with a note", leave: "Leave it for now" } },
+    keepAll: "Keep all 12", reviewOne: "Review one by one",
+    // The way back to a direct conversation: the loop closes where it began.
+    next: { opens: "solo", with: "sonnet", title: "units: tests that depend on order", text: "Let's fix the cache in almanac/units/tables.py so the units tests stop depending on order." },
+  };
+
+  AWO.story = { project, diffs, scenes: { solo, team, night, morning } };
+  AWO.sceneOrder = [
+    { id: "new", label: "New window", about: "Before anything is asked" },
+    { id: "solo", label: "Everyday coding", about: "A direct conversation with one agent" },
+    { id: "team", label: "A team", about: "The same work grows into several models" },
+    { id: "night", label: "Overnight", about: "A team of teams, at 01:38" },
+    { id: "morning", label: "Next morning", about: "07:12: what is ready and what needs you" },
+  ];
+})();
+</script>
+<!-- ===== bench ===== -->
+<style>
+:root {
+  --bench-page: #ffffff; --bench-side: rgba(240, 240, 244, 0.86); --bench-side-edge: rgba(0, 0, 0, 0.09);
+  --bench-fg: #1d1d1f; --bench-fg2: #55555c; --bench-fg3: #7c7c85; --bench-line: rgba(0, 0, 0, 0.1);
+  --bench-fill: rgba(0, 0, 0, 0.05); --bench-fill2: rgba(0, 0, 0, 0.09); --bench-raise: #ffffff;
+  --bench-accent: #0a6cf0; --bench-accent-ink: #ffffff; --bench-accent-soft: rgba(10, 108, 240, 0.1); --bench-accent-text: #0a5fd6;
+  --bench-code: #26262c; --bench-code-off: #8f8f98; --bench-comment: #85858e; --bench-string: #7d5f30;
+  --bench-rem: rgba(0, 0, 0, 0.045); --bench-sel: rgba(10, 108, 240, 0.13);
+  --bench-good: #1a8245; --bench-bad: #c5362b; --bench-wait: #9a6400;
+  --bench-note: #f3f3f6; --bench-pop: rgba(250, 250, 252, 0.9); --bench-pop-edge: rgba(0, 0, 0, 0.13);
+  --bench-shadow: rgba(20, 20, 40, 0.24); --bench-shadow2: rgba(20, 20, 40, 0.1); --bench-scrim: rgba(255, 255, 255, 0.55);
+  --bench-tl-r: #ff5f57; --bench-tl-y: #febc2e; --bench-tl-g: #28c840; --bench-tl-edge: rgba(0, 0, 0, 0.14);
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bench-page: #1e1e21; --bench-side: rgba(54, 54, 60, 0.6); --bench-side-edge: rgba(255, 255, 255, 0.1);
+  --bench-fg: #f3f3f6; --bench-fg2: #b3b3bd; --bench-fg3: #82828d; --bench-line: rgba(255, 255, 255, 0.1);
+  --bench-fill: rgba(255, 255, 255, 0.065); --bench-fill2: rgba(255, 255, 255, 0.12); --bench-raise: #56565e;
+  --bench-accent: #2386ff; --bench-accent-ink: #ffffff; --bench-accent-soft: rgba(42, 139, 255, 0.17); --bench-accent-text: #6eb1ff;
+  --bench-code: #dfdfe5; --bench-code-off: #777781; --bench-comment: #82828d; --bench-string: #cbb690;
+  --bench-rem: rgba(255, 255, 255, 0.045); --bench-sel: rgba(42, 139, 255, 0.22);
+  --bench-good: #52d184; --bench-bad: #ff7a6e; --bench-wait: #f0b45a;
+  --bench-note: #29292d; --bench-pop: rgba(50, 50, 56, 0.9); --bench-pop-edge: rgba(255, 255, 255, 0.15);
+  --bench-shadow: rgba(0, 0, 0, 0.55); --bench-shadow2: rgba(0, 0, 0, 0.3); --bench-scrim: rgba(20, 20, 22, 0.55);
+  --bench-tl-r: #ff5f57; --bench-tl-y: #febc2e; --bench-tl-g: #28c840; --bench-tl-edge: rgba(0, 0, 0, 0.3);
+} }
+:root[data-theme="dark"] {
+  --bench-page: #1e1e21; --bench-side: rgba(54, 54, 60, 0.6); --bench-side-edge: rgba(255, 255, 255, 0.1);
+  --bench-fg: #f3f3f6; --bench-fg2: #b3b3bd; --bench-fg3: #82828d; --bench-line: rgba(255, 255, 255, 0.1);
+  --bench-fill: rgba(255, 255, 255, 0.065); --bench-fill2: rgba(255, 255, 255, 0.12); --bench-raise: #56565e;
+  --bench-accent: #2386ff; --bench-accent-ink: #ffffff; --bench-accent-soft: rgba(42, 139, 255, 0.17); --bench-accent-text: #6eb1ff;
+  --bench-code: #dfdfe5; --bench-code-off: #777781; --bench-comment: #82828d; --bench-string: #cbb690;
+  --bench-rem: rgba(255, 255, 255, 0.045); --bench-sel: rgba(42, 139, 255, 0.22);
+  --bench-good: #52d184; --bench-bad: #ff7a6e; --bench-wait: #f0b45a;
+  --bench-note: #29292d; --bench-pop: rgba(50, 50, 56, 0.9); --bench-pop-edge: rgba(255, 255, 255, 0.15);
+  --bench-shadow: rgba(0, 0, 0, 0.55); --bench-shadow2: rgba(0, 0, 0, 0.3); --bench-scrim: rgba(20, 20, 22, 0.55);
+  --bench-tl-r: #ff5f57; --bench-tl-y: #febc2e; --bench-tl-g: #28c840; --bench-tl-edge: rgba(0, 0, 0, 0.3);
+}
+
+/* ------------------------------------------------------------------ window */
+.k-bench { position: absolute; inset: 0; overflow: hidden; background: var(--bench-page); color: var(--bench-fg);
+  font: 13px/16px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  -webkit-font-smoothing: antialiased; user-select: none; -webkit-user-select: none; cursor: default; outline: none; }
+.k-bench * { box-sizing: border-box; }
+.k-bench button { all: unset; box-sizing: border-box; cursor: default; }
+.k-bench button:focus-visible { outline: 2px solid var(--bench-accent); outline-offset: 1px; }
+.k-bench .b-ic { display: block; flex: none; }
+.k-bench .b-scroll::-webkit-scrollbar { width: 0; height: 0; }
+
+.k-bench .b-lights { position: absolute; left: 20px; top: 20px; display: flex; gap: 8px; z-index: 5; }
+.k-bench .b-lights i { width: 12px; height: 12px; border-radius: 50%; box-shadow: inset 0 0 0 0.5px var(--bench-tl-edge); }
+.k-bench .b-lights i:nth-child(1) { background: var(--bench-tl-r); }
+.k-bench .b-lights i:nth-child(2) { background: var(--bench-tl-y); }
+.k-bench .b-lights i:nth-child(3) { background: var(--bench-tl-g); }
+
+/* ------------------------------------------------------------------ sidebar */
+.k-bench .b-side { position: absolute; left: 8px; top: 8px; bottom: 8px; width: 230px; border-radius: 11px; z-index: 3;
+  background: var(--bench-side); box-shadow: 0 0 0 0.5px var(--bench-side-edge), 0 10px 28px -10px var(--bench-shadow2);
+  -webkit-backdrop-filter: blur(30px) saturate(1.5); backdrop-filter: blur(30px) saturate(1.5);
+  display: flex; flex-direction: column; padding-top: 40px; transition: transform 0.32s cubic-bezier(0.3, 0.7, 0.2, 1), opacity 0.25s; }
+.k-bench.is-noside .b-side { transform: translateX(-250px); opacity: 0; pointer-events: none; }
+.k-bench .b-sidein { flex: 1; min-height: 0; overflow-y: auto; padding: 0 6px 10px; }
+.k-bench .b-sec { display: flex; align-items: center; justify-content: space-between; padding: 14px 8px 5px; font-size: 11px; line-height: 14px; font-weight: 600; color: var(--bench-fg3); }
+.k-bench .b-sec:first-child { padding-top: 6px; }
+.k-bench .b-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 28px; padding: 4px 8px; border-radius: 6px; color: var(--bench-fg); }
+.k-bench .b-row:hover { background: var(--bench-fill); }
+.k-bench .b-row.is-on { background: var(--bench-fill2); }
+.k-bench .b-rn { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.k-bench .b-rn b { font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.k-bench .b-rn em { font-style: normal; font-size: 11px; line-height: 14px; color: var(--bench-fg3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.k-bench .b-row.is-open .b-rn em { white-space: normal; }
+.k-bench .b-cnt { flex: none; font: 11px/14px ui-monospace, "SF Mono", Menlo, monospace; color: var(--bench-fg3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.k-bench .b-avs { display: inline-flex; flex: none; }
+.k-bench .b-avs > * + * { margin-left: -5px; box-shadow: 0 0 0 1.5px var(--bench-page); }
+.k-bench .b-mark { flex: none; width: 16px; height: 16px; display: grid; place-items: center; color: var(--bench-fg3); }
+.k-bench .b-mark.is-good { color: var(--bench-good); }
+.k-bench .b-mark.is-bad { color: var(--bench-bad); }
+.k-bench .b-mark.is-wait { color: var(--bench-wait); }
+.k-bench .b-sidefoot { flex: none; padding: 10px 14px 14px; font-size: 11px; line-height: 15px; color: var(--bench-fg3); }
+.k-bench .b-sidefoot b { display: block; color: var(--bench-fg2); font-weight: 600; font-variant-numeric: tabular-nums; margin-bottom: 2px; }
+
+/* ------------------------------------------------------------------ toolbar */
+.k-bench .b-main { position: absolute; left: 246px; top: 0; right: 0; bottom: 0; display: flex; flex-direction: column; transition: left 0.32s cubic-bezier(0.3, 0.7, 0.2, 1); }
+.k-bench.is-noside .b-main { left: 0; }
+.k-bench .b-bar { position: relative; flex: none; height: 52px; display: flex; align-items: center; gap: 4px; padding: 0 14px 0 2px; transition: padding 0.32s; }
+.k-bench.is-noside .b-bar { padding-left: 84px; }
+.k-bench .b-tb { width: 30px; height: 28px; border-radius: 7px; display: grid; place-items: center; color: var(--bench-fg2); }
+.k-bench .b-tb:hover { background: var(--bench-fill); color: var(--bench-fg); }
+.k-bench .b-title { display: flex; flex-direction: column; margin-left: 6px; min-width: 0; }
+.k-bench .b-title b { font-size: 15px; line-height: 19px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; }
+.k-bench .b-title span { font-size: 11px; line-height: 13px; color: var(--bench-fg3); white-space: nowrap; }
+.k-bench .b-people { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); display: flex; gap: 7px; align-items: center; }
+.k-bench .b-pp { position: relative; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; }
+.k-bench .b-pp.is-new { animation: bench-pop 0.4s cubic-bezier(0.3, 1.3, 0.5, 1) backwards; }
+.k-bench .b-pp.is-idle { opacity: 0.55; }
+.k-bench .b-pp.is-live::after { content: ""; position: absolute; inset: 0; border-radius: 50%; animation: bench-ring 2s ease-out infinite; }
+.k-bench .b-trail { margin-left: auto; display: flex; align-items: center; gap: 4px; }
+.k-bench .b-go { height: 28px; padding: 0 14px; border-radius: 14px; margin-left: 6px; background: var(--bench-accent); color: var(--bench-accent-ink); font-weight: 600; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.k-bench .b-go:hover { filter: brightness(1.08); }
+.k-bench .b-go.is-done { background: var(--bench-fill); color: var(--bench-fg2); }
+
+/* ------------------------------------------------------------------ strip under the toolbar */
+.k-bench .b-strip { flex: none; height: 0; opacity: 0; overflow: hidden; transition: height 0.36s cubic-bezier(0.3, 0.7, 0.2, 1), opacity 0.3s; }
+.k-bench .b-strip.is-on { height: 44px; opacity: 1; }
+.k-bench .b-stripin { height: 44px; display: flex; align-items: center; gap: 10px; padding: 0 16px 8px 14px; font-size: 12px; color: var(--bench-fg2); white-space: nowrap; }
+.k-bench .b-btn { height: 26px; padding: 0 11px; border-radius: 13px; background: var(--bench-fill); font-size: 12px; font-weight: 500; color: var(--bench-fg); display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+.k-bench .b-btn:hover { background: var(--bench-fill2); }
+.k-bench .b-btn.is-main { background: var(--bench-accent); color: var(--bench-accent-ink); font-weight: 600; }
+.k-bench .b-btn.is-main:hover { filter: brightness(1.08); }
+.k-bench .b-btn.is-on { background: var(--bench-fg); color: var(--bench-page); }
+.k-bench .b-gap { flex: 1; }
+.k-bench .b-num { font-variant-numeric: tabular-nums; }
+
+/* ------------------------------------------------------------------ the code */
+.k-bench .b-body { position: relative; flex: 1; min-height: 0; display: flex; }
+.k-bench .b-code { flex: 1; min-width: 0; overflow: auto; padding-bottom: 48px; }
+.k-bench .b-code.is-swap { animation: bench-fade 0.35s ease backwards; }
+.k-bench .b-file { display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 20px 6px 22px; font-size: 12px; color: var(--bench-fg3); }
+.k-bench .b-file b { color: var(--bench-fg); font-weight: 600; }
+.k-bench .b-file .b-here { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; color: var(--bench-fg2); }
+.k-bench .b-ln { display: grid; grid-template-columns: 50px 1fr; padding-right: 14px; font: 12px/20px ui-monospace, "SF Mono", Menlo, monospace; color: var(--bench-code); min-height: 20px; }
+.k-bench .b-no { text-align: right; padding-right: 10px; font-size: 11px; color: var(--bench-fg3); opacity: 0.75; font-variant-numeric: tabular-nums; }
+.k-bench .b-c { position: relative; display: grid; grid-template-columns: 22px 1fr; min-width: 0; padding-right: 22px; }
+.k-bench .b-sg { text-align: center; font-weight: 600; color: var(--bench-who, var(--bench-fg3)); }
+.k-bench .b-tx { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.k-bench .b-tx s { text-decoration: none; color: var(--bench-string); }
+.k-bench .b-tx i { font-style: normal; color: var(--bench-comment); }
+.k-bench .b-ln.is-add .b-c { background: color-mix(in srgb, var(--bench-who) 12%, transparent); }
+.k-bench .b-ln.is-rem .b-c { background: var(--bench-rem); color: var(--bench-code-off); }
+.k-bench .b-ln.is-rem .b-tx s, .k-bench .b-ln.is-rem .b-tx i { color: inherit; }
+.k-bench .b-ln.is-top .b-c { border-top-left-radius: 6px; border-top-right-radius: 6px; }
+.k-bench .b-ln.is-end .b-c { border-bottom-left-radius: 6px; border-bottom-right-radius: 6px; }
+.k-bench .b-ln.is-sel .b-c { background-image: linear-gradient(var(--bench-sel), var(--bench-sel)); }
+.k-bench .b-ln.is-sel .b-no { color: var(--bench-accent-text); opacity: 1; }
+.k-bench .b-ln.is-hot .b-c { background-image: linear-gradient(color-mix(in srgb, var(--bench-hot) 16%, transparent), color-mix(in srgb, var(--bench-hot) 16%, transparent)); }
+.k-bench .b-ln.is-new { animation: bench-line 0.3s ease backwards; }
+.k-bench .b-ln.is-going { opacity: 0.35; transition: opacity 0.3s; }
+.k-bench .b-pin { position: absolute; right: 7px; top: 6px; width: 8px; height: 8px; border-radius: 50%; background: var(--bench-pin); }
+.k-bench .b-skip { display: grid; grid-template-columns: 50px 1fr; height: 28px; align-items: center; font-size: 11px; color: var(--bench-fg3); }
+.k-bench .b-skip span:last-child { display: flex; align-items: center; gap: 10px; padding-left: 22px; padding-right: 36px; }
+.k-bench .b-skip span:last-child::after { content: ""; flex: 1; border-top: 1px dashed var(--bench-line); }
+.k-bench .b-caret { position: relative; display: inline-block; width: 0; height: 15px; vertical-align: -3px; }
+.k-bench .b-caret::before { content: ""; position: absolute; left: 1px; top: 0; width: 2px; height: 15px; border-radius: 1px; background: var(--bench-who); animation: bench-blink 1.1s steps(1) infinite; }
+.k-bench .b-caret b { position: absolute; left: 1px; bottom: 100%; padding: 0 5px; border-radius: 4px 4px 4px 0; background: var(--bench-who); color: var(--bench-who-ink);
+  font: 600 10px/14px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Helvetica, Arial, sans-serif; white-space: nowrap; z-index: 2; }
+.k-bench .b-run { position: relative; }
+.k-bench .b-undo { position: absolute; right: 22px; top: -11px; height: 22px; padding: 0 9px; border-radius: 11px; background: var(--bench-raise); color: var(--bench-fg); font-size: 11px; font-weight: 500;
+  box-shadow: 0 0 0 0.5px var(--bench-pop-edge), 0 3px 8px -2px var(--bench-shadow2); opacity: 0; transition: opacity 0.15s; z-index: 2; }
+.k-bench .b-run:hover .b-undo, .k-bench .b-undo.is-shown { opacity: 1; }
+.k-bench .b-run.is-waiting .b-ln .b-c { background: none; }
+.k-bench .b-run.is-waiting .b-hold { margin: 4px 14px 4px 50px; border-radius: 10px; border: 1px dashed var(--bench-who); background: color-mix(in srgb, var(--bench-who) 7%, transparent); padding: 6px 0 0; }
+.k-bench .b-hold .b-ln { grid-template-columns: 1fr; padding-right: 0; }
+.k-bench .b-hold .b-no { display: none; }
+.k-bench .b-holdfoot { display: flex; align-items: center; gap: 8px; padding: 10px 12px 12px 22px; font-size: 12px; color: var(--bench-fg2); }
+.k-bench .b-holdfoot span { margin-right: auto; display: inline-flex; align-items: center; gap: 7px; }
+
+/* ------------------------------------------------------------------ the margin */
+.k-bench .b-margin { flex: none; width: 310px; display: flex; flex-direction: column; min-height: 0; transition: margin-right 0.32s cubic-bezier(0.3, 0.7, 0.2, 1), opacity 0.25s; }
+.k-bench.is-nomargin .b-margin { margin-right: -310px; opacity: 0; pointer-events: none; }
+.k-bench .b-notes { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 14px 12px 6px; display: flex; flex-direction: column; gap: 8px; }
+.k-bench .b-note { position: relative; flex: none; background: var(--bench-note); border-radius: 12px; padding: 10px 12px 11px; transition: box-shadow 0.15s; }
+.k-bench .b-note.is-you { background: var(--bench-accent-soft); }
+.k-bench .b-note.is-more { margin-top: -4px; }
+.k-bench .b-note.is-hot { box-shadow: 0 0 0 1.5px var(--bench-who, var(--bench-accent)); }
+.k-bench .b-note.is-fresh { animation: bench-note 0.34s cubic-bezier(0.3, 0.8, 0.3, 1) backwards; }
+.k-bench .b-nh { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; font-size: 12px; line-height: 16px; min-height: 18px; }
+.k-bench .b-nh b { font-weight: 600; }
+.k-bench .b-nh .b-ref { color: var(--bench-fg3); font-size: 11px; }
+.k-bench .b-nh button.b-ref:hover { color: var(--bench-fg); text-decoration: underline; }
+.k-bench .b-nh .b-at { margin-left: auto; color: var(--bench-fg3); font-size: 11px; font-variant-numeric: tabular-nums; }
+.k-bench .b-nt { font-size: 12px; font-weight: 600; margin-bottom: 6px; }
+.k-bench .b-nb { font-size: 13px; line-height: 18px; user-select: text; -webkit-user-select: text; cursor: text; overflow-wrap: break-word; }
+.k-bench .b-nb p { margin: 0 0 8px; }
+.k-bench .b-nb p:last-child { margin-bottom: 0; }
+.k-bench .b-nb code { font: 12px/18px ui-monospace, "SF Mono", Menlo, monospace; }
+.k-bench .b-na { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.k-bench .b-rcpt { margin-top: 6px; font-size: 11px; line-height: 14px; color: var(--bench-fg2); display: flex; align-items: center; gap: 5px; }
+.k-bench .b-dots { display: inline-flex; gap: 4px; padding: 3px 0 2px; }
+.k-bench .b-dots i { width: 5px; height: 5px; border-radius: 50%; background: var(--bench-fg3); animation: bench-dot 1.2s ease-in-out infinite; }
+.k-bench .b-dots i:nth-child(2) { animation-delay: 0.15s; }
+.k-bench .b-dots i:nth-child(3) { animation-delay: 0.3s; }
+.k-bench .b-facts { display: grid; gap: 7px; }
+.k-bench .b-fact { display: grid; grid-template-columns: 16px 1fr; gap: 7px; align-items: start; }
+.k-bench .b-fact .b-mark { margin-top: 1px; }
+.k-bench .b-fact b { font-weight: 600; display: block; }
+.k-bench .b-fact em { font-style: normal; font-size: 12px; line-height: 16px; color: var(--bench-fg2); display: block; }
+.k-bench .b-check { display: flex; align-items: center; gap: 7px; font-size: 12px; line-height: 20px; }
+.k-bench .b-check b { font-weight: 600; margin-left: auto; font-variant-numeric: tabular-nums; }
+.k-bench .b-bar3 { display: flex; gap: 2px; height: 8px; margin: 2px 0 9px; }
+.k-bench .b-bar3 i { border-radius: 2px; background: var(--bench-fill2); min-width: 3px; }
+.k-bench .b-bar3 i:first-child { background: var(--bench-who); border-radius: 4px 2px 2px 4px; }
+.k-bench .b-bar3 i:last-child { border-radius: 2px 4px 4px 2px; }
+.k-bench .b-part { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; line-height: 19px; color: var(--bench-fg2); }
+.k-bench .b-part:first-of-type { color: var(--bench-fg); }
+.k-bench .b-part span:last-child { font-variant-numeric: tabular-nums; }
+.k-bench .b-quote { font: 12px/18px ui-monospace, "SF Mono", Menlo, monospace; color: var(--bench-fg2); }
+.k-bench .b-wire { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; z-index: 2; }
+
+.k-bench .b-foot { flex: none; padding: 4px 14px 14px 6px; }
+.k-bench .b-sug { display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 8px 12px 9px 10px; margin-bottom: 8px; border-radius: 12px; border: 1px dashed var(--bench-line); color: var(--bench-fg2); font-size: 12px; line-height: 16px; }
+.k-bench .b-sug:hover { color: var(--bench-fg); background: var(--bench-fill); }
+.k-bench .b-sug .b-ic { margin-top: 1px; color: var(--bench-fg3); }
+.k-bench .b-sug.is-fresh { animation: bench-note 0.34s ease backwards; }
+.k-bench .b-comp { position: relative; border-radius: 14px; background: var(--bench-fill); box-shadow: inset 0 0 0 0.5px var(--bench-line); padding: 8px 8px 8px 10px; }
+.k-bench .b-comp:focus-within { box-shadow: inset 0 0 0 1.5px var(--bench-accent); }
+.k-bench .b-ct { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+.k-bench .b-to { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 6px 0 3px; border-radius: 11px; font-size: 12px; font-weight: 600; color: var(--bench-fg); }
+.k-bench .b-to:hover { background: var(--bench-fill2); }
+.k-bench .b-to .b-ic { color: var(--bench-fg3); }
+.k-bench .b-selchip { margin-left: auto; display: inline-flex; align-items: center; gap: 2px; height: 20px; padding: 0 3px 0 8px; border-radius: 10px; background: var(--bench-sel); color: var(--bench-accent-text); font-size: 11px; font-weight: 600; }
+.k-bench .b-selchip button { width: 16px; height: 16px; display: grid; place-items: center; border-radius: 50%; }
+.k-bench .b-selchip button:hover { background: var(--bench-fill2); }
+.k-bench .b-ta { display: block; width: 100%; height: 38px; min-height: 38px; max-height: 112px; overflow-y: auto; resize: none; border: 0; outline: 0; background: none; color: var(--bench-fg); padding: 2px 30px 0 3px; margin: 0;
+  font: 13px/18px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Helvetica, Arial, sans-serif; user-select: text; -webkit-user-select: text; }
+.k-bench .b-ta::placeholder { color: var(--bench-fg3); }
+.k-bench .b-send { position: absolute; right: 8px; bottom: 8px; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; background: var(--bench-fill2); color: var(--bench-fg3); transition: background 0.15s, color 0.15s; }
+.k-bench .b-send.is-ready { background: var(--bench-accent); color: var(--bench-accent-ink); }
+
+/* ------------------------------------------------------------------ popovers */
+.k-bench .b-pops { position: absolute; inset: 0; z-index: 20; pointer-events: none; }
+.k-bench .b-pop { position: absolute; pointer-events: auto; border-radius: 12px; background: var(--bench-pop); padding: 6px;
+  -webkit-backdrop-filter: blur(28px) saturate(1.6); backdrop-filter: blur(28px) saturate(1.6);
+  box-shadow: 0 0 0 0.5px var(--bench-pop-edge), 0 14px 40px -8px var(--bench-shadow), 0 2px 6px var(--bench-shadow2); animation: bench-grow 0.2s cubic-bezier(0.3, 0.9, 0.3, 1) backwards; }
+.k-bench .b-ptitle { padding: 6px 8px 5px; font-size: 11px; font-weight: 600; color: var(--bench-fg3); }
+.k-bench .b-prow { display: flex; align-items: center; gap: 9px; width: 100%; padding: 5px 8px; border-radius: 7px; min-height: 26px; }
+.k-bench .b-prow:hover { background: var(--bench-accent); color: var(--bench-accent-ink); }
+.k-bench .b-prow > span:not([role]):not(.b-avs) { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.k-bench .b-prow .b-avs > * + * { box-shadow: none; }
+.k-bench .b-prow b { font-weight: 500; }
+.k-bench .b-prow em { font-style: normal; font-size: 11px; line-height: 14px; color: var(--bench-fg2); }
+.k-bench .b-prow:hover em { color: inherit; opacity: 0.85; }
+.k-bench .b-prow.is-bad { color: var(--bench-bad); }
+.k-bench .b-prow.is-bad:hover { background: var(--bench-bad); color: var(--bench-page); }
+.k-bench .b-psep { height: 1px; margin: 5px 8px; background: var(--bench-line); }
+.k-bench .b-ptext { padding: 4px 8px 6px; font-size: 12px; line-height: 16px; color: var(--bench-fg2); }
+.k-bench .b-ptext b { display: block; color: var(--bench-fg); font-size: 13px; font-weight: 600; margin-bottom: 3px; }
+.k-bench .b-eff { display: flex; align-items: center; gap: 10px; padding: 5px 8px 3px; font-size: 12px; }
+.k-bench .b-seg3 { flex: 1; display: flex; background: var(--bench-fill); border-radius: 8px; padding: 2px; }
+.k-bench .b-seg3 button { flex: 1; text-align: center; height: 22px; line-height: 22px; border-radius: 6px; font-size: 12px; color: var(--bench-fg2); }
+.k-bench .b-seg3 button.is-on { background: var(--bench-raise); color: var(--bench-fg); font-weight: 600; box-shadow: 0 1px 2px var(--bench-shadow2); }
+.k-bench .b-pbtns { display: flex; justify-content: flex-end; gap: 6px; padding: 6px 6px 4px; }
+.k-bench .b-pin1 { display: block; width: calc(100% - 12px); margin: 2px 6px 6px; height: 54px; resize: none; border: 0; outline: 0; border-radius: 8px; padding: 6px 8px; background: var(--bench-fill); color: var(--bench-fg);
+  font: 13px/18px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Helvetica, Arial, sans-serif; user-select: text; -webkit-user-select: text; }
+
+/* ------------------------------------------------------------------ team: steps, takes, compare, plan */
+.k-bench.is-growing .b-steps { animation: bench-open 0.6s cubic-bezier(0.3, 0.7, 0.2, 1) backwards; overflow: hidden; }
+.k-bench.is-growing .b-filesec { animation: bench-fade 0.4s 0.35s ease backwards; }
+.k-bench .b-step { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 28px; padding: 4px 4px 4px 8px; border-radius: 6px; }
+.k-bench .b-step[data-act]:hover { background: var(--bench-fill); }
+.k-bench .b-step.is-on { background: var(--bench-fill2); }
+.k-bench .b-sn { flex: none; width: 14px; text-align: center; font-size: 11px; font-weight: 600; color: var(--bench-fg3); font-variant-numeric: tabular-nums; align-self: flex-start; line-height: 16px; padding-top: 1px; }
+.k-bench .b-step.is-take { padding-left: 30px; align-items: flex-start; }
+.k-bench .b-step .b-rn em { white-space: normal; }
+.k-bench .b-step .b-rn b { white-space: nowrap; }
+.k-bench .b-who { flex: none; display: inline-flex; padding: 2px 3px; border-radius: 11px; }
+.k-bench .b-who:hover { background: var(--bench-fill2); }
+.k-bench .b-who > * + * { margin-left: -5px; }
+.k-bench .b-step.is-add { color: var(--bench-fg3); font-size: 12px; min-height: 24px; gap: 9px; padding-left: 9px; }
+.k-bench .b-step.is-add.is-in { padding-left: 30px; gap: 6px; }
+.k-bench .b-step.is-add:hover { color: var(--bench-fg); }
+.k-bench .b-takes { display: flex; background: var(--bench-fill); border-radius: 9px; padding: 2px; gap: 2px; min-width: 0; }
+.k-bench .b-take { display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px 0 9px; border-radius: 7px; color: var(--bench-fg2); font-size: 12px; white-space: nowrap; }
+.k-bench .b-take > b { font-weight: 600; color: var(--bench-fg); }
+.k-bench .b-take.is-on { background: var(--bench-raise); color: var(--bench-fg); box-shadow: 0 1px 2px var(--bench-shadow2), 0 0 0 0.5px var(--bench-line); }
+.k-bench .b-take.is-new { animation: bench-pop 0.35s cubic-bezier(0.3, 1.2, 0.5, 1) backwards; }
+.k-bench .b-take .b-avs > * + * { box-shadow: none; margin-left: -4px; }
+.k-bench .b-tstat { display: inline-flex; align-items: center; gap: 3px; font-variant-numeric: tabular-nums; }
+.k-bench .b-tstat em { font-style: normal; }
+.k-bench .b-tstat.is-short em { display: none; }
+.k-bench .b-tmenu { width: 18px; height: 18px; border-radius: 5px; display: grid; place-items: center; margin-right: -5px; color: var(--bench-fg2); }
+.k-bench .b-tmenu:hover { background: var(--bench-fill2); }
+.k-bench .b-spin .b-ic { animation: bench-spin 1.1s linear infinite; }
+.k-bench .b-btn.is-stop { background: var(--bench-bad); color: var(--bench-page); font-weight: 600; }
+.k-bench .b-pavs { display: flex; align-items: center; gap: 6px; padding: 2px 8px 6px; font-size: 12px; color: var(--bench-fg2); }
+.k-bench .b-pavs button { border-radius: 50%; padding: 2px; opacity: 0.45; }
+.k-bench .b-pavs button.is-on { opacity: 1; box-shadow: 0 0 0 1.5px var(--bench-who); }
+.k-bench .b-pavs > span:last-child { margin-left: 6px; white-space: nowrap; }
+.k-bench .b-failed { margin-bottom: 7px; }
+.k-bench .b-failed code { display: block; font: 11px/16px ui-monospace, "SF Mono", Menlo, monospace; overflow-wrap: anywhere; }
+.k-bench .b-failed span { display: block; font-size: 12px; line-height: 16px; color: var(--bench-fg2); }
+.k-bench .b-small { font-size: 12px; line-height: 16px; color: var(--bench-fg2); margin: 8px 0 0; }
+.k-bench .b-nt { display: flex; align-items: center; gap: 5px; }
+.k-bench .b-limits { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin-top: 10px; font-size: 12px; line-height: 17px; }
+.k-bench .b-limits span { color: var(--bench-fg2); }
+.k-bench .b-limits b { font-weight: 600; }
+.k-bench.is-wide .b-margin { margin-right: -310px; opacity: 0; pointer-events: none; }
+.k-bench .b-cmp { padding: 0 16px 0 14px; }
+.k-bench .b-cmph { position: sticky; top: 0; z-index: 3; display: grid; grid-template-columns: 1fr 1fr; gap: 16px; padding-bottom: 4px; background: var(--bench-page); }
+.k-bench .b-cmpcol { border-radius: 12px; background: var(--bench-note); padding: 9px 12px 12px; min-width: 0; }
+.k-bench .b-cmpt { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; min-height: 26px; }
+.k-bench .b-pick { display: inline-flex; align-items: center; gap: 4px; font-size: 15px; line-height: 20px; font-weight: 600; padding: 2px 6px; border-radius: 7px; margin-left: -4px; }
+.k-bench .b-pick:hover { background: var(--bench-fill2); }
+.k-bench .b-pick .b-ic { color: var(--bench-fg3); }
+.k-bench .b-state { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--bench-fg2); }
+.k-bench .b-cmpf { display: grid; grid-template-columns: 50px 1fr; gap: 3px 8px; margin: 0; font-size: 12px; line-height: 16px; }
+.k-bench .b-cmpf dt { color: var(--bench-fg3); }
+.k-bench .b-cmpf dd { margin: 0; font-variant-numeric: tabular-nums; }
+.k-bench .b-cmpfile { padding: 0 4px; height: 38px; }
+.k-bench .b-cmprow { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.k-bench .b-cl { display: grid; grid-template-columns: 34px 1fr; min-width: 0; min-height: 19px; padding-right: 8px; font: 11.5px/19px ui-monospace, "SF Mono", Menlo, monospace; color: var(--bench-fg2); }
+.k-bench .b-cl .b-no { font-size: 10px; padding-right: 9px; }
+.k-bench .b-cl.is-own { background: color-mix(in srgb, var(--bench-who) 13%, transparent); color: var(--bench-code); }
+.k-bench .b-cl.is-top { border-top-left-radius: 6px; border-top-right-radius: 6px; }
+.k-bench .b-cl.is-end { border-bottom-left-radius: 6px; border-bottom-right-radius: 6px; }
+.k-bench .b-plan { max-width: 620px; padding: 14px 40px 40px 56px; }
+.k-bench .b-plh { display: flex; align-items: center; gap: 9px; font-size: 12px; color: var(--bench-fg2); margin-bottom: 20px; }
+.k-bench .b-plan h1 { font-size: 26px; line-height: 32px; font-weight: 700; letter-spacing: -0.02em; margin: 0 0 8px; }
+.k-bench .b-plan .b-req { font-size: 15px; line-height: 22px; color: var(--bench-fg2); margin: 0 0 20px; }
+.k-bench .b-point { display: grid; grid-template-columns: 26px 1fr; padding: 9px 14px 9px 10px; margin-left: -10px; border-radius: 10px; font-size: 15px; line-height: 22px; }
+.k-bench .b-point > span { color: var(--bench-fg3); font-weight: 600; font-variant-numeric: tabular-nums; }
+.k-bench .b-point p { margin: 0; }
+.k-bench .b-point:hover { background: var(--bench-fill); }
+.k-bench .b-point.is-sel { background: var(--bench-sel); }
+.k-bench .b-point.is-hot { background: color-mix(in srgb, var(--bench-hot) 16%, transparent); }
+.k-bench .b-then { margin: 20px 0 0; font-size: 13px; line-height: 20px; color: var(--bench-fg2); }
+
+/* ------------------------------------------------------------------ night and morning */
+.k-bench .b-teamsec { padding-right: 6px; }
+.k-bench .b-teamr { display: inline-flex; align-items: center; gap: 6px; font-weight: 400; }
+.k-bench .b-mini { width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center; color: var(--bench-fg2); }
+.k-bench .b-mini:hover { background: var(--bench-fill2); color: var(--bench-fg); }
+.k-bench .b-pk { min-height: 26px; padding-top: 3px; padding-bottom: 3px; }
+.k-bench .b-pk.is-dealt .b-rn b { color: var(--bench-fg2); }
+.k-bench .b-pks { flex: none; font-size: 11px; color: var(--bench-fg3); font-variant-numeric: tabular-nums; }
+.k-bench .b-pks.is-wait { color: var(--bench-wait); font-weight: 600; }
+.k-bench .b-backrow { color: var(--bench-fg2); margin-bottom: 2px; }
+.k-bench .b-strong { color: var(--bench-fg); font-weight: 600; }
+.k-bench .b-meter { width: 84px; height: 4px; border-radius: 2px; background: var(--bench-fill2); overflow: hidden; }
+.k-bench .b-meter i { display: block; height: 100%; border-radius: 2px; background: var(--bench-fg2); transition: width 0.5s; }
+.k-bench .b-link { border-radius: 6px; padding: 3px 6px; margin: 0 -6px; color: var(--bench-fg2); }
+.k-bench .b-link:hover { background: var(--bench-fill); color: var(--bench-fg); }
+.k-bench .b-dim { color: var(--bench-fg3); }
+.k-bench .b-nb .b-check:first-of-type { margin-top: 2px; }
+.k-bench .b-nb p + .b-check { margin-top: 8px; }
+
+@keyframes bench-blink { 0%, 55% { opacity: 1; } 56%, 100% { opacity: 0.15; } }
+@keyframes bench-ring { 0% { box-shadow: 0 0 0 0 var(--bench-who); opacity: 0.7; } 70%, 100% { box-shadow: 0 0 0 6px var(--bench-who); opacity: 0; } }
+@keyframes bench-pop { from { transform: scale(0.3); opacity: 0; } }
+@keyframes bench-fade { from { opacity: 0; } }
+@keyframes bench-line { from { opacity: 0; transform: translateY(-4px); } }
+@keyframes bench-note { from { opacity: 0; transform: translateY(8px); } }
+@keyframes bench-grow { from { opacity: 0; transform: scale(0.92); } }
+@keyframes bench-dot { 0%, 60%, 100% { opacity: 0.3; } 30% { opacity: 1; } }
+@keyframes bench-spin { to { transform: rotate(360deg); } }
+@keyframes bench-open { from { max-height: 0; opacity: 0; } to { max-height: 420px; opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .k-bench *, .k-bench *::before, .k-bench *::after { animation-duration: 0.01s !important; animation-iteration-count: 1 !important; transition-duration: 0.01s !important; }
+}
+</style>
+<script>
+(function () {
+  AWO.register({
+    id: "bench",
+    name: "Workbench",
+    centre: "the code",
+    idea: "The change itself fills the window. Agents work on it in front of you, and you talk to them on the lines they touched.",
+    tries: {
+      new: ["Click “Look into it” in the note from Sonnet", "Click line 88, then read the foot of the margin", "Click an earlier piece of work in the sidebar to see how it ended"],
+      solo: ["Hover a changed block and undo it", "Click the suggestion about --safe, send it, and watch Sonnet write", "Send the next suggestion, then “Bring in a team”"],
+      team: ["Click the suggestion, then send: Astra reads it and changes course", "Press Compare and pick which two takes to see", "Click the avatars on a step to change who does it, or its effort", "Open a take’s menu to stop it or give it a partner"],
+      night: ["Allow the six lines, or refuse them, on the block itself", "Choose a working package in the sidebar to watch it being written", "Pause a team from its heading, or send Opus the suggested note"],
+      morning: ["Keep ingest, then Next", "Open units and choose “Work on it with Sonnet”", "Press “Keep all 12”"],
+    },
+    good: [
+      "The change is always what you are looking at, so nothing an agent did hides behind a summary.",
+      "Stepping in is pointing: select the lines, say what you mean, and it goes to whoever wrote them.",
+      "Competing takes sit side by side, line against line, before one is kept.",
+    ],
+    costs: [
+      "It assumes you want to read code. Someone who only wants the outcome gets more detail than they need.",
+      "One file at a time: a wide overnight run is a list in the sidebar, not a picture of everything at once.",
+      "Conversation is spread over margin notes, so a long back-and-forth is harder to follow than in a chat.",
+    ],
+    mount(root, ctx) { return bench(root, ctx); },
+  });
+
+  function bench(root, ctx) {
+    const story = ctx.story, D = story.diffs, AG = ctx.agents, SC = story.scenes;
+    const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const av = (who, size) => ctx.avatar(who, size);
+    const short = (who) => (who === "you" ? "You" : AG[who].short);
+    const hue = (who) => `--bench-who:var(--ag-${who});--bench-who-ink:var(--ag-${who}-ink)`;
+    const base = (path) => path.split("/").pop();
+    const dir = (path) => path.split("/").slice(0, -1).join("/");
+
+    const IC = {
+      side: '<rect x="2.5" y="3.5" width="13" height="11" rx="2.6"/><path d="M7.2 3.5v11"/>',
+      margin: '<rect x="2.5" y="3.5" width="13" height="11" rx="2.6"/><path d="M10.8 3.5v11"/>',
+      more: '<g fill="currentColor" stroke="none"><circle cx="4.5" cy="9" r="1.25"/><circle cx="9" cy="9" r="1.25"/><circle cx="13.5" cy="9" r="1.25"/></g>',
+      check: '<path d="M4 9.6l3.2 3.2L14 5.6"/>',
+      cross: '<path d="M5 5l8 8M13 5l-8 8"/>',
+      up: '<path d="M9 14V4.5M5 8.5l4-4 4 4"/>',
+      down: '<path d="M5 7l4 4 4-4"/>',
+      next: '<path d="M7 5l4 4-4 4"/>',
+      plus: '<path d="M9 4v10M4 9h10"/>',
+      pause: '<path d="M6.5 4.5v9M11.5 4.5v9" stroke-width="2"/>',
+      play: '<path d="M6 4.2l8 4.8-8 4.8z" fill="currentColor" stroke="none"/>',
+      stop: '<rect x="5" y="5" width="8" height="8" rx="1.8" fill="currentColor" stroke="none"/>',
+      cols: '<rect x="2.5" y="3.5" width="5.6" height="11" rx="1.6"/><rect x="9.9" y="3.5" width="5.6" height="11" rx="1.6"/>',
+      back: '<path d="M14 4.5v4a2.5 2.5 0 0 1-2.5 2.5H4.5M7.5 8l-3 3 3 3"/>',
+      ring: '<circle cx="9" cy="9" r="5.2"/>',
+      dot: '<circle cx="9" cy="9" r="4.2" fill="currentColor" stroke="none"/>',
+      hand: '<circle cx="9" cy="9" r="6" /><path d="M9 5.8v3.6M9 12v.2" stroke-width="1.8"/>',
+      spin: '<path d="M9 3.2a5.8 5.8 0 1 1-5.8 5.8" stroke-width="1.8"/>',
+    };
+    const ic = (name, size) => `<svg class="b-ic" viewBox="0 0 18 18" width="${size || 16}" height="${size || 16}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${IC[name]}</svg>`;
+    const mark = (kind) => ({
+      good: `<span class="b-mark is-good">${ic("check", 15)}</span>`,
+      bad: `<span class="b-mark is-bad">${ic("cross", 14)}</span>`,
+      wait: `<span class="b-mark is-wait">${ic("hand", 15)}</span>`,
+      idle: `<span class="b-mark">${ic("ring", 14)}</span>`,
+      dot: `<span class="b-mark">${ic("dot", 8)}</span>`,
+      back: `<span class="b-mark">${ic("back", 14)}</span>`,
+    }[kind]);
+    const spinner = (who) => `<span class="b-mark b-spin" style="color:var(--ag-${who})">${ic("spin", 14)}</span>`;
+
+    /* ------------------------------------------------------------ skeleton */
+    root.tabIndex = -1;
+    root.innerHTML = `<div class="b-lights"><i></i><i></i><i></i></div>
+      <aside class="b-side"><div class="b-sidein b-scroll"></div><div class="b-sidefoot"></div></aside>
+      <div class="b-main"><div class="b-bar"></div><div class="b-strip"></div>
+        <div class="b-body"><div class="b-code b-scroll"></div>
+          <div class="b-margin"><div class="b-notes b-scroll"></div><div class="b-foot"></div></div>
+          <svg class="b-wire"></svg></div></div>
+      <div class="b-pops"></div>`;
+    const $ = (sel) => root.querySelector(sel);
+    const el = { side: $(".b-sidein"), sidefoot: $(".b-sidefoot"), bar: $(".b-bar"), strip: $(".b-strip"), body: $(".b-body"), code: $(".b-code"), notes: $(".b-notes"), foot: $(".b-foot"), wire: $(".b-wire"), pops: $(".b-pops") };
+
+    /* ------------------------------------------------------------ timers that end with the moment */
+    let run = 0, ids = [];
+    const later = (ms, fn) => { const r = run; const t = ctx.after(ms, () => { if (r === run) fn(); }); ids.push(t); return t; };
+    const tick = (ms, fn) => { const r = run; const t = ctx.every(ms, () => { if (r === run) fn(); }); ids.push(t); return t; };
+    const halt = () => { run++; ids.forEach((t) => ctx.cancel(t)); ids = []; };
+
+    /* ------------------------------------------------------------ state */
+    let S = {}, seq = 0, pop = null, shell = { side: true, margin: true };
+    const fresh = (scene) => ({ scene, title: "", sub: story.project.name, people: [], live: {}, docs: {}, files: [], doc: null, sel: null, notes: [], hot: null, to: null, partner: "sonnet", draft: "", suggest: null, go: null,
+      more: null, strip: null, effort: { opus: "high", sonnet: "medium", haiku: "medium", astra: "medium", sol: "medium" }, effortNext: {}, clock: "", scope: null, sideFoot: "", fresh: {} });
+
+    /* ------------------------------------------------------------ documents */
+    const mkLine = (t, text, by) => ({ k: "l" + ++seq, t, text, by: by || null });
+    function mkDoc(key, path, start, rows, by, extra) {
+      const lines = rows.map((r) => (typeof r === "string" ? mkLine(" ", r) : r.gap ? { k: "l" + ++seq, t: "gap", text: r.gap, skip: r.skip } : mkLine(r[0], r[1], r[0] === "+" ? r[2] || by : null)));
+      return (S.docs[key] = Object.assign({ key, path, start, lines, by: by || null, carets: [] }, extra || {}));
+    }
+    const hunk = (name, i) => D[name].hunks[i || 0].lines.map((l) => [l.t, l.text]);
+    const only = (rows, t) => rows.filter((r) => r[0] === t).map((r) => r[1]);
+    function number(doc) {
+      let o = doc.start, n = doc.start;
+      for (const ln of doc.lines) {
+        if (ln.t === "gap") { o += ln.skip; n += ln.skip; ln._no = ""; }
+        else if (ln.t === "-") { ln._no = ""; ln._o = o++; }
+        else { ln._no = n; n++; if (ln.t === " ") o++; }
+      }
+    }
+    function counts(doc) {
+      let a = 0, r = 0, off = false;
+      if (doc.hold && doc.hold.state === "refused") return { a: 0, r: 0, text: "" };
+      for (const ln of doc.lines) {
+        if (ln.t !== "+" && ln.t !== "-") { off = false; continue; }
+        if (doc.undone && doc.undone[ln.k] !== undefined) off = doc.undone[ln.k];
+        if (off) continue;
+        if (ln.t === "+") a++; else r++;
+      }
+      return { a, r, text: (a ? "+" + a : "") + (a && r ? " " : "") + (r ? "−" + r : "") };
+    }
+    const lineOf = (doc, k) => doc.lines.find((l) => l.k === k);
+    const lineHas = (doc, text) => doc.lines.find((l) => l.text.includes(text));
+
+    // Two quiet tones only: strings and comments. Docstrings carry over lines.
+    function tone(text, st) {
+      let out = "", plain = "", i = 0;
+      const flush = () => { out += esc(plain); plain = ""; };
+      while (i < text.length) {
+        if (st.q) { const j = text.indexOf(st.q, i); const end = j < 0 ? text.length : j + 3; out += `<s>${esc(text.slice(i, end))}</s>`; if (j >= 0) st.q = null; i = end; continue; }
+        const c = text[i];
+        if (c === "#") { flush(); out += `<i>${esc(text.slice(i))}</i>`; i = text.length; break; }
+        if (c === '"' || c === "'") {
+          flush();
+          const tri = c + c + c;
+          if (text.startsWith(tri, i)) { const j = text.indexOf(tri, i + 3); if (j < 0) { out += `<s>${esc(text.slice(i))}</s>`; st.q = tri; i = text.length; } else { out += `<s>${esc(text.slice(i, j + 3))}</s>`; i = j + 3; } }
+          else { let j = i + 1; while (j < text.length && text[j] !== c) { if (text[j] === "\\") j++; j++; } out += `<s>${esc(text.slice(i, j + 1))}</s>`; i = j + 1; }
+          continue;
+        }
+        plain += c; i++;
+      }
+      flush();
+      return out;
+    }
+    const caretHtml = (w) => `<span class="b-caret" style="${hue(w.agent)}"><b>${short(w.agent)}</b></span>`;
+    function textHtml(doc, ln) {
+      const st = { q: ln._q || null };
+      const w = doc.carets.find((c) => c.key === ln.k);
+      return (doc.raw ? esc(ln.text) : tone(ln.text, st)) + (w ? caretHtml(w) : "");
+    }
+    const notesOn = (doc) => S.notes.filter((n) => n.ref && n.ref.doc === doc.key && visible(n));
+    function pinFor(doc, ln) {
+      for (const n of notesOn(doc)) { const span = refLines(doc, n.ref); if (span.length && span[span.length - 1] === ln) return n; }
+      return null;
+    }
+    function refLines(doc, ref) {
+      const a = doc.lines.findIndex((l) => l.k === ref.a), b = doc.lines.findIndex((l) => l.k === ref.b);
+      if (a < 0 || b < 0) return a >= 0 ? [doc.lines[a]] : b >= 0 ? [doc.lines[b]] : [];
+      return doc.lines.slice(Math.min(a, b), Math.max(a, b) + 1).filter((l) => l.t !== "gap");
+    }
+    function rowHtml(doc, ln, cls) {
+      const who = ln.t === "+" && ln.by ? ` style="${hue(ln.by)}"` : "";
+      const pin = pinFor(doc, ln);
+      const sign = ln.t === "+" ? "+" : ln.t === "-" ? "−" : "";
+      return `<div class="b-ln${ln.t === "+" ? " is-add" : ln.t === "-" ? " is-rem" : ""}${cls}${S.fresh[ln.k] ? " is-new" : ""}" data-k="${ln.k}"${who}><span class="b-no">${ln._no}</span><span class="b-c"><span class="b-sg">${sign}</span><span class="b-tx">${textHtml(doc, ln)}</span>${pin ? `<span class="b-pin" style="--bench-pin:${pin.who === "you" ? "var(--bench-accent)" : `var(--ag-${pin.who})`}"></span>` : ""}</span></div>`;
+    }
+    function rowsHtml(doc) {
+      number(doc);
+      let st = { q: null };
+      for (const ln of doc.lines) { ln._q = st.q; if (ln.t !== "gap") tone(ln.text, st); }
+      const L = doc.lines, out = [];
+      const changed = (l) => l && (l.t === "+" || l.t === "-");
+      for (let i = 0; i < L.length; i++) {
+        const ln = L[i];
+        if (ln.t === "gap") { out.push(`<div class="b-skip"><span></span><span>${esc(ln.text)}</span></div>`); continue; }
+        if (!changed(ln)) { out.push(rowHtml(doc, ln, "")); continue; }
+        let j = i; while (changed(L[j + 1])) j++;
+        const block = L.slice(i, j + 1), id = block[0].k;
+        if (doc.undone && doc.undone[id]) {
+          out.push(`<div class="b-run">` + block.filter((l) => l.t === "-").map((l) => `<div class="b-ln" data-k="${l.k}"><span class="b-no">${l._o}</span><span class="b-c"><span class="b-sg"></span><span class="b-tx">${tone(l.text, { q: l._q })}</span></span></div>`).join("")
+            + `<button class="b-undo is-shown" data-act="redo" data-k="${id}">Put this block back</button></div>`);
+        } else if (doc.hold && block.every((l) => l.t === "+")) {
+          const state = doc.hold.state, who = block[0].by;
+          if (state === "refused") { i = j; continue; }
+          const rows = block.map((l, x) => rowHtml(doc, l, (x === 0 ? " is-top" : "") + (x === block.length - 1 ? " is-end" : ""))).join("");
+          out.push(state === "waiting"
+            ? `<div class="b-run is-waiting" style="${hue(who)}"><div class="b-hold">${rows}<div class="b-holdfoot"><span>${mark("wait")}Waiting for you since ${doc.hold.since}</span><button class="b-btn" data-act="holdno">${esc(doc.hold.refuse)}</button><button class="b-btn is-main" data-act="holdyes">${esc(doc.hold.approve)}</button></div></div></div>`
+            : `<div class="b-run">${rows}</div>`);
+        } else {
+          const rows = block.map((l, x) => rowHtml(doc, l, (x === 0 ? " is-top" : "") + (x === block.length - 1 ? " is-end" : ""))).join("");
+          out.push(`<div class="b-run">${rows}${doc.blocks ? `<button class="b-undo" data-act="undo" data-k="${id}">Undo this block</button>` : ""}</div>`);
+        }
+        i = j;
+      }
+      return out.join("");
+    }
+    function fileHead(doc) {
+      const c = counts(doc), d = dir(doc.path), w = doc.carets[0];
+      return `<div class="b-file"><span>${d ? esc(d) + "/" : ""}<b>${esc(base(doc.path))}</b></span><span class="b-cnt">${c.text}</span>${
+        w ? `<span class="b-here">${av(w.agent, 16)}${short(w.agent)} is ${w.idle ? "here" : "writing here"}</span>` : doc.status ? `<span class="b-here">${doc.status}</span>` : ""}</div>`;
+    }
+    function renderCode(swap) {
+      const doc = S.docs[S.doc];
+      if (!doc) return;
+      const keep = swap ? 0 : el.code.scrollTop;
+      if (S.compare && views.compare) views.compare();
+      else if (doc.kind && views[doc.kind]) views[doc.kind](doc);
+      else el.code.innerHTML = fileHead(doc) + `<div class="b-lines">${rowsHtml(doc)}</div>`;
+      S.fresh = {};
+      el.code.scrollTop = keep;
+      if (swap) { el.code.classList.remove("is-swap"); void el.code.offsetWidth; el.code.classList.add("is-swap"); if (doc.focus) intoView(doc.focus); }
+      paintSel(); drawWire();
+    }
+    const views = {};
+    function intoView(k) {
+      const row = el.code.querySelector(`[data-k="${k}"]`);
+      if (!row) return;
+      const top = row.offsetTop - el.code.offsetTop, h = el.code.clientHeight;
+      if (top < el.code.scrollTop + 40 || top > el.code.scrollTop + h - 80) el.code.scrollTop = Math.max(0, top - h * 0.55);
+    }
+    const showing = (doc) => S.doc === doc.key || (S.compare && S.compare.includes(doc.take));
+    function touch(doc) {
+      if (!showing(doc)) return;
+      renderCode();
+      const w = doc.carets[0];
+      if (w && w.key && !S.compare && !S.sel && Date.now() > (S.free || 0)) intoView(w.key);
+    }
+    function touchRow(doc, ln) {
+      if (!showing(doc)) return;
+      const row = el.code.querySelector(`[data-k="${ln.k}"] .b-tx`);
+      if (row) row.innerHTML = textHtml(doc, ln);
+    }
+
+    /* ------------------------------------------------------------ an agent writing in a document */
+    function writer(doc, agent, ops, o) {
+      o = o || {};
+      const w = { doc, agent, key: o.at || null, done: false };
+      doc.carets.push(w);
+      let i = 0, cur = null, pos = 0, pause = o.lead || 0;
+      const cps = o.cps || 3, gap = o.gap === undefined ? 240 : o.gap;
+      const end = () => { ctx.cancel(t); w.done = true; if (!o.stay) doc.carets = doc.carets.filter((c) => c !== w); touch(doc); renderSide(); if (o.done) o.done(); };
+      const t = tick(40, () => {
+        if (w.done || (o.hold && o.hold())) return;
+        if (pause > 0) { pause -= 40; return; }
+        if (cur) {
+          pos = Math.min(cur.full.length, pos + cps); cur.ln.text = cur.full.slice(0, pos); touchRow(doc, cur.ln);
+          if (pos >= cur.full.length) { cur = null; pause = gap; }
+          return;
+        }
+        const op = ops[i++];
+        if (!op) return end();
+        if (op.wait) { pause = op.wait; return; }
+        if (op.call) { op.call(); return; }
+        if (op.rem) {
+          const ln = typeof op.rem === "string" ? lineOf(doc, op.rem) : op.rem(doc);
+          if (ln) { const at = doc.lines.indexOf(ln); if (ln.t === "+") { doc.lines.splice(at, 1); w.key = (doc.lines[at - 1] || {}).k; } else { ln.t = "-"; ln.by = null; w.key = ln.k; } }
+          touch(doc); pause = op.pause === undefined ? 160 : op.pause; return;
+        }
+        if (op.text !== undefined) {
+          const anchor = op.after ? lineOf(doc, op.after) : lineOf(doc, w.key);
+          let at = op.top ? 0 : anchor ? doc.lines.indexOf(anchor) + 1 : doc.lines.length;
+          if (op.after) while (doc.lines[at] && doc.lines[at].t === "-") at++;
+          const ln = mkLine("+", "", agent);
+          doc.lines.splice(at, 0, ln); w.key = ln.k; S.fresh[ln.k] = 1;
+          if (ctx.reduced || !op.text) { ln.text = op.text; pause = op.text ? gap : 90; } else { cur = { ln, full: op.text }; pos = 0; }
+          touch(doc);
+        }
+      });
+      w.stop = () => { if (w.done) return; ctx.cancel(t); w.done = true; if (cur) cur.ln.text = cur.full; doc.carets = doc.carets.filter((c) => c !== w); touch(doc); };
+      touch(doc);
+      return w;
+    }
+    // A finished diff becomes "the file before" plus the steps an agent takes to make it.
+    function stage(key, path, start, rows, by, extra) {
+      const doc = mkDoc(key, path, start, rows.filter((r) => r.gap || r[0] !== "+").map((r) => (r.gap ? r : [" ", r[1]])), by, extra);
+      const ops = []; let x = 0, prev = null, typed = false;
+      for (const r of rows) {
+        if (!r.gap && r[0] === "+") { ops.push(typed || !prev ? { text: r[1], top: !prev && !typed } : { text: r[1], after: prev.k }); typed = true; continue; }
+        prev = doc.lines[x++]; typed = false;
+        if (!r.gap && r[0] === "-") ops.push({ rem: prev.k });
+      }
+      return { doc, ops };
+    }
+    function lcs(a, b) {
+      const n = a.length, m = b.length, dp = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+      for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      const out = []; let i = 0, j = 0;
+      while (i < n && j < m) { if (a[i] === b[j]) { out.push([i, j]); i++; j++; } else if (dp[i + 1][j] >= dp[i][j + 1]) i++; else j++; }
+      return out;
+    }
+    const GAP = "\u0000gap";
+    // The steps that turn what is in a document now into the wanted text: take out what does not belong, then write what is missing.
+    function morph(doc, target) {
+      const cur = doc.lines.filter((l) => l.t !== "-"), pairs = lcs(cur.map((l) => (l.t === "gap" ? GAP : l.text)), target), keep = new Set(pairs.map((p) => p[0]));
+      const ops = []; cur.forEach((l, i) => { if (!keep.has(i)) ops.push({ rem: l.k, pause: 260 }); });
+      let p = 0, prev = null, typed = false;
+      target.forEach((text, j) => {
+        if (p < pairs.length && pairs[p][1] === j) { prev = cur[pairs[p][0]]; typed = false; p++; return; }
+        ops.push(typed ? { text } : prev ? { text, after: prev.k } : { text, top: true }); typed = true;
+      });
+      return ops;
+    }
+
+    /* ------------------------------------------------------------ selection */
+    function selInfo() {
+      if (!S.sel || S.sel.doc !== S.doc) return null;
+      const doc = S.docs[S.doc]; if (!doc) return null;
+      const lines = refLines(doc, S.sel); if (!lines.length) return null;
+      number(doc);
+      const a = lines[0]._no, b = lines[lines.length - 1]._no, noun = doc.kind === "plan" ? "point" : "line";
+      const by = (lines.find((l) => l.by) || {}).by || doc.owner || null;
+      return { lines, label: a === b ? `${noun} ${a}` : `${noun}s ${a} to ${b}`, by };
+    }
+    function paintSel() {
+      const info = selInfo(), on = new Set(info ? info.lines.map((l) => l.k) : []);
+      el.code.querySelectorAll("[data-k]").forEach((row) => row.classList.toggle("is-sel", on.has(row.dataset.k)));
+    }
+    function select(a, b) { S.sel = a ? { doc: S.doc, a, b: b || a } : null; S.hot = null; paintSel(); renderFoot(); drawWire(); }
+
+    /* ------------------------------------------------------------ notes in the margin */
+    const visible = (n) => !n.scope || n.scope === S.scope;
+    function addNote(n) {
+      n.k = "n" + ++seq; n.at = n.at === undefined ? S.clock : n.at; n.isNew = true;
+      if (n.scope === undefined) n.scope = null;
+      if (n.ref && !n.refWas && S.docs[n.ref.doc]) n.refWas = refText(n);
+      S.notes.push(n); renderNotes(true);
+      if (n.ref && S.docs[n.ref.doc] && showing(S.docs[n.ref.doc])) renderCode();
+      return n;
+    }
+    function dropNote(n) { S.notes = S.notes.filter((x) => x !== n); }
+    // An agent answers: three dots first, then the words.
+    function answer(who, ms, make, scope) {
+      const wait = addNote({ who, pending: true, scope: scope === undefined ? null : scope });
+      later(ms, () => { dropNote(wait); const n = typeof make === "function" ? make() : make; if (n) addNote(Object.assign({ who, scope: wait.scope }, n)); else renderNotes(); });
+    }
+    function refText(n) {
+      const doc = S.docs[n.ref.doc]; if (!doc) return "";
+      number(doc);
+      const lines = refLines(doc, n.ref); if (!lines.length || lines.length < 1 + (n.ref.a !== n.ref.b)) return n.refWas || base(doc.path);
+      const a = lines[0]._no, b = lines[lines.length - 1]._no, noun = doc.kind === "plan" ? "point" : "line";
+      const where = a === b ? `${noun} ${a}` : `${noun}s ${a} to ${b}`;
+      return S.doc === doc.key ? where : `${base(doc.path)}, ${where}`;
+    }
+    function noteHtml(n, prev) {
+      const you = n.who === "you", more = prev && prev.who === n.who && !you && !n.ref && !n.head && prev.at === n.at;
+      const head = more ? "" : `<div class="b-nh">${you || !AG[n.who] ? "" : av(n.who, 18)}<b>${n.head || (you ? "You" : short(n.who))}</b>${n.ref ? `<button class="b-ref" data-act="ref" data-n="${n.k}">${refText(n)}</button>` : n.tag ? `<span class="b-ref">${n.tag}</span>` : ""}<span class="b-at">${n.at || ""}</span></div>`;
+      const body = n.pending ? `<div class="b-dots"><i></i><i></i><i></i></div>` : `${n.title ? `<div class="b-nt">${n.title}</div>` : ""}<div class="b-nb">${n.draw ? n.draw() : n.html || (n.text || "").split("\n\n").map((p) => `<p>${esc(p)}</p>`).join("")}</div>`;
+      const acts = n.acts && n.acts.length ? `<div class="b-na">${n.acts.map((a, i) => `<button class="b-btn${a.main ? " is-main" : ""}" data-act="nact" data-n="${n.k}" data-i="${i}">${esc(a.label)}</button>`).join("")}</div>` : "";
+      const rcpt = n.receipt ? `<div class="b-rcpt">${n.read ? ic("check", 12) : ""}${esc(n.receipt)}</div>` : "";
+      const cls = (you ? " is-you" : "") + (more ? " is-more" : "") + (n.isNew ? " is-fresh" : "") + (S.hot === n.k ? " is-hot" : "");
+      return `<div class="b-note${cls}" data-n="${n.k}"${you || !AG[n.who] ? "" : ` style="${hue(n.who)}"`}>${head}${body}${rcpt}${acts}</div>`;
+    }
+    function renderNotes(toEnd) {
+      const list = S.notes.filter(visible);
+      const keep = el.notes.scrollTop;
+      el.notes.innerHTML = list.map((n, i) => noteHtml(n, list[i - 1])).join("");
+      list.forEach((n) => { n.isNew = false; });
+      el.notes.scrollTop = toEnd ? el.notes.scrollHeight : keep;
+      drawWire();
+    }
+    function drawWire() {
+      el.wire.innerHTML = "";
+      el.code.querySelectorAll(".is-hot").forEach((r) => { r.classList.remove("is-hot"); r.style.removeProperty("--bench-hot"); });
+      const n = S.notes.find((x) => x.k === (S.hover || S.hot));
+      if (!n || !n.ref || S.compare || !shell.margin) return;
+      const doc = S.docs[n.ref.doc];
+      if (!doc || doc.key !== S.doc) return;
+      const card = el.notes.querySelector(`[data-n="${n.k}"]`);
+      const rows = refLines(doc, n.ref).map((l) => el.code.querySelector(`[data-k="${l.k}"]`)).filter(Boolean);
+      if (!card || !rows.length) return;
+      const colour = n.who === "you" ? "var(--bench-accent)" : `var(--ag-${n.who})`;
+      rows.forEach((r) => { r.classList.add("is-hot"); r.style.setProperty("--bench-hot", colour); });
+      const o = ctx.rect(el.body), a = ctx.rect(rows[0]), b = ctx.rect(rows[rows.length - 1]), c = ctx.rect(card), code = ctx.rect(el.code);
+      const x1 = code.x + code.width - 9 - o.x, top = Math.max(a.y - o.y + 3, 0), bot = Math.min(b.y + b.height - o.y - 3, o.height);
+      if (bot < 0 || top > o.height) return;
+      const ym = (top + bot) / 2, x2 = c.x - o.x, y2 = Math.min(Math.max(c.y - o.y + 19, 8), o.height - 8);
+      el.wire.innerHTML = `<path d="M${x1 - 3} ${top} H${x1} V${bot} H${x1 - 3}" fill="none" stroke="${colour}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M${x1} ${ym} C${x1 + 10} ${ym} ${x2 - 12} ${y2} ${x2} ${y2}" fill="none" stroke="${colour}" stroke-width="1.5"/>`;
+    }
+
+    /* ------------------------------------------------------------ the one place to type */
+    function toWhom() { const info = selInfo(); const doc = S.docs[S.doc]; return S.to || (info && info.by) || (doc && !S.compare && doc.owner) || S.partner; }
+    function renderFoot() {
+      const to = toWhom(), info = selInfo();
+      const ph = S.back ? `Say why ${S.back} goes back` : info ? `Tell ${short(to)} about ${info.label}` : `Ask or tell ${short(to)}`;
+      const had = root.contains(root.ownerDocument.activeElement) && root.ownerDocument.activeElement.classList.contains("b-ta");
+      const same = S.suggest && S.draft.trim() === S.suggest.text; S.sugHidden = Boolean(same);
+      el.foot.innerHTML = `${S.suggest && !same ? `<button class="b-sug${S.suggest.isNew ? " is-fresh" : ""}" data-act="sug">${ic("back", 14)}<span>${esc(S.suggest.text)}</span></button>` : ""}
+        <div class="b-comp"><div class="b-ct"><button class="b-to" data-act="to" title="Choose who receives this">${av(to, 16)}<span>${short(to)}</span>${ic("down", 12)}</button>${
+          S.back ? `<span class="b-selchip">Sending ${S.back} back<button data-act="unback" title="Cancel">${ic("cross", 10)}</button></span>` : info ? `<span class="b-selchip">About ${info.label}<button data-act="unsel" title="Clear">${ic("cross", 10)}</button></span>` : ""}</div>
+        <textarea class="b-ta" rows="2" placeholder="${esc(ph)}" aria-label="${esc(ph)}"></textarea>
+        <button class="b-send${S.draft.trim() ? " is-ready" : ""}" data-act="send" title="Send">${ic("up", 14)}</button></div>`;
+      if (S.suggest) S.suggest.isNew = false;
+      const ta = el.foot.querySelector(".b-ta");
+      ta.value = S.draft; fitTa(ta);
+      if (had) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+    }
+    function fitTa(ta) { ta.style.height = "38px"; ta.style.height = Math.min(Math.max(ta.scrollHeight, 38), 112) + "px"; }
+    function suggest(text, extra) { S.suggest = text ? Object.assign({ text, isNew: true }, extra || {}) : null; renderFoot(); }
+    function send() {
+      const text = S.draft.trim(); if (!text) return;
+      const info = selInfo(), to = toWhom();
+      const scripted = S.suggest && S.suggest.text === text ? S.suggest : null;
+      const note = { who: "you", text, scope: scripted && scripted.general ? null : S.scopeFor ? S.scopeFor(to) : S.scope };
+      if (scripted && scripted.at) note.at = scripted.at;
+      if (info) note.ref = { doc: S.doc, a: info.lines[0].k, b: info.lines[info.lines.length - 1].k };
+      S.draft = ""; S.sel = null; if (scripted) S.suggest = null;
+      if (S.before && S.before(text, to, scripted) === false) { renderFoot(); return; }
+      addNote(note); paintSel(); renderFoot();
+      if (scripted && scripted.prepare) S.to = null;
+      if (S.onSend) S.onSend(text, note, to, scripted);
+      if (scripted && scripted.prepare) renderFoot();
+    }
+
+    /* ------------------------------------------------------------ popovers */
+    function closePop() { if (pop) { pop.node.remove(); pop = null; } }
+    function openPop(anchor, html, handlers, o) {
+      const same = pop && pop.anchor === anchor;
+      closePop(); if (same && !(o && o.keep)) return null;
+      o = o || {};
+      const node = root.ownerDocument.createElement("div");
+      node.className = "b-pop"; node.style.width = (o.w || 264) + "px"; node.innerHTML = html;
+      el.pops.append(node);
+      const r = ctx.rect(anchor), w = o.w || 264, h = node.offsetHeight;
+      let x = o.side === "right" ? r.x + r.width + 8 : o.side === "end" ? r.x + r.width - w : r.x + r.width / 2 - w / 2;
+      let y = o.side === "right" ? r.y - 10 : r.y + r.height + 6;
+      if (o.side !== "right" && y + h > 790) y = r.y - h - 6;
+      x = Math.max(8, Math.min(x, 1272 - w)); y = Math.max(8, Math.min(y, 792 - h));
+      node.style.left = x + "px"; node.style.top = y + "px";
+      node.style.transformOrigin = `${Math.round(r.x + r.width / 2 - x)}px ${Math.round(r.y + r.height / 2 - y)}px`;
+      pop = { node, anchor, handlers: handlers || {} };
+      return node;
+    }
+    // The one control for "who does this, and how hard do they think".
+    function chooser(anchor, o) {
+      const draw = () => {
+        const rows = o.pick ? Object.values(AG).map((a) => `<button class="b-prow" data-act="pick" data-who="${a.id}">${av(a.id, 22)}<span><b>${a.name}</b><em>${a.note}</em></span>${o.current().includes(a.id) ? ic("check", 14) : ""}</button>`).join("") : "";
+        const who = o.effort ? o.effort() : null;
+        const e = who ? S.effortNext[who] || S.effort[who] : null;
+        const eff = who ? `${rows ? `<div class="b-psep"></div>` : ""}<div class="b-eff"><span>${short(who)}’s effort</span><div class="b-seg3">${ctx.efforts.map((x) => `<button data-act="eff" data-e="${x.id}" class="${x.id === e ? "is-on" : ""}">${x.name}</button>`).join("")}</div></div><div class="b-ptext">${esc(ctx.efforts.find((x) => x.id === e).note)} ${S.effortNext[who] ? esc(o.when) : ""}</div>` : "";
+        const extra = (o.extra ? o.extra() : []).map((x, i) => `<button class="b-prow${x.bad ? " is-bad" : ""}" data-act="extra" data-i="${i}"><b>${esc(x.label)}</b></button>`).join("");
+        return `${o.title ? `<div class="b-ptitle">${esc(o.title)}</div>` : ""}${o.lead ? `<div class="b-ptext">${o.lead()}</div>` : ""}${rows}${eff}${o.pickNote && o.pickNote() ? `<div class="b-ptext">${esc(o.pickNote())}</div>` : ""}${extra ? `<div class="b-psep"></div>${extra}` : ""}`;
+      };
+      const handlers = {
+        pick(b) { o.pick(b.dataset.who); if (o.closeOnPick) closePop(); else pop.node.innerHTML = draw(); },
+        eff(b) { const who = o.effort(); if (b.dataset.e === S.effort[who]) delete S.effortNext[who]; else S.effortNext[who] = b.dataset.e; pop.node.innerHTML = draw(); if (o.changed) o.changed(); },
+        extra(b) { const x = o.extra()[+b.dataset.i]; closePop(); x.act(anchor); },
+      };
+      return openPop(anchor, draw(), handlers, { side: o.side, w: 286 });
+    }
+
+    /* ------------------------------------------------------------ toolbar, sidebar, strip */
+    let seen = {};
+    function renderBar() {
+      const people = S.people.map((who, i) => `<button class="b-pp${S.live[who] ? " is-live" : S.scene === "new" ? "" : S.quiet && S.quiet[who] ? " is-idle" : ""}${seen[who] ? "" : " is-new"}" data-act="person" data-who="${who}" style="${hue(who)};animation-delay:${seen[who] ? 0 : i * 80}ms">${av(who, 26)}</button>`).join("");
+      S.people.forEach((who) => { seen[who] = 1; });
+      el.bar.innerHTML = `<button class="b-tb" data-act="side" title="Sidebar">${ic("side", 18)}</button>
+        <div class="b-title"><b>${esc(S.title)}</b><span>${esc(S.sub)}</span></div><div class="b-people">${people}</div>
+        <div class="b-trail">${S.more ? `<button class="b-tb" data-act="more" title="More">${ic("more", 18)}</button>` : ""}<button class="b-tb" data-act="margin" title="Notes">${ic("margin", 18)}</button>${
+          S.go ? `<button class="b-go${S.go.done ? " is-done" : ""}" data-act="go">${S.go.done ? ic("check", 14) : ""}${esc(S.go.label)}</button>` : ""}</div>`;
+    }
+    const sides = {}, strips = {};
+    function fileRows(keys, title) {
+      return `<div class="b-sec">${esc(title)}</div>` + keys.map((key) => { const doc = S.docs[key], w = doc.carets[0];
+        return `<button class="b-row${S.doc === key && !S.compare ? " is-on" : ""}" data-act="doc" data-doc="${key}"><span class="b-rn"><b>${esc(base(doc.path))}</b><em>${esc(dir(doc.path))}</em></span>${w ? av(w.agent, 14) : doc.mine ? av(doc.mine, 14) : ""}<span class="b-cnt">${counts(doc).text}</span></button>`; }).join("");
+    }
+    function renderSide() { if (sides[S.scene]) sides[S.scene](); el.sidefoot.innerHTML = S.sideFoot || ""; el.sidefoot.style.display = S.sideFoot ? "" : "none"; }
+    function renderStrip() {
+      const html = strips[S.scene] ? strips[S.scene]() : "";
+      el.strip.classList.toggle("is-on", Boolean(html));
+      if (html) el.strip.innerHTML = `<div class="b-stripin">${html}</div>`;
+    }
+    function renderAll(swap) { renderBar(); renderSide(); renderStrip(); renderCode(swap); renderNotes(true); renderFoot(); }
+    function openDoc(key, focus) {
+      const doc = S.docs[key]; if (!doc) return;
+      S.compare = null; S.doc = key; S.sel = null; S.hot = null; S.to = null;
+      if (doc.take && S.takes) S.takes[doc.take].cur = key;
+      if (doc.scope !== undefined) S.scope = doc.scope;
+      if (focus) doc.focus = focus;
+      root.classList.toggle("is-wide", false);
+      renderSide(); renderStrip(); renderCode(true); renderNotes(); renderFoot();
+    }
+
+    /* ------------------------------------------------------------ what clicks do */
+    const acts = {
+      side() { shell.side = !shell.side; root.classList.toggle("is-noside", !shell.side); later(340, drawWire); },
+      margin() { shell.margin = !shell.margin; root.classList.toggle("is-nomargin", !shell.margin); drawWire(); later(340, drawWire); },
+      doc(b) { openDoc(b.dataset.doc); },
+      undo(b) { const doc = S.docs[S.doc]; doc.undone = doc.undone || {}; doc.undone[b.dataset.k] = true; renderCode(); renderSide(); if (S.afterUndo) S.afterUndo(); },
+      redo(b) { const doc = S.docs[S.doc]; doc.undone[b.dataset.k] = false; renderCode(); renderSide(); if (S.afterUndo) S.afterUndo(); },
+      ref(b) { const n = S.notes.find((x) => x.k === b.dataset.n); if (!n) return; if (S.doc !== n.ref.doc || S.compare) openDoc(n.ref.doc, n.ref.a); S.hot = n.k; renderNotes(); intoView(n.ref.a); drawWire(); },
+      nact(b) { const n = S.notes.find((x) => x.k === b.dataset.n); if (n && n.acts[+b.dataset.i]) n.acts[+b.dataset.i].fn(n, b); },
+      sug() { const s = S.suggest; if (!s) return; if (s.prepare) s.prepare(); S.draft = s.text; renderFoot(); const ta = el.foot.querySelector(".b-ta"); ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); },
+      send() { send(); },
+      unsel() { select(null); },
+      to(b) {
+        const direct = S.people.length < 2, list = direct ? Object.keys(AG) : S.people;
+        openPop(b, `<div class="b-ptitle">${direct ? "Work with" : "Send to"}</div>` + list.map((who) => `<button class="b-prow" data-act="pick" data-who="${who}">${av(who, 22)}<span><b>${AG[who].name}</b><em>${esc((!direct && S.doing && S.doing(who)) || AG[who].note)}</em></span>${toWhom() === who ? ic("check", 14) : ""}</button>`).join(""),
+          { pick(x) { if (direct) { S.partner = x.dataset.who; S.people = [S.partner]; S.to = null; renderBar(); } else S.to = x.dataset.who; closePop(); renderFoot(); } }, { w: 280 });
+      },
+      person(b) {
+        const who = b.dataset.who;
+        chooser(b, { lead: () => `<b>${AG[who].name}</b>${esc((S.doing && S.doing(who)) || AG[who].note)}`, effort: () => who, when: S.when || "Applies from its next step.",
+          extra: () => [{ label: `Send ${short(who)} a note`, act() { S.to = who; renderFoot(); el.foot.querySelector(".b-ta").focus(); } }] });
+      },
+      go(b) { if (S.go && S.go.act) S.go.act(b); },
+      more(b) { if (S.more) S.more(b); },
+    };
+    root.addEventListener("click", (ev) => {
+      const b = ev.target.closest("[data-act]");
+      if (!b || !root.contains(b)) return;
+      const name = b.dataset.act;
+      if (pop && pop.node.contains(b)) { if (pop.handlers[name]) pop.handlers[name](b, ev); return; }
+      if (acts[name]) acts[name](b, ev);
+    });
+    let drag = null;
+    root.addEventListener("mousedown", (ev) => {
+      if (pop && !pop.node.contains(ev.target) && !pop.anchor.contains(ev.target)) closePop();
+      const inCode = el.code.contains(ev.target);
+      if (!inCode || ev.target.closest("button")) return;
+      const row = ev.target.closest(".b-ln[data-k], .b-point[data-k]");
+      if (!row) { if (S.sel) select(null); return; }
+      ev.preventDefault();
+      const k = row.dataset.k;
+      if (ev.shiftKey && S.sel && S.sel.doc === S.doc) select(S.sel.a, k); else select(k, k);
+      drag = S.docs[S.doc] && S.docs[S.doc].kind === "plan" ? null : k;
+    });
+    root.addEventListener("mousemove", (ev) => {
+      if (!drag) return;
+      const row = ev.target.closest && ev.target.closest(".b-ln[data-k]");
+      if (row && el.code.contains(row) && S.sel && S.sel.b !== row.dataset.k) { S.sel.b = row.dataset.k; paintSel(); renderFoot(); }
+    });
+    root.addEventListener("mouseup", () => { drag = null; });
+    el.code.addEventListener("wheel", () => { S.free = Date.now() + 5000; }, { passive: true });
+    root.addEventListener("mouseover", (ev) => {
+      const card = ev.target.closest && ev.target.closest(".b-note[data-n]");
+      const row = !card && ev.target.closest && ev.target.closest(".b-ln[data-k]");
+      let k = card ? card.dataset.n : null;
+      if (row && el.code.contains(row)) { const doc = S.docs[S.doc]; const n = doc && notesOn(doc).find((x) => refLines(doc, x.ref).some((l) => l.k === row.dataset.k)); k = n ? n.k : null; }
+      if (k !== S.hover) { S.hover = k; drawWire(); }
+    });
+    root.addEventListener("input", (ev) => {
+      if (!ev.target.classList.contains("b-ta")) return;
+      S.draft = ev.target.value; fitTa(ev.target);
+      el.foot.querySelector(".b-send").classList.toggle("is-ready", Boolean(S.draft.trim()));
+      if (S.suggest && S.sugHidden !== (S.draft.trim() === S.suggest.text)) renderFoot();
+    });
+    root.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") { if (pop) closePop(); else if (S.sel) select(null); return; }
+      if (ev.key === "Enter" && !ev.shiftKey && ev.target.classList && ev.target.classList.contains("b-ta")) { ev.preventDefault(); send(); }
+    });
+    el.code.addEventListener("scroll", drawWire);
+    el.notes.addEventListener("scroll", drawWire);
+
+    /* ------------------------------------------------------------ the project's own file */
+    const UP_HEAD = [
+      `class UploadError(Exception):`,
+      `    """The archive refused a file, or the connection gave up."""`,
+      ``, ``,
+      `def pending(outbox: Path) -> list[Path]:`,
+      `    """Station files that have not been sent yet, oldest first."""`,
+      `    files = [p for p in outbox.glob("*.csv.gz") if not sent_marker(p).exists()]`,
+      `    return sorted(files, key=lambda p: p.stat().st_mtime)`,
+      ``, ``,
+      `def archive_id_for(path: Path) -> str:`,
+      `    """The archive's name for a file: station and day, like 0417/2026-12-13."""`,
+      `    station, day = path.name.removesuffix(".csv.gz").split("_")`,
+      `    return f"{station}/{day}"`,
+      ``, ``,
+    ];
+    const UP_OLD = only(hunk("uploader"), "-");
+    const UP_TAIL = [
+      ``, ``,
+      `def upload_all(outbox: Path, client: ArchiveClient) -> int:`,
+      `    """Send everything that is pending. Returns how many files went."""`,
+      `    sent = 0`,
+      `    for path in pending(outbox):`,
+      `        upload(path, archive_id_for(path), client)`,
+      `        sent_marker(path).touch()`,
+      `        sent += 1`,
+      `    return sent`,
+    ];
+    const reply = (text) => /\?\s*$/.test(text);
+
+    /* ------------------------------------------------------------ moment: new */
+    const scenes = {};
+    scenes.new = function () {
+      const P = story.project, pulse = P.pulse;
+      S.title = P.name; S.sub = P.path; S.people = ["sonnet"]; S.clock = "10:41";
+      const doc = mkDoc("up", "almanac/sync/uploader.py", 1, [{ gap: "69 lines above", skip: 69 }, ...UP_HEAD, ...UP_OLD, ...UP_TAIL]);
+      S.files = ["up"]; S.doc = "up";
+      const todo = lineHas(doc, "TODO"); doc.focus = todo.k;
+      const slow = pulse.find((p) => p.kind === "slow"), left = pulse.find((p) => p.kind === "todo");
+      S.notes = [
+        { k: "today", who: "sonnet", head: "Today", tag: "from Sonnet", at: "", html: `<div class="b-facts">
+            <div class="b-fact">${mark("good")}<div><b>${esc(pulse[0].title)}</b><em>${esc(pulse[0].detail)}</em></div></div>
+            <div class="b-fact">${mark("good")}<div><b>${esc(pulse[1].title)}</b><em>${esc(pulse[1].detail)}</em></div></div>
+            <div class="b-fact">${mark("wait")}<div><b>${esc(slow.title)}</b><em>${esc(slow.detail)}</em></div></div></div>`,
+          acts: [{ label: "Look into it", main: true, fn() { ctx.go("solo"); } }] },
+        { k: "todo", who: "you", head: "A note you left here", at: "", ref: { doc: "up", a: todo.k, b: todo.k }, html: `<div class="b-quote">${esc(todo.text.trim())}</div>`,
+          acts: [{ label: "Start on this", fn() { select(todo.k); S.draft = left.start; renderFoot(); el.foot.querySelector(".b-ta").focus(); } }] },
+      ];
+      S.open = {};
+      S.onSend = () => { later(500, () => ctx.go("solo")); };
+    };
+    sides.new = function () {
+      const P = story.project;
+      el.side.innerHTML = `<div class="b-sec">Open here</div>${fileRowsPlain()}
+        <div class="b-sec">Earlier in ${esc(P.name)}</div>` + P.earlier.map((e, i) => `<button class="b-row${S.open[i] ? " is-open" : ""}" data-act="earlier" data-i="${i}"><span class="b-rn"><b>${esc(e.title)}</b><em>${S.open[i] ? esc(e.last) : esc(e.when)}</em></span><span class="b-avs">${e.with.map((w) => av(w, 16)).join("")}</span></button>`).join("");
+    };
+    function fileRowsPlain() { const doc = S.docs.up; return `<button class="b-row is-on" data-act="doc" data-doc="up"><span class="b-rn"><b>${esc(base(doc.path))}</b><em>${esc(dir(doc.path))}</em></span></button>`; }
+    acts.earlier = (b) => { S.open[b.dataset.i] = !S.open[b.dataset.i]; renderSide(); };
+
+    /* ------------------------------------------------------------ moment: solo */
+    scenes.solo = function () {
+      const T = SC.solo.turns, a = T[1];
+      S.title = SC.solo.title; S.people = ["sonnet"]; S.clock = "10:46"; S.when = "Applies from its next reply.";
+      const w = mkDoc("writer", D.writer.file, 1, hunk("writer"), "sonnet", { blocks: true });
+      mkDoc("wtest", D.writerTest.file, 41, hunk("writerTest"), "sonnet", { blocks: true });
+      S.files = ["writer", "wtest"]; S.doc = "writer";
+      const adds = w.lines.filter((l) => l.t === "+"), first = adds.find((l) => l.text.startsWith("def write_rows")), last = adds[adds.length - 1];
+      const total = a.finding.parts.reduce((s, p) => s + p.seconds, 0);
+      const paras = a.text.split("\n\n");
+      S.notes = [
+        { k: "q", who: "you", at: T[0].at, text: T[0].text },
+        { k: "find", who: "sonnet", at: a.at, title: esc(a.finding.label), html: `<div class="b-bar3">${a.finding.parts.map((p) => `<i style="flex:${p.seconds / total}"></i>`).join("")}</div>${a.finding.parts.map((p) => `<div class="b-part"><span>${esc(p.name)}</span><span>${p.seconds.toFixed(1)} s</span></div>`).join("")}<p style="margin-top:9px">${esc(paras[0])}</p>` },
+        { k: "why", who: "sonnet", at: a.at, ref: { doc: "writer", a: first.k, b: last.k }, text: paras[1] },
+        { k: "chk", who: "sonnet", at: a.at, head: "Checked", html: a.checks.map((c) => `<div class="b-check" title="${esc(c.detail)}">${mark("good")}<span>${esc(c.name)}</span><b>${esc(c.result)}</b></div>`).join("") },
+      ];
+      S.go = { label: "Keep", act: keepSolo };
+      soloFoot();
+      S.afterUndo = soloFoot;
+      S.step = 0;
+      S.suggest = { text: T[2].text, at: T[2].at, isNew: false };
+      S.onSend = soloSend;
+    };
+    function soloFoot() {
+      let a = 0, r = 0; S.files.forEach((k) => { const c = counts(S.docs[k]); a += c.a; r += c.r; });
+      const n = S.files.length;
+      S.sideFoot = `<b>${n} files · +${a} −${r}</b>${S.kept ? `Kept on ${SC.solo.change.branch}.` : SC.solo.change.state}`;
+      renderSide();
+    }
+    function keepSolo() { S.kept = !S.kept; S.go = S.kept ? { label: "Kept", done: true, act: keepSolo } : { label: "Keep", act: keepSolo }; renderBar(); soloFoot(); }
+    sides.solo = function () { el.side.innerHTML = fileRows(S.files, "In this change"); };
+    function soloSend(text, note, to, scripted) {
+      const T = SC.solo.turns, me = S.partner;
+      if (scripted && S.step === 0) {
+        S.step = 1; S.clock = T[3].at; S.live[me] = 1; renderBar();
+        const st = stage("safe", D.safeFlag.file, 12, [...hunk("safeFlag", 0), { gap: "17 lines", skip: 17 }, ...hunk("safeFlag", 1)], me, { blocks: true }), doc = st.doc;
+        mkDoc("ctest", "tests/cli/test_import_cmd.py", 18, [
+          [" ", `    def test_import_prints_how_many(self):`],
+          ["-", `        self.assertEqual(run_cli("import", SAMPLE), "1,440 readings imported\\n")`],
+          ["+", `        self.assertEqual(run_cli("import", str(SAMPLE)), "1,440 readings imported\\n")`],
+          [" ", ``],
+          ["+", `    def test_safe_flag_commits_every_row(self):`], ["+", `        with count_commits() as commits:`], ["+", `            run_cli("import", "--safe", str(SAMPLE))`], ["+", ``], ["+", `        self.assertEqual(commits.total, 1_440)`], ["+", ``],
+        ], me, { blocks: true });
+        later(900, () => {
+          S.files.push("safe"); openDoc("safe");
+          writer(doc, me, st.ops, { lead: 500, done() {
+            const wd = S.docs.writer, all = wd.lines.filter((l) => l.t === "+");
+            const def = all.find((l) => l.text.startsWith("def write_rows")), loop = all.find((l) => l.text.includes("batched(rows, BATCH_SIZE)"));
+            if (def) def.text = "def write_rows(conn: sqlite3.Connection, rows, safe: bool = False) -> int:";
+            if (loop) loop.text = "    for batch in batched(rows, 1 if safe else BATCH_SIZE):";
+            S.files.push("ctest"); soloFoot();
+            later(700, () => {
+              delete S.live[me]; renderBar();
+              const b = T[3];
+              addNote({ who: me, at: b.at, text: b.text, ref: { doc: "safe", a: lineHas(doc, '"--safe"').k, b: lineHas(doc, "    )").k } });
+              addNote({ who: me, at: b.at, head: "Checked", html: b.checks.map((c) => `<div class="b-check" title="${esc(c.detail)}">${mark("good")}<span>${esc(c.name)}</span><b>${esc(c.result)}</b></div>`).join("") });
+              S.clock = SC.solo.next.you.at; suggest(SC.solo.next.you.text);
+            });
+          } });
+        });
+        return;
+      }
+      if (scripted && S.step === 1) {
+        S.step = 2; if (!S.kept) keepSolo();
+        const offer = SC.solo.next.offer;
+        answer(S.partner, 1500, () => ({ at: offer.at, text: offer.text, acts: [
+          { label: offer.accept, main: true, fn() { ctx.go("team"); } },
+          { label: offer.decline, fn(n) { n.acts = [{ label: offer.accept, fn() { ctx.go("team"); } }]; renderNotes(); answer(S.partner, 1100, { text: "All right, the two of us. I will start with the progress file and show you each step in sync/uploader.py. You can bring in a team at any point." }); } },
+        ] }));
+        return;
+      }
+      const file = base(S.docs[S.doc].path);
+      answer(to, 1400, { text: reply(text)
+        ? `From what I have read, nothing else in this change touches that, and the tests cover it. Select the lines you mean in ${file} and I will go through them with you.`
+        : `I can do that. I will make the change in ${file}, run the tests again and show you the lines here before anything is kept.` });
+    }
+
+    /* ------------------------------------------------------------ moments still to come */
+    /* ------------------------------------------------------------ moment: team */
+    const NUM = ["No", "One", "Two", "Three", "Four", "Five"], N = SC.team.recipe[2].count;
+    const A_TOP = [`from pathlib import Path`, ``, `from requests_toolbelt import StreamingIterator`, `from requests_toolbelt.multipart import encoder`, ``, `from almanac.sync.client import ArchiveClient`, `from almanac.sync.progress import Progress`, `from almanac.sync.retry import MAX_ATTEMPTS, pause`];
+    const A_FN1 = [
+      `CHUNK_SIZE = 8 * 1024 * 1024`, ``, ``,
+      `def upload(path: Path, archive_id: str, client: ArchiveClient) -> None:`,
+      `    """Upload in chunks. Carry on after a dropped connection."""`,
+      `    progress = Progress.load(archive_id)`,
+      `    offset = client.bytes_received(archive_id)`,
+      `    size = path.stat().st_size`,
+      `    with path.open("rb") as file:`,
+      `        file.seek(offset)`,
+      `        while offset < size:`,
+      `            length = min(CHUNK_SIZE, size - offset)`,
+      `            body = StreamingIterator(length, file)`,
+    ];
+    const A_FN2 = [
+      `            for attempt in range(MAX_ATTEMPTS):`,
+      `                try:`,
+      `                    client.put_range(archive_id, start=offset, data=body)`,
+      `                    break`,
+      `                except ConnectionError:`,
+      `                    pause(attempt)`,
+      `            else:`,
+      `                raise UploadError(f"{archive_id}: gave up at byte {offset}")`,
+      `            offset += length`,
+      `            progress.confirm(offset)`,
+      `    client.finish(archive_id, sha256=file_digest(path))`,
+      `    progress.clear()`,
+    ];
+    const F_PLAIN = [...A_TOP, GAP, ...A_FN1, ...A_FN2];
+    const F_STEER = [`import http.client`, A_TOP[0], ``, A_TOP[5], A_TOP[6], A_TOP[7], GAP, ...A_FN1.slice(0, 8),
+      `    link = http.client.HTTPSConnection(client.host, timeout=30)`,
+      ...A_FN1.slice(8, 12),
+      `            chunk = file.read(length)`,
+      `            span = f"bytes {offset}-{offset + length - 1}/{size}"`,
+      A_FN2[0], A_FN2[1],
+      `                    link.request("PUT", client.path, chunk, {"Content-Range": span})`,
+      `                    link.getresponse().read()`,
+      A_FN2[3],
+      `                except (ConnectionError, http.client.HTTPException):`,
+      ...A_FN2.slice(5)];
+    const PROG_HEAD = [
+      `"""Where an upload has got to, kept on disk so a restart can carry on."""`, ``,
+      `import json`, `import os`, `from pathlib import Path`, ``,
+      `UPLOADS = Path(".almanac/uploads")`, ``, ``,
+      `class Progress:`,
+      `    """The last offset the server confirmed for one archive id."""`, ``,
+      `    def __init__(self, archive_id: str, offset: int = 0) -> None:`,
+      `        self.offset = offset`,
+      `        self._file = UPLOADS / f"{archive_id.replace('/', '-')}.json"`, ``,
+      `    @classmethod`,
+      `    def load(cls, archive_id: str) -> "Progress":`,
+      `        record = cls(archive_id)`,
+      `        return record.read_if_present()`, ``,
+    ];
+    const PROG_TAIL = [``,
+      `    def forget_after(self, have: int) -> None:`,
+      `        """Trust the server over our own record."""`,
+      `        self.offset = min(self.offset, have)`, ``,
+      `    def clear(self) -> None:`,
+      `        self._file.unlink(missing_ok=True)`,
+    ];
+    const B_TEST = [
+      `"""Uploads carry on from where the server says they stopped."""`, ``,
+      `import unittest`, ``,
+      `from almanac.sync.progress import Progress`,
+      `from almanac.sync.uploader import CHUNK, upload`,
+      `from tests.sync.fakes import ARCHIVE_ID, FakeArchive, station_file`, ``, ``,
+      `class ResumeTests(unittest.TestCase):`,
+      `    def setUp(self):`,
+      `        self.archive = FakeArchive()`,
+      `        self.path = station_file(size=3 * CHUNK)`, ``,
+      `    def test_resume_after_partial_chunk(self):`,
+      `        self.archive.drop_after(CHUNK + 3_145_728)`,
+      `        with self.assertRaises(ConnectionError):`,
+      `            upload(self.path, ARCHIVE_ID, self.archive)`, ``,
+      `        upload(self.path, ARCHIVE_ID, self.archive)`,
+      `        self.assertEqual(self.archive.resent_bytes, 3_145_728)`, ``,
+      `    def test_checksum_mismatch_resends_only_bad_chunk(self):`,
+      `        self.archive.corrupt_chunk(1)`,
+      `        upload(self.path, ARCHIVE_ID, self.archive)`,
+      `        self.assertEqual(self.archive.chunks_sent, [0, 1, 2, 1])`, ``,
+      `    def test_progress_file_survives_restart(self):`,
+      `        self.archive.drop_after(CHUNK)`,
+      `        with self.assertRaises(ConnectionError):`,
+      `            upload(self.path, ARCHIVE_ID, self.archive)`, ``,
+      `        self.assertEqual(Progress.load(ARCHIVE_ID).offset, CHUNK)`,
+    ];
+    const C_FN = [
+      `def upload(path: Path, archive_id: str, client: ArchiveClient) -> None:`,
+      `    """Send whatever the server does not have yet, one span at a time."""`,
+      `    size = path.stat().st_size`,
+      `    have = client.bytes_received(archive_id)`,
+      `    progress = Progress.load(archive_id)`, ``,
+      `    with path.open("rb") as file:`,
+      `        for span in spans(size, have):`,
+      `            file.seek(span.start)`,
+      `            data = file.read(span.end - span.start + 1)`,
+      `            client.put_range(archive_id, start=span.start, data=data)`,
+      `            progress.confirm(span.end)`, ``,
+      `    client.finish(archive_id, sha256=file_digest(path))`,
+      `    progress.clear()`,
+    ];
+    const C_CHUNKS = [
+      `"""Split a file into byte ranges for upload."""`, ``,
+      `from dataclasses import dataclass`, ``,
+      `CHUNK = 8 * 1024 * 1024`, ``, ``,
+      `@dataclass(frozen=True)`,
+      `class Span:`,
+      `    start: int`,
+      `    end: int  # inclusive, as Content-Range wants it`, ``, ``,
+      `def spans(size: int, have: int = 0) -> list[Span]:`,
+      `    """Every range still to send, given how many bytes the server has."""`,
+      `    out = []`,
+      `    start = have`,
+      `    while start < size:`,
+      `        end = min(start + CHUNK, size)`,
+      `        out.append(Span(start, end))`,
+      `        start = end`,
+      `    return out`,
+    ];
+    const UPGRADE = [`# Upgrading: resumable uploads`, ``, `If you run your own archive, nothing changes on the server.`, `Uploads now arrive as 8 MB chunks, sent with PUT and Content-Range,`, `which the archive already accepts.`, ``, `An interrupted upload carries on from the last byte the server has.`, `Progress is kept in .almanac/uploads/<id>.json until the upload finishes.`];
+
+    scenes.team = function () {
+      const T = SC.team, C = T.controls;
+      S.title = T.title; S.people = ["opus", "astra", "sonnet", "haiku", "sol"]; S.clock = T.clock.opensAt; S.calls = T.clock.calls; S.mins = 8;
+      S.when = "Applies from its next round."; S.partner = "opus"; S.planner = "opus"; S.live = { astra: 1, sol: 1 }; S.quiet = { opus: 1, haiku: 1, sonnet: 1 }; S.extra = [];
+      S.takes = {
+        a: { id: "a", name: "Take A", by: ["astra"], reviewer: "opus", round: 2, phase: "building", passed: 44, gen: 0, files: ["a:up"], size: "6 files · +262 −40 so far", review: "Opus, once the tests pass" },
+        b: { id: "b", name: "Take B", by: ["sonnet", "haiku"], reviewer: "astra", round: 2, phase: "sentback", passed: 47, gen: 0, files: ["b:up", "b:prog", "b:test"], size: "5 files · +208 −30", review: "Astra sent it back in round 1" },
+        c: { id: "c", name: "Take C", by: ["sol"], reviewer: "opus", round: 2, phase: "building", passed: 41, gen: 0, files: ["c:up", "c:chunks"], size: "4 files · +171 −22 so far", review: "Not yet: its tests fail" },
+      };
+      S.order = ["a", "b", "c"]; S.take = "a"; S.scope = "a";
+      const path = D.uploader.file, plus = (rows, t) => rows.map((x) => [t || "+", x]);
+      mkDoc("a:up", path, 1, [[" ", A_TOP[0]], [" ", ""], ["+", A_TOP[2]], ["+", A_TOP[3]], ["+", ""], [" ", A_TOP[5]], ["+", A_TOP[6]], ["+", A_TOP[7]], { gap: "82 lines", skip: 82 }, ...plus(UP_OLD, "-"), ...plus(A_FN1)], "astra", { take: "a", scope: "a", owner: "astra" });
+      mkDoc("b:up", path, 1, [{ gap: "85 lines above", skip: 85 }, ...hunk("uploader"), [" ", ""], [" ", UP_TAIL[2]], [" ", UP_TAIL[3]]], "sonnet", { take: "b", scope: "b", owner: "sonnet", mine: "sonnet" });
+      S.bfix = stage("b:prog", D.progressFix.file, 1, [...plus(PROG_HEAD, " "), ...hunk("progressFix"), ...plus(PROG_TAIL, " ")], "sonnet", { take: "b", scope: "b", owner: "sonnet", mine: "sonnet" });
+      mkDoc("b:test", "tests/sync/test_resume.py", 1, plus(B_TEST), "haiku", { take: "b", scope: "b", owner: "haiku", mine: "haiku" });
+      mkDoc("c:up", path, 1, [{ gap: "85 lines above", skip: 85 }, ...plus(UP_OLD, "-"), ...plus(C_FN)], "sol", { take: "c", scope: "c", owner: "sol" });
+      mkDoc("c:chunks", "almanac/sync/chunks.py", 1, plus(C_CHUNKS), "sol", { take: "c", scope: "c", owner: "sol" });
+      mkDoc("plan", "Plan", 1, T.plan.points.map((p) => [" ", p]), null, { kind: "plan", scope: "plan", owner: "opus" });
+      S.doc = "a:up";
+      const flagged = lineHas(S.docs["b:prog"], "write_text"), r1 = T.takes.a.rounds[0], rb = T.takes.b.rounds[0].review;
+      S.notes = [
+        { k: "req", who: "you", at: SC.solo.next.you.at, text: T.request, scope: null },
+        { k: "fail", who: "tests", head: "Tests · round 1", tag: `${r1.tests.passed} of ${N} pass`, at: "10:57", scope: "a",
+          html: r1.tests.failing.map((f) => `<div class="b-failed"><code>${esc(f.name)}</code><span>${esc(f.why)}</span></div>`).join("") + `<p class="b-small">Astra is on round 2 of ${T.recipe[4].limit}.</p>` },
+        { k: "rev", who: rb.by, at: "10:59", scope: "b", ref: { doc: "b:prog", a: flagged.k, b: flagged.k }, refWas: "progress.py, line 24", title: `${mark("back")}Sent back in round 1`, text: rb.says },
+        { k: "crounds", who: "tests", head: "Tests", tag: "Sol’s three rounds", at: "", scope: "c", html: cRounds([39, 41]) },
+      ];
+      S.suggest = steerOffer();
+      S.more = teamMore; S.onSend = teamSend; S.play = teamPlay;
+      S.doing = (who) => { const t = S.order.map((x) => S.takes[x]).find((x) => x.by.includes(who));
+        if (who === S.planner && !t) return "Wrote the plan. Reviews what the tests pass.";
+        return t ? `${t.by[0] === who ? "Builds" : "Writes the tests for"} ${t.name} · ${takeLabel(t)}` : AG[who].note; };
+      teamFoot(true);
+    };
+    const cRounds = (list, end) => list.map((p, i) => `<div class="b-part"><span>Round ${i + 1}</span><span>${p} of ${N}</span></div>`).join("") + (end ? `<p class="b-small">${esc(end)}</p>` : "");
+    function steerOffer() {
+      const C = SC.team.controls.steer;
+      return { text: C.text, kind: "steer", prepare() {
+        const d = S.docs["a:up"], l1 = lineHas(d, "import StreamingIterator"), l2 = lineHas(d, "multipart import encoder");
+        if (S.doc !== "a:up" || S.compare) pickTake("a", "a:up");
+        if (l1 && l2) { S.to = null; S.sel = { doc: "a:up", a: l1.k, b: l2.k }; el.code.scrollTop = 0; paintSel(); }
+      } };
+    }
+    function teamFoot(quiet) {
+      S.sideFoot = S.halted ? `<b>Stopped at ${S.clock}</b>${S.calls} model calls. Nothing is kept.` : S.outcome ? `<b>Finished ${S.clock} · took ${S.mins} min</b>${S.calls} model calls` : `<b>${S.clock} · ${S.mins} min so far</b>${S.calls} model calls`;
+      if (!quiet) el.sidefoot.innerHTML = S.sideFoot;
+    }
+    function takeLabel(t) {
+      if (t.phase === "chosen") return "Chosen";
+      if (t.phase === "passed") return S.outcome ? "Also passed" : `${N} of ${N}`;
+      if (t.phase === "stopped") return t.spent ? `Stopped after ${t.round} rounds` : "Stopped";
+      if (t.phase === "review") return "in review";
+      if (t.phase === "sentback") return "sent back";
+      if (t.phase === "fixing") return `round ${t.round} · fixing`;
+      if (t.phase === "starting") return "round 1";
+      return `round ${t.round} · ${t.passed} of ${N}`;
+    }
+    const takeMark = (t) => (t.phase === "chosen" || t.phase === "passed" ? mark("good") : t.phase === "stopped" ? `<span class="b-mark">${ic("stop", 12)}</span>` : t.phase === "testing" || t.phase === "review" ? spinner(t.phase === "review" ? t.reviewer : t.by[0]) : "");
+    const takeSays = (t) => (t.by.length > 1 ? `a pair: ${short(t.by[0])} builds, ${short(t.by[1])} writes the tests` : `${short(t.by[0])} builds alone`) + (t.next ? ", from its next round" : "") + (S.effortNext[t.by[0]] ? `. ${ctx.efforts.find((e) => e.id === S.effortNext[t.by[0]]).name} effort from its next round` : "");
+    const testsText = (t) => (t.phase === "testing" ? `${t.passed} of ${N} so far, round ${t.round}` : t.phase === "building" || t.phase === "fixing" || t.phase === "sentback" || t.phase === "starting" ? (t.id === "d" ? "Not run yet" : `${t.passed} of ${N} in ${t.id === "c" ? "this" : "the last"} round`) : `${t.passed} of ${N} pass`);
+    function paintTake(t) {
+      root.querySelectorAll(`[data-tl="${t.id}"]`).forEach((x) => { x.innerHTML = takeMark(t) + `<em>${esc(takeLabel(t))}</em>`; });
+      el.code.querySelectorAll(`[data-tt="${t.id}"]`).forEach((x) => { x.textContent = testsText(t); });
+    }
+    function takeChanged() { renderStrip(); renderSide(); renderBar(); if (S.compare) renderCode(); }
+    strips.team = function () {
+      const many = S.order.length > 3;
+      return `<div class="b-takes">${S.order.map((id) => { const t = S.takes[id], on = S.take === id && !S.compare && (S.docs[S.doc] || {}).take === id;
+        return `<div class="b-take${on ? " is-on" : ""}${t.fresh ? " is-new" : ""}" role="button" data-act="take" data-take="${id}"><b>${id.toUpperCase()}</b><span class="b-avs">${t.by.map((w) => av(w, 16)).join("")}</span><span class="b-tstat${many && !on ? " is-short" : ""}" data-tl="${id}">${takeMark(t)}<em>${esc(takeLabel(t))}</em></span>${on ? `<button class="b-tmenu" data-act="takemenu" data-take="${id}" title="${t.name}">${ic("down", 12)}</button>` : ""}</div>`; }).join("")}</div>
+        <button class="b-btn${S.compare ? " is-on" : ""}" data-act="compare">${ic("cols", 14)}Compare</button>`;
+    };
+    sides.team = function () {
+      const T = SC.team.recipe, t = S.takes[S.take], who = (role, list, extra) => `<button class="b-who" data-act="who" data-role="${role}"${extra || ""} title="Change who does this">${list.map((w) => av(w, 18)).join("")}</button>`;
+      el.side.innerHTML = `<div class="b-steps"><div class="b-sec">Steps</div>
+        <div class="b-step${S.doc === "plan" ? " is-on" : ""}" role="button" data-act="plan"><span class="b-sn">1</span><span class="b-rn"><b>${T[0].label}</b></span>${who("plan", [S.planner])}</div>
+        <div class="b-step"><span class="b-sn">2</span><span class="b-rn"><b>${NUM[S.order.length]} try it separately</b></span></div>
+        ${S.order.map((id) => { const x = S.takes[id]; return `<div class="b-step is-take${S.take === id && (S.docs[S.doc] || {}).take === id && !S.compare ? " is-on" : ""}" role="button" data-act="take" data-take="${id}"><span class="b-rn"><b>${x.name}</b><em>${esc(takeSays(x))}</em></span>${who("take", x.by, ` data-take="${id}"`)}</div>`; }).join("")}
+        ${S.order.length < 4 && !S.outcome && !S.halted ? `<button class="b-step is-add is-in" data-act="addtake">${ic("plus", 12)}Add a take</button>` : ""}
+        <div class="b-step" role="button" data-act="tests" title="${esc(T[2].command)}"><span class="b-sn">3</span><span class="b-rn"><b>The tests pick</b><em>${T[2].count} tests, ${T[4].says}</em></span></div>
+        <div class="b-step"><span class="b-sn">4</span><span class="b-rn"><b>The other family reviews</b><em>${t.name}: ${short(t.reviewer)}${t.reviewNext ? ", from the next round" : ""}</em></span>${who("review", [t.reviewer])}</div>
+        ${S.extra.map((x, i) => `<div class="b-step${x.doc && S.doc === x.doc ? " is-on" : ""}"${x.doc ? ` role="button" data-act="doc" data-doc="${x.doc}"` : ""} title="${esc(x.text)}"><span class="b-sn">${5 + i}</span><span class="b-rn"><b>${esc(x.text)}</b><em>${x.doc ? (x.done ? `${short(x.who)} wrote it. Click to read.` : `${short(x.who)} is writing it`) : `${short(x.who)} starts when a take is chosen.`}</em></span>${who("step", [x.who], ` data-i="${i}"`)}</div>`).join("")}
+        <button class="b-step is-add" data-act="addstep">${ic("plus", 12)}Add a step</button></div>
+        <div class="b-filesec">${fileRows(t.files, `Files in ${t.name}`)}</div>`;
+    };
+    function pickTake(id, key) { const t = S.takes[id]; S.take = id; openDoc(key || t.cur || t.files[0]); }
+    acts.take = (b) => pickTake(b.dataset.take);
+    acts.plan = () => openDoc("plan");
+    acts.tests = (b) => { const T = SC.team.recipe; openPop(b, `<div class="b-ptext"><b>The tests pick</b>The ${T[2].count} tests in tests/sync decide. A take that passes them all goes to review. A take gets ${T[4].says}; after that it stops.</div>`, {}, { side: "right", w: 250 }); };
+    acts.takemenu = (b) => { const t = S.takes[b.dataset.take], list = takeExtras(t);
+      openPop(b, list.map((x, i) => `<button class="b-prow${x.bad ? " is-bad" : ""}" data-act="x" data-i="${i}"><b>${esc(x.label)}</b></button>`).join(""), { x(el2) { const x = list[+el2.dataset.i]; closePop(); x.act(root.querySelector(`.b-take[data-take="${t.id}"]`) || b); } }, { w: 190 }); };
+    function takeExtras(t) {
+      const list = [{ label: "Show its files", act() { pickTake(t.id); } }];
+      if (t.phase === "stopped" || S.halted) return list;
+      list.unshift(t.by.length > 1 ? { label: "Work alone", act() { t.next = true; t.by = [t.by[0]]; takeChanged(); } }
+        : { label: "Add a partner", act(anchor) { chooser(anchor, { title: `Who joins ${short(t.by[0])} on ${t.name}`, current: () => t.by.slice(1), closeOnPick: true, side: anchor.classList.contains("b-who") ? "right" : "",
+            pick(who) { if (who === t.by[0]) return; t.by = [t.by[0], who]; t.next = true; delete S.quiet[who]; takeChanged(); } }); } });
+      list.push({ label: "Stop this take", bad: true, act() { stopTake(t); } });
+      return list;
+    }
+    acts.who = (b) => {
+      const role = b.dataset.role;
+      if (role === "plan") return chooser(b, { title: "Who plans", side: "right", current: () => [S.planner], effort: () => S.planner, when: "Applies to the next plan.",
+        pick(who) { S.planner = who; renderSide(); }, pickNote: () => (S.planner === "opus" ? "" : `${short(S.planner)} writes the next plan. This one stays.`) });
+      if (role === "review") { const t = S.takes[S.take]; return chooser(b, { title: `Who reviews ${t.name}`, side: "right", current: () => [t.reviewer], effort: () => t.reviewer, when: S.when,
+        pick(who) { t.reviewNext = who !== t.reviewer || t.reviewNext; t.reviewer = who; renderSide(); if (S.compare) renderCode(); }, pickNote: () => (t.reviewNext ? `${short(t.reviewer)} reviews ${t.name} from the next round.` : "") }); }
+      if (role === "step") { const x = S.extra[+b.dataset.i]; return chooser(b, { title: "Who does this step", side: "right", current: () => [x.who], closeOnPick: true, pick(who) { x.who = who; renderSide(); } }); }
+      const t = S.takes[b.dataset.take];
+      chooser(b, { title: `Who builds ${t.name}`, side: "right", current: () => [t.by[0]], effort: () => t.by[0], when: S.when, changed: () => renderSide(), extra: () => takeExtras(t).filter((x) => x.label !== "Show its files"),
+        pick(who) { if (who === t.by[0]) return; const was = t.by[0]; t.by = [who, ...t.by.slice(1).filter((w) => w !== who)]; t.next = true; t.took = `${short(who)} takes over from ${short(was)} at the next round. What is written so far stays.`; takeChanged(); },
+        pickNote: () => t.took || "" });
+    };
+    acts.addtake = (b) => chooser(b, { title: "Who builds Take D", side: "right", current: () => [], closeOnPick: true, pick(who) {
+      const t = (S.takes.d = { id: "d", name: "Take D", by: [who], reviewer: AG[who].family === "Claude" ? "astra" : "opus", round: 1, phase: "starting", passed: 0, gen: 0, files: ["d:up"], size: "Nothing yet", review: "Not yet", late: true, fresh: true });
+      S.order.push("d");
+      const st = stage("d:up", D.uploader.file, 1, [{ gap: "85 lines above", skip: 85 }, ...hunk("uploader"), [" ", ""], [" ", UP_TAIL[2]], [" ", UP_TAIL[3]]], who, { take: "d", scope: "d", owner: who });
+      S.live[who] = 1; delete S.quiet[who]; takeChanged(); t.fresh = false;
+      t.w = writer(st.doc, who, st.ops, { lead: 2500, gap: 1500, cps: 2, stay: true });
+    } });
+    acts.addstep = (b) => {
+      const C = SC.team.controls.addTask; let who = C.to, text = C.text;
+      const draw = () => `<div class="b-ptitle">A step for after a take is chosen</div><textarea class="b-pin1" aria-label="What the step does"></textarea><div class="b-ptitle">Give it to</div>
+        <div class="b-pavs">${Object.keys(AG).map((id) => `<button data-act="w" data-who="${id}" class="${id === who ? "is-on" : ""}" style="${hue(id)}">${av(id, 24)}</button>`).join("")}<span>${AG[who].name}</span></div>
+        <div class="b-pbtns"><button class="b-btn" data-act="cancel">Cancel</button><button class="b-btn is-main" data-act="add">Add step</button></div>`;
+      const fill = () => { pop.node.querySelector("textarea").value = text; };
+      if (openPop(b, draw(), { w(x) { text = pop.node.querySelector("textarea").value; who = x.dataset.who; pop.node.innerHTML = draw(); fill(); }, cancel: closePop,
+        add() { text = pop.node.querySelector("textarea").value.trim(); if (!text) return; const x = { text, who }; S.extra.push(x); closePop(); renderSide(); if (S.outcome) runExtra(x); } }, { side: "right", w: 320 })) fill();
+    };
+    function runExtra(x) {
+      if (x.doc || S.halted) return;
+      const scripted = x.text === SC.team.controls.addTask.text, key = "x:" + S.extra.indexOf(x);
+      const doc = mkDoc(key, scripted ? "docs/upgrading.md" : "docs/notes.md", 1, [], x.who, { raw: true, scope: "x", owner: x.who });
+      x.doc = key; S.live[x.who] = 1; delete S.quiet[x.who]; renderBar(); renderSide();
+      writer(doc, x.who, (scripted ? UPGRADE : [`# ${x.text}`, ``, `Started when a take was chosen.`]).map((t, i) => (i ? { text: t } : { text: t, top: true })), { lead: 800, gap: 500, done() { x.done = true; delete S.live[x.who]; renderBar(); renderSide(); } });
+    }
+    acts.compare = () => {
+      if (S.compare) { S.compare = null; root.classList.remove("is-wide"); }
+      else { const other = S.take === "a" ? "b" : "a"; S.compare = [S.take, other].sort(); S.sel = null; root.classList.add("is-wide"); }
+      renderStrip(); renderSide(); renderCode(true); renderFoot(); later(360, drawWire);
+    };
+    acts.cmppick = (b) => { const side = +b.dataset.side;
+      openPop(b, S.order.map((id) => { const t = S.takes[id]; return `<button class="b-prow" data-act="p" data-take="${id}"><span class="b-avs">${t.by.map((w) => av(w, 18)).join("")}</span><span><b>${t.name}</b><em>${esc(takeLabel(t))}</em></span>${S.compare[side] === id ? ic("check", 14) : ""}</button>`; }).join(""),
+        { p(x) { const id = x.dataset.take; if (S.compare[1 - side] === id) S.compare[1 - side] = S.compare[side]; S.compare[side] = id; closePop(); renderCode(true); } }, { w: 230 }); };
+    acts.choose = (b) => { const t = S.takes[b.dataset.take]; S.order.forEach((id) => { if (S.takes[id].phase === "chosen") S.takes[id].phase = "passed"; }); t.phase = "chosen"; S.chosen = t.id; S.outcome = true;
+      S.go = { label: `Keep ${t.name}`, act: keepTeam }; teamFoot(); takeChanged(); offerNight(); };
+    views.compare = function () {
+      const [x, y] = S.compare.map((id) => S.takes[id]);
+      const body = (t) => { const d = S.docs[t.id + ":up"]; number(d); return d.lines.slice(d.lines.findIndex((l) => l.t === "gap") + 1).filter((l) => l.t === "+"); };
+      const L = body(x), R = body(y), key = (l, s) => (l.text.trim() ? l.text : s + l.k);
+      const pairs = lcs(L.map((l) => key(l, "L")), R.map((l) => key(l, "R"))), rows = [];
+      let i = 0, j = 0;
+      const flush = (ie, je) => { while (i < ie || j < je) rows.push([i < ie ? L[i++] : null, j < je ? R[j++] : null, false]); };
+      for (const [pi, pj] of pairs) { flush(pi, pj); rows.push([L[i++], R[j++], true]); }
+      flush(L.length, R.length);
+      const own = (r, s) => Boolean(r && r[s] && !r[2] && r[s].text.trim());
+      const cell = (t, r, s, n) => { const ln = r[s], d = S.docs[t.id + ":up"];
+        if (!ln) return `<div class="b-cl is-void"></div>`;
+        const o = own(r, s);
+        return `<div class="b-cl${o ? " is-own" + (own(rows[n - 1], s) ? "" : " is-top") + (own(rows[n + 1], s) ? "" : " is-end") : r[2] ? " is-same" : ""}" data-k="${ln.k}" style="${hue(ln.by || t.by[0])}"><span class="b-no">${ln._no}</span><span class="b-tx">${textHtml(d, ln)}</span></div>`; };
+      const canChoose = (t) => t.phase === "passed" && !S.kept && !S.halted;
+      const head = (t, s) => `<div class="b-cmpcol"><div class="b-cmpt"><span class="b-avs">${t.by.map((w) => av(w, 20)).join("")}</span><button class="b-pick" data-act="cmppick" data-side="${s}">${t.name}${ic("down", 12)}</button><span class="b-gap"></span>${
+        canChoose(t) ? `<button class="b-btn" data-act="choose" data-take="${t.id}">Choose this take</button>` : `<span class="b-state" data-tl="${t.id}">${takeMark(t)}<em>${esc(takeLabel(t))}</em></span>`}</div>
+        <dl class="b-cmpf"><dt>Tests</dt><dd data-tt="${t.id}">${esc(testsText(t))}</dd><dt>Size</dt><dd>${esc(t.size)}</dd><dt>Review</dt><dd>${esc(t.review)}</dd></dl></div>`;
+      el.code.innerHTML = `<div class="b-cmp"><div class="b-cmph">${head(x, 0)}${head(y, 1)}</div>
+        <div class="b-file b-cmpfile"><span>${esc(dir(D.uploader.file))}/<b>${esc(base(D.uploader.file))}</b></span><span class="b-here">Tinted lines are in one take only. Plain lines are the same in both.</span></div>
+        ${rows.map((r, n) => `<div class="b-cmprow">${cell(x, r, 0, n)}${cell(y, r, 1, n)}</div>`).join("")}</div>`;
+    };
+    views.plan = function (doc) {
+      const P = SC.team.plan, T = SC.team.recipe;
+      number(doc);
+      el.code.innerHTML = `<div class="b-plan"><div class="b-plh">${av(P.by, 22)}<span>${AG[P.by].name} · ${ctx.efforts.find((e) => e.id === P.effort).name} · took ${P.took}</span></div>
+        <h1>The plan</h1><p class="b-req">${esc(SC.team.request)}</p>
+        ${doc.lines.map((ln) => `<div class="b-point" data-k="${ln.k}"><span>${ln._no}</span><p>${esc(ln.text)}</p></div>`).join("")}
+        <p class="b-then">Then ${T[1].says}, ${T[2].says}, ${T[3].says}, ${T[4].says}.</p></div>`;
+    };
+
+    /* what happens by itself, from 11:01 */
+    const flow = (t, ms, fn) => { const g = t.gen; return later(ms, () => { if (t.gen === g && t.phase !== "stopped" && !S.halted) fn(); }); };
+    function runTests(t, target, done) {
+      const g = t.gen; t.phase = "testing"; t.passed = 0; takeChanged();
+      const id = tick(140, () => {
+        if (t.gen !== g || t.phase !== "testing") return ctx.cancel(id);
+        t.passed = Math.min(target, t.passed + 2); paintTake(t);
+        if (t.passed >= target) { ctx.cancel(id); flow(t, 500, done); }
+      });
+    }
+    function teamPlay() {
+      const A = S.takes.a, d = S.docs["a:up"];
+      A.w = writer(d, "astra", morph(d, F_PLAIN), { lead: 2400, gap: 1000, cps: 2, stay: true, done: aBuilt });
+      let n = 0;
+      tick(5000, () => { if (S.outcome || S.halted || n >= 5) return; n++; S.clock = "11:0" + (1 + n); S.mins = 8 + n; S.calls = [11, 12, 13, 15, 16, 18][n]; teamFoot(); });
+      flow(S.takes.b, 4200, bFix); flow(S.takes.c, 5600, cTwo);
+    }
+    function aBuilt() {
+      const A = S.takes.a; if (A.phase === "stopped") return;
+      A.size = "6 files · +287 −40";
+      flow(A, 1300, () => runTests(A, N, () => {
+        A.phase = "review"; A.review = `${short(A.reviewer)} is reading it`; S.live[A.reviewer] = 1; delete S.live.astra; S.quiet.astra = 1; takeChanged();
+        flow(A, 3200, () => {
+          const r = SC.team.takes.a.rounds[1].review;
+          A.phase = "passed"; A.review = `${short(A.reviewer)} approved. ${A.steered ? "Correct and well tested." : r.says.split(". ").slice(0, 1).join("") + "."} 75 lines longer than it needs to be.`;
+          delete S.live[A.reviewer]; S.quiet[A.reviewer] = 1;
+          addNote({ who: A.reviewer, scope: "a", title: `${mark("good")}Approved in round 2`, text: r.says });
+          takeChanged(); settle();
+        });
+      }));
+    }
+    function bFix() {
+      const B = S.takes.b, st = S.bfix;
+      B.phase = "fixing"; S.live.sonnet = 1; delete S.quiet.sonnet; takeChanged();
+      B.w = writer(st.doc, "sonnet", st.ops, { lead: 500, done() {
+        if (B.phase === "stopped") return;
+        B.size = "5 files · +212 −31"; delete S.live.sonnet; S.quiet.sonnet = 1;
+        flow(B, 900, () => runTests(B, N, () => {
+          B.phase = "review"; B.review = `${short(B.reviewer)} is reading the fix`; S.live[B.reviewer] = 1; takeChanged();
+          flow(B, 3600, () => {
+            const r = SC.team.takes.b.rounds[1].review, n = S.notes.find((x) => x.k === "rev"), adds = st.doc.lines.filter((l) => l.t === "+");
+            B.phase = "passed"; B.review = `${short(B.reviewer)} approved after one fix`;
+            if (B.reviewer !== "astra" || S.takes.a.phase !== "building") { delete S.live[B.reviewer]; }
+            if (n) { n.who = B.reviewer; n.title = `${mark("good")}Approved in round 2`; n.text = r.says; n.at = S.clock; n.isNew = true; n.refWas = null; n.ref = { doc: "b:prog", a: adds[0].k, b: adds[adds.length - 1].k }; }
+            renderNotes(); takeChanged(); if (showing(st.doc)) renderCode(); settle();
+          });
+        }));
+      } });
+    }
+    function swapLine(t, key, has, text, done) {
+      const d = S.docs[key], ln = lineHas(d, has); if (!ln) return done && done();
+      const before = d.lines[d.lines.indexOf(ln) - 1];
+      t.w = writer(d, t.by[0], [{ rem: ln.k, pause: 500 }, { text, after: before.k }], { at: ln.k, lead: 1200, stay: true, done });
+    }
+    function cTwo() {
+      const Cc = S.takes.c;
+      swapLine(Cc, "c:chunks", "end = min(start + CHUNK, size)", `        end = min(start + CHUNK, size) - 1`, () => flow(Cc, 5200, () => {
+        Cc.round = 3; takeChanged();
+        swapLine(Cc, "c:chunks", "        start = end", `        start = end + 1`, () => flow(Cc, 5200, () => runTests(Cc, 43, () => {
+          Cc.phase = "stopped"; Cc.spent = true; Cc.size = "4 files · +173 −22"; Cc.review = "Not reviewed: 4 tests still fail"; delete S.live.sol; S.quiet.sol = 1; if (Cc.w) Cc.w.stop();
+          const n = S.notes.find((x) => x.k === "crounds"); if (n) { n.html = cRounds([39, 41, 43], SC.team.takes.c.result.why); n.isNew = true; }
+          renderNotes(); takeChanged(); settle();
+        })));
+      }));
+    }
+    function steerA() {
+      const A = S.takes.a, d = S.docs["a:up"], redo = A.phase !== "building";
+      A.gen++; if (A.w) A.w.stop();
+      A.steered = true; A.phase = "building"; if (redo) A.passed = N; A.review = "Opus, once the tests pass"; S.live.astra = 1; delete S.quiet.astra;
+      takeChanged();
+      A.w = writer(d, "astra", morph(d, F_STEER), { lead: 900, gap: 320, stay: true, done: aBuilt });
+    }
+    function stopTake(t) {
+      t.gen++; t.phase = "stopped"; if (t.w) t.w.stop();
+      S.docs[t.files[0]].carets = []; t.files.forEach((k) => { S.docs[k].carets = []; });
+      t.review = `Stopped by you at ${S.clock}`; t.by.forEach((w) => { if (!S.order.some((id) => S.takes[id] !== t && S.takes[id].phase !== "stopped" && S.takes[id].by.includes(w))) { delete S.live[w]; S.quiet[w] = 1; } });
+      takeChanged(); renderCode(); settle();
+    }
+    function teamMore(b) {
+      openPop(b, S.halted || S.outcome ? `<button class="b-prow" data-act="again"><b>Run it again from the plan</b></button>` : `<button class="b-prow is-bad" data-act="ask"><b>Stop everything</b></button>`, {
+        again() { closePop(); show("team", {}); },
+        ask() { pop.node.innerHTML = `<div class="b-ptext"><b>Stop every take?</b>What they have written stays here to read. Nothing is kept.</div><div class="b-pbtns"><button class="b-btn" data-act="cancel">Carry on</button><button class="b-btn is-stop" data-act="stop">Stop everything</button></div>`; },
+        cancel: closePop,
+        stop() { closePop(); S.halted = true; S.order.forEach((id) => { const t = S.takes[id]; if (t.phase !== "passed" && t.phase !== "chosen") { t.gen++; t.phase = "stopped"; if (t.w) t.w.stop(); t.files.forEach((k) => { S.docs[k].carets = []; }); } });
+          S.live = {}; S.people.forEach((w) => { S.quiet[w] = 1; }); S.suggest = null; teamFoot(); takeChanged(); renderCode(); renderFoot(); },
+      }, { side: "end", w: 250 });
+    }
+    function settle() {
+      if (S.outcome || S.halted) return;
+      const T = S.takes;
+      if (S.order.some((id) => !T[id].late && T[id].phase !== "passed" && T[id].phase !== "stopped")) return;
+      later(1500, () => {
+        if (S.outcome || S.halted) return;
+        const O = SC.team.outcome, pick = T.b.phase === "passed" ? "b" : T.a.phase === "passed" ? "a" : null;
+        S.clock = O.at; S.mins = 14; S.calls = O.calls; S.live = {}; S.people.forEach((w) => { S.quiet[w] = 1; });
+        S.order.forEach((id) => { const t = T[id]; if (t.late && t.phase !== "stopped") { t.gen++; t.phase = "stopped"; if (t.w) t.w.stop(); t.review = "Stopped: another take was chosen"; S.docs[t.files[0]].carets = []; } });
+        if (!pick) { S.halted = true; addNote({ who: "opus", scope: null, text: "Nothing was chosen. Every take stopped before it passed the tests and a review. You can run it again from the plan." }); teamFoot(); takeChanged(); return; }
+        S.outcome = true; S.chosen = pick; T[pick].phase = "chosen";
+        const story2 = pick === "b" && T.a.phase === "passed" && T.c.spent;
+        addNote({ who: "opus", scope: null, title: `${mark("good")}${T[pick].name} is chosen`, text: story2 ? `${O.says.replace(/^Take B is chosen\. /, "")}\n\n${O.alternatives}` : `It passed all ${N} tests and its review. ${T[pick].size.replace(" so far", "")}.`,
+          acts: [{ label: `Show ${T[pick].name}`, fn() { pickTake(pick, pick + ":up"); } }, { label: "Compare with the others", fn() { if (!S.compare) { S.take = pick; acts.compare(); } } }] });
+        S.go = { label: `Keep ${T[pick].name}`, act: keepTeam };
+        teamFoot(); takeChanged(); offerNight(); S.extra.forEach(runExtra);
+      });
+    }
+    function offerNight() { const y = SC.team.next.you; if (S.nightAsked) return; suggest(S.chosen === "b" ? y.text : y.text.replace("Take B", S.takes[S.chosen].name), { kind: "night", general: true, at: y.at, prepare() { S.to = "opus"; } }); }
+    function keepTeam() { if (S.kept) return; S.kept = true; S.go = { label: `Kept ${S.takes[S.chosen].name}`, done: true, act() {} }; renderBar(); el.sidefoot.innerHTML = S.sideFoot = `<b>Kept on ${SC.team.outcome.branch}</b>${SC.team.outcome.files} files · +${SC.team.outcome.added} −${SC.team.outcome.removed}`; if (S.compare) renderCode(); }
+    function teamSend(text, note, to, scripted) {
+      const C = SC.team.controls, T = S.takes;
+      if (scripted && scripted.kind === "night") {
+        S.nightAsked = true; keepTeam();
+        const o = SC.team.next.offer, lim = SC.night.limits;
+        answer("opus", 1900, () => ({ at: o.at, scope: null, text: o.text, acts: [{ label: o.accept, main: true, fn() { ctx.go("night"); } }, { label: o.alt, fn() { ctx.go("night"); } }],
+          html: `<p>${esc(o.text.split(" I stop at ")[0])}</p><div class="b-limits"><span>Until</span><b>${lim.until}</b><span>Model calls</span><b>up to ${lim.calls}</b><span>Rounds</span><b>${lim.rounds} for each package</b><span>Asks first</span><b>${lim.ask.join(" and ")}</b></div>` }), null);
+        return;
+      }
+      const take = S.order.map((id) => T[id]).find((t) => t.by.includes(to) && t.id === S.scope) || S.order.map((id) => T[id]).find((t) => t.by.includes(to));
+      const off = S.halted || (take && take.phase === "stopped");
+      if (off) { note.receipt = take && !S.halted ? `Not delivered: ${take.name} is stopped.` : "Not delivered: everything is stopped."; renderNotes(); return; }
+      const d = S.docs["a:up"], dep = lineHas(d, "requests_toolbelt");
+      const steer = to === "astra" && dep && ((scripted && scripted.kind === "steer") || (note.ref && note.ref.doc === "a:up" && refLines(d, note.ref).some((l) => l.text.includes("requests_toolbelt"))));
+      note.receipt = `Delivered · ${short(to)} will read this at its next step.`; renderNotes();
+      later(2600, () => {
+        note.receipt = `Read at ${S.clock}`; note.read = true; renderNotes();
+        if (steer) { answer("astra", 1100, { text: C.steer.reply }, "a"); steerA(); return; }
+        answer(to, 1300, { text: to === S.planner && !take ? "Noted. I will add that to the plan, and each take picks it up from its next round."
+          : reply(text) ? `In ${take ? take.name : "this work"} I am at: ${S.doing(to).split(" · ").pop()}. Select the lines you mean and I will explain them.`
+          : `Understood. I will work that into ${take ? take.name : "the plan"} from my next step.` }, note.scope);
+      });
+    }
+    /* ------------------------------------------------------------ moments: night and morning */
+    // [file, import, class, fixture, fixture value, first test, its body, left, right, second test, error, its call]
+    const PKT = {
+      ingest: ["test_reader.py", "from almanac.ingest.reader import read_station_file", "ReaderTests", "sample", `SAMPLES / "station-0417.csv"`, "reads_every_row", "rows = list(read_station_file($))", "len(rows)", "1_440", "rejects_a_file_without_a_header", "ValueError", `list(read_station_file(SAMPLES / "no-header.csv"))`],
+      store: ["test_writer.py", "from almanac.store.writer import open_store, write_rows", "WriterTests", "conn", `open_store(":memory:")`, "writes_every_row", "written = write_rows($, three_rows())", "written", "3", "rejects_a_row_without_a_value", "sqlite3.IntegrityError", "write_rows($, [bad_row()])"],
+      qc: ["test_filters.py", "from almanac.qc.filters import drop_spikes", "FilterTests", "readings", `load_readings("station-0388.csv")`, "keeps_night_readings", "kept = drop_spikes($)", "len(kept)", "1_436", "rejects_an_unknown_quantity", "KeyError", `drop_spikes($, quantity="glare")`],
+      sync: ["test_uploader.py", "from almanac.sync.uploader import UploadError, pending, upload_all", "UploaderTests", "outbox", `make_outbox("0417_2026-12-13.csv.gz")`, "lists_what_is_pending", "files = pending($)", "len(files)", "1", "gives_up_on_a_refused_file", "UploadError", "upload_all($, RefusingClient())"],
+      export: ["test_csv.py", "from almanac.export.csv import export_day", "ExportTests", "store", "sample_store()", "writes_one_row_per_reading", `text = export_day($, "2026-12-13")`, "len(text.splitlines())", "1_441", "rejects_a_day_with_no_readings", "LookupError", `export_day($, "1999-01-01")`],
+      api: ["test_stations.py", "from almanac.api.app import create_app", "StationTests", "client", "create_app(sample_store()).test_client()", "lists_every_station", `reply = $.get("/stations")`, "reply.status_code", "200", "rejects_a_bad_station_id", "ValueError", `$.get("/stations/04x7")`],
+      auth: ["test_tokens.py", "from almanac.auth.tokens import check, issue", "TokenTests", "token", `issue("station-0417", days=1)`, "accepts_its_own_token", "who = check($)", "who", `"station-0417"`, "rejects_a_changed_token", "PermissionError", `check($ + "x")`],
+      config: ["test_load.py", "from almanac.config import load_config", "ConfigTests", "path", `SAMPLES / "almanac.toml"`, "reads_the_chunk_size", "config = load_config($)", "config.chunk_mb", "8", "rejects_an_unknown_key", "KeyError", `load_config(SAMPLES / "typo.toml")`],
+      schedule: ["test_plan.py", "from almanac.schedule.plan import next_run", "PlanTests", "now", "datetime(2026, 12, 13, 23, 50)", "runs_after_midnight", "when = next_run($)", "when.hour", "0", "rejects_an_interval_it_cannot_read", "ValueError", `next_run($, every="soon")`],
+      stations: ["test_registry.py", "from almanac.stations.registry import find, load_registry", "RegistryTests", "registry", `load_registry(SAMPLES / "stations.json")`, "finds_a_station_by_number", `station = find($, "0417")`, "station.name", `"Ridge North"`, "rejects_an_unknown_station", "LookupError", `find($, "9999")`],
+      alerts: ["test_rules.py", "from almanac.alerts.rules import due", "RuleTests", "clock", `FrozenClock("2026-12-13T06:00")`, "warns_after_six_quiet_hours", "alerts = due(quiet_station(), $)", "len(alerts)", "1", "rejects_a_rule_without_a_limit", "ValueError", "due(quiet_station(), $, limit=None)"],
+      plots: ["test_daily.py", "from almanac.plots.daily import render_day", "DailyTests", "readings", `load_readings("station-0417.csv")`, "draws_one_line_per_quantity", "figure = render_day($)", "len(figure.lines)", "4", "rejects_an_empty_day", "ValueError", "render_day([])"],
+    };
+    function pkRows(name, tests) {
+      const [, imp, cls, fx, val, t1, body, lhs, rhs, t2, exc, call] = PKT[name], me = (s) => s.replace(/\$/g, "self." + fx), bare = (s) => s.replace(/\$/g, fx);
+      const rows = [["-", "import unittest"], ["+", "import pytest"], [" ", ""], [" ", imp], [" ", ""], [" ", ""],
+        ["-", `class ${cls}(unittest.TestCase):`], ["-", `    def setUp(self):`], ["-", `        self.${fx} = ${val}`], ["-", ``],
+        ["-", `    def test_${t1}(self):`], ["-", `        ${me(body)}`], ["-", `        self.assertEqual(${lhs}, ${rhs})`], ["-", ``],
+        ["-", `    def test_${t2}(self):`], ["-", `        with self.assertRaises(${exc}):`], ["-", `            ${me(call)}`],
+        ["+", `@pytest.fixture`], ["+", `def ${fx}():`], ["+", `    return ${val}`], ["+", ``], ["+", ``],
+        ["+", `def test_${t1}(${fx}):`], ["+", `    ${bare(body)}`], ["+", `    assert ${lhs} == ${rhs}`], ["+", ``], ["+", ``],
+        ["+", `def test_${t2}(${call.includes("$") ? fx : ""}):`], ["+", `    with pytest.raises(${exc}):`], ["+", `        ${bare(call)}`]];
+      if (tests) rows.push({ gap: `${tests - 2} more tests, converted the same way`, skip: 0 });
+      return rows;
+    }
+    const TABLES = [
+      [" ", `"""Conversion tables between the units stations report in."""`], [" ", ``], [" ", `import json`], [" ", `from importlib import resources`], [" ", ``],
+      [" ", `CACHE: dict[tuple[str, str], float] = {}`], [" ", ``], [" ", ``],
+      [" ", `def load() -> None:`], [" ", `    """Read every table in almanac/units/data into CACHE."""`],
+      [" ", `    for table in resources.files("almanac.units.data").iterdir():`],
+      [" ", `        for source, target, factor in json.loads(table.read_text()):`],
+      [" ", `            CACHE[source, target] = factor`], [" ", ``], [" ", ``],
+      [" ", `def convert(value: float, source: str, target: str) -> float:`],
+      ["-", `    """Convert a reading. load() must have been called first."""`],
+      ["+", `    """Convert a reading, loading the tables the first time they are needed."""`],
+      ["+", `    if not CACHE:`], ["+", `        load()`],
+      [" ", `    return value * CACHE[source, target]`],
+    ];
+    const teamOf = (name) => SC.night.teams.find((t) => t.packages.includes(name));
+    const pkAll = () => SC.night.packages.map((p) => S.pk[p.name]);
+    const readyCount = () => pkAll().filter((p) => p.state === "ready").length;
+    const stuck = (p) => S.paused || S.halted || (S.pausedTeams && S.pausedTeams[p.team]);
+    function pkDoc(name) {
+      const key = "pk:" + name, p = S.pk[name], night = S.scene === "night", lead = teamOf(name).lead;
+      if (S.docs[key]) return key;
+      const extra = { scope: name, owner: p.state === "needs-you" || p.state === "gave-up" ? lead : p.by, pkg: name };
+      const say = (n) => S.notes.push(Object.assign({ k: "n" + ++seq, scope: name, at: "" }, n));
+      const log = [...SC.night.log, ...(night ? [] : SC.morning.laterLog)].find((x) => x.package === name);
+      const steps = (at, kind) => SC.night.perPackage.map((s, i) => `<div class="b-check">${i < at ? mark("good") : i === at ? (kind === "wait" ? mark("wait") : kind === "stop" ? mark("bad") : spinner(p.by)) : mark("idle")}<span${i > at ? ` class="b-dim"` : ""}>${esc(s.label)}</span></div>`).join("");
+      if (name === "cli") {
+        const Y = SC.night.needsYou, doc = mkDoc(key, D.pyproject.file, 38, hunk("pyproject"), Y.from, Object.assign(extra, { hold: { state: "waiting", since: Y.since, approve: Y.approve, refuse: Y.refuse } }));
+        const adds = doc.lines.filter((l) => l.t === "+");
+        say({ k: "ask", who: Y.from, at: Y.since, ref: { doc: key, a: adds[0].k, b: adds[adds.length - 1].k }, text: Y.text });
+      } else if (name === "units") {
+        const doc = mkDoc(key, D.unitsOrder.file, 12, hunk("unitsOrder"), p.by, extra), a = lineHas(doc, "tables.load()"), b = lineHas(doc, "passes only if");
+        if (night) { doc.carets.push({ agent: p.by, key: b.k, idle: true }); say({ who: p.by, tag: `round ${p.round} of 3`, html: `<p>${esc(p.doing)}</p>${steps(1)}` }); }
+        else { const G = SC.morning.gaveUp; say({ k: "gave", who: G.lead, at: "03:30", ref: { doc: key, a: a.k, b: b.k }, title: `${mark("bad")}Gave up after ${G.rounds} rounds`, text: G.text,
+          acts: [{ label: G.actions.takeOver, fn: pairUp }, { label: G.actions.sendBack, fn() { sendBack("units"); } }, { label: G.actions.leave, fn(n) { S.done.units = "left"; n.acts = []; renderNotes(); renderSide(); renderStrip(); } }] }); }
+      } else {
+        const path = `tests/${name}/${PKT[name][0]}`, tests = (SC.night.packages.find((x) => x.name === name).end || {}).tests;
+        if (p.state === "ready") {
+          mkDoc(key, path, 1, pkRows(name, tests), p.by, extra);
+          const e = SC.night.packages.find((x) => x.name === name).end;
+          say({ who: log ? log.who : p.by, at: log ? log.at : p.at || "", html: `<p>${esc(log ? log.text : `${name} is ready.`)}</p>${night ? steps(4) : `<div class="b-limits"><span>Tests</span><b>${e.tests} pass</b><span>Coverage</span><b>${e.cover[0]}% to ${e.cover[1]}%</b><span>Size</span><b>+${e.added} −${e.removed}</b><span>Rounds</span><b>${e.round}, reviewed by ${short(teamOf(name).lead === "sonnet" ? "astra" : "sonnet")}</b></div>`}` });
+        } else if (p.state === "working") {
+          const st = stage(key, path, 1, pkRows(name), p.by, extra);
+          st.doc.w = writer(st.doc, p.by, st.ops, { lead: 600, gap: 700, cps: 2, stay: true, hold: () => stuck(p) });
+          say({ who: p.by, tag: `round ${p.round} of 3`, html: `<p>${esc(p.doing)}</p>${steps(name === "qc" ? 2 : 0)}` });
+        } else {
+          mkDoc(key, path, 1, pkRows(name).filter((r) => r[0] !== "+").map((r) => [" ", r[1]]), null, Object.assign(extra, { owner: lead, status: "Not started" }));
+          say({ who: lead, html: `<p>${esc(`${name} has not started. It waits for a free worker in ${teamOf(name).name}.`)}</p>${steps(-1)}` });
+        }
+      }
+      return key;
+    }
+    function pickPk(name) { S.pkg = name; S.back = null; openDoc(pkDoc(name)); }
+    acts.pk = (b) => pickPk(b.dataset.pk);
+    function runSide() {
+      if (S.pair) { el.side.innerHTML = `<button class="b-row b-backrow" data-act="unpair">${ic("back", 14)}<span class="b-rn"><b>Back to the 12</b></span></button>` + fileRows(S.files, "In this change"); return; }
+      const night = S.scene === "night";
+      el.side.innerHTML = SC.night.teams.map((t) => `<div class="b-sec b-teamsec"><span>${esc(t.name)}</span><span class="b-teamr">${S.pausedTeams[t.id] ? "paused" : ""}${night && !S.halted ? `<button class="b-mini" data-act="pauseteam" data-team="${t.id}" title="${S.pausedTeams[t.id] ? "Resume" : "Pause"} ${esc(t.name)}">${ic(S.pausedTeams[t.id] ? "play" : "pause", 12)}</button>` : ""}${av(t.lead, 16)}</span></div>`
+        + t.packages.map((name) => { const p = S.pk[name], done = S.done && S.done[name];
+          const m = p.state === "ready" || done === "kept" ? mark("good") : p.state === "needs-you" ? mark("wait") : p.state === "gave-up" ? mark("bad") : p.state === "stopped" ? `<span class="b-mark">${ic("stop", 11)}</span>` : p.state === "working" ? (stuck(p) ? `<span class="b-mark">${ic("pause", 12)}</span>` : spinner(p.by)) : mark("idle");
+          const say = done === "kept" ? "kept" : done === "back" ? "sent back" : done === "left" ? "left for now" : p.state === "needs-you" ? "needs you" : p.state === "gave-up" ? "gave up" : p.state === "stopped" ? "stopped" : p.state === "working" ? `round ${p.round}` : p.state === "waiting" ? "not started" : night ? p.at || "" : "";
+          return `<button class="b-row b-pk${S.pkg === name ? " is-on" : ""}${done ? " is-dealt" : ""}" data-act="pk" data-pk="${name}">${m}<span class="b-rn"><b>${name}</b></span><span class="b-pks${p.state === "needs-you" ? " is-wait" : ""}">${say}</span>${av(p.by, 14)}</button>`; }).join("")).join("");
+    }
+    sides.night = sides.morning = runSide;
+    const hhmm = (m) => String(Math.floor(m / 60) % 24).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0");
+
+    scenes.night = function () {
+      const X = SC.night;
+      S.title = X.title; S.people = ["opus", "sonnet", "astra", "haiku", "sol"]; S.live = { haiku: 1, sol: 1 }; S.clock = X.now.time; S.calls = X.now.calls; S.limit = X.limits.calls; S.min = 98;
+      S.when = "Applies from its next round."; S.partner = "opus"; S.pausedTeams = {}; S.pk = {};
+      X.packages.forEach((p) => { S.pk[p.name] = Object.assign({ name: p.name, team: p.team, by: p.by }, p.night); });
+      S.notes = [{ k: "run", who: X.lead.who, at: X.now.started, scope: null, draw: () => `<p>${esc(X.shape)}</p><div class="b-limits"><span>Until</span><b>${X.limits.until}</b><span>Model calls</span><b class="b-num">${S.calls} of ${S.limit}</b><span>Rounds</span><b>${X.limits.rounds} for each package</b><span>Asks first</span><b>${X.limits.ask.join(" and ")}</b></div>` }];
+      S.pkg = "cli"; S.scope = "cli"; S.doc = pkDoc("cli");
+      S.suggest = { text: X.controls.noteToLead.text, kind: "lead", general: true, isNew: false, prepare() { S.to = "opus"; } };
+      S.scopeFor = (to) => (to === "opus" ? null : S.scope);
+      S.doing = (who) => (who === "opus" ? "Leads the four teams" : who === "sonnet" ? "Leads Data in and Command line" : who === "astra" ? "Leads Data out and Extras" : `Converting: ${pkAll().filter((p) => p.by === who && p.state === "working").map((p) => p.name).join(", ") || "nothing right now"}`);
+      S.onSend = runSend; S.play = nightPlay;
+    };
+    strips.night = function () {
+      const X = SC.night, r = readyCount();
+      if (S.halted) return `<b class="b-strong">Stopped at ${S.clock}</b><span>${r} of 14 ready</span><span>${esc(X.controls.stopAll.note)}</span><span class="b-gap"></span><button class="b-btn" data-act="again">Run it again</button>`;
+      return `<b class="b-strong b-num">${S.clock}</b><span class="b-num">${r} of 14 ready</span><span class="b-meter"><i style="width:${(r / 14) * 100}%"></i></span>
+        <button class="b-link b-num" data-act="calls">${S.calls} of ${S.limit} calls</button><span>until ${X.limits.until}</span><span class="b-gap"></span>
+        <button class="b-btn" data-act="pauserun">${ic(S.paused ? "play" : "pause", 12)}${S.paused ? "Resume" : "Pause"}</button><button class="b-btn" data-act="stoprun">${ic("stop", 12)}Stop</button>`;
+    };
+    acts.again = () => show(S.scene, {});
+    acts.pauserun = () => { S.paused = !S.paused; S.live = S.paused ? {} : { haiku: 1, sol: 1 }; renderBar(); renderStrip(); renderSide(); };
+    acts.pauseteam = (b) => { const id = +b.dataset.team; S.pausedTeams[id] = !S.pausedTeams[id]; renderSide(); };
+    acts.stoprun = (b) => { const C = SC.night.controls.stopAll;
+      openPop(b, `<div class="b-ptext"><b>${esc(C.says)}?</b>${esc(C.note)}</div><div class="b-pbtns"><button class="b-btn" data-act="cancel">Carry on</button><button class="b-btn is-stop" data-act="stop">${esc(C.says)}</button></div>`,
+        { cancel: closePop, stop() { closePop(); S.halted = true; S.live = {}; pkAll().forEach((p) => { if (p.state === "working" || p.state === "waiting") p.state = "stopped"; }); Object.values(S.docs).forEach((d) => { if (d.w) d.w.stop(); d.carets = []; }); S.suggest = null; renderAll(); } }, { side: "end", w: 260 }); };
+    acts.calls = (b) => { const C = SC.night.controls.raiseLimit, up = S.limit === C.to;
+      openPop(b, `<div class="b-ptext"><b>Model calls</b>${S.calls} of ${S.limit} used. The run stops when it reaches the limit, or at ${SC.night.limits.until}.</div><button class="b-prow" data-act="raise"><b>${up ? `Back to ${C.from} model calls` : esc(C.says)}</b></button>`,
+        { raise() { S.limit = up ? C.from : C.to; closePop(); renderStrip(); renderNotes(); } }, { w: 250 }); };
+    function nightPlay() {
+      const events = [{ at: "01:52", pkg: "api", then: "auth" }, { at: "02:20", pkg: "qc" }];
+      tick(2400, () => {
+        if (S.paused || S.halted || S.clock >= "02:20") return;
+        S.min++; S.clock = hhmm(S.min); if (S.min % 2 === 0 || S.min % 5 === 0) S.calls++;
+        events.forEach((e) => { const p = S.pk[e.pkg];
+          if (e.done || S.clock < e.at || p.state !== "working" || stuck(p)) return;
+          e.done = true; p.state = "ready"; p.at = e.at;
+          const key = "pk:" + e.pkg, old = S.docs[key]; if (old && old.w) old.w.stop();
+          S.notes = S.notes.filter((n) => n.scope !== e.pkg); delete S.docs[key];
+          if (e.then && S.pk[e.then].state === "waiting") { const q = S.pk[e.then]; q.state = "working"; q.round = 1; q.doing = `Converting ${(SC.night.packages.find((x) => x.name === e.then).end || {}).tests} tests in tests/${e.then}`; S.notes = S.notes.filter((n) => n.scope !== e.then); const k2 = "pk:" + e.then; delete S.docs[k2]; if (S.pkg === e.then) { S.doc = pkDoc(e.then); renderCode(true); renderNotes(); } }
+          if (S.pkg === e.pkg) { S.doc = pkDoc(e.pkg); renderCode(true); renderNotes(); }
+          renderSide();
+        });
+        renderStrip(); el.notes.querySelectorAll(".b-limits .b-num").forEach((x) => { x.textContent = `${S.calls} of ${S.limit}`; });
+      });
+    }
+    acts.holdyes = () => {
+      const doc = S.docs["pk:cli"], p = S.pk.cli, e = SC.night.packages.find((x) => x.name === "cli").end, ask = S.notes.find((n) => n.k === "ask");
+      doc.hold.state = "allowed"; p.state = "ready"; p.at = S.clock; if (ask) ask.receipt = `You allowed these 6 lines at ${S.clock}`;
+      renderSide(); renderStrip(); renderCode(); renderNotes();
+      answer("sonnet", 1400, { text: `Thank you. The marker is registered and cli is ready: ${e.tests} tests, coverage ${e.cover[0]}% to ${e.cover[1]}%.` }, "cli");
+      if (S.scene === "morning") morningGo();
+    };
+    acts.holdno = () => {
+      const doc = S.docs["pk:cli"], p = S.pk.cli, ask = S.notes.find((n) => n.k === "ask");
+      doc.hold.state = "refused"; doc.status = "No change to this file"; if (ask) { ask.receipt = `You said no at ${S.clock}`; ask.ref = null; }
+      p.state = S.scene === "night" ? "working" : "ready"; p.round = 2; p.by = "haiku";
+      if (S.scene === "morning") { p.state = "needs-you"; S.done.cli = "back"; }
+      renderSide(); renderStrip(); renderCode(); renderNotes();
+      answer("sonnet", 1500, { text: "Understood. I will leave pyproject.toml alone and skip the slow tests with a plain condition in tests/cli/conftest.py. cli goes round once more." }, "cli");
+    };
+    function runSend(text, note, to, scripted) {
+      const lead = scripted && scripted.kind === "lead", gone = S.halted || S.scene === "morning";
+      if (S.back) return backSent(note, to);
+      if (S.pair) return pairSend(text, note, to, scripted);
+      if (gone) { answer(to, 1300, { text: to === "opus" ? "Understood. Nothing is merged until you keep it, and I can start another round on anything you send back." : `Noted for ${S.pkg}. Send it back and I will take another round, or keep it as it is.` }, note.scope); return; }
+      note.receipt = `Delivered · ${short(to)} will read this at its next step.`; renderNotes();
+      later(2600, () => {
+        note.receipt = `Read at ${S.clock}`; note.read = true; renderNotes();
+        answer(to, 1200, { text: lead ? SC.night.controls.noteToLead.reply : to === "opus" ? "Noted. I will pass that to the team leads at their next step." : `Understood. I will take that into account in ${S.pkg} from my next round.` }, note.scope);
+      });
+    }
+
+    scenes.morning = function () {
+      const M = SC.morning;
+      S.title = M.title; S.people = ["opus", "sonnet", "astra", "haiku", "sol"]; S.quiet = { opus: 1, sonnet: 1, astra: 1, haiku: 1, sol: 1 }; S.clock = M.time; S.partner = "opus"; S.pausedTeams = {}; S.pk = {}; S.done = {};
+      S.when = "Applies to the next run.";
+      M.packages.forEach((p) => { S.pk[p.name] = Object.assign({ name: p.name, team: p.team, by: p.by }, p.end); });
+      S.notes = [{ k: "sum", who: M.by, at: M.finished, scope: null, title: esc(M.headline), html: `<p>${esc(M.says)}</p><div class="b-limits"><span>Coverage</span><b>${M.cover[0]}% to ${M.cover[1]}%</b><span>Model calls</span><b>${M.calls} of ${M.callLimit}</b><span>Finished</span><b>${M.finished}, after ${M.took}</b></div>` }];
+      S.pkg = "ingest"; S.scope = "ingest"; S.doc = pkDoc("ingest");
+      S.scopeFor = (to) => (to === "opus" && !S.back && !S.pair ? null : S.scope);
+      S.doing = (who) => (who === "opus" ? "Wrote the summary at 05:12" : AG[who].note);
+      S.onSend = runSend; morningGo(true);
+    };
+    const toReview = () => SC.night.packages.map((p) => p.name).filter((n) => S.pk[n].state === "ready");
+    const openOnes = () => toReview().filter((n) => !S.done[n]);
+    function morningGo(quiet) {
+      const all = toReview().length, left = openOnes().length;
+      S.go = left ? { label: left === all ? `Keep all ${all}` : `Keep the other ${left}`, act: keepAll } : { label: `Kept ${toReview().filter((n) => S.done[n] === "kept").length}`, done: true, act() {} };
+      if (!quiet) renderBar();
+    }
+    function keepAll() {
+      const list = openOnes(); list.forEach((n) => { S.done[n] = "kept"; });
+      const rest = SC.night.packages.map((p) => p.name).filter((n) => S.pk[n].state !== "ready" && !S.done[n]);
+      morningGo(); renderSide(); renderStrip();
+      addNote({ who: "opus", scope: null, title: `${mark("good")}${list.length} kept`, text: `They are in almanac now, each from its own branch.${rest.length ? ` Still open: ${rest.join(" and ")}.` : ""}`,
+        acts: rest.length ? [{ label: `Show ${rest[0]}`, fn() { pickPk(rest[0]); } }] : [] });
+    }
+    strips.morning = function () {
+      if (S.pair) return "";
+      const p = S.pk[S.pkg], list = toReview(), i = list.indexOf(S.pkg), done = S.done[S.pkg], next = `<button class="b-btn" data-act="nextpk">Next${ic("next", 12)}</button>`;
+      if (p.state === "gave-up") return `<b class="b-strong">${S.pkg}</b><span>${done === "kept" ? "fixed with Sonnet, and kept" : done === "back" ? "sent back with your note" : done === "left" ? "left for now" : `gave up after ${p.round} rounds, at ${p.at}`}</span><span class="b-gap"></span>${next}`;
+      if (p.state === "needs-you") return `<b class="b-strong">${S.pkg}</b><span>${done === "back" ? "goes round once more" : `has waited for you since ${p.since}`}</span><span class="b-gap"></span>${next}`;
+      return `<b class="b-strong b-num">${i + 1} of ${list.length}</b><span><b class="b-strong">${S.pkg}</b></span><span class="b-num">${p.tests} tests pass</span><span class="b-num">coverage ${p.cover[0]}% to ${p.cover[1]}%</span><span class="b-gap"></span>${
+        done ? `<span class="b-state">${done === "kept" ? mark("good") + "Kept" : mark("back") + "Sent back"}</span><button class="b-btn" data-act="undeal">Undo</button>` : `<button class="b-btn" data-act="backpk">Send back</button><button class="b-btn" data-act="keeppk">Keep</button>`}${next}`;
+    };
+    function stepOn() { const all = SC.night.packages.map((p) => p.name), from = all.indexOf(S.pkg); const order = [...all.slice(from + 1), ...all.slice(0, from)];
+      return order.find((n) => S.pk[n].state === "ready" && !S.done[n]) || order.find((n) => !S.done[n] && S.pk[n].state !== "ready") || order[0]; }
+    acts.nextpk = () => pickPk(stepOn());
+    acts.keeppk = () => { S.done[S.pkg] = "kept"; morningGo(); renderSide(); renderStrip(); later(450, () => { if (S.done[S.pkg] === "kept" && openOnes().length) pickPk(stepOn()); }); };
+    acts.undeal = () => { delete S.done[S.pkg]; morningGo(); renderSide(); renderStrip(); };
+    acts.backpk = () => sendBack(S.pkg);
+    function sendBack(name) { S.back = name; S.to = teamOf(name).lead; S.sel = null; paintSel(); renderFoot(); el.foot.querySelector(".b-ta").focus(); }
+    function backSent(note, to) {
+      const name = S.back; S.back = null; S.done[name] = "back"; note.scope = name; note.receipt = `Sent back to ${short(to)} with this note`; note.read = true;
+      morningGo(); renderSide(); renderStrip(); renderNotes(); renderFoot();
+      answer(to, 1400, { text: `Understood. ${name} gets one more round with your note, and I will tell you when it is ready again.` }, name);
+    }
+    acts.unback = () => { S.back = null; S.to = null; renderFoot(); };
+    function pairUp() {
+      const X = SC.morning.next, G = SC.morning.gaveUp;
+      S.pair = { title: S.title, people: S.people, quiet: S.quiet, go: S.go };
+      S.title = X.title; S.people = [X.with]; S.quiet = {}; S.partner = X.with; S.go = null; S.when = "Applies from its next reply.";
+      S.fix = stage("fix", "almanac/units/tables.py", 1, TABLES, X.with, { scope: "units", owner: X.with, blocks: true });
+      const at = lineHas(S.fix.doc, "def convert"); S.fix.doc.carets.push({ agent: X.with, key: at.k, idle: true });
+      S.notes.forEach((x) => { if (x.scope === null) x.scope = "run"; }); S.fix.doc.focus = at.k;
+      S.files = ["fix", "pk:units"]; S.scope = "units"; S.scopeFor = null;
+      const n = S.notes.find((x) => x.k === "gave"); if (n) { S.pair.acts = n.acts; n.acts = []; }
+      S.sideFoot = `<b>units · nothing changed yet</b>Just you and ${short(X.with)}. The other 12 wait where they are.`;
+      S.suggest = { text: X.text, kind: "fix", isNew: true };
+      void G; renderBar(); openDoc("fix");
+    }
+    acts.unpair = () => { const was = S.pair; if (S.fix && S.fix.w) S.fix.w.stop(); S.pair = null; S.notes.forEach((x) => { if (x.scope === "run") x.scope = null; });
+      const gave = S.notes.find((x) => x.k === "gave"); if (gave && S.done.units !== "kept") gave.acts = was.acts || [];
+      delete S.docs.fix; S.notes = S.notes.filter((x) => S.done.units === "kept" || !(x.ref && x.ref.doc === "fix")); S.title = was.title; S.people = was.people; S.quiet = was.quiet; S.partner = "opus"; S.suggest = null; S.sideFoot = ""; S.files = [];
+      S.scopeFor = (to) => (to === "opus" && !S.back && !S.pair ? null : S.scope); morningGo(true); renderBar(); pickPk("units"); };
+    function pairSend(text, note, to, scripted) {
+      const me = S.partner, d = S.fix.doc;
+      if (scripted && scripted.kind === "fix") {
+        S.live[me] = 1; renderBar(); d.carets = [];
+        S.fix.w = writer(d, me, S.fix.ops, { lead: 900, gap: 420, done() {
+          delete S.live[me]; S.sideFoot = `<b>2 files · +3 −1</b>Not kept yet. Your files are untouched until you keep it.`; S.go = { label: "Keep", act(b) { S.done.units = "kept"; S.go = { label: "Kept", done: true, act() {} }; S.sideFoot = `<b>2 files · +3 −1</b>Kept. units is converted and passes in any order.`; renderBar(); renderSide(); void b; } };
+          renderBar(); renderSide();
+          const adds = d.lines.filter((l) => l.t === "+");
+          answer(me, 900, () => ({ ref: { doc: "fix", a: adds[0].k, b: adds[adds.length - 1].k }, text: "convert() now loads the tables itself the first time it is needed, so no test has to run before another. I ran the units tests shuffled five times and they pass every time." }), "units");
+        } });
+        return;
+      }
+      answer(to, 1300, { text: reply(text) ? "The cache is the whole story: nothing else in units keeps state between calls. Select a line in tables.py and I will show you where it is read." : "I can do that. I will change tables.py, run the units tests in a shuffled order and show you the lines here." }, "units");
+    }
+
+    /* ------------------------------------------------------------ changing moment */
+    function show(name, info) {
+      halt(); closePop();
+      const grow = info && info.inApp && info.from === "solo" && name === "team";
+      const carry = grow ? S : null;
+      S = fresh(name);
+      if (!grow) seen = {};
+      root.classList.remove("is-wide");
+      scenes[name](carry);
+      root.classList.toggle("is-growing", Boolean(grow));
+      renderAll(true);
+      if (grow) later(1000, () => root.classList.remove("is-growing"));
+      if (S.play) S.play();
+    }
+    show(ctx.scene, {});
+    return { scene: show, destroy() { halt(); closePop(); } };
+  }
+})();
+</script>
+
+
+<script>AWO.boot();</script>
+
+</body></html>

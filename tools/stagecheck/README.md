@@ -1,0 +1,41 @@
+# Looking at the stage without the real window
+
+These tools exercise the page separately when native window automation is unavailable.
+Report which interface was exercised. None of these tools is part of the application.
+
+Run `.venv/bin/python tools/stagecheck/workflows.py .venv/stage-visuals` for a self-contained
+exercise in a disposable home with stand-in CLIs and a headless Chrome profile. It checks
+the displayed revision, Custom save and reload, spending the last call, Resume, a nested
+Swarm and a supervised Continuous build. The builder changes a protected test and the
+exercise verifies the original test ran and survived. Omit the last argument to skip pictures.
+This exercises the real page and engine with synthetic replies.
+
+The macOS endurance exercise runs once in the foreground. It closes its own disposable
+server, checks the child PID, supervisor and run directory, then interrupts that test
+worker during a command. A replacement must complete the run with exactly one planner,
+builder and reviewer dispatch each. The test compares the resulting commit with the one
+written before interruption and reads back the outcome through another scratch server.
+Both CLIs are local stand-ins. The supervised workflow holds an idle-sleep assertion.
+
+    .venv/bin/python tools/stagecheck/endurance.py               # short rehearsal
+    .venv/bin/python tools/stagecheck/endurance.py --seconds 28800  # eight real hours
+
+Each sandboxed command samples the protected test at most 15 seconds apart. Long tests
+checkpoint at least every 30 minutes between commands. The run limit includes three
+minutes of startup and recovery headroom. The harness allows another minute for shutdown.
+
+For the manual tools below, start a page server on a scratch run folder first, never on `~/.team/runs`:
+
+    .venv/bin/python -m agent_arena watch --root /some/scratch/root --port 8790 --no-open
+
+- `sshot.mjs` (with `cdp.mjs`): drives a headless Chrome with a throwaway profile and saves
+  pictures. `node tools/stagecheck/sshot.mjs --url http://127.0.0.1:8790/ --steps steps.json
+  --w 860 --h 851`. A step is one of `{"eval": "js"}`, `{"wait": ms}`, `{"out": "/abs.png"}`,
+  `{"click": "css"}`, `{"type": "text"}`, `{"key": "Enter"}`. Leo's window is 860 by 851.
+- `wkshot.swift`: the same in WebKit, the engine the application's window uses, off screen.
+  `swiftc wkshot.swift -o wkshot`, then `WK_VISIBLE_TIMERS=1 ./wkshot <url> <out.png> <seconds>
+  [script]`.
+- `windows.swift`: lists the application's windows and their sizes. `swiftc windows.swift -o
+  windows`.
+- `big_swarm.py`: writes a made-up 111-agent swarm into a run folder and holds it open, to see
+  how a crowd is drawn. `.venv/bin/python tools/stagecheck/big_swarm.py /scratch/root 120`.

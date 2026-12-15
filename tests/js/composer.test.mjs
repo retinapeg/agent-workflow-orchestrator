@@ -1,0 +1,109 @@
+// Draft editing and the exact graph sent for server validation. No agents are called here.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { readFileSync } from "node:fs";
+
+import { addStep, composerGraph, connect, flowProposal, inspector, limitsHTML, removeStep, renameStep, template } from "../../src/agent_arena/stage/composer.mjs";
+import { layout } from "../../src/agent_arena/stage/layout.mjs";
+
+const engineer = () => JSON.parse(readFileSync(new URL("../../src/agent_arena/workflows/engineering.json", import.meta.url)));
+const model = "claude:sonnet";
+
+test("build a draft from scratch with a conditional return, then rename both ends", () => {
+  const spec = { nodes: [], edges: [], task: "Answer the question." };
+  const author = addStep(spec, "agent", model);
+  const judge = addStep(spec, "verify", "codex:default");
+  const delivery = addStep(spec, "deliver");
+  connect(spec, judge, author.id);
+  renameStep(spec, author, "solve");
+  renameStep(spec, judge, "second");
+  assert.deepEqual(spec.edges, [
+    { from: "solve", to: "second", when: "always" },
+    { from: "second", to: "deliver", when: "pass" },
+    { from: "second", to: "solve", when: "fail" },
+  ]);
+  const graph = composerGraph(spec, { bounds: { "second>solve:fail": 3 } });
+  assert.deepEqual(graph.columns.flat().map((node) => node.id), ["you", "step:solve", "step:second", "step:deliver"]);
+  assert.deepEqual(graph.columns[2][0].routes.map((route) => route.text), ["Pass → deliver", "Fail → solve · max 3"]);
+  assert.throws(() => renameStep(spec, delivery, "solve"), /unique/);
+  assert.equal(delivery.id, "deliver");
+});
+
+test("insert a gate without changing the template's failure loops, remove it without guessing a bypass", () => {
+  const spec = engineer();
+  const before = spec.edges.filter((edge) => edge.max).map((edge) => ({ ...edge }));
+  const extra = addStep(spec, "check", "", "tests");
+  assert.equal(extra.command, "");
+  assert.deepEqual(spec.edges.filter((edge) => edge.max), before);
+  assert.deepEqual(spec.edges.find((edge) => edge.to === extra.id), { from: "tests", to: "check", when: "pass" });
+  assert.deepEqual(spec.edges.at(-1), { from: "check", to: "review", when: "pass" });
+  assert.equal(addStep(spec, "check", "", "check").id, "check2");
+  removeStep(spec, "check");
+  assert.ok(spec.edges.every((edge) => edge.to !== "check" && edge.from !== "check"));
+  const graph = composerGraph(spec);
+  assert.ok(graph.columns.flat().some((node) => node.id === "step:check2"), "disconnected steps are still editable");
+  assert.ok(!graph.links.some((link) => link.from === "step:tests" && link.to === "step:check2"));
+});
+
+test("the draft graph draws all real template edges and limits across and down", () => {
+  const spec = engineer();
+  const graph = composerGraph(spec);
+  assert.equal(graph.links.length, spec.edges.length);
+  assert.deepEqual(graph.links.filter((link) => link.kind === "fail").map((link) => link.from), ["step:tests", "step:review"]);
+  for (const flow of ["across", "down"]) {
+    const placed = layout(graph, { flow, free: { w: 800, h: 760 } });
+    assert.equal(placed.flow, flow);
+    assert.equal(placed.boxes.length, spec.nodes.length);
+    assert.equal(placed.strokes.length, spec.edges.length);
+    for (const edge of placed.strokes) {
+      assert.doesNotMatch(edge.d, /NaN|undefined/);
+      assert.ok(placed.byId.has(edge.from) && placed.byId.has(edge.to));
+    }
+  }
+});
+
+test("saving removes the task and checkout while preserving actual checks and all limits", () => {
+  const spec = { ...engineer(), repo: "/project", task: "Private task", overnight: true, protect: ["tests/*"] };
+  const saved = template(spec, "my-workflow");
+  assert.equal(saved.name, "my-workflow");
+  assert.equal(saved.repo, undefined);
+  assert.equal(saved.task, undefined);
+  assert.equal(saved.about, undefined);
+  assert.equal(saved.overnight, true);
+  for (const key of ["nodes", "edges", "limits", "protect"]) assert.deepEqual(saved[key], spec[key]);
+  assert.equal(spec.repo, "/project");
+});
+
+test("a checked structure still needs a task, required repo, project test and available models to launch", () => {
+  const spec = { task: "", limits: { calls: 7 }, nodes: [{ kind: "build", id: "build", model }] };
+  const checked = { spec, shape: { gates: [] }, needs_repo: true };
+  const blocked = flowProposal(checked, [], true);
+  assert.equal(blocked.ready, false);
+  assert.equal(blocked.problems.length, 4);
+  spec.repo = "/project";
+  spec.task = "Build it";
+  spec.nodes.push({ kind: "check", id: "check", command: "pytest" });
+  const ready = flowProposal(checked, [model], true);
+  assert.equal(ready.ready, true);
+  const unknown = flowProposal({ ...checked, budget_issue: "Unknown cost" }, [model], true);
+  assert.equal(unknown.ready, false);
+  assert.deepEqual(unknown.problems, ["Unknown cost"]);
+  assert.deepEqual(ready.request, { mode: "flow", spec, text: spec.task, repo: spec.repo });
+  spec.nodes[0].escalate = [{ after: 2, model: "gone" }];
+  assert.equal(flowProposal(checked, [model], true).ready, false);
+});
+
+test("step inspector escapes editable text, exposes only the model's efforts and preserves nested worker settings", () => {
+  const step = { kind: "swarm", id: "team", workers: [model], layers: [1, 2, 3], model, instructions: "</textarea><script>", code: true };
+  const html = inspector({ nodes: [step], edges: [] }, step, [model], () => [{ id: "high", name: "Deep" }]);
+  assert.doesNotMatch(html, /<script>|value="ultra"/);
+  assert.match(html, /value="high"/);
+  assert.match(html, /name="layers" value="1, 2, 3"/);
+  assert.match(html, /name="code" checked/);
+  assert.match(html, /name="workers"/);
+  assert.match(limitsHTML({ retries: 0, usd: "2.10" }), /name="usd" value="2.10"/);
+  assert.match(limitsHTML({ calls: 13 }, true), /name="calls" value=""/);
+  assert.match(limitsHTML({}), /value="selective" selected/);
+  assert.match(limitsHTML({}, false, "none"), /value="none" selected/);
+  assert.doesNotMatch(limitsHTML({}, true), /name="context"/);
+});

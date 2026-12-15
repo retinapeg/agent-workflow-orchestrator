@@ -1,0 +1,11 @@
+1. night, whole stage: a status dashboard. Fourteen equal cards in a grid with Ready badges; leads are headings, not tiles: make leads live tiles, shrink ready packages to chips.
+2. morning, Ready shelf and summary card: twelve identical boxes with a Keep pill, beside a key-value table; an admin list: one pile "12 ready" that fans open; fold figures into Opus's sentence.
+3. solo to team, transition: a cut. Within 0.5 s three exchanges vanish into one "Import speed" chip; takes read "Round 2 / in review" while everyone is "Reading the plan": keep the request card, slide Sonnet into Take B, fly the others from the bench, start at Round 1.
+4. team, strokes and boxes: wires fan from Opus and into a dashed "The tests pick" box, boxes nest four deep, Takes A and C have a hole; a node editor: one stroke, no dashed box, close holes, unbox test counts.
+5. solo, later exchanges: the earlier Sonnet tile becomes a timestamped bubble; rows read as a transcript table: keep one Sonnet tile, pile past exchanges behind it.
+6. all moments, inspector and zoom: the inspector covers the change, Data out and units; selecting pans cards under the rooms strip, cut mid-word; entering a team only magnifies, bench and say bar covering cli: refit the stage to the free area.
+7. words: "python -m unittest" on Checked and in the inspector's log; "~/Code/almanac · main", "main is clean", "nothing is merged", "pytest/ingest", "the other family": state outcomes plainly.
+8. night, cli tile: saturated amber slab with glow; Haiku's yellow avatar vanishes on it: neutral tile, amber dot plus "Needs you".
+9. new, notes and bench: notes skewed, most of the stage empty, bench avatars unnamed: square the notes, enlarge the group, name the avatars.
+10. everywhere, craft: thick blue focus ring on selection; tile radius 20 inside region radius 24; diff lines and plan points truncated; two tinted buttons in morning review: fix each.
+Keep: the say bar readdressing itself to the selected agent, the note landing on its tile, marked "Read 11:03".

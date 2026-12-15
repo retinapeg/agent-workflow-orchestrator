@@ -1,0 +1,20 @@
+{
+  "name": "Parallel",
+  "about": "One plans, several build the same thing at once on branches of their own, each is tested and reviewed. The first to pass is delivered.",
+  "nodes": [
+    {"id": "plan", "kind": "plan", "model": "$planner"},
+    {"id": "build", "kind": "build", "model": "$builder", "models": "$builders", "takes": 2},
+    {"id": "tests", "kind": "check", "command": "$checks"},
+    {"id": "review", "kind": "review", "model": "$reviewer"},
+    {"id": "deliver", "kind": "deliver"}
+  ],
+  "edges": [
+    {"from": "plan", "to": "build"},
+    {"from": "build", "to": "tests"},
+    {"from": "tests", "to": "review", "when": "pass"},
+    {"from": "tests", "to": "build", "when": "fail", "max": 3},
+    {"from": "review", "to": "deliver", "when": "approved"},
+    {"from": "review", "to": "build", "when": "refused", "max": 2}
+  ],
+  "limits": {"minutes": 120, "calls": 60}
+}

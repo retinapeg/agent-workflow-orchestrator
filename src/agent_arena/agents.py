@@ -21,8 +21,11 @@ from __future__ import annotations
 
 import codecs
 import json
+import re
+import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -44,7 +47,21 @@ CLI_ENV = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "CODEX
 MAX_CLI_OUTPUT_BYTES = 50_000_000
 
 _READ_TOOLS = "Read,Glob,Grep"
-_WRITE_TOOLS = "Read,Glob,Grep,Edit,Write"
+# An agent that changes code must be able to run it. Its shell is confined to its working
+# directory with no network (see ``claude_argv``), as Codex's is.
+_WRITE_TOOLS = "Read,Glob,Grep,Edit,Write,Bash"
+_NO_TOOLS = (
+    "You have no tools in this conversation: you cannot read files, search or run anything. "
+    "Never write out a tool call. Answer from what you know and what you were given, and say "
+    "plainly when that is not enough."
+)
+# A model that was given no tools sometimes writes a tool call out as text. That is not an
+# answer, and nothing was run.
+_TOOL_MARKUP = re.compile(r"<(?:antml:)?invoke[\s:>]|<function_calls>|<parameter name=|<tool_call>")
+UNRUN_TOOL_CALL = (
+    "the model wrote out a tool call instead of answering; it has no such tool here, so "
+    "nothing was run"
+)
 
 
 DEFAULT_MODEL = "default"  # CLI providers: leave the model to the CLI itself
@@ -73,9 +90,18 @@ class AgentSpec:
     timeout_seconds: int = 600
     max_output_tokens: int = 8000
     max_turns: int = 40
+    remaining_usd: str | None = None  # print-mode provider ceiling, where supported
     executable: str | None = None
     script: tuple[str, ...] = ()  # scripted provider: the chunks to replay
     script_delay_seconds: float = 0.0
+    # CLI providers: a conversation that can be carried on. ``remember`` keeps this call's
+    # session so a later call can continue it; ``session`` is the one to continue now.
+    remember: bool = False
+    session: str | None = None
+    # CLI providers: a project's shared record (context.py), offered to the agent as tools over
+    # MCP. ``context_tags`` says where what it adds came from: the run and the step.
+    context_store: Path | None = None
+    context_tags: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         if self.provider not in PROVIDERS:
@@ -102,6 +128,7 @@ class AgentResult:
     cost_missing: list[str] = field(default_factory=list)  # why the cost is not known
     cost_note: str | None = None  # an assumption the estimate rests on
     duration_seconds: float = 0.0
+    session: str | None = None  # the provider's session, when one was kept
 
 
 @dataclass
@@ -110,6 +137,31 @@ class _Outcome:
     error: str | None = None
     calls: list[dict[str, Any]] = field(default_factory=list)
     cli_cost: str | None = None
+    session: str | None = None
+
+
+def _missing_breakdown(call: dict[str, Any], prices: PriceTable) -> bool:
+    if "cache_write" in call.get("not_applicable", ()):
+        return False
+    if call.get("cache_write") is None:
+        return True
+    rates = prices.models.get(str(call.get("model")), {})
+    return bool(
+        call["cache_write"]
+        and "cache_write_1h_per_mtok" in rates
+        and (call.get("cache_write_5m") is None or call.get("cache_write_1h") is None)
+    )
+
+
+def quota_refusal(message: str | None) -> bool:
+    """Classify failure diagnostics only, as in desktop-swarm's provider adapter."""
+    return bool(
+        message
+        and re.search(
+            r"(?i)\b429\b|(?:rate|usage)[_ -]?limit|quota exceeded|hit your limit|out of credits",
+            message,
+        )
+    )
 
 
 def run_agent(
@@ -137,6 +189,7 @@ def run_agent(
         model=spec.model,
         parent=spec.parent,
         access=spec.access,
+        effort=spec.effort,
         system=spec.system,
         task=spec.task,
     )
@@ -151,6 +204,8 @@ def run_agent(
             outcome = _Outcome(error=f"{type(exc).__name__}: {exc}")
         if stop.is_set():
             outcome.error = STOPPED
+        elif outcome.error is None and _TOOL_MARKUP.search(outcome.text):
+            outcome.error = UNRUN_TOOL_CALL
     if outcome.error:
         log.emit(spec.agent_id, "error", message=outcome.error)
 
@@ -172,6 +227,10 @@ def run_agent(
             # A partial sum would read as the full cost, so it is only reported when complete.
             if not missing:
                 cost, source = priced["cost_usd"], "table"
+                if priced["long_context_unknown"] or any(
+                    _missing_breakdown(call, prices) for call in outcome.calls
+                ):
+                    note = note or "incomplete usage breakdown; estimated from base rates"
     result = AgentResult(
         agent_id=spec.agent_id,
         ok=outcome.error is None,
@@ -183,6 +242,7 @@ def run_agent(
         cost_missing=missing,
         cost_note=note if cost is not None else None,
         duration_seconds=round(time.monotonic() - started, 3),
+        session=outcome.session,
     )
     log.emit(
         spec.agent_id,
@@ -196,6 +256,7 @@ def run_agent(
         cost_missing=result.cost_missing,
         cost_note=result.cost_note,
         duration_seconds=result.duration_seconds,
+        session=result.session,
     )
     return result
 
@@ -305,11 +366,53 @@ def _process_failure(result: Any, what: str) -> str | None:
 # --------------------------------------------------------------------------- Claude Code CLI
 
 
-def claude_argv(spec: AgentSpec) -> list[str]:
+CONTEXT_SERVER = "context"
+CONTEXT_TOOLS = ("context_search", "context_get", "context_add")
+
+
+def context_server(spec: AgentSpec) -> dict[str, Any] | None:
+    """How a tool starts the server that offers the shared record: a command, and where from.
+
+    The same for every provider; each is told it in its own way (``claude_argv``,
+    ``codex_argv``). An agent with no tools at all is not given these either.
+    """
+    if spec.context_store is None or spec.access == "none":
+        return None
+    package = str(Path(__file__).resolve().parent.parent)
+    return {
+        "command": sys.executable,
+        "args": ["-m", "agent_arena.context_mcp", "--store", str(spec.context_store)],
+        "env": {"PYTHONPATH": package, **dict(spec.context_tags)},
+    }
+
+
+def claude_argv(spec: AgentSpec, session: str | None = None) -> list[str]:
+    """``session`` is the id a new, kept session is to have (see ``AgentSpec.remember``)."""
     tools = {"none": "", "read": _READ_TOOLS, "write": _WRITE_TOOLS}[spec.access]
+    server = context_server(spec)
+    servers = {CONTEXT_SERVER: server} if server else {}
+    allowed = ",".join(
+        [tools, *(f"mcp__{CONTEXT_SERVER}__{name}" for name in CONTEXT_TOOLS if server)]
+    )
+    settings: dict[str, Any] = {"disableAllHooks": True}
+    if spec.access == "write":
+        # Commands run inside the working directory only, with no network, and never outside
+        # that sandbox. Checked against the real CLI: a write elsewhere is refused.
+        settings["sandbox"] = {
+            "enabled": True,
+            "autoAllowBashIfSandboxed": True,
+            "allowUnsandboxedCommands": False,
+        }
+    if spec.session:
+        kept = ["--resume", spec.session]
+    elif session:
+        kept = ["--session-id", session]
+    else:
+        kept = ["--no-session-persistence"]
     return [
         spec.executable or "claude",
         "-p",
+        *(["--max-budget-usd", spec.remaining_usd] if spec.remaining_usd else []),
         *(["--model", spec.model] if spec.model != DEFAULT_MODEL else []),
         *(["--effort", spec.effort] if spec.effort else []),
         "--output-format",
@@ -317,21 +420,22 @@ def claude_argv(spec: AgentSpec) -> list[str]:
         "--verbose",
         # Without this the stream carries no text deltas and no final per-call token counts.
         "--include-partial-messages",
-        "--no-session-persistence",
+        *kept,
+        *([] if tools else ["--append-system-prompt", _NO_TOOLS]),
         "--max-turns",
         str(spec.max_turns if tools else 2),
         "--tools",
         tools,
-        *(["--allowedTools", tools] if tools else []),
+        *(["--allowedTools", allowed] if tools else []),
         "--permission-mode",
         "dontAsk",
         "--strict-mcp-config",
         "--mcp-config",
-        '{"mcpServers":{}}',
+        json.dumps({"mcpServers": servers}, separators=(",", ":")),
         "--setting-sources",
         "",
         "--settings",
-        '{"disableAllHooks":true}',
+        json.dumps(settings, separators=(",", ":")),
         "--disable-slash-commands",
     ]
 
@@ -339,12 +443,14 @@ def claude_argv(spec: AgentSpec) -> list[str]:
 def _run_claude(
     spec: AgentSpec, log: EventLog, runner: ProcessRunner, _: Any, __: threading.Event
 ) -> _Outcome:
-    state: dict[str, Any] = {"streamed": False, "final": None, "failed": None}
+    state: dict[str, Any] = {"streamed": False, "final": None, "failed": None, "session": None}
 
     def handle(event: dict[str, Any]) -> None:
         if event.get("parent_tool_use_id"):
             return
         kind = event.get("type")
+        if kind == "system" and event.get("subtype") == "init" and (spec.remember or spec.session):
+            state["session"] = event.get("session_id") or None
         if kind == "stream_event":
             inner = _dict(event.get("event"))
             delta = _dict(inner.get("delta"))
@@ -379,10 +485,18 @@ def _run_claude(
             if isinstance(event.get("result"), str):
                 state["final"] = event["result"]
             if event.get("is_error"):
-                state["failed"] = str(event.get("subtype") or "error")
+                diagnostics = " ".join(
+                    str(event.get(k) or "") for k in ("subtype", "error", "result", "errors")
+                )
+                state["failed"] = (
+                    "usage limit reached"
+                    if quota_refusal(diagnostics)
+                    else str(event.get("subtype") or "error")
+                )
 
+    session = str(uuid.uuid4()) if spec.remember and not spec.session else None
     result = runner.run(
-        claude_argv(spec),
+        claude_argv(spec, session),
         cwd=spec.cwd or Path.cwd(),
         timeout_seconds=spec.timeout_seconds,
         max_output_bytes=MAX_CLI_OUTPUT_BYTES,
@@ -397,9 +511,10 @@ def _run_claude(
         text=state["final"] or summary.get("final_text") or "",
         calls=parsed["calls"],
         cli_cost=cost if isinstance(cost, str) else None,
+        session=state["session"] or spec.session or session,
     )
     outcome.error = _process_failure(result, "Claude Code")
-    if outcome.error is None and state["failed"]:
+    if state["failed"] and (outcome.error is None or quota_refusal(state["failed"])):
         outcome.error = f"Claude Code reported {state['failed']}"
     if outcome.error is None and not parsed["terminal_event"]:
         outcome.error = "Claude Code ended without a result event"
@@ -420,21 +535,41 @@ def _tool_detail(inputs: Any) -> str:
 
 
 def codex_argv(spec: AgentSpec) -> list[str]:
+    sandbox = "workspace-write" if spec.access == "write" else "read-only"
+    server = context_server(spec)
+    shared: list[str] = []
+    if server:  # Codex takes an MCP server as settings, written as TOML
+        env = ", ".join(f"{key} = {json.dumps(value)}" for key, value in server["env"].items())
+        shared = [
+            "-c",
+            f"mcp_servers.{CONTEXT_SERVER}.command={json.dumps(server['command'])}",
+            "-c",
+            f"mcp_servers.{CONTEXT_SERVER}.args={json.dumps(server['args'])}",
+            "-c",
+            f"mcp_servers.{CONTEXT_SERVER}.env={{{env}}}",
+            # Under approval_policy "never" a tool call is refused unless it is pre-approved.
+            "-c",
+            f'mcp_servers.{CONTEXT_SERVER}.default_tools_approval_mode="approve"',
+        ]
+    if spec.session:
+        # Carrying a conversation on: `resume` takes its place from the session, so the
+        # directory is the process's own and the sandbox is given as a setting.
+        start = ["exec", "resume", spec.session, "-c", f'sandbox_mode="{sandbox}"']
+    else:
+        start = ["exec", "--cd", str(spec.cwd or Path.cwd()), "--sandbox", sandbox]
     return [
         spec.executable or "codex",
-        "exec",
+        *start,
         # Swarm agents start in an empty scratch directory, which is not a Git repository.
         "--skip-git-repo-check",
-        "--cd",
-        str(spec.cwd or Path.cwd()),
-        "--sandbox",
-        "workspace-write" if spec.access == "write" else "read-only",
         "-c",
         "sandbox_workspace_write.network_access=false",
         "-c",
         'approval_policy="never"',
         "--ignore-user-config",
-        "--ephemeral",
+        *shared,
+        # A session is written down only when it is to be carried on.
+        *([] if spec.remember or spec.session else ["--ephemeral"]),
         "--json",
         *(["-c", f'model_reasoning_effort="{spec.effort}"'] if spec.effort else []),
         *(["--model", spec.model] if spec.model != DEFAULT_MODEL else []),
@@ -445,10 +580,12 @@ def codex_argv(spec: AgentSpec) -> list[str]:
 def _run_codex(
     spec: AgentSpec, log: EventLog, runner: ProcessRunner, _: Any, __: threading.Event
 ) -> _Outcome:
-    state: dict[str, Any] = {"final": None, "failed": None, "model": None}
+    state: dict[str, Any] = {"final": None, "failed": None, "model": None, "session": None}
 
     def handle(event: dict[str, Any]) -> None:
         kind = event.get("type")
+        if kind == "thread.started" and (spec.remember or spec.session):
+            state["session"] = event.get("thread_id") or None
         if state["model"] is None:  # use the model's real name if Codex ever states it
             state["model"] = _named_model(event)
         item = _dict(event.get("item"))
@@ -493,6 +630,7 @@ def _run_codex(
     outcome = _Outcome(
         text=state["final"] or parsed["summary"].get("final_text") or "",
         calls=parsed["calls"],
+        session=state["session"] or spec.session,
     )
     if state["failed"]:  # Codex's own message says more than its exit code
         outcome.error = f"Codex reported: {state['failed']}"

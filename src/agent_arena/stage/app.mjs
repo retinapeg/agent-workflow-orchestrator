@@ -1,0 +1,2039 @@
+// The stage, connected to the engine. This file holds what is open (a run, or a room where a
+// new piece of work is being put together), asks the local server for what it needs and turns
+// every action on screen into one of the server's routes. Nothing here pretends: a control
+// that is drawn calls a route that exists.
+
+import { contextUsage, createRun, draftRun, feedAll, flatNodes, graphOf, transcript } from "./graph.mjs";
+import { EFFORTS, effortName, money, person, plural, seconds } from "./people.mjs";
+import { ICON, Stage, avatar, esc } from "./view.mjs";
+import { KINDS, addStep, composerGraph, connect, flowProposal, inspector, limitsHTML, removeStep, renameStep, template } from "./composer.mjs";
+
+const root = document.getElementById("stage");
+const $ = (name) => root.querySelector(`[data-el=${name}]`);
+const HEADERS = { "Content-Type": "application/json", "X-Team-Watch": "1" };
+
+const S = {
+  runs: [],
+  projects: [],
+  models: [],
+  providers: [],
+  registry: { models: [], providers: [] }, // what the installed tools really list
+  workflows: [],
+  room: { kind: "draft" },
+  run: null, // the open run, folded from its log
+  offset: 0,
+  draft: null,
+  selected: "",
+  folded: new Set(),
+  density: new Map(),
+  changes: new Map(), // run name -> what /api/diff said about its result
+  said: [], // the open run's inbox: what has been told to it while it works
+  strip: true, // the sidebar is showing (worked out in paint from what there is to show)
+  stripWish: "", // "on" or "off" once the person has chosen; otherwise it shows when it has something
+  hist: { open: false, query: "", archived: false, folded: new Set() },
+  graph: null,
+  busy: "",
+};
+
+async function api(path, body) {
+  const options = body === undefined ? {} : { method: "POST", headers: HEADERS, body: body === null ? undefined : JSON.stringify(body) };
+  const response = await fetch(path, options);
+  let data = {};
+  try {
+    data = await response.json();
+  } catch {
+    data = { error: `The app's server answered ${response.status}.` };
+  }
+  if (!response.ok) throw new Error(data.error || `The app's server answered ${response.status}.`);
+  return data;
+}
+
+function keep(key, value) {
+  try {
+    if (value === undefined) return localStorage.getItem(`stage.${key}`) || "";
+    localStorage.setItem(`stage.${key}`, value);
+  } catch {
+    /* private windows have no storage; the app works without it */
+  }
+  return value || "";
+}
+
+// ---------------------------------------------------------------- small pieces of the page
+
+let hintTimer = 0;
+function hint(text, bad = false) {
+  const over = $("over");
+  over.querySelector(".st-hint")?.remove();
+  if (!text) return;
+  const el = document.createElement("div");
+  el.className = `st-hint st-glass${bad ? " is-bad" : ""}`;
+  el.style.cssText = "left:50%;top:64px;transform:translate(-50%,0);animation:st-pop .2s ease";
+  el.textContent = text;
+  over.appendChild(el);
+  clearTimeout(hintTimer);
+  hintTimer = setTimeout(() => el.remove(), bad ? 9000 : 3200);
+  el.addEventListener("click", () => el.remove());
+}
+
+let openPop = null;
+function closePop() {
+  if (openPop) openPop.remove();
+  openPop = null;
+}
+
+// A small panel attached to the thing it is about. Returns the panel; buttons inside carry
+// data-do and are handled by `handlers`.
+function popover(anchor, html, handlers = {}, wide = false) {
+  closePop();
+  const el = document.createElement("div");
+  el.className = `st-pop st-glass${wide ? " is-wide" : ""}`;
+  el.innerHTML = html;
+  $("over").appendChild(el);
+  const box = root.getBoundingClientRect();
+  const at = anchor.getBoundingClientRect();
+  const size = el.getBoundingClientRect();
+  let left = at.left - box.left + at.width / 2 - size.width / 2;
+  left = Math.max(8, Math.min(box.width - size.width - 8, left));
+  let top = at.bottom - box.top + 8;
+  if (top + size.height > box.height - 8) top = Math.max(8, at.top - box.top - size.height - 8);
+  el.style.left = `${left}px`;
+  el.style.top = `${top}px`;
+  el.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-do]");
+    if (!button) return;
+    const handler = handlers[button.dataset.do];
+    if (handler && handler(button.dataset, button, el) !== "stay") closePop();
+  });
+  openPop = el;
+  return el;
+}
+
+function closeSheet() {
+  $("sheet").innerHTML = "";
+}
+
+function sheet(title, sub, body, { narrow = false, actions = "" } = {}) {
+  $("sheet").innerHTML = `<div class="st-sheetwrap" data-do="close-sheet"><div class="st-sheet${narrow ? " is-narrow" : ""}" role="dialog" aria-label="${esc(title)}">
+    <div class="st-sh"><h3>${esc(title)}<small>${esc(sub)}</small></h3><span class="st-gap"></span>${actions}<button class="st-x" data-do="close-sheet" aria-label="Close">${ICON.x}</button></div>
+    <div class="st-sb">${body}</div></div></div>`;
+}
+
+function when(iso) {
+  const then = Date.parse(iso || "");
+  if (!then) return "";
+  const minutes = (Date.now() - then) / 60000;
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${Math.round(minutes)} min`;
+  if (minutes < 60 * 20) return `${Math.round(minutes / 60)} h`;
+  const date = new Date(then);
+  if (minutes < 60 * 24 * 6) return date.toLocaleDateString(undefined, { weekday: "short" });
+  return date.toLocaleDateString(undefined, { day: "numeric", month: "short" });
+}
+
+function summaryOf(name) {
+  return S.runs.find((run) => run.name === name) || null;
+}
+
+function isLive() {
+  if (S.room.kind !== "run") return false;
+  const summary = summaryOf(S.room.name);
+  if (S.run && S.run.end) return false;
+  return summary ? summary.state === "running" : true; // just started: not in the list yet
+}
+
+function projectOf(path) {
+  return S.projects.find((project) => project.path === path) || null;
+}
+
+// Models that can be used here: what the tools list, less any that a check found would not answer.
+function readyModels() {
+  const ready = new Set(S.providers.filter((provider) => provider.ready).map((provider) => provider.id));
+  const failed = new Set(S.registry.models.filter((model) => model.check && !model.check.ok).map((model) => model.id));
+  return S.models.filter((model) => listed(model) && ready.has(model.split(":")[0]) && !failed.has(model));
+}
+
+function defaultModel() {
+  const ready = readyModels();
+  return ready.find((id) => listed(id).default) || ready[0] || "";
+}
+
+function listed(model) {
+  return S.registry.models.find((one) => one.id === model) || null;
+}
+
+// The efforts this model takes, as its own tool lists them.
+function effortsOf(model) {
+  const known = listed(model);
+  const ids = known?.efforts || [];
+  return EFFORTS.filter((effort) => ids.includes(effort.id));
+}
+
+// ---------------------------------------------------------------- a room for new work
+
+function blankDraft(from = {}) {
+  return {
+    text: from.text || "",
+    repo: from.repo ?? keep("repo"),
+    team: from.team || "solo",
+    flow: null,
+    models: from.models,
+    agent: undefined,
+    plan: undefined,
+    review: undefined,
+    lead: undefined,
+    workers: undefined,
+    layers: undefined,
+    rounds: undefined,
+    effort: from.effort || "",
+    efforts: {}, // seat -> effort, for a seat that differs from the rest
+    checks: undefined,
+    untested: false,
+    proposal: null,
+    error: "",
+  };
+}
+
+function proposeBody(draft) {
+  const body = { text: draft.text, repo: draft.repo, team: draft.team };
+  for (const key of ["models", "agent", "plan", "review", "lead", "workers", "layers", "rounds", "effort", "checks"]) {
+    if (draft[key] !== undefined && draft[key] !== "") body[key] = draft[key];
+  }
+  if (draft.efforts && Object.keys(draft.efforts).length) body.efforts = draft.efforts;
+  if (draft.plan === "") body.plan = "";
+  if (Array.isArray(draft.review) && !draft.review.length) body.review = "";
+  if (draft.untested) body.untested = true;
+  return body;
+}
+
+let proposing = 0;
+async function propose() {
+  const draft = S.draft;
+  const mine = (proposing += 1);
+  // Never keep an earlier request launchable while an edit is being checked.
+  if (draft.proposal) draft.proposal.ready = false;
+  draft.checking = true;
+  draw();
+  try {
+    const flow = draft.flow;
+    const proposal = flow
+      ? flowProposal(await api("/api/flow/check", { spec: flow.spec }), readyModels(), flow.requireCheck)
+      : await api("/api/propose", proposeBody(draft));
+    if (mine !== proposing || draft !== S.draft) return;
+    draft.proposal = proposal;
+    draft.error = "";
+    draft.checking = false;
+  } catch (error) {
+    if (mine !== proposing || draft !== S.draft) return;
+    draft.error = error.message;
+    draft.proposal = null;
+    draft.checking = false;
+  }
+  draw();
+  return draft.proposal;
+}
+
+// Once the person changes one seat, every seat is theirs: take what the server worked out and
+// hold it, so the next change moves only what was touched.
+function explicit() {
+  const draft = S.draft;
+  const request = draft.proposal && draft.proposal.request;
+  if (!request) return null;
+  const list = (value) => String(value || "").split(",").map((item) => item.trim()).filter(Boolean);
+  if (request.mode === "build") {
+    if (draft.agent === undefined) draft.agent = list(request.agent);
+    if (draft.plan === undefined) draft.plan = request.plan || "";
+    if (draft.review === undefined) draft.review = list(request.review);
+  } else if (request.mode === "swarm") {
+    const [lead, workers] = request.models || [];
+    if (draft.lead === undefined) draft.lead = lead || "";
+    if (draft.workers === undefined) draft.workers = list(workers);
+    if (draft.layers === undefined) draft.layers = request.layers;
+  } else if (draft.models === undefined) {
+    draft.models = String(request.agents || "").split(/\s+/).filter(Boolean);
+  }
+  return request;
+}
+
+function assign(slot, model) {
+  if (slot.startsWith("live:")) {
+    const seat = slot.slice(5);
+    tell(seat, "model", model).then((sent) => sent && hint(`${person(model).name} takes over from the next round.`));
+    return;
+  }
+  const draft = S.draft;
+  const request = explicit();
+  if (!request || !slot) return;
+  const [what, where] = slot.split(":");
+  if (what === "plan") draft.plan = model;
+  else if (what === "review") {
+    draft.review = model ? [model, ...draft.review.filter((item) => item !== model)] : [];
+  } else if (what === "agent") {
+    if (where === "new") draft.agent.push(model);
+    else if (model) draft.agent[Number(where)] = model;
+    else if (draft.agent.length > 1) draft.agent.splice(Number(where), 1);
+  } else if (what === "ask") {
+    if (where === "new") draft.models.push(model);
+    else if (model) draft.models[Number(where)] = model;
+    else if (draft.models.length > 1) draft.models.splice(Number(where), 1);
+    draft.team = draft.models.length > 1 ? "pair" : "solo";
+  } else if (what === "layer") {
+    if (where === "0") draft.lead = model;
+    else if (model && !draft.workers.includes(model)) draft.workers.push(model);
+  }
+  propose();
+}
+
+function arrange(style) {
+  const draft = S.draft;
+  Object.assign(draft, { team: style, models: undefined, agent: undefined, plan: undefined, review: undefined, lead: undefined, workers: undefined, layers: undefined, flow: null, proposal: null });
+  S.selected = "";
+  stage.moved = false;
+  propose();
+}
+
+function openDraft(from) {
+  if (from || !S.draft) {
+    S.draft = blankDraft(from);
+    $("input").value = "";
+  }
+  history.replaceState(null, "", location.pathname);
+  S.room = { kind: "draft" };
+  S.selected = "";
+  S.run = null;
+  S.folded = new Set();
+  stage.moved = false;
+  clearStage();
+  propose();
+  draw();
+  $("input").focus();
+}
+
+function clearStage() {
+  for (const [, entry] of stage.elements) entry.el.remove();
+  stage.elements.clear();
+}
+
+async function start() {
+  if (S.room.kind !== "draft") return;
+  const draft = S.draft;
+  const proposal = draft.proposal;
+  if (!proposal?.ready || draft.checking || draft.error || S.busy) return;
+  S.busy = "start";
+  draw();
+  try {
+    const reply = await api("/api/start", proposal.request);
+    if (draft.repo) keep("repo", draft.repo);
+    const deadline = Date.now() + 15000;
+    let found = null;
+    while (!found && Date.now() < deadline) {
+      await refreshRuns();
+      found = S.runs.find((run) => run.pid === reply.pid && run.state === "running") || S.runs.find((run) => run.pid === reply.pid);
+      if (!found) await new Promise((resolve) => setTimeout(resolve, 350));
+    }
+    if (draft === S.draft && found) S.draft = null;
+    if (found && S.room.kind === "draft" && !S.draft) openRun(found.name);
+    else if (found) hint("Started. See History for the run.");
+    else hint("It started, but has not shown up yet. It will appear at the top of the strip.");
+  } catch (error) {
+    hint(error.message, true);
+  }
+  S.busy = "";
+  draw();
+}
+
+// ---------------------------------------------------------------- an open run
+
+function openRun(name) {
+  S.room = { kind: "run", name };
+  S.run = createRun(name);
+  S.offset = 0;
+  S.said = [];
+  S.stopAsked = false;
+  $("input").value = "";
+  S.selected = "";
+  S.folded = new Set();
+  stage.moved = false;
+  clearStage();
+  history.replaceState(null, "", `#${name}`);
+  draw();
+  pollEvents(true);
+}
+
+let polling = false;
+async function pollEvents(first = false) {
+  if (S.room.kind !== "run" || polling) return;
+  const name = S.room.name;
+  polling = true;
+  try {
+    let more = true;
+    while (more) {
+      const data = await api(`/api/events?run=${encodeURIComponent(name)}&offset=${S.offset}`);
+      if (S.room.kind !== "run" || S.room.name !== name) return;
+      feedAll(S.run, data.events);
+      S.offset = data.offset;
+      S.stopAsked = data.stop_requested;
+      more = data.more;
+      if (data.events.length || first) draw();
+    }
+    if (hears(S.run.mode)) await loadSaid(name);
+    const summary = summaryOf(name);
+    if (S.run.end && hears(S.run.mode) && S.run.end.branch && !S.changes.has(name)) loadChange(name);
+    if (S.run.end && summary && summary.state === "running") refreshRuns();
+  } catch (error) {
+    if (first) hint(error.message, true);
+  } finally {
+    polling = false;
+  }
+}
+
+// A team that finished with nothing checking its answer is not shown as plainly finished.
+// (One model asked a question is: nobody takes that for verified.)
+function shownState(state, summary, mode) {
+  return state === "done" && summary && summary.outcome === "unverified" && mode !== "ask" ? "unverified" : state;
+}
+
+// The kinds of run that have an inbox: they can be told things while they work.
+function hears(mode) {
+  return mode === "build" || mode === "flow";
+}
+
+async function loadSaid(name) {
+  try {
+    const data = await api(`/api/inbox?run=${encodeURIComponent(name)}`);
+    if (S.room.kind !== "run" || S.room.name !== name) return;
+    if (JSON.stringify(data.entries) !== JSON.stringify(S.said)) {
+      S.said = data.entries || [];
+      draw();
+    }
+  } catch {
+    /* an older run has no inbox; nothing was said to it */
+  }
+}
+
+// Say something to a build that is working. `to` is a builder (b1, b2, ...) or "all".
+async function tell(to, kind, value) {
+  if (S.room.kind !== "run") return false;
+  const name = S.room.name;
+  try {
+    await api("/api/tell", { run: name, to, kind, value });
+    await loadSaid(name);
+    return true;
+  } catch (error) {
+    hint(error.message, true);
+    return false;
+  }
+}
+
+async function loadChange(name, branch = "") {
+  const key = branch ? `${name} ${branch}` : name;
+  try {
+    const data = await api(`/api/diff?run=${encodeURIComponent(name)}${branch ? `&branch=${encodeURIComponent(branch)}` : ""}`);
+    S.changes.set(key, data);
+  } catch (error) {
+    S.changes.set(key, { error: error.message });
+  }
+  draw();
+  return S.changes.get(key);
+}
+
+async function refreshRuns() {
+  try {
+    const data = await api("/api/runs");
+    S.runs = data.runs || [];
+  } catch {
+    /* the server is restarting; the next tick tries again */
+  }
+}
+
+async function refreshLists() {
+  try {
+    const [projects, models] = await Promise.all([api("/api/projects"), api("/api/models")]);
+    S.projects = projects.projects || [];
+    S.providers = models.providers || [];
+    S.registry = models.registry || S.registry;
+    S.models = S.registry.models.map((model) => model.id);
+  } catch {
+    /* as above */
+  }
+}
+
+// ---------------------------------------------------------------- composing a workflow
+
+const MODES = ["Direct", "Engineering", "Parallel", "Swarm", "Continuous", "Custom"];
+const projectModes = ["engineering", "parallel", "continuous"];
+
+async function loadCatalog() {
+  const data = await api("/api/workflows");
+  S.workflows = data.workflows;
+}
+
+function editFlow(spec, mode, saved = "") {
+  const draft = S.draft;
+  draft.text = $("input").value.trim() || draft.text;
+  $("input").value = "";
+  draft.repo = spec.repo || "";
+  draft.flow = { spec, mode, saved, requireCheck: projectModes.includes(mode) };
+  draft.proposal = null;
+  S.selected = "";
+  stage.moved = false;
+  clearStage();
+  checkDraft();
+}
+
+function checkDraft() {
+  const draft = S.draft;
+  const spec = draft.flow.spec;
+  spec.task = draft.text;
+  if (draft.repo) spec.repo = draft.repo;
+  else delete spec.repo;
+  if (!spec.nodes.length) {
+    proposing++;
+    draft.proposal = null;
+    draft.checking = false;
+    draft.error = "Add a step to the workflow.";
+    draw();
+    return Promise.resolve(null);
+  }
+  return propose();
+}
+
+function chooseMode(name) {
+  const draft = S.draft;
+  if (name === "direct") return arrange("solo");
+  if (name === "custom") return editFlow({ name: "Custom", repo: draft.repo, nodes: [], edges: [], limits: {} }, name);
+  if (!projectModes.includes(name)) return prepareFlow(name);
+  const title = MODES.find((item) => item.toLowerCase() === name);
+  const projects = S.projects.filter((project) => project.exists !== false);
+  const rows = projects.map((project) => `<option value="${esc(project.path)}">${esc(project.name)}</option>`).join("");
+  const lines = draft.flow ? draft.flow.spec.nodes.filter((step) => step.kind === "check").map((step) => step.id + "=" + step.command) : draft.proposal?.checks?.lines || [];
+  sheet(title, "Choose the project and its acceptance tests", `
+    <label class="st-wfield">Git project<input class="st-field" name="repo" list="projects" value="${esc(draft.repo)}" placeholder="~/Projects/name" spellcheck="false"></label>
+    <datalist id="projects">${rows}</datalist>
+    <label class="st-wfield">Checks · one name=command per line<textarea class="st-field is-code" name="checks" rows="4" spellcheck="false" placeholder="tests=python3 -m unittest">${esc(lines.join("\n"))}</textarea></label>
+    <p class="st-icap">Each command must exit 0. Work starts from the last commit. Inspect the steps and change any model before starting.${name === "continuous" ? " Continuous uses bounded retries and overnight supervision. Keep this Mac awake and powered on." : ""}</p>
+    <p class="st-bad" role="alert"></p><div class="st-prow"><button class="st-btn is-main" data-do="prepare" data-name="${name}">Show workflow</button></div>`, { narrow: true });
+  const repo = $("sheet").querySelector("[name=repo]");
+  const checks = $("sheet").querySelector("[name=checks]");
+  repo.addEventListener("change", () => {
+    const path = repo.value.trim();
+    checks.value = "";
+    if (!path) return;
+    api("/api/propose", { repo: path, team: "solo" }).then((proposal) => {
+      if (!checks.value && repo.value.trim() === path) checks.value = proposal.checks.lines.join("\n");
+    }).catch(() => { /* A command can also be entered by hand. */ });
+  });
+}
+
+async function prepareFlow(name, panel = null) {
+  const draft = S.draft;
+  const entry = S.workflows.find((item) => item.name === name);
+  const repo = panel ? panel.querySelector("[name=repo]").value.trim() : entry?.needs_repo ? draft.repo : "";
+  const body = { name, repo, text: $("input").value.trim() || draft.text };
+  const showError = (message) => {
+    if (panel) panel.querySelector("[role=alert]").textContent = message;
+    else hint(message, true);
+  };
+  if (panel) {
+    if (!repo) return showError("Choose or enter a Git project.");
+    body.checks = panel.querySelector("[name=checks]").value.split("\n").map((line) => line.trim()).filter(Boolean);
+    if (!body.checks.length || body.checks.some((line) => !/^[^=]+=.*\S/.test(line))) return showError("Give a test as name=command.");
+  }
+  if (S.busy) return;
+  S.busy = "prepare";
+  draw();
+  try {
+    const { spec } = await api("/api/workflows/prepare", body);
+    if (draft !== S.draft || S.room.kind !== "draft" || (panel && !panel.isConnected)) return;
+    if (panel) closeSheet();
+    // Only a project chosen here may be carried into this room.
+    if (!repo) delete spec.repo;
+    editFlow(spec, entry && !entry.builtin ? "custom" : name, entry && !entry.builtin ? name : "");
+  } catch (error) {
+    showError(error.message);
+  } finally {
+    S.busy = "";
+    draw();
+  }
+}
+
+async function workflowPicker(anchor) {
+  try {
+    await loadCatalog();
+    if (S.room.kind !== "draft") return;
+    const rows = S.workflows.map((item) => `<button class="st-opt" data-do="load" data-name="${esc(item.name)}"><span><b>${esc(item.title)}</b><small>${item.builtin ? esc(item.about) : `Saved · ${plural(item.steps, "step")}`}</small></span></button>`).join("");
+    popover(anchor, `<h4>Open workflow</h4>${rows}`, {
+      load: ({ name }) => S.workflows.find((entry) => entry.name === name)?.builtin ? chooseMode(name) : prepareFlow(name),
+    }, true);
+  } catch (error) {
+    hint(error.message, true);
+  }
+}
+
+function saveFlow(anchor) {
+  const { flow, proposal } = S.draft;
+  if (!proposal || S.draft.checking) return;
+  const el = popover(anchor, `<b>Save workflow</b><p>Keeps steps, commands and limits. Leaves out this task and project.</p>
+    <label class="st-wfield">Name<input class="st-field" name="name" value="${esc(flow.saved)}" placeholder="my-workflow" spellcheck="false"></label>
+    <p role="alert"></p><div class="st-prow"><button class="st-btn is-main" data-do="save">Save</button></div>`, {
+    save: (_, button) => {
+      const name = el.querySelector("[name=name]").value.trim();
+      const status = el.querySelector("[role=alert]");
+      if (!/^[a-z][a-z0-9-]{0,39}$/.test(name)) {
+        status.textContent = "Use up to 40 lower-case letters, numbers and hyphens. Begin with a letter.";
+        return "stay";
+      }
+      button.disabled = true;
+      loadCatalog().then(async () => {
+        if (!el.isConnected) return;
+        if (S.workflows.some((item) => !item.builtin && item.name === name) && button.dataset.confirm !== name) {
+          button.dataset.confirm = name;
+          status.textContent = "A workflow with this name exists. Save again to replace it.";
+          return;
+        }
+        const result = await api("/api/workflows", { name, spec: template(proposal.request.spec, name) });
+        S.workflows = result.workflows;
+        flow.saved = name;
+        if (el.isConnected) closePop();
+        hint(`Saved ${name}. Find it under Open.`);
+        draw();
+      }).catch((error) => { status.textContent = error.message; }).finally(() => { button.disabled = false; });
+      return "stay";
+    },
+  }, true);
+  el.querySelector("input").focus();
+}
+
+function limitsPopover(anchor, resume = false) {
+  const run = S.room.name;
+  const spec = resume ? S.run.meta.spec : S.draft.flow.spec;
+  const limits = resume ? spec.limits : S.draft.proposal?.request.spec.limits || spec.limits;
+  const protect = !resume && spec.nodes.some((step) => step.kind === "build")
+    ? `<label class="st-wfield">Protect tracked files · one pattern per line<textarea class="st-field" name="protect" rows="2" spellcheck="false" placeholder="tests/*">${esc((spec.protect || []).join("\n"))}</textarea></label><p class="st-icap">Restore changes to these files before testing the build.</p>` : "";
+  const extra = resume ? "<p>Leave blanks to keep the current limits. Supply new totals to extend a budget.</p>" :
+    `${protect}<label class="st-wtick"><input type="checkbox" name="overnight"${spec.overnight ? " checked" : ""}> Overnight supervision</label><p>Keep the Mac awake. Sleep interrupts work and shutdown ends the process.</p>`;
+  const el = popover(anchor, `<b>${resume ? "Resume from checkpoint" : "Run limits"}</b>${limitsHTML(limits, resume, spec.context)}${extra}
+    <div class="st-prow"><button class="st-btn is-main" data-do="apply">${resume ? "Resume" : "Apply"}</button></div>`, {
+    apply: () => {
+      const next = {};
+      for (const field of el.querySelectorAll("input[type=number]")) {
+        if (!field.reportValidity()) return "stay";
+        if (field.value) next[field.name] = field.valueAsNumber;
+      }
+      if (resume) resumeRun(run, next);
+      else {
+        spec.limits = next;
+        spec.context = el.querySelector("[name=context]").value;
+        if (protect) spec.protect = el.querySelector("[name=protect]").value.split("\n").map((line) => line.trim()).filter(Boolean);
+        spec.overnight = el.querySelector("[name=overnight]").checked;
+        checkDraft();
+      }
+    },
+  }, true);
+}
+
+async function resumeRun(name, limits) {
+  if (S.busy) return;
+  S.busy = "resume";
+  draw();
+  try {
+    await api(`/api/resume?run=${encodeURIComponent(name)}`, { limits });
+    S.changes.delete(name);
+    await refreshRuns();
+    if (S.room.name === name) openRun(name);
+  } catch (error) {
+    hint(error.message, true);
+  } finally {
+    S.busy = "";
+    draw();
+  }
+}
+
+async function showContext(repo) {
+  try {
+    const { records } = await api(`/api/context?repo=${encodeURIComponent(repo)}`);
+    const body = records.map((item) => `<div class="st-il">${esc(item.kind)} · ${esc(item.title)}</div><div class="st-prose">${esc(item.body)}</div><p class="st-icap">${esc(item.source)}</p>`).join("");
+    sheet("Shared project context", `${repo} · up to 100 recent records`, body || "No shared records yet.", { narrow: true });
+  } catch (error) {
+    hint(error.message, true);
+  }
+}
+
+function showSummary() {
+  const { facts, independent, summary } = S.run.end;
+  const reviews = Object.entries(independent || {}).map(([id, separate]) =>
+    `<div class="st-kv"><span>${esc(id)}</span><b>${separate ? "Different provider" : "Second look by a builder’s provider"}</b></div>`).join("");
+  const gates = Object.entries(S.run.end.gates || {}).map(([id, state]) =>
+    `<div class="st-kv"><span>${esc(id)}</span><b>${esc(state)}</b></div>`).join("");
+  const { chars, repeated, deliveries } = contextUsage(S.run.steps);
+  const records = deliveries.map(({ step, visit, lane, ids, of }) =>
+    `<div class="st-kv"><span>${esc([lane, step].filter(Boolean).join(" / "))} · ${visit}</span><b>${ids.length} of ${of}</b></div><p class="st-icap">${esc(ids.join(", "))}</p>`).join("");
+  const stamp = S.run.implementation;
+  const code = stamp ? ` · ${stamp.commit}${stamp.dirty ? " + changes" : ""}` : "";
+  sheet("Workflow summary", S.room.name + code,
+    `<div class="st-prose">${esc(facts.join("\n"))}</div>
+      ${gates ? '<div class="st-il">Gate results</div>' + gates : ""}
+      ${reviews ? '<div class="st-il">Reviewers</div>' + reviews : ""}
+      ${records ? `<div class="st-il">Shared project records</div><p class="st-icap">${chars} characters prepared for these steps, including ${repeated} repeated characters. Counts exclude retries and tool lookups.</p>${records}` : ""}
+      ${summary ? `<div class="st-il">Agent summary</div><div class="st-prose">${esc(summary)}</div>` : ""}`, { narrow: true });
+}
+
+async function stopRun() {
+  if (S.room.kind !== "run") return;
+  try {
+    await api(`/api/stop?run=${encodeURIComponent(S.room.name)}`, null);
+    S.stopAsked = true;
+    hint("Stopping. What has been committed so far stays on its branch.");
+  } catch (error) {
+    hint(error.message, true);
+  }
+  draw();
+}
+
+function stopTake(anchor, takeId) {
+  const take = findNode(S.graph, takeId);
+  const name = take ? take.title : "this take";
+  popover(anchor, `<b>Stop ${esc(name)}?</b><p>Its agent stops where it is. The other takes carry on, and what it had committed stays on its branch.</p><div class="st-prow"><button class="st-btn is-stop" data-do="yes">Stop ${esc(name)}</button><button class="st-btn" data-do="no">Carry on</button></div>`, {
+    yes: () => {
+      tell(takeId, "stop", "");
+    },
+    no: () => null,
+  });
+}
+
+async function keepResult() {
+  if (S.room.kind !== "run") return;
+  const name = S.room.name;
+  try {
+    await api(`/api/accept?run=${encodeURIComponent(name)}`, null);
+    hint("Kept. Your project now has this change. Nothing was pushed.");
+    await loadChange(name);
+    refreshLists();
+  } catch (error) {
+    hint(error.message, true);
+  }
+}
+
+// ---------------------------------------------------------------- painting
+
+// Painting waits for the next frame so that many changes make one picture. A window that is
+// hidden gets no frames, so a timer stands behind it: the stage is never left stale.
+let scheduled = false;
+function draw() {
+  if (scheduled) return;
+  scheduled = true;
+  const run = () => {
+    if (!scheduled) return;
+    scheduled = false;
+    paint();
+  };
+  requestAnimationFrame(run);
+  setTimeout(run, 120);
+}
+
+function statLine(stat) {
+  const last = String(stat || "").trim().split("\n").pop() || "";
+  const files = last.match(/(\d+) files? changed/);
+  if (!files) return "";
+  const added = last.match(/(\d+) insertions?/);
+  const removed = last.match(/(\d+) deletions?/);
+  return `${plural(Number(files[1]), "file")} changed, +${added ? added[1] : 0} −${removed ? removed[1] : 0}`;
+}
+
+function draftNotes(draft) {
+  const notes = [];
+  const proposal = draft.proposal;
+  const project = projectOf(draft.repo);
+  if (!draft.repo || !proposal) return notes;
+  // Only what the person should know before starting stands on the stage. The rest is one
+  // click away: the tests card says what must pass, and its inspector changes it.
+  if (project && project.changes) {
+    notes.push({ id: "note.project", kind: "note", icon: "branch", title: `${plural(project.changes, "uncommitted change")} in ${project.name}`, text: "They are left out: the work starts from the last commit." });
+  }
+  if (draft.flow) return notes;
+  const checks = proposal.checks || { lines: [] };
+  if (checks.lines.length) {
+    // Nothing to say: the tests card shows them.
+  } else if (checks.untested) {
+    notes.push({ id: "note.checks", kind: "note", icon: "warn", warm: true, title: "Nothing is tested", text: "The review alone decides whether the work is accepted.", actions: [{ act: "checks", label: "Give a test command" }] });
+  } else {
+    notes.push({ id: "note.checks", kind: "note", icon: "warn", warm: true, title: "No test command found", text: "Tests decide when the work is done. Give the command, or let the review decide.", actions: [{ act: "checks", label: "Give a command", main: true }, { act: "untested", label: "Review only" }] });
+  }
+  return notes;
+}
+
+function paint() {
+  const room = S.room;
+  let graph;
+  let context;
+  if (room.kind === "draft") {
+    const draft = S.draft;
+    graph = draft.flow ? composerGraph(draft.flow.spec, draft.proposal?.shape) : draft.proposal ? graphOf(draftRun(draft.proposal)) : { mode: "", state: "empty", columns: [], links: [], seats: [], totals: {} };
+    // The project's own facts stand under the request: what the work starts from.
+    const notes = draftNotes(draft);
+    if (notes.length && graph.columns.length) graph.columns[0].push(...notes);
+    context = { draft: true, folded: S.folded, density: S.density };
+  } else {
+    const live = isLive();
+    graph = graphOf(S.run, live, S.said);
+    const change = S.changes.get(room.name);
+    const takes = graph.columns.flat().filter((node) => node.kind === "group" && node.type === "take").length;
+    context = { draft: false, live, takes, folded: S.folded, density: S.density, kept: Boolean(change && change.kept), stat: change ? statLine(change.stat) : "" };
+  }
+  S.graph = graph;
+  // What frames the stage is settled first, so the picture is fitted to the room it really has.
+  const node = findNode(graph, S.selected);
+  const inspecting = Boolean(node) && ["seat", "group", "tests", "step"].includes(node.kind);
+  const framed = (strip) => `${strip}|${inspecting}`;
+  // The sidebar shows when it has something to show (running or pinned work, or a visit to
+  // an earlier run), unless the person has said otherwise.
+  const busy = S.runs.some((run) => (run.state === "running" && !run.archived) || run.pinned);
+  S.strip = S.stripWish ? S.stripWish === "on" : busy;
+  root.classList.toggle("no-strip", !S.strip);
+  root.classList.toggle("has-ins", inspecting);
+  const reframed = framed(S.strip) !== S.frame;
+  S.frame = framed(S.strip);
+  paintDock(graph);
+  stage.setGraph(graph, { ...context, refit: reframed });
+  stage.select(S.selected);
+  if (inspecting) stage.reveal(S.selected);
+  paintWelcome(graph);
+  paintBar(graph);
+  paintStrip();
+  paintHistory();
+  if (inspecting) paintInspector(graph, node);
+}
+
+function paintWelcome(graph) {
+  const el = $("welcome");
+  const draft = S.draft;
+  if (S.room.kind === "draft" && draft.flow) {
+    el.hidden = Boolean(draft.flow.spec.nodes.length);
+    if (!el.hidden) el.innerHTML = "<div><h1>Custom workflow</h1><p>Add your first step or open a saved workflow.</p></div>";
+    return;
+  }
+  const show = S.room.kind === "draft" && draft && !draft.proposal && draft.error;
+  el.hidden = !show;
+  if (show) el.innerHTML = `<div>${avatar("you", 44)}<h1>Nobody is ready yet</h1><p>${esc(draft.error)}</p></div>`;
+  else if (S.room.kind === "run" && graph.state === "empty") {
+    el.hidden = false;
+    el.innerHTML = "<div><p>Opening…</p></div>";
+  }
+}
+
+function shortTitle(text) {
+  const whole = String(text || "").replace(/\s+/g, " ").trim();
+  let out = "";
+  for (const word of whole.split(" ")) {
+    if (`${out} ${word}`.trim().length > 38) break;
+    out = `${out} ${word}`.trim();
+  }
+  out = out || whole.slice(0, 38);
+  return out.length < whole.length ? `${out.replace(/[,.;:(]$/, "")}…` : out;
+}
+
+function paintBar(graph) {
+  const t1 = $("t1");
+  const t2 = $("t2");
+  const read = $("read");
+  const actions = $("actions");
+  $("lead").innerHTML = S.strip ? "" : `<button class="st-ib${S.hist.open ? " is-on" : ""}" data-do="history" title="History" aria-label="History">${ICON.clock}</button><button class="st-ib" data-do="new" title="New room" aria-label="New room">${ICON.plus}</button>`;
+  if (S.room.kind === "draft") {
+    const draft = S.draft;
+    const project = projectOf(draft.repo);
+    const proposal = draft.proposal;
+    t1.textContent = draft.flow ? draft.flow.saved || draft.flow.spec.name : "New room";
+    t2.innerHTML = `<button data-do="project">${ICON.folder}${esc(draft.repo ? (project ? project.name : draft.repo.split("/").pop()) : "No project: just answer")}${ICON.chevron}</button>`;
+    read.innerHTML = proposal ? `up to <b>${proposal.calls}</b> ${draft.flow ? "" : "model "}${proposal.calls === 1 ? "call" : "calls"}` : "";
+    const ready = proposal && proposal.ready && draft.text.trim();
+    const edit = draft.flow ? `<button class="st-btn" data-do="add-step">${ICON.plus} Add step</button>
+      <button class="st-btn" data-do="limits">${draft.flow.spec.overnight ? "Overnight · " : ""}Limits</button>
+      <button class="st-btn" data-do="validate">Validate</button>
+      <button class="st-btn" data-do="save-flow"${!proposal || draft.checking ? " disabled" : ""}>Save</button>` : "";
+    actions.innerHTML = `${edit}<button class="st-btn" data-do="load-flow">Open</button><button class="st-ib" data-do="more" title="More" aria-label="More">${ICON.more}</button><button class="st-btn is-main is-big st-main" data-do="start"${ready && !S.busy ? "" : " disabled"}>${S.busy === "start" ? "Starting…" : "Start"}</button>`;
+    return;
+  }
+  const summary = summaryOf(S.room.name);
+  const live = isLive();
+  const totals = graph.totals || {};
+  const whole = (summary && titleOf(summary)) || graph.task.split("\n")[0] || "Opening…";
+  const shown = summary && summary.label ? summary.label : shortTitle(whole);
+  t1.innerHTML = summary ? `<button data-do="rename-open" title="${esc(whole)} (click to rename)">${esc(shown)}</button>` : esc(shown);
+  const words = { running: totals.working ? `${plural(totals.working, "agent")} working` : "working", done: "finished", unverified: "finished, not verified", failed: "did not pass", stopped: "stopped", interrupted: "cut short" };
+  const where = summary && summary.project ? `${summary.project.name} · ` : "";
+  // The engine's own word for how it ended (out of budget, say), and why, when it has one.
+  const ending = graph.outcome === "out of budget" ? "out of budget" : words[shownState(graph.state, summary, graph.mode)] || "";
+  const reason = graph.reason && ["stopped", "failed", "unverified"].includes(graph.state) ? ` · ${graph.reason}` : "";
+  t2.textContent = `${where}${S.stopAsked && live ? "stopping…" : ending + reason}`;
+  const parts = [];
+  if (totals.calls) parts.push(`<b>${totals.calls}</b> ${totals.calls === 1 ? "call" : "calls"}`);
+  if (summary && summary.seconds !== null && summary.seconds !== undefined) parts.push(seconds(summary.seconds));
+  if (totals.calls && totals.priced) parts.push(money(totals.cost, totals.estimated));
+  read.innerHTML = parts.join(" · ");
+  let main = "";
+  if (live) main = `<button class="st-btn is-stop st-main" data-do="stop"${S.stopAsked ? " disabled" : ""}>${ICON.stop} Stop</button>`;
+  else if (summary?.resumable && graph.mode === "flow" && S.run.meta?.spec) main = `<button class="st-btn is-main st-main" data-do="resume"${S.busy ? " disabled" : ""}>${S.busy === "resume" ? "Resuming…" : "Resume"}</button>`;
+  else main = '<button class="st-btn st-main" data-do="again">Ask again</button>';
+  if (graph.mode === "flow" && S.run.end?.facts?.length) main = '<button class="st-btn" data-do="summary">Summary</button>' + main;
+  actions.innerHTML = `<button class="st-ib" data-do="more" title="More" aria-label="More">${ICON.more}</button>${main}`;
+}
+
+function titleOf(run) {
+  return run.label || run.title || run.mode;
+}
+
+function faces(run, limit = 4, size = 22) {
+  const out = [];
+  const seen = new Set();
+  for (const model of run.models || []) {
+    const who = person(model);
+    if (seen.has(who.name) || out.length >= limit) continue;
+    seen.add(who.name);
+    out.push(avatar(who, out.length ? size - 2 : size));
+  }
+  return out.join("") || avatar(person(""), size);
+}
+
+// The strip holds what is being worked on: what is running, what was pinned, and the room
+// that is open. Everything else that ever ran is in History.
+function paintStrip() {
+  const open = S.room.kind === "run" ? S.room.name : "";
+  const pile = (run) => {
+    const dot = run.state === "running" ? '<i class="st-live"></i>' : "";
+    return `<button class="st-pile${run.name === open ? " is-on" : ""}" data-do="open-run" data-name="${esc(run.name)}" title="${esc(titleOf(run))}">${dot}<span class="st-cluster">${faces(run)}</span><span class="st-pt">${esc(titleOf(run))}</span><span class="st-pw">${esc(run.state === "running" ? "now" : when(run.started))}</span></button>`;
+  };
+  const piles = [];
+  if (S.draft) {
+    piles.push(`<button class="st-pile is-new${S.room.kind === "draft" ? " is-on" : ""}" data-do="open-draft"><span class="st-cluster">${ICON.plus}</span><span class="st-pt">New room</span></button>`);
+  }
+  const working = S.runs.filter((run) => run.state === "running" && !run.archived);
+  const pinned = S.runs.filter((run) => run.pinned && run.state !== "running").sort((a, b) => (a.group || "").localeCompare(b.group || ""));
+  const shown = new Set([...working, ...pinned].map((run) => run.name));
+  const visiting = open && !shown.has(open) ? summaryOf(open) : null;
+  if (visiting) piles.push(pile(visiting));
+  for (const run of working) piles.push(pile(run));
+  let group = "";
+  for (const run of pinned) {
+    if ((run.group || "") !== group) {
+      group = run.group || "";
+      if (group) piles.push(`<div class="st-glabel" title="${esc(group)}">${esc(group)}</div>`);
+    }
+    piles.push(pile(run));
+  }
+  const html = piles.join("");
+  const el = $("piles");
+  if (el.dataset.html !== html) {
+    el.innerHTML = html;
+    el.dataset.html = html;
+  }
+  $("histbtn").classList.toggle("is-on", S.hist.open);
+}
+
+// ---------------------------------------------------------------- history
+
+function bucket(run) {
+  const then = Date.parse(run.started || "");
+  if (!then) return "Earlier";
+  const start = new Date();
+  start.setHours(0, 0, 0, 0);
+  const days = Math.floor((start.getTime() - then) / 86400000) + 1;
+  return days <= 0 ? "Today" : days === 1 ? "Yesterday" : days < 7 ? "This week" : "Earlier";
+}
+
+function paintHistory() {
+  const el = $("hist");
+  el.hidden = !S.hist.open;
+  if (!S.hist.open) return;
+  if (!el.firstChild) {
+    el.innerHTML = `<div class="st-hh"><b>History</b><button class="st-x" data-do="history" aria-label="Close">${ICON.x}</button></div>
+      <label class="st-hsearch">${ICON.search}<input type="text" data-el="hsearch" placeholder="Search by words, project, group or model" spellcheck="false"></label>
+      <div class="st-hlist" data-el="hlist"></div><div class="st-hf" data-el="hfoot"></div>`;
+    $("hsearch").addEventListener("input", (event) => {
+      S.hist.query = event.target.value;
+      paintHistory();
+    });
+    setTimeout(() => $("hsearch").focus(), 60);
+  }
+  const query = S.hist.query.trim().toLowerCase();
+  const away = S.runs.filter((run) => run.archived).length;
+  const pool = S.runs.filter((run) => (S.hist.archived ? run.archived : !run.archived));
+  const words = (run) => [titleOf(run), run.title, run.group, run.project ? run.project.name : "", ...(run.models || []).map((model) => person(model).name)].join(" ").toLowerCase();
+  const found = pool.filter((run) => !query || query.split(/\s+/).every((word) => words(run).includes(word)));
+  const sections = new Map();
+  for (const run of found) if (run.group) sections.set(run.group, [...(sections.get(run.group) || []), run]);
+  const named = [...sections.keys()].sort((a, b) => a.localeCompare(b));
+  for (const name of ["Today", "Yesterday", "This week", "Earlier"]) {
+    const rows = found.filter((run) => !run.group && bucket(run) === name);
+    if (rows.length) sections.set(` ${name}`, rows); // a leading space keeps these apart from groups
+  }
+  const state = { running: "working now", done: "finished", unverified: "finished, not verified", failed: "did not pass", stopped: "stopped", interrupted: "cut short" };
+  const open = S.room.kind === "run" ? S.room.name : "";
+  const out = [];
+  for (const key of [...named, ...[...sections.keys()].filter((name) => name.startsWith(" "))]) {
+    const rows = sections.get(key);
+    const folded = S.hist.folded.has(key) && !query;
+    out.push(`<button class="st-hsec${folded ? " is-folded" : ""}" data-do="hist-fold" data-key="${esc(key)}">${ICON.chevron}${esc(key.trim())}<em>${rows.length}</em></button>`);
+    if (folded) continue;
+    for (const run of rows) {
+      const where = run.project ? `${run.project.name} · ` : "";
+      out.push(`<button class="st-hrow${run.name === open ? " is-on" : ""}" data-do="open-run" data-name="${esc(run.name)}" title="${esc(titleOf(run))}"><span class="st-cluster">${faces(run, 2, 18)}</span><span><b>${esc(titleOf(run))}</b><small>${esc(where)}${esc(when(run.started))} · <i>${esc(run.outcome === "out of budget" ? "out of budget" : state[shownState(run.state, run, run.mode)] || run.state)}</i></small></span><span class="st-hact${run.pinned ? " is-pinned" : ""}"><span class="${run.pinned ? "is-on" : ""}" data-do="pin" data-name="${esc(run.name)}" title="${run.pinned ? "Unpin" : "Pin to the sidebar"}">${run.pinned ? ICON.pinned : ICON.pin}</span><span data-do="session-menu" data-name="${esc(run.name)}" title="More">${ICON.more}</span></span></button>`);
+    }
+  }
+  if (!found.length) out.push(`<div class="st-empty">${query ? "Nothing matches." : S.hist.archived ? "Nothing is archived." : "Nothing has run yet."}</div>`);
+  const list = $("hlist");
+  const html = out.join("");
+  if (list.dataset.html !== html) {
+    list.innerHTML = html;
+    list.dataset.html = html;
+  }
+  $("hfoot").innerHTML = S.hist.archived
+    ? `<button data-do="hist-archived">Back to history</button><span>${plural(away, "run")} archived</span>`
+    : `<span>${plural(pool.length, "run")}</span><span class="st-gap"></span>${away ? `<button data-do="hist-archived">Archived (${away})</button>` : ""}`;
+}
+
+async function mark(name, changes) {
+  try {
+    const data = await api("/api/session", { run: name, ...changes });
+    const run = S.runs.find((one) => one.name === name);
+    if (run) Object.assign(run, data.session);
+    draw();
+  } catch (error) {
+    hint(error.message, true);
+  }
+}
+
+function renamePopover(anchor, name) {
+  const run = summaryOf(name);
+  if (!run) return;
+  const el = popover(anchor, `<b>Name</b><input type="text" value="${esc(titleOf(run))}" style="margin-top:6px"><div class="st-prow"><button class="st-btn is-main" data-do="save">Save</button>${run.label ? '<button class="st-btn" data-do="clear">Use what was asked</button>' : ""}</div>`, {
+    save: () => mark(name, { label: el.querySelector("input").value }),
+    clear: () => mark(name, { label: "" }),
+  }, true);
+  const input = el.querySelector("input");
+  input.focus();
+  input.select();
+  input.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    mark(name, { label: input.value });
+    closePop();
+  });
+}
+
+function groupPopover(anchor, name) {
+  const run = summaryOf(name);
+  if (!run) return;
+  const groups = [...new Set(S.runs.map((one) => one.group).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  const rows = groups.map((group) => `<button class="st-opt${group === run.group ? " is-on" : ""}" data-do="choose" data-group="${esc(group)}"><span><b>${esc(group)}</b></span>${group === run.group ? ICON.check : ""}</button>`).join("");
+  const none = run.group ? '<button class="st-opt" data-do="choose" data-group=""><span><b>No group</b></span></button>' : "";
+  const el = popover(anchor, `<h4>Group</h4>${rows}${none}<h4>A new group</h4><input type="text" placeholder="For example: Uploads"><div class="st-prow"><button class="st-btn" data-do="add">Put it there</button></div>`, {
+    choose: (data) => mark(name, { group: data.group }),
+    add: () => {
+      const value = el.querySelector("input").value.trim();
+      if (!value) return "stay";
+      mark(name, { group: value });
+      return null;
+    },
+  }, true);
+}
+
+function sessionMenu(anchor, name) {
+  const run = summaryOf(name);
+  if (!run) return;
+  popover(anchor, `<div class="st-menu"><button data-do="pin">${run.pinned ? "Unpin from the sidebar" : "Pin to the sidebar"}</button><button data-do="rename">Rename…</button><button data-do="group">${run.group ? "Move to another group…" : "Put in a group…"}</button><button data-do="archive">${run.archived ? "Unarchive" : "Archive"}</button></div>`, {
+    pin: () => mark(name, { pinned: !run.pinned }),
+    rename: () => {
+      setTimeout(() => renamePopover(anchor, name), 0);
+    },
+    group: () => {
+      setTimeout(() => groupPopover(anchor, name), 0);
+    },
+    archive: () => {
+      mark(name, { archived: !run.archived });
+      if (!run.archived) hint("Archived. It is under History, in Archived. Nothing was deleted.");
+    },
+  });
+}
+
+const SLASH = [
+  ["/solo", "one agent does it", "draft"],
+  ["/pair", "one builds, another reviews; or two answer side by side", "draft"],
+  ["/team", "one plans, several try it, each is reviewed", "draft"],
+  ["/rounds 4", "how many times work may go back", "draft"],
+  ["/effort deep", "light, balanced, deep or default", "draft"],
+  ["/start", "start what is on the stage", "draft"],
+  ["/stop", "stop this run", "live"],
+  ["/keep", "keep the chosen result", "done"],
+  ["/new", "a new room", "any"],
+];
+
+function sayMode() {
+  if (S.room.kind === "draft") return "draft";
+  return isLive() ? "live" : "done";
+}
+
+function paintDock(graph) {
+  const bench = $("bench");
+  const mode = sayMode();
+  const ready = new Set(readyModels());
+  const shown = [...S.models.filter((model) => model.startsWith("claude:")).slice(0, 4), ...S.models.filter((model) => model.startsWith("codex:")).slice(0, 3)];
+  const faces = shown
+    .map((model) => `<span class="st-bav${ready.has(model) ? "" : " is-off"}" data-model="${esc(model)}" title="${esc(person(model).name)}${ready.has(model) ? "" : " · unavailable"}">${avatar(person(model), 32)}</span>`)
+    .join("");
+  const draft = S.draft;
+  const coding = Boolean(draft && draft.repo);
+  const current = draft?.flow?.mode || "direct";
+  const arrangements = MODES.map((label) => {
+    const id = label.toLowerCase();
+    const title = id === "direct" && coding ? "One builder in the selected project" : id === "custom" ? "Begin an empty workflow" : label;
+    return `<button class="st-barr${current === id ? " is-on" : ""}" data-do="mode" data-mode="${id}" title="${title}"${S.busy ? " disabled" : ""}>${label}</button>`;
+  }).join("");
+  const benchHTML = mode === "draft" ? `${draft.flow ? "" : `<div class="st-brow">${faces}</div>`}<div class="st-barrs">${arrangements}</div>` : "";
+  bench.hidden = mode !== "draft";
+  if (bench.dataset.html !== benchHTML) {
+    bench.innerHTML = benchHTML;
+    bench.dataset.html = benchHTML;
+  }
+  const input = $("input");
+  const sug = $("sug");
+  $("to").innerHTML = ICON.everyone;
+  $("send").innerHTML = ICON.up;
+  let line = "";
+  let warm = false;
+  if (mode === "draft") {
+    input.disabled = false;
+    const seats = graph.seats || [];
+    const one = seats.length === 1 ? seats[0].who : null;
+    const project = projectOf(draft.repo);
+    const where = project ? ` in ${project.name}` : "";
+    if (one) $("to").innerHTML = avatar(one, 24);
+    if (draft.text) input.placeholder = "Change what you asked for, or press Return to start";
+    else if (coding) input.placeholder = one ? `Tell ${one.short} what you want done${where}` : `Tell the team what you want done${where}`;
+    else input.placeholder = one ? `Ask ${one.short} anything` : "Ask them anything";
+    if (draft.flow && !draft.flow.spec.nodes.length) line = "";
+    else if (draft.checking) line = "Checking…";
+    else if (draft.error) [line, warm] = [draft.error, true];
+    else if (draft.proposal && draft.proposal.problems.length && (draft.text || draft.flow)) [line, warm] = [draft.proposal.problems[0], true];
+    else if (draft.flow && draft.proposal) {
+      const gates = draft.proposal.shape.gates;
+      line = gates.length ? `Must pass · ${gates.join(", ")}` : "No gates. This workflow can only finish unverified.";
+      warm = !gates.length;
+    }
+    else if (draft.proposal && draft.text) line = "Return starts it. Type / for commands.";
+  } else if (mode === "live") {
+    const target = sayTarget(graph);
+    input.disabled = !target;
+    if (!target) input.placeholder = "An answer is one call, so there is no next round to read a note in. Stop is at the top right.";
+    else if (target.to === "all") input.placeholder = "Tell everyone something: each reads it before its next round";
+    else input.placeholder = `Tell ${target.who.short} something: it reads it before its next round`;
+    if (target && target.who) $("to").innerHTML = avatar(target.who, 24);
+  } else {
+    input.disabled = false;
+    const talking = S.run && S.run.mode === "ask" && graph.seats.length;
+    input.placeholder = talking ? (graph.seats.length === 1 ? `Reply to ${graph.seats[0].who.short}` : "Reply to them") : "Ask for the next thing";
+    if (talking && graph.seats.length === 1) $("to").innerHTML = avatar(graph.seats[0].who, 24);
+  }
+  sug.hidden = !line;
+  sug.classList.toggle("is-warm", warm);
+  sug.innerHTML = line ? `${warm ? ICON.warn : ""}<span>${esc(line)}</span>` : "";
+  $("send").classList.toggle("is-ready", Boolean(input.value.trim()) || (mode === "draft" && Boolean(draft.proposal && draft.proposal.ready && draft.text)));
+}
+
+// Who a message would reach right now: the take that is selected, or everyone building.
+// Null when nothing said could be acted on (an answer is a single call).
+function sayTarget(graph) {
+  if (S.room.kind !== "run" || !S.run || !hears(S.run.mode) || !isLive()) return null;
+  const node = findNode(graph, S.selected);
+  let take = null;
+  if (node && node.kind === "group" && node.type === "take") take = node;
+  else if (node) take = takeOf(graph, node.id);
+  // A workflow's first stretch is everyone, and so is a single take.
+  if (take && S.run.mode === "flow" && !/^b\d+$/.test(take.id)) return { to: "all", who: take.members[0] ? take.members[0].who : null };
+  if (take) return { to: take.id, who: take.members[0].who };
+  return { to: "all", who: null };
+}
+
+function paintSlash() {
+  const input = $("input");
+  const el = $("slash");
+  const typed = input.value.trim();
+  const mode = sayMode();
+  if (!typed.startsWith("/")) {
+    el.hidden = true;
+    return;
+  }
+  const word = typed.split(/\s+/)[0];
+  const rows = SLASH.filter(([command, , where]) => (where === "any" || where === mode) && command.split(" ")[0].startsWith(word) && (mode !== "draft" || !S.draft.flow || ["/new", "/start"].includes(command)));
+  el.hidden = !rows.length;
+  el.innerHTML = rows.map(([command, what], index) => `<button type="button" data-do="slash" data-command="${esc(command)}" class="${index === 0 ? "is-on" : ""}"><b>${esc(command)}</b><span>${esc(what)}</span></button>`).join("");
+}
+
+// ---------------------------------------------------------------- the inspector
+
+function findNode(graph, id) {
+  if (!graph || !id) return null;
+  return flatNodes(graph.columns.flat()).find((node) => node.id === id) || null;
+}
+
+function effortSeg(current, action, seat, unset, model = "") {
+  const options = [["", unset], ...effortsOf(model).map((effort) => [effort.id, effort.name])];
+  return `<div class="st-seg">${options.map(([id, name]) => `<button class="${(current || "") === id ? "is-on" : ""}" data-do="${action}" data-seat="${esc(seat)}" data-id="${id}">${esc(name)}</button>`).join("")}</div>`;
+}
+
+// `writers` keeps to the models that can change files: only those can build.
+function modelOptions(current, slot, removable, writers = false) {
+  const ready = readyModels().filter((model) => !writers || ["claude", "codex"].includes(model.split(":")[0]));
+  const rows = ready
+    .map((model) => {
+      const who = person(model);
+      const known = listed(model);
+      const proof = known?.check ? (known.check.effective ? `last reported ${known.check.effective}` : "answered when last checked") : known?.default ? "default · not checked yet" : model;
+      return `<button class="st-opt${model === current ? " is-on" : ""}" data-do="assign" data-slot="${esc(slot)}" data-model="${esc(model)}">${avatar(who, 24)}<span><b>${esc(who.name)}</b><small>${esc(proof)}</small></span>${model === current ? ICON.check : ""}</button>`;
+    })
+    .join("");
+  const remove = removable ? `<button class="st-opt" data-do="assign" data-slot="${esc(slot)}" data-model="">${ICON.minus}<span><b>Nobody</b><small>take this seat away</small></span></button>` : "";
+  return rows + remove;
+}
+
+function transcriptHTML(node) {
+  const parts = transcript(S.run, node);
+  if (!parts.length) return '<p class="st-icap">Nothing yet.</p>';
+  const out = [];
+  for (const part of parts) {
+    if (part.kind === "start") {
+      if (part.label) out.push(`<div class="st-tr-h">${esc(part.label)}</div>`);
+    } else if (part.kind === "text") {
+      out.push(`<div class="st-tr-t">${esc(part.text.trim())}</div>`);
+    } else if (part.kind === "tool") {
+      const detail = String(part.detail || "").replace(/^.*\/work\//, "");
+      out.push(`<div class="st-tr-a"><span>${esc(part.name === "thinking" ? "Thinking" : `${part.name} ${detail}`)}</span></div>`);
+    } else if (part.kind === "code") {
+      out.push(`<div class="st-tr-c">${esc(part.code.trim())}${part.output ? `\n\n→ ${esc(part.output.trim())}` : ""}</div>`);
+    } else if (part.kind === "error") {
+      out.push(`<div class="st-tr-e">${esc(part.text)}</div>`);
+    } else if (part.kind === "end") {
+      const bits = [part.ok ? "Finished" : part.error === "stopped" ? "Stopped" : "Failed", seconds(part.seconds)];
+      if (part.calls) bits.push(plural(part.calls, "call"));
+      if (part.cost !== null && part.calls) bits.push(money(part.cost));
+      out.push(`<div class="st-tr-a"><span>${esc(bits.filter(Boolean).join(" · "))}</span></div>`);
+    }
+  }
+  return `<div class="st-tr">${out.join("")}</div>`;
+}
+
+function paintInspector(graph, node) {
+  const draft = S.room.kind === "draft";
+  const close = `<button class="st-x" data-do="deselect" aria-label="Close">${ICON.x}</button>`;
+  let body = "";
+  let foot = "";
+  if (node.kind === "step") {
+    body = inspector(S.draft.flow.spec, node.step, readyModels(), effortsOf);
+    foot = '<button class="st-btn" data-do="add-step">Insert after</button><button class="st-btn is-stop" data-do="remove-step">Remove step</button>';
+  } else if (node.kind === "seat") {
+    const who = node.who;
+    body += `<div class="st-ih">${avatar(who, 40)}<div><b>${esc(who.name)}</b><span>${esc(node.part)}${node.round ? ` · round ${node.round} of ${node.rounds}` : ""}</span></div>${close}</div>`;
+    if (draft) {
+      const request = S.draft.proposal.request;
+      const removable = node.slot === "plan" || node.slot === "review" || (node.slot.startsWith("agent:") && String(request.agent).split(",").length > 1) || (node.slot.startsWith("ask:") && String(request.agents).split(/\s+/).length > 1);
+      const fixed = node.slot.startsWith("layer:") && node.slot !== "layer:0";
+      body += '<div class="st-il">Who sits here</div>';
+      body += modelOptions(node.model, node.slot, removable);
+      if (node.slot === "review") body += '<p class="st-icap">With several reviewers named, each take is reviewed by one from the other family when there is one.</p>';
+      if (fixed) body += '<p class="st-icap">The team takes the chosen models in turn. Choosing one here adds it to that turn.</p>';
+      if (node.seat) {
+        const own = (S.draft.efforts || {})[node.seat] || "";
+        body += `<div class="st-il">Effort</div>${effortSeg(own, "seat-effort", node.seat, "As the rest", node.model)}`;
+        body += `<p class="st-icap">${own ? "Set for this seat alone." : `The run's setting: ${esc(effortName(S.draft.effort) || "each model's own")}.`}</p>`;
+      }
+      // What could join: a second pair of eyes, a plan first, or another attempt beside this one.
+      if (request.mode === "build") {
+        if (!request.review) foot += '<button class="st-btn" data-do="add-seat" data-slot="review">Add a reviewer</button>';
+        if (!request.plan) foot += '<button class="st-btn" data-do="add-seat" data-slot="plan">Add a plan first</button>';
+        foot += '<button class="st-btn" data-do="add-seat" data-slot="agent:new">Add another take</button>';
+      } else if (request.mode === "ask") {
+        foot += '<button class="st-btn" data-do="add-seat" data-slot="ask:new">Ask another too</button>';
+      }
+    } else {
+      if (node.error) body += `<p class="st-ip st-bad">${esc(node.error)}</p>`;
+      // Effort and model for a seat are a build's to change as it works; a workflow's
+      // steps are changed in the workflow.
+      const busy = isLive() && node.role === "builds" && ["working", "waiting"].includes(node.state);
+      const working = busy && S.run.mode === "build";
+      if (node.notes && node.notes.length) {
+        body += '<div class="st-il">What you told it</div>';
+        const words = { delivered: "Delivered · read before its next round", read: "Read", missed: "Not read: it had finished", refused: "Could not be done" };
+        body += node.notes.map((note) => `<div class="st-msg is-you"><div>${esc(note.text)}</div><small>${esc(note.state === "read" ? `Read in round ${note.round}` : note.setting ? "Not used: it had finished before its next round" : words[note.state] || note.state)}${note.to === "all" ? " · sent to everyone" : ""}</small></div>`).join("");
+      }
+      if (working) {
+        const waiting = (node.waiting || []).find((item) => item.kind === "effort");
+        body += `<div class="st-il">Effort</div>${effortSeg(waiting ? waiting.value : node.effort, "live-effort", node.seat, "Default", node.model)}`;
+        body += `<p class="st-icap">${waiting ? "Applies from its next round." : "A change applies from its next round."}</p>`;
+        body += '<div class="st-il">Who builds this take</div>';
+        body += modelOptions(node.model, `live:${node.seat}`, false, true);
+        body += '<p class="st-icap">A change takes over from the next round, in the same checkout.</p>';
+      }
+      body += '<div class="st-il">What it did</div>';
+      body += transcriptHTML(node);
+      const rows = [[node.model.startsWith("codex:") ? "Model requested" : "Model", node.model]];
+      if (node.calls) rows.push(["Model calls", String(node.calls)]);
+      if (node.seconds) rows.push(["Time working", seconds(node.seconds)]);
+      if (node.calls && node.priced) rows.push(["Cost", money(node.cost, node.estimated)]);
+      if (node.read || node.wrote) rows.push(["Tokens", `${node.read.toLocaleString()} read · ${node.wrote.toLocaleString()} written`]);
+      body += `<div class="st-il">In numbers</div>${rows.map(([key, value]) => `<div class="st-kv"><span>${esc(key)}</span><b>${esc(value)}</b></div>`).join("")}`;
+      const task = S.run.agents.get(node.runs[node.runs.length - 1])?.task;
+      if (task) foot += '<button class="st-btn" data-do="asked">What it was asked</button>';
+      const group = takeOf(graph, node.id);
+      if (group && node.role === "builds" && group.round) foot += `<button class="st-btn" data-do="change" data-take="${esc(group.id)}">See its change</button>`;
+      if (group && busy && /^b\d+$/.test(group.id) && !group.stopping && graph.columns.flat().filter((one) => one.kind === "group" && one.type === "take" && /^b\d+$/.test(one.id)).length > 1) foot += `<button class="st-btn is-stop" data-do="stop-take" data-take="${esc(group.id)}">Stop this take</button>`;
+    }
+  } else if (node.kind === "tests") {
+    body += `<div class="st-ih"><div><b>Tests</b><span>${node.round ? `round ${node.round}` : "not run yet"}</span></div>${close}</div>`;
+    if (draft) {
+      const checks = (S.draft.proposal.checks && S.draft.proposal.checks.lines) || [];
+      body += '<div class="st-il">What must pass</div>';
+      body += checks.length ? `<div class="st-tr-c">${esc(checks.map((line) => line.slice(line.indexOf("=") + 1)).join("\n"))}</div><p class="st-icap">${esc(S.draft.proposal.checks.source)}. Run for the agents after every round: they cannot mark their own work as done.</p>` : '<p class="st-ip st-dim">Nothing is tested. The review decides.</p>';
+      foot += '<button class="st-btn" data-do="checks">Change what must pass</button>';
+    } else if (!node.history.length) body += `<p class="st-ip st-dim">${esc(node.names.join(", ") || "No checks")} will run after each round. Passing them is what counts as done.</p>`;
+    for (const check of node.history.slice().reverse()) {
+      body += `<div class="st-kv"><span>${check.round ? `Round ${check.round} · ` : ""}${esc(check.name)}</span><b class="${check.status === "PASS" ? "st-good" : "st-bad"}">${check.status === "PASS" ? "pass" : "fail"}</b></div>`;
+      if (check.detail && check.status !== "PASS") body += `<div class="st-tr-c">${esc(check.detail)}</div>`;
+    }
+  } else {
+    const seats = flatNodes(node.members).filter((one) => one.kind === "seat");
+    if (node.lead) seats.unshift(node.lead);
+    body += `<div class="st-ih"><div><b>${esc(node.title)}</b><span>${esc(plural(seats.length, "agent"))}${node.why ? ` · ${esc(node.why)}` : ""}</span></div>${close}</div>`;
+    if (node.type === "team" && seats.length > 3) {
+      const current = S.density.get(node.id) || "";
+      body += `<div class="st-il">How much to show</div><div class="st-seg">${[["", "Auto"], ["tile", "Tiles"], ["line", "Lines"], ["dot", "Dots"]].map(([id, label]) => `<button class="${current === id ? "is-on" : ""}" data-do="density" data-id="${esc(node.id)}" data-mode="${id}">${label}</button>`).join("")}</div>`;
+    }
+    body += '<div class="st-il">Who is in it</div>';
+    body += seats.slice(0, 200).map((one) => `<button class="st-rowb" data-do="select" data-id="${esc(one.id)}">${avatar(one.who, 20)}<span>${esc(one.who.short)} · ${esc(one.part)}</span><em>${esc(one.state === "planned" ? "" : one.state)}</em></button>`).join("");
+    if (!draft && node.type === "take" && node.round) foot += `<button class="st-btn" data-do="change" data-take="${esc(node.id)}">See its change</button>`;
+  }
+  const insb = $("insb");
+  const key = `${S.selected}|${body.length}|${foot.length}`;
+  if (insb.dataset.html !== body) {
+    const stick = insb.dataset.key && insb.dataset.key.split("|")[0] === S.selected && insb.scrollHeight - insb.scrollTop - insb.clientHeight < 40;
+    insb.innerHTML = body;
+    insb.dataset.html = body;
+    if (stick && S.room.kind === "run" && isLive()) insb.scrollTop = insb.scrollHeight;
+    if (node.kind === "step" && insb.dataset.key?.split("|")[0] !== S.selected) insb.scrollTop = 0;
+  }
+  insb.dataset.key = key;
+  if ($("insf").dataset.html !== foot) {
+    $("insf").innerHTML = foot;
+    $("insf").dataset.html = foot;
+  }
+}
+
+function takeOf(graph, seatId) {
+  for (const node of graph.columns.flat()) {
+    if (node.kind === "group" && node.type === "take" && node.members.some((member) => member.id === seatId)) return node;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- sheets
+
+function diffHTML(patch) {
+  const files = String(patch || "").split(/^diff --git /m).filter((part) => part.trim());
+  if (!files.length) return '<div class="st-empty">This branch has no changes yet.</div>';
+  const out = [];
+  for (const file of files) {
+    const lines = file.split("\n");
+    const plus = lines.find((line) => line.startsWith("+++ "));
+    const minus = lines.find((line) => line.startsWith("--- "));
+    let name = plus && plus !== "+++ /dev/null" ? plus.slice(6) : minus ? minus.slice(6) : lines[0].split(" ")[0].replace(/^a\//, "");
+    if (plus === "+++ /dev/null") name += " (removed)";
+    out.push(`<div class="st-fname">${esc(name)}</div><div class="st-code">`);
+    let oldLine = 0;
+    let newLine = 0;
+    let shown = 0;
+    let inside = false;
+    for (const line of lines) {
+      const hunk = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)/);
+      if (hunk) {
+        if (inside) out.push('<div class="st-hunk"></div>');
+        oldLine = Number(hunk[1]);
+        newLine = Number(hunk[2]);
+        inside = true;
+        continue;
+      }
+      if (!inside || line.startsWith("\\")) continue;
+      shown += 1;
+      if (shown > 600) continue;
+      const sign = line[0];
+      const text = esc(line.slice(1)) || " ";
+      if (sign === "+") {
+        out.push(`<div class="st-dl is-add"><span class="st-ln">${newLine}</span><span class="st-sg">+</span><span class="st-tx">${text}</span></div>`);
+        newLine += 1;
+      } else if (sign === "-") {
+        out.push(`<div class="st-dl is-del"><span class="st-ln">${oldLine}</span><span class="st-sg">−</span><span class="st-tx">${text}</span></div>`);
+        oldLine += 1;
+      } else {
+        out.push(`<div class="st-dl"><span class="st-ln">${newLine}</span><span class="st-sg"></span><span class="st-tx">${text}</span></div>`);
+        oldLine += 1;
+        newLine += 1;
+      }
+    }
+    if (shown > 600) out.push(`<div class="st-dl"><span class="st-ln"></span><span class="st-sg"></span><span class="st-tx st-dim">… ${shown - 600} more lines</span></div>`);
+    out.push("</div>");
+  }
+  return out.join("");
+}
+
+async function showChange(takeId) {
+  const name = S.room.name;
+  const group = findNode(S.graph, takeId);
+  const flow = S.run.mode === "flow";
+  const single = !group || !S.run.meta || (flow ? !group.branch || group.alone : (S.run.meta.builders || 1) === 1);
+  const branch = single ? "" : flow ? group.branch : `team/${name}-${takeId}`;
+  const title = group ? (single ? "The change" : `${group.title}: the change`) : "The change";
+  sheet(title, "Loading…", '<div class="st-empty">Reading the change…</div>');
+  const data = await loadChange(name, branch);
+  if (!$("sheet").firstChild) return;
+  if (data.error) {
+    sheet(title, "", `<div class="st-empty">${esc(data.error)}</div>`, { narrow: true });
+    return;
+  }
+  const chosen = group ? group.chosen : true;
+  const keepButton = chosen && S.run.end && S.run.end.ok ? (data.kept ? `<span class="st-btn is-done">${ICON.check} Kept</span>` : '<button class="st-btn is-main" data-do="keep">Keep</button>') : "";
+  sheet(title, `${statLine(data.stat) || "no changes"}${data.truncated ? " · only the first part is shown" : ""}`, diffHTML(data.diff), { actions: keepButton });
+}
+
+async function showAnswer(node) {
+  let text = "";
+  if (node.seat) text = S.run.agents.get(node.seat)?.text || "";
+  else {
+    try {
+      text = (await api(`/api/file?run=${encodeURIComponent(S.room.name)}&name=answer.md`)).text;
+    } catch {
+      text = S.graph.final || node.text;
+    }
+  }
+  sheet("The answer", node.by ? `written by ${node.by}` : "", `<div class="st-prose">${esc(text.trim())}</div>`, { narrow: true });
+}
+
+// Said plainly in the app itself: what has been asked for and is not here yet.
+const NOT_ON_STAGE = [
+  ["Interrupting an agent in the middle of a round", "What you tell a builder is read before its next round, not during the one it is in. Stopping a take is immediate."],
+  ["Speaking to a swarm or to side-by-side answers", "Those are single calls, with no next round to read a note in. Builds and workflows can be spoken to."],
+  ["Resuming a Direct run", "Only workflows keep checkpoints. Stop a workflow and use Resume to carry it on. A step interrupted in the middle can run again."],
+  ["Changing the graph after Start", "You can send notes and stop a run. Add steps, change connections and choose the number of takes before you start."],
+  ["Queued runs and totals", "Use the earlier screen in the menu. Overnight supervision still needs a powered, awake Mac."],
+  ["Carrying on after a coding run or a swarm", "A reply to a finished question continues the same sessions. After a build or a swarm, a new request still starts fresh."],
+  ["Tracking context during a run", "The workflow summary lists the records prepared for each step after the run finishes. Tool lookups are separate."],
+  ["Choosing the team for you", "The default is one agent. Nothing yet decides from the request how many agents or which models it needs."],
+];
+
+// The registry, as the tools report it: every model they list, and what a real call to it found.
+async function showModels(only = []) {
+  sheet("Models", only.length ? "calling each selected model once…" : "what your installed tools list", '<div class="st-empty">Reading…</div>', { narrow: true });
+  const panel = $("sheet").firstChild;
+  try {
+    const data = only.length ? await api("/api/models/refresh", { only }) : await api("/api/models");
+    S.registry = data.registry;
+    S.models = S.registry.models.map((model) => model.id);
+    if (only.length && S.room.kind === "draft") propose();
+  } catch (error) {
+    if (!panel.isConnected) return;
+    return sheet("Models", "", `<div class="st-empty">${esc(error.message)}</div>`, { narrow: true });
+  }
+  if (!panel.isConnected) return;
+  const tools = S.registry.providers.map((tool) => `<div class="st-kv"><span>${esc(tool.name)}</span><b>${tool.installed ? esc(tool.used ? "installed" : tool.note) : "not installed"}</b></div>`).join("");
+  const rows = S.registry.models
+    .map((model) => {
+      const check = model.check;
+      const proof = !check ? "not checked yet" : check.ok ? `answered${check.effective ? ` as ${check.effective}` : ""} · ${when(check.when)} ago` : `did not answer: ${check.error}`;
+      return `<label class="st-opt"><input type="checkbox" name="probe" value="${esc(model.id)}">${avatar(person(model.id), 24)}<span><b>${esc(model.name)}${model.default ? " · default" : ""}</b><small>${esc(model.id)} · ${esc(proof)}</small><small>Effort · ${esc(model.efforts.join(", "))}</small></span></label>`;
+    })
+    .join("");
+  sheet("Models", `${S.registry.models.length} listed by your tools`, `<div class="st-prose" style="white-space:normal">${tools}<p class="st-icap">Select models to check. Each check makes a real call and can use your allowance.</p>${rows}</div>`, { narrow: true, actions: '<button class="st-btn" data-do="check-models" disabled>Check selected</button>' });
+  $("sheet").firstChild.addEventListener("change", () => {
+    $("sheet").querySelector("[data-do=check-models]").disabled = !$("sheet").querySelector("[name=probe]:checked");
+  });
+  draw();
+  return null;
+}
+
+async function showNotYet() {
+  let extra = [];
+  try {
+    extra = (await api("/api/models")).not_yet || [];
+  } catch {
+    extra = [];
+  }
+  const rows = [...NOT_ON_STAGE.map(([name, why]) => ({ name, why })), ...extra]
+    .map((item) => `<p style="margin-bottom:10px"><b>${esc(item.name)}.</b> ${esc(item.why)}</p>`)
+    .join("");
+  sheet("What does not work yet", "everything else on this screen is real", `<div class="st-prose" style="white-space:normal">${rows}</div>`, { narrow: true });
+}
+
+// ---------------------------------------------------------------- acting on the stage
+
+function pickFor(anchor, slot, current, removable) {
+  popover(anchor, `<h4>Who sits here</h4>${modelOptions(current, slot, removable)}`, { assign: (data) => assign(data.slot, data.model) }, true);
+}
+
+function roundsPopover(anchor) {
+  const draft = S.draft;
+  const request = draft.proposal.request;
+  let rounds = Number(request.rounds) || 4;
+  const el = popover(
+    anchor,
+    `<b>Going back</b><p>When a check fails or the reviewer says no, the work goes back to whoever built it, with the reason. After the last round it stops and tells you.</p><div class="st-prow"><span class="st-step"><button data-do="less">−</button><b>${rounds}</b><button data-do="more">+</button></span><span class="st-dim" style="align-self:center">rounds at most</span></div>`,
+    {
+      less: () => step(-1),
+      more: () => step(1),
+    },
+    true,
+  );
+  function step(by) {
+    rounds = Math.max(1, Math.min(20, rounds + by));
+    el.querySelector(".st-step b").textContent = String(rounds);
+    draft.rounds = rounds;
+    propose();
+    return "stay";
+  }
+}
+
+function checksPopover(anchor) {
+  const draft = S.draft;
+  const lines = (draft.proposal.checks && draft.proposal.checks.lines) || [];
+  const el = popover(
+    anchor,
+    `<b>What must pass</b><p>One command for each line, written as name=command. It is run for the agents after every round; they cannot mark their own work as done.</p><textarea class="st-field is-code" rows="3" spellcheck="false" style="margin-top:8px">${esc(lines.join("\n"))}</textarea><div class="st-prow"><button class="st-btn is-main" data-do="save">Use these</button><button class="st-btn" data-do="try">Try them now</button></div><p class="st-icap" data-el="tried"></p>`,
+    {
+      save: () => {
+        draft.checks = el.querySelector("textarea").value;
+        draft.untested = false;
+        propose();
+      },
+      try: () => {
+        const tried = el.querySelector("[data-el=tried]");
+        tried.textContent = "Running them on the project as it is now…";
+        api("/api/preflight", { repo: draft.repo, checks: el.querySelector("textarea").value.split("\n") })
+          .then((data) => {
+            tried.innerHTML = data.checks.map((check) => `<span class="${check.status === "PASS" ? "st-good" : "st-bad"}">${esc(check.name)}: ${check.status === "PASS" ? "passes" : "fails"} now</span> ${esc(check.detail)}`).join("<br>");
+          })
+          .catch((error) => {
+            tried.textContent = error.message;
+          });
+        return "stay";
+      },
+    },
+    true,
+  );
+}
+
+function projectPopover(anchor) {
+  const draft = S.draft;
+  const rows = S.projects
+    .filter((project) => project.exists !== false)
+    .map((project) => `<button class="st-opt${project.path === draft.repo ? " is-on" : ""}" data-do="choose" data-path="${esc(project.path)}">${ICON.folder}<span><b>${esc(project.name)}</b><small>${esc(project.path.replace(/^\/Users\/[^/]+/, "~"))}</small></span></button>`)
+    .join("");
+  const el = popover(
+    anchor,
+    `<h4>Work in</h4>${rows}<button class="st-opt${draft.repo ? "" : " is-on"}" data-do="choose" data-path="">${ICON.everyone}<span><b>No project</b><small>just answer; nothing is changed</small></span></button><h4>Another folder</h4><input type="text" placeholder="~/Projects/name" spellcheck="false"><div class="st-prow"><button class="st-btn" data-do="add">Use this folder</button></div>`,
+    {
+      choose: (data) => setProject(data.path),
+      add: () => {
+        const path = el.querySelector("input").value.trim();
+        if (!path) return "stay";
+        api("/api/projects", { action: "add", path })
+          .then((data) => {
+            S.projects = data.projects;
+            const added = data.projects.find((project) => project.path.endsWith(path.replace(/^~/, "").replace(/\/$/, "")));
+            setProject(added ? added.path : path);
+            closePop();
+          })
+          .catch((error) => hint(error.message, true));
+        return "stay";
+      },
+    },
+    true,
+  );
+}
+
+function setProject(path) {
+  const draft = S.draft;
+  Object.assign(draft, { repo: path, models: undefined, agent: undefined, plan: undefined, review: undefined, lead: undefined, workers: undefined, layers: undefined, checks: undefined, untested: false });
+  keep("repo", path);
+  stage.moved = false;
+  if (draft.flow) {
+    if (draft.flow.spec.nodes.some((node) => node.command)) hint("Project changed. Review each test command before starting.");
+    checkDraft();
+  } else propose();
+}
+
+function effortPopover(anchor) {
+  const draft = S.draft;
+  const options = [["", "Each model's own"], ...EFFORTS.map((effort) => [effort.id, effort.name])];
+  popover(
+    anchor,
+    `<b>Effort</b><p>How hard each agent thinks before it acts. Today it is one setting for everyone in a run.</p><div class="st-seg" style="margin-top:10px">${options.map(([id, name]) => `<button class="${draft.effort === id ? "is-on" : ""}" data-do="set" data-id="${id}">${esc(name)}</button>`).join("")}</div>`,
+    {
+      set: (data) => {
+        draft.effort = data.id;
+        propose();
+      },
+    },
+    true,
+  );
+}
+
+function runCommand(text) {
+  const [word, ...rest] = text.trim().split(/\s+/);
+  const value = rest.join(" ").toLowerCase();
+  const mode = sayMode();
+  if (mode === "draft" && S.draft.flow && !["/new", "/start"].includes(word)) return hint("Choose a step to edit its model or effort, or use Limits for rounds.");
+  const draftOnly = () => {
+    if (mode === "draft") return true;
+    hint("That is for a room that has not started. Use /new first.");
+    return false;
+  };
+  if (word === "/new") openDraft({});
+  else if (["/solo", "/pair", "/team"].includes(word)) draftOnly() && arrange(word.slice(1));
+  else if (word === "/rounds") {
+    const rounds = Number(value);
+    if (!draftOnly()) return;
+    if (!Number.isInteger(rounds) || rounds < 1 || rounds > 20) return hint("Rounds is a number from 1 to 20, for example /rounds 3.");
+    S.draft.rounds = rounds;
+    propose();
+  } else if (word === "/effort") {
+    if (!draftOnly()) return;
+    const names = { light: "low", low: "low", balanced: "medium", medium: "medium", deep: "high", high: "high", default: "" };
+    if (!(value in names)) return hint("Effort is light, balanced, deep or default.");
+    S.draft.effort = names[value];
+    propose();
+  } else if (word === "/start") draftOnly() && start();
+  else if (word === "/stop") mode === "live" ? stopRun() : hint("Nothing is running here.");
+  else if (word === "/keep") mode === "done" ? keepResult() : hint("There is no finished result here to keep.");
+  else hint(`There is no ${word} command. Type / to see the ones there are.`);
+}
+
+function submit(startNow = false) {
+  const input = $("input");
+  const text = input.value.trim();
+  const mode = sayMode();
+  if (text.startsWith("/")) {
+    input.value = "";
+    paintSlash();
+    runCommand(text);
+    draw();
+    return;
+  }
+  if (mode === "draft") {
+    const draft = S.draft;
+    if (!text) {
+      if (draft.proposal && draft.proposal.ready && draft.text) start();
+      return;
+    }
+    draft.text = text;
+    input.value = "";
+    (draft.flow ? checkDraft() : propose()).then((proposal) => {
+      if (startNow && proposal?.ready && draft === S.draft) start();
+    });
+  } else if (mode === "done" && text && S.run && S.run.mode === "ask") {
+    input.value = "";
+    reply(text);
+  } else if (mode === "done" && text) {
+    const summary = summaryOf(S.room.name);
+    input.value = "";
+    openDraft({ text, repo: summary && summary.project ? summary.project.path : "" });
+  } else if (mode === "live" && text) {
+    const target = sayTarget(S.graph);
+    if (!target) return;
+    input.value = "";
+    tell(target.to, "note", text).then((sent) => {
+      if (sent) hint(target.who ? `Delivered. ${target.who.short} reads it before its next round.` : "Delivered. Each builder reads it before its next round.");
+      else input.value = text;
+    });
+  }
+  draw();
+}
+
+// Carry a conversation on: the same agents, each with its own session of what was said.
+async function reply(text) {
+  const name = S.room.name;
+  const agents = [...S.run.agents.values()].map((agent) => (agent.model ? `${agent.provider}:${agent.model}` : agent.provider));
+  S.busy = "start";
+  try {
+    const started = await api("/api/start", { mode: "ask", text, agents: agents.join(" "), continue: name, cwd: (S.run.meta && S.run.meta.cwd) || "" });
+    const deadline = Date.now() + 15000;
+    let found = null;
+    while (!found && Date.now() < deadline) {
+      await refreshRuns();
+      found = S.runs.find((run) => run.pid === started.pid);
+      if (!found) await new Promise((resolve) => setTimeout(resolve, 350));
+    }
+    if (found) openRun(found.name);
+  } catch (error) {
+    hint(error.message, true);
+    $("input").value = text;
+  }
+  S.busy = "";
+  draw();
+}
+
+function againFrom(name) {
+  const summary = summaryOf(name);
+  const task = S.run && S.run.meta ? String(S.run.meta.task || S.run.meta.question || "") : "";
+  const spec = S.run?.meta?.spec;
+  openDraft({ text: task.trim() || (summary ? summary.title : ""), repo: summary && summary.project ? summary.project.path : "" });
+  if (spec?.nodes) editFlow(structuredClone(spec), "custom");
+}
+
+const stage = new Stage(root, {
+  select(id, el) {
+    const node = findNode(S.graph, id);
+    if (!node) {
+      S.selected = "";
+      closePop();
+      draw();
+      return;
+    }
+    if (node.kind === "empty") return pickFor(el, node.slot, "", false);
+    if (node.kind === "plan") return sheet("The plan", "written before anyone started", `<div class="st-prose">${esc(node.text.trim())}</div>`, { narrow: true });
+    if (node.kind === "you") return node.text ? sheet("What you asked", "", `<div class="st-prose">${esc(node.text)}</div>`, { narrow: true }) : $("input").focus();
+    if (node.kind === "answer") return node.state === "open" ? null : showAnswer(node);
+    if (["result", "note"].includes(node.kind)) return null;
+    S.selected = S.selected === id ? "" : id;
+    draw();
+    return null;
+  },
+  act(name, data, el) {
+    if (name === "fold") {
+      if (S.folded.has(data.id)) S.folded.delete(data.id);
+      else S.folded.add(data.id);
+      draw();
+    } else if (name === "keep") keepResult();
+    else if (name === "change") showChange(data.take);
+    else if (name === "open-earlier") {
+      const earlier = findNode(S.graph, "earlier");
+      if (earlier && summaryOf(earlier.run)) openRun(earlier.run);
+    } else if (name === "stop-take") stopTake(el, data.take);
+    else if (name === "rounds") roundsPopover(el);
+    else if (name === "checks") checksPopover(el);
+    else if (name === "untested") {
+      S.draft.untested = true;
+      propose();
+    }
+  },
+  zoomed(k) {
+    const pc = root.querySelector(".st-pc");
+    if (pc) pc.textContent = `${Math.round(k * 100)}%`;
+  },
+});
+
+// ---------------------------------------------------------------- wiring
+
+function editedStep() {
+  if (S.room.kind !== "draft" || !S.draft.flow) return null;
+  return S.draft.flow.spec.nodes.find((step) => "step:" + step.id === S.selected);
+}
+
+function addStepPopover(anchor) {
+  const after = editedStep()?.id || "";
+  const rows = Object.entries(KINDS).map(([kind, text]) => `<button class="st-opt" data-do="add-kind" data-kind="${kind}"><span><b>${esc(text)}</b><small>${kind}</small></span></button>`).join("");
+  popover(anchor, `<h4>${after ? "Insert after " + esc(after) : "Add a step at the end"}</h4>${rows}`, {
+    "add-kind": ({ kind }) => {
+      const step = addStep(S.draft.flow.spec, kind, defaultModel(), after);
+      S.selected = "step:" + step.id;
+      checkDraft();
+    },
+  });
+}
+
+function stepAction(action, index) {
+  const step = editedStep();
+  if (!step) return;
+  const spec = S.draft.flow.spec;
+  if (action === "remove-step") {
+    removeStep(spec, step.id);
+    S.selected = "";
+  } else if (action === "remove-edge") spec.edges.splice(index, 1);
+  else if (action === "add-rule") (step.escalate ||= []).push({ after: 1 });
+  else if (action === "remove-rule") step.escalate.splice(index, 1);
+  else if (action === "add-workers" || action === "add-models") {
+    const key = action.slice(4);
+    (step[key] ||= []).push(step.model);
+  } else if (action === "remove-workers" || action === "remove-models") step[action.slice(7)].splice(index, 1);
+  else return;
+  checkDraft();
+}
+
+$("insb").addEventListener("change", (event) => {
+  const step = editedStep();
+  if (!step) return;
+  const spec = S.draft.flow.spec;
+  const { name, value, type, dataset, checked } = event.target;
+  const target = dataset.edge != null ? spec.edges[dataset.edge] : dataset.rule != null ? step.escalate[dataset.rule] : step;
+  if (name === "id") {
+    try {
+      renameStep(spec, step, value.trim());
+      S.selected = "step:" + step.id;
+    } catch (error) {
+      event.target.value = step.id;
+      return hint(error.message, true);
+    }
+  } else if (name === "connect") connect(spec, step, value);
+  else if (name === "verdict") {
+    if (value === "command") {
+      for (const key of ["model", "effort", "escalate", "access", "instructions"]) delete step[key];
+      step.command = "";
+    } else {
+      delete step.command;
+      step.model = defaultModel();
+    }
+  } else if (dataset.index != null) step[name][dataset.index] = value;
+  else if (type === "checkbox") target[name] = checked;
+  else if (!value && name !== "command") delete target[name];
+  else if (name === "layers") target.layers = value.trim().split(/[,\s]+/).map(Number);
+  else if (type === "number") target[name] = Number(value);
+  else {
+    target[name] = value;
+    if (name === "model" && target.effort && !effortsOf(value).some((one) => one.id === target.effort)) delete target.effort;
+  }
+  checkDraft();
+});
+
+S.stripWish = ["on", "off"].includes(keep("strip")) ? keep("strip") : "";
+$("sidebtn").innerHTML = ICON.sidebar;
+$("histbtn").innerHTML = ICON.clock;
+$("zoom").innerHTML = `<button data-do="zoom-out" aria-label="Zoom out">${ICON.minus}</button><span class="st-pc">100%</span><button data-do="zoom-in" aria-label="Zoom in">${ICON.plus}</button><span class="st-sep"></span><button data-do="fit">Fit</button>`;
+$("newbtn").innerHTML = ICON.plus;
+
+root.addEventListener("click", (event) => {
+  if (openPop && !event.target.closest(".st-pop")) closePop();
+  const button = event.target.closest("[data-do]");
+  if (!button || button.closest(".st-pop")) return;
+  const action = button.dataset.do;
+  if (action === "close-sheet") {
+    if (event.target === button || button.classList.contains("st-x")) closeSheet();
+    return;
+  }
+  if (action === "pin") {
+    const run = summaryOf(button.dataset.name);
+    if (run) mark(run.name, { pinned: !run.pinned });
+    return;
+  }
+  if (action === "session-menu") return sessionMenu(button, button.dataset.name);
+  if (action === "new") openDraft({});
+  else if (action === "open-draft") openDraft();
+  else if (action === "open-run") {
+    S.hist.open = false;
+    openRun(button.dataset.name);
+  } else if (action === "history") {
+    S.hist.open = !S.hist.open;
+    draw();
+  } else if (action === "hist-fold") {
+    const key = button.dataset.key;
+    if (S.hist.folded.has(key)) S.hist.folded.delete(key);
+    else S.hist.folded.add(key);
+    draw();
+  } else if (action === "hist-archived") {
+    S.hist.archived = !S.hist.archived;
+    draw();
+  } else if (action === "sidebar") toggleStrip();
+  else if (action === "rename-open") renamePopover(button, S.room.name);
+  else if (action === "add-seat") pickFor(button, button.dataset.slot, "", false);
+  else if (action === "start") $("input").value.trim() ? submit(true) : start();
+  else if (action === "mode") chooseMode(button.dataset.mode);
+  else if (action === "prepare") prepareFlow(button.dataset.name, button.closest(".st-sheet"));
+  else if (action === "add-step") addStepPopover(button);
+  else if (action === "limits") limitsPopover(button);
+  else if (action === "resume") limitsPopover(button, true);
+  else if (action === "summary") showSummary();
+  else if (action === "save-flow") saveFlow(button);
+  else if (action === "load-flow") workflowPicker(button);
+  else if (action === "validate") checkDraft().then((proposal) => {
+    if (proposal) hint("Workflow structure is valid. No commands or models were run.");
+    else if (S.draft?.error) hint(S.draft.error, true);
+  });
+  else if (button.closest(".st-ins") && /^(add|remove)-/.test(action)) stepAction(action, Number(button.dataset.index));
+  else if (action === "again") againFrom(S.room.name);
+  else if (action === "keep") keepResult().then(() => closeSheet());
+  else if (action === "change") showChange(button.dataset.take);
+  else if (action === "check-models") showModels(Array.from($("sheet").querySelectorAll("[name=probe]:checked"), (field) => field.value));
+  else if (action === "project") projectPopover(button);
+  else if (action === "checks") checksPopover(button);
+  else if (action === "arrange") arrange(button.dataset.style);
+  else if (action === "zoom-in") stage.zoomBy(1.25);
+  else if (action === "zoom-out") stage.zoomBy(0.8);
+  else if (action === "fit") stage.fitAll(false);
+  else if (action === "deselect") {
+    S.selected = "";
+    draw();
+  } else if (action === "select") {
+    S.selected = button.dataset.id;
+    draw();
+  } else if (action === "assign") assign(button.dataset.slot, button.dataset.model);
+  else if (action === "seat-effort") {
+    if (button.dataset.id) S.draft.efforts[button.dataset.seat] = button.dataset.id;
+    else delete S.draft.efforts[button.dataset.seat];
+    propose();
+  } else if (action === "live-effort") tell(button.dataset.seat, "effort", button.dataset.id);
+  else if (action === "stop-take") stopTake(button, button.dataset.take);
+  else if (action === "density") {
+    if (button.dataset.mode) S.density.set(button.dataset.id, button.dataset.mode);
+    else S.density.delete(button.dataset.id);
+    draw();
+  } else if (action === "asked") {
+    const node = findNode(S.graph, S.selected);
+    const agent = node && S.run.agents.get(node.runs[node.runs.length - 1]);
+    if (agent) sheet(`What ${node.who.short} was asked`, "exactly as it was sent", `<div class="st-prose">${esc(agent.task)}</div>`, { narrow: true });
+  } else if (action === "stop") {
+    popover(button, '<b>Stop everything?</b><p>Agents stop where they are. What they have committed so far stays on its branch.</p><div class="st-prow"><button class="st-btn is-stop" data-do="yes">Stop</button><button class="st-btn" data-do="no">Carry on</button></div>', { yes: () => stopRun(), no: () => null });
+  } else if (action === "more") {
+    const here = S.room.kind === "run" ? summaryOf(S.room.name) : null;
+    const session = here ? `<button data-do="pin">${here.pinned ? "Unpin from the sidebar" : "Pin to the sidebar"}</button><button data-do="group">${here.group ? "Move to another group…" : "Put in a group…"}</button><button data-do="archive">${here.archived ? "Unarchive" : "Archive"}</button>` : "";
+    const folder = S.room.kind === "run" ? '<button data-do="folder">Show this run\'s folder</button>' : "";
+    const effort = S.room.kind === "draft" && !S.draft.flow ? `<button data-do="effort">Effort for everyone: ${esc(effortName(S.draft.effort) || "each model's own")}…</button>` : "";
+    const repo = S.room.kind === "draft" ? S.draft.repo : here?.project?.path || S.run.meta?.repo;
+    const context = repo ? '<button data-do="context">Shared project context…</button>' : "";
+    popover(button, `<div class="st-menu">${effort}${session}${folder}${context}<button data-do="models">Check which models answer…</button><button data-do="notyet">What does not work yet</button><button data-do="classic">The earlier screen: queue and totals</button></div>`, {
+      context: () => showContext(repo),
+      effort: () => {
+        setTimeout(() => effortPopover(button), 0);
+      },
+      pin: () => mark(here.name, { pinned: !here.pinned }),
+      group: () => {
+        setTimeout(() => groupPopover(button, here.name), 0);
+      },
+      archive: () => mark(here.name, { archived: !here.archived }),
+      folder: () => api("/api/open", { run: S.room.name }).catch((error) => hint(error.message, true)),
+      notyet: () => showNotYet(),
+      models: () => showModels(),
+      classic: () => {
+        location.href = "/classic";
+      },
+    });
+  } else if (action === "slash") {
+    $("input").value = `${button.dataset.command.split(" ")[0]} `;
+    $("input").focus();
+    paintSlash();
+  }
+});
+
+$("say").addEventListener("submit", (event) => {
+  event.preventDefault();
+  submit(false);
+});
+$("input").addEventListener("input", () => {
+  paintSlash();
+  $("send").classList.toggle("is-ready", Boolean($("input").value.trim()));
+});
+$("input").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+    event.preventDefault();
+    submit(true);
+  }
+});
+function toggleStrip() {
+  S.stripWish = S.strip ? "off" : "on";
+  keep("strip", S.stripWish);
+  draw();
+}
+
+document.addEventListener("keydown", (event) => {
+  if ((event.metaKey || event.ctrlKey) && event.key === "\\") {
+    event.preventDefault();
+    toggleStrip();
+    return;
+  }
+  if (event.key !== "Escape") return;
+  if ($("sheet").firstChild) closeSheet();
+  else if (openPop) closePop();
+  else if (S.hist.open) {
+    S.hist.open = false;
+    draw();
+  } else if (S.selected) {
+    S.selected = "";
+    draw();
+  }
+});
+root.addEventListener("contextmenu", (event) => {
+  const pile = event.target.closest(".st-pile[data-name], .st-hrow[data-name]");
+  if (!pile) return;
+  event.preventDefault();
+  sessionMenu(pile, pile.dataset.name);
+});
+// The picture always follows the window.
+window.addEventListener("resize", () => stage.fitAll(true));
+
+// Picking a model up from the bench: drop it on a seat to change who sits there, or anywhere
+// else to add it. A plain click adds it too, so nothing depends on dragging.
+$("bench").addEventListener("pointerdown", (event) => {
+  const chip = event.target.closest(".st-bav");
+  if (!chip || chip.classList.contains("is-off") || S.room.kind !== "draft") return;
+  const model = chip.dataset.model;
+  const from = { x: event.clientX, y: event.clientY };
+  let ghost = null;
+  const move = (moved) => {
+    if (!ghost && Math.hypot(moved.clientX - from.x, moved.clientY - from.y) < 6) return;
+    if (!ghost) {
+      ghost = document.createElement("div");
+      ghost.className = "st-ghost";
+      ghost.innerHTML = avatar(person(model), 34);
+      $("over").appendChild(ghost);
+    }
+    const box = root.getBoundingClientRect();
+    ghost.style.left = `${moved.clientX - box.left}px`;
+    ghost.style.top = `${moved.clientY - box.top}px`;
+    const under = stage.hit(moved.clientX, moved.clientY);
+    const node = under && findNode(S.graph, under.id);
+    stage.mark(node && (node.kind === "seat" || node.kind === "empty") ? node.id : "");
+  };
+  const up = (released) => {
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", up);
+    stage.mark("");
+    const dragged = Boolean(ghost);
+    if (ghost) ghost.remove();
+    const under = dragged ? stage.hit(released.clientX, released.clientY) : null;
+    const node = under && findNode(S.graph, under.id);
+    const seats = (S.graph && S.graph.seats) || [];
+    if (node && node.kind === "seat" && node.slot) assign(node.slot, model);
+    else if (!dragged && seats.length === 1 && seats[0].slot) assign(seats[0].slot, model); // one agent: this is who
+    else if (dragged) addModel(model); // dropped on the open stage: one more joins
+    else hint("Drag it onto the seat it should take, or onto the open stage to add it.");
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", up);
+});
+
+function addModel(model) {
+  const request = explicit();
+  if (!request) return;
+  if (request.mode === "build") assign("agent:new", model);
+  else if (request.mode === "ask") assign("ask:new", model);
+  else assign("layer:1", model);
+}
+
+async function boot() {
+  api("/api/version").then(({ commit, dirty }) => {
+    $("version").textContent = commit + (dirty ? " · modified" : "");
+  }).catch(() => { $("version").textContent = "Revision unknown"; });
+  await Promise.all([refreshRuns(), refreshLists()]);
+  const wanted = decodeURIComponent(location.hash.slice(1));
+  if (wanted && summaryOf(wanted)) openRun(wanted);
+  else openDraft({});
+  setInterval(async () => {
+    await refreshRuns();
+    if (S.room.kind === "draft" || !polling) draw();
+  }, 2500);
+  // Keep reading while the run is alive, and a little after the server says it is not: the
+  // last events of a run can be written just after its process is seen to have gone.
+  let after = 0;
+  setInterval(() => {
+    if (S.room.kind !== "run" || S.run.end) {
+      after = 0;
+      return;
+    }
+    if (isLive() || !S.run.meta) after = 0;
+    else if ((after += 1) > 4) return;
+    pollEvents();
+  }, 700);
+  setInterval(refreshLists, 30000);
+}
+
+boot();

@@ -1,0 +1,202 @@
+// An unfinished workflow is allowed to be disconnected or have incomplete steps. Draw those
+// too. Only the server's validation of this exact draft can give us a request to start.
+import { person, plural } from "./people.mjs";
+import { ICON, avatar, esc } from "./view.mjs";
+
+export const KINDS = {
+  plan: "Plan the work",
+  agent: "Do a task or answer",
+  swarm: "Ask a lead and workers",
+  build: "Build in a checkout",
+  check: "Run a project test",
+  review: "Review a change",
+  verify: "Judge an answer",
+  merge: "Join the takes",
+  deliver: "Deliver the result",
+  summary: "Write a summary",
+};
+const gate = (step) => ["check", "verify", "review"].includes(step.kind);
+const callsAgent = (step) => !["merge", "deliver", "check"].includes(step.kind) && !("command" in step);
+const pass = (step) => gate(step) ? "pass" : "always";
+const failure = (edge) => ["refused", "fail"].includes(edge.when);
+
+export function addStep(spec, kind, model, after = "") {
+  const { nodes, edges } = spec;
+  let id = kind;
+  let i = 1;
+  while (nodes.some((node) => node.id === id)) id = kind + ++i;
+  const step = { id, kind };
+  if (callsAgent(step)) step.model = model;
+  if (kind === "check") step.command = "";
+  if (kind === "swarm") step.workers = [model, model];
+  // Insert on the first success path only. Existing failure routes and bounds stay intact.
+  const prev = nodes.find((node) => node.id === after) || nodes.at(-1);
+  if (prev) {
+    const onward = edges.find((edge) => edge.from === prev.id && !failure(edge));
+    if (onward) {
+      edges.push({ from: id, to: onward.to, when: pass(step) });
+      onward.to = id;
+    } else edges.push({ from: prev.id, to: id, when: pass(prev) });
+  }
+  nodes.splice(prev ? nodes.indexOf(prev) + 1 : 0, 0, step);
+  return step;
+}
+
+export function removeStep(spec, id) {
+  // Don't silently bypass a gate by joining its neighbours.
+  spec.nodes = spec.nodes.filter((node) => node.id !== id);
+  spec.edges = spec.edges.filter((edge) => edge.from !== id && edge.to !== id);
+}
+
+export function renameStep(spec, step, id) {
+  if (!/^[a-z][a-z0-9_-]{0,31}$/.test(id) || spec.nodes.some((other) => other !== step && other.id === id)) {
+    throw new Error("Give the step a unique name of up to 32 lower-case letters, digits, - or _. Start with a letter.");
+  }
+  for (const edge of spec.edges) {
+    if (edge.from === step.id) edge.from = id;
+    if (edge.to === step.id) edge.to = id;
+  }
+  step.id = id;
+}
+
+export function connect(spec, step, target) {
+  const outcomes = gate(step) ? ["pass", "fail"] : ["always"];
+  const when = outcomes.find((word) => !spec.edges.some((edge) => edge.from === step.id && failure(edge) === (word === "fail"))) || outcomes[0];
+  spec.edges.push({ from: step.id, to: target, when });
+}
+
+// Task and project always come from the current room. A saved template must not later start
+// an old task or work in a different checkout from the one shown in the title.
+export function template(spec, name) {
+  const { task, repo, about, ...rest } = spec;
+  return { ...rest, name };
+}
+
+export function flowProposal(checked, models, requireCheck = false) {
+  const { spec, shape, needs_repo } = checked;
+  const problems = [];
+  if (checked.budget_issue) problems.push(checked.budget_issue);
+  if (needs_repo && !spec.repo) problems.push("Choose a Git project at the top left.");
+  if (requireCheck && !spec.nodes.some((node) => node.kind === "check")) problems.push("This mode requires a project check. Add a check step and connect it.");
+  for (const step of spec.nodes) {
+    const used = [step.model, ...(step.models || []), ...(step.workers || []), ...(step.escalate || []).map((rule) => rule.model)];
+    const missing = used.find((model) => model && !models.includes(model));
+    if (missing) problems.push(`Choose an available model for ${step.id}. ${missing} is unavailable.`);
+  }
+  if (!spec.task.trim()) problems.push("Say what you want done below.");
+  return {
+    problems, shape, calls: spec.limits.calls, ready: !problems.length,
+    request: { mode: "flow", spec, text: spec.task, repo: spec.repo || "" },
+  };
+}
+
+export function composerGraph(spec, shape) {
+  const columns = [];
+  const links = [];
+  if (spec.task) {
+    columns.push([{ id: "you", kind: "you", text: spec.task }]);
+    if (spec.nodes.length) links.push({ from: "you", to: "step:" + spec.nodes[0].id, kind: "flow" });
+  }
+  for (const [i, step] of spec.nodes.entries()) {
+    const id = "step:" + step.id;
+    const routes = [];
+    for (const edge of spec.edges.filter((one) => one.from === step.id)) {
+      const fails = failure(edge);
+      const word = gate(step) ? (fails ? "Fail" : "Pass") : "Next";
+      const max = edge.max ?? shape?.bounds?.[`${edge.from}>${edge.to}:${fails ? "fail" : "pass"}`];
+      routes.push({ fails, text: `${word} → ${edge.to}${max ? " · max " + max : ""}` });
+      links.push({ from: id, to: "step:" + edge.to, kind: fails ? "fail" : "flow" });
+    }
+    const models = step.models?.length ? step.models : step.model ? [step.model] : [];
+    const who = models.map((model) => person(model).short).join(", ");
+    let detail = who || step.command || (callsAgent(step) ? "Choose a model" : KINDS[step.kind]);
+    if (step.kind === "build" && step.takes > 1) detail = `${step.takes} takes · ${detail}`;
+    if (step.kind === "swarm") detail += ` · ${step.layers?.join(" / ") || plural(step.workers.length, "worker")}`;
+    if (step.effort) detail += " · " + step.effort;
+    columns.push([{ id, kind: "step", first: !i, step, detail, routes }]);
+  }
+  return { mode: "flow", state: "draft", columns, links, seats: [], totals: {}, task: spec.task };
+}
+
+const label = (title, el) => `<label class="st-wfield">${esc(title)}${el}</label>`;
+const option = (value, current, text) => `<option value="${esc(value)}"${value === current ? " selected" : ""}>${esc(text)}</option>`;
+const select = (name, current, choices, attrs = "") =>
+  `<select name="${name}" aria-label="${name}" ${attrs}>${choices.map((item) => Array.isArray(item) ? option(item[0], current, item[1]) : option(item, current, item)).join("")}</select>`;
+const input = (name, value, attrs = "") => `<input class="st-field" name="${name}" value="${esc(value)}" ${attrs}>`;
+const check = (name, value, text) => `<label class="st-wtick"><input type="checkbox" name="${name}"${value ? " checked" : ""}> ${esc(text)}</label>`;
+const remove = (what, index) => `<button class="st-x" data-do="remove-${what}" data-index="${index}" aria-label="Remove ${what}">${ICON.x}</button>`;
+
+function modelList(step, key, models) {
+  const pool = step[key] || [];
+  return pool.map((model, i) => `<div class="st-wrow">${select(key, model, modelChoices(models, model), `data-index="${i}"`)}${remove(key, i)}</div>`).join("") +
+    `<button class="st-more" data-do="add-${key}">+ Add ${key === "workers" ? "worker" : "model"}</button>`;
+}
+
+function modelChoices(models, current) {
+  return models.includes(current) ? models : [[current || "", current ? current + " (unavailable)" : "Choose a model"], ...models];
+}
+
+export function inspector(spec, step, models, effortsOf) {
+  const title = `<div class="st-ih">${step.model ? avatar(person(step.model), 32) : ICON.branch}<div><b>${esc(KINDS[step.kind])}</b><span>${esc(step.kind)}${step === spec.nodes[0] ? " · first step" : ""}</span></div><button class="st-x" data-do="deselect" aria-label="Close">${ICON.x}</button></div>`;
+  let body = title + label("Step name", input("id", step.id, 'spellcheck="false"'));
+  if (step.kind === "verify") body += label("How to verify", select("verdict", callsAgent(step) ? "model" : "command", [["model", "Model verdict"], ["command", "Command exits 0"]]));
+  if ("command" in step) body += label("Command · must exit 0", `<textarea class="st-field is-code" name="command" rows="3" spellcheck="false">${esc(step.command)}</textarea>`);
+  if (callsAgent(step)) {
+    const choices = step.kind === "build" ? models.filter((id) => /^(codex|claude):/.test(id)) : models;
+    const levels = (id) => [["", "Model default"], ...effortsOf(id).map((one) => [one.id, one.name + " · " + one.id])];
+    const multi = Boolean(step.models?.length);
+    body += label(multi ? "Fallback model" : step.kind === "swarm" ? "Lead" : "Model", select("model", step.model || "", modelChoices(choices, step.model)));
+    body += label("Effort", select("effort", step.effort || "", levels(step.model)));
+    body += label("Role and instructions", `<textarea class="st-field" name="instructions" rows="3">${esc(step.instructions)}</textarea>`);
+    if (["agent", "verify"].includes(step.kind)) body += label("File access", select("access", step.access || "read", ["none", "read", "write"]));
+    if (step.kind === "build") {
+      body += label("Takes", input("takes", step.takes || 1, 'type="number" min="1" max="16"'));
+      body += check("split", step.split, "Share parts of a plan and merge");
+      body += '<div class="st-il">Models for the takes in turn</div>' + modelList(step, "models", choices);
+      if (multi) body += '<p class="st-icap">Each take uses this list, in order, instead of the fallback.</p>';
+    }
+    if (step.kind === "swarm") {
+      body += '<div class="st-il">Worker models</div>' + modelList(step, "workers", models);
+      body += label("Agents per layer, starting with the lead", input("layers", step.layers?.join(", "), 'placeholder="e.g. 1, 2, 2"'));
+      body += check("code", step.code, "Allow Python");
+    }
+    if (!["swarm", "summary"].includes(step.kind)) {
+      body += '<div class="st-il">Escalation</div>';
+      for (const [i, rule] of (step.escalate || []).entries()) {
+        const attr = `data-rule="${i}"`;
+        body += `<div class="st-wrow">After ${input("after", rule.after, attr + ' type="number" min="1" max="50"')} visits${remove("rule", i)}</div>
+          <div class="st-wrow">${select("model", rule.model || "", [["", "Same model"], ...choices], attr)}${select("effort", rule.effort || "", levels(rule.model || step.model), attr)}</div>`;
+      }
+      body += '<button class="st-more" data-do="add-rule">+ Change model or effort on a later visit</button>';
+    }
+  }
+  if (callsAgent(step) || "command" in step) body += label("Timeout in seconds", input("timeout", step.timeout, 'type="number" min="10" max="86400" placeholder="Default"'));
+  const targets = spec.nodes.filter((node) => node !== step).map((node) => node.id);
+  body += '<div class="st-il">Connections</div>';
+  for (const [i, edge] of spec.edges.entries()) {
+    if (edge.from !== step.id) continue;
+    const attr = `data-edge="${i}"`;
+    const when = gate(step) ? select("when", failure(edge) ? "fail" : "pass", ["pass", "fail"], attr) : "Next";
+    body += `<div class="st-wrow">${when}${select("to", edge.to, targets, attr)}${input("max", edge.max, attr + ' type="number" min="1" max="50" placeholder="Max" title="Maximum traversals"')}${remove("edge", i)}</div>`;
+  }
+  if (targets.length) body += select("connect", "", [["", "+ Connect to…"], ...targets]);
+  body += '<p class="st-icap">First available route wins. Set Max to limit it. Loops use the round limit by default.</p>';
+  return body;
+}
+
+const LIMITS = {
+  minutes: ["Minutes", 1, 100000], calls: ["Model calls", 1, 100000],
+  parallel: ["At once", 1, 16], rounds: ["Rounds per loop", 1, 50],
+  cycles: ["Total loop cycles", 1, 10000], retries: ["Retries", 0, 5],
+  usd: ["Spend in USD", 0.000001],
+};
+
+export function limitsHTML(limits, resume = false, context = "selective") {
+  const inputs = Object.entries(LIMITS).map(([key, [title, min, max]]) =>
+    label(title, input(key, resume ? "" : limits[key], `type="number" min="${min}" ${max ? `max="${max}"` : 'step="any"'} placeholder="${resume ? "Keep" : "Default"}"`))
+  ).join("");
+  const records = resume ? "" : label("Shared project records", select("context", context, [
+    ["selective", "Select relevant records"], ["all", "Include all shareable records"], ["none", "Off for this run"],
+  ]));
+  return `<div class="st-wlimits">${inputs}</div><p class="st-icap">A USD limit runs one call at a time and stops on unknown cost. The last call can exceed the limit. Amounts use API prices, separate from subscription allowances.</p>${records}`;
+}

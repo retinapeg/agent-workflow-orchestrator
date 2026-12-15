@@ -1,0 +1,15 @@
+{
+  "name": "Swarm",
+  "about": "A lead splits the question among workers who can run code, then writes one answer. A second model must approve it.",
+  "nodes": [
+    {"id": "team", "kind": "swarm", "model": "$lead", "workers": "$workers", "code": true},
+    {"id": "second", "kind": "verify", "model": "$verifier"},
+    {"id": "deliver", "kind": "deliver"}
+  ],
+  "edges": [
+    {"from": "team", "to": "second"},
+    {"from": "second", "to": "deliver", "when": "approved"},
+    {"from": "second", "to": "team", "when": "refused", "max": 1}
+  ],
+  "limits": {"minutes": 60, "calls": 40}
+}

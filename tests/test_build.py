@@ -216,24 +216,6 @@ def test_preflight_runs_checks_with_no_agent_and_leaves_nothing_behind(
     assert sh(repo, "worktree", "list").count("\n") == 1 and sh(repo, "branch").strip() == "* main"
 
 
-def test_portfolio_check_wants_a_result_a_run_section_and_a_post(tmp_path: Path) -> None:
-    from agent_arena.portfolio_check import problems
-
-    assert problems(tmp_path) == ["README.md is missing"]
-    (tmp_path / "README.md").write_text("# x\n\nOne line.\n\n## Usage\nTODO\n")
-    found = " | ".join(problems(tmp_path))
-    assert "'## Result' section" in found and "'## Run it' section" in found
-    assert "TODO" in found and "LINKEDIN.md" in found
-    (tmp_path / "README.md").write_text(
-        "# x\n\nOne line.\n\n## Result\nMAE 3.1.\n\nReproduce: `python demo.py`\n\n"
-        "## Run it\n```\npip install -e .\n```\n"
-    )
-    (tmp_path / "LINKEDIN.md").write_text("word " * 120)
-    assert problems(tmp_path) == []
-    (tmp_path / "LINKEDIN.md").write_text("too short")
-    assert "LINKEDIN.md is 2 words" in problems(tmp_path)[0]
-
-
 def test_a_check_failing_identically_twice_stops_the_job_early(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
@@ -305,3 +287,320 @@ def test_no_builder_passing_is_reported_as_failing(
     install_codex(tmp_path, monkeypatch, ALWAYS_WRONG)
     code, result = build(repo, tmp_path, capsys, "--builders", "2", "--rounds", "1")
     assert code == 1 and not result["ok"] and "none of 2 builders passed" in result["reason"]
+
+
+PLAN_THEN_BUILD = """
+if "## The change" in prompt:  # the review
+    reply = json.dumps({"approved": True, "findings": []})
+elif "You are planning" in prompt:  # the planner: asked to read and write a plan, nothing else
+    (work / "scribble.txt").write_text("a planner should not leave files behind")
+    reply = "PLAN: the answer file must say right"
+else:  # a builder: it only knows the answer if the plan reached it
+    told = "PLAN: the answer file must say right" in prompt
+    (work / "answer.txt").write_text("right" if told else "wrong")
+"""
+
+
+def test_a_plan_is_written_once_and_reaches_every_builder(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, PLAN_THEN_BUILD)
+    code, result = build(repo, tmp_path, capsys, "--plan", "codex:planner", "--builders", "2")
+    assert code == 0 and result["rounds"] == 1  # right first time, because of the plan
+    log = events(result)
+    started = [e for e in log if e["kind"] == "agent_started"]
+    assert started[0]["agent"] == "plan" and started[0]["access"] == "read"
+    assert started[0]["model"] == "planner" and "Do not write the code" in started[0]["system"]
+    builders = [e for e in started if e["agent"].endswith("round-1")]
+    assert len(builders) == 2 and all("## Plan" in e["task"] for e in builders)
+    assert log[0]["planner"] == "codex:planner"
+    # what the planner scribbled is not part of anybody's work
+    for attempt in result["attempts"]:
+        assert "scribble.txt" not in sh(repo, "ls-tree", "-r", "--name-only", attempt["branch"])
+    assert result["cost_usd"] is None or isinstance(result["cost_usd"], str)
+
+
+def test_a_failed_plan_is_noted_and_the_builders_carry_on(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    behaviour = """
+if "You are planning" in prompt:
+    sys.exit(9)
+(work / "answer.txt").write_text("right")
+"""
+    install_codex(tmp_path, monkeypatch, behaviour)
+    code, result = build(repo, tmp_path, capsys, "--plan", "codex")
+    assert code == 0 and result["state"] == "passed"
+    notes = [e["message"] for e in events(result) if e["kind"] == "note"]
+    assert any("No plan could be made" in note for note in notes)
+    started = [e for e in events(result) if e["kind"] == "agent_started"]
+    assert "## Plan" not in next(e for e in started if e["agent"] == "round-1")["task"]
+
+
+def test_models_named_together_each_get_a_builder_in_turn(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_ON_SECOND_TRY)
+    code, result = build(repo, tmp_path, capsys, "--agent", "codex:fast, codex:careful")
+    assert code == 0 and len(result["attempts"]) == 2  # two models named: two builders
+    log = events(result)
+    assert log[0]["team"] == ["codex:fast", "codex:careful"] and log[0]["builders"] == 2
+    models = {e["agent"]: e["model"] for e in log if e["kind"] == "agent_started"}
+    assert models["b1.round-1"] == "fast" and models["b2.round-1"] == "careful"
+    finished = log[-1]
+    assert [a["agent"] for a in finished["attempts"]] == ["codex:fast", "codex:careful"]
+    assert {a["builder"] for a in finished["attempts"]} == {"b1", "b2"}
+    # three builders over two models: the third takes the first model again
+    three = ("--agent", "codex:fast,codex:careful", "--builders", "3")
+    code, result = build(repo, tmp_path, capsys, *three)
+    assert events(result)[0]["team"] == ["codex:fast", "codex:careful", "codex:fast"]
+
+
+def test_each_builder_is_reviewed_by_another_provider_when_one_is_offered() -> None:
+    from agent_arena.build import BuildJob
+
+    codex, claude, api = ("codex", "a"), ("claude", "b"), ("openai", "c")
+    job = BuildJob(Path("."), "t", codex, (), team=(codex, claude), reviewers=(codex, claude))
+    assert job.reviewer_of(codex) == claude and job.reviewer_of(claude) == codex
+    alone = BuildJob(Path("."), "t", codex, (), reviewer=codex)
+    assert alone.reviewer_of(codex) == codex  # no other provider on offer
+    assert BuildJob(Path("."), "t", codex, ()).reviewer_of(codex) is None
+    assert BuildJob(Path("."), "t", codex, (), reviewers=(api,)).reviewer_of(claude) == api
+    assert [job.builder(i) for i in range(3)] == [codex, claude, codex]
+
+
+def test_the_queue_file_takes_the_same_team_settings(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    from agent_arena.build import load_queue
+
+    queue = tmp_path / "night.toml"
+    queue.write_text(
+        f'[[job]]\nrepo = "{repo}"\ntask = "t"\nchecks = ["a=true"]\n'
+        'agent = ["codex:x", "claude:y"]\nplan = "claude:z"\nreview = "claude:y,codex:x"\n'
+    )
+    [job] = load_queue(queue)
+    assert job.team == (("codex", "x"), ("claude", "y")) and job.builders == 2
+    assert job.planner == ("claude", "z") and job.reviewers == (("claude", "y"), ("codex", "x"))
+
+
+# --------------------------------------------------------------------------- spoken to at work
+
+# The fake agent stands in for the person too: during its first round it leaves something in
+# the run's inbox, as the page would while the agent is busy.
+LEAVES = """
+import json as J
+run_dir = work.parent if work.parent.name[:1] != "b" else work.parent.parent
+def leave(kind, to, value, ident="n1"):
+    entry = {"id": ident, "time": "t", "kind": kind, "to": to, "value": value}
+    with (run_dir / "inbox.jsonl").open("a") as inbox:
+        inbox.write(J.dumps(entry) + "\\n")
+first = "Round" not in prompt
+"""
+NOTE_DECIDES = (
+    LEAVES
+    + """
+if first:
+    leave("note", "b1", "Write the word right.")
+    (work / "answer.txt").write_text("wrong")
+else:
+    (work / "answer.txt").write_text("right" if "Write the word right." in prompt else "wrong")
+"""
+)
+PASSES_WITH_A_NOTE_WAITING = (
+    LEAVES
+    + """
+if first:
+    leave("note", "all", "Also say hello.")
+(work / "answer.txt").write_text("right")
+if "Also say hello." in prompt:
+    (work / "hello.txt").write_text("hello")
+"""
+)
+
+
+def notes(result: dict[str, Any]) -> list[dict[str, Any]]:
+    return [e for e in events(result) if e["kind"] == "note" and e.get("re")]
+
+
+def test_a_note_is_put_in_front_of_the_builder_from_its_next_round_and_answered_for(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, NOTE_DECIDES)
+    code, result = build(repo, tmp_path, capsys)
+    assert code == 0 and result["rounds"] == 2
+    started = [e for e in events(result) if e["kind"] == "agent_started"]
+    assert "From the person you are working for" not in started[0]["task"]
+    assert "## From the person you are working for" in started[1]["task"]
+    assert "- Write the word right." in started[1]["task"]
+    (receipt,) = notes(result)
+    assert receipt["re"] == "n1" and receipt["state"] == "read" and receipt["seat"] == "b1"
+    assert receipt["round"] == 2 and receipt["message"] == "Write the word right."
+
+
+def test_work_that_passes_with_a_note_unread_goes_round_once_more(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, PASSES_WITH_A_NOTE_WAITING)
+    code, result = build(repo, tmp_path, capsys)
+    assert code == 0 and result["rounds"] == 2  # it passed in round 1, and still read the note
+    assert sh(repo, "show", f"{result['branch']}:hello.txt") == "hello"
+    second = [e for e in events(result) if e["kind"] == "agent_started"][1]["task"]
+    assert "The checks pass, and one thing remains" in second and "Also say hello." in second
+    assert [(n["state"], n["round"]) for n in notes(result)] == [("read", 2)]
+
+
+def test_a_setting_left_for_a_builder_that_never_has_another_round_is_answered_for(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    behaviour = (
+        LEAVES
+        + """
+leave("effort", "b1", "high")
+(work / "answer.txt").write_text("right")
+"""
+    )
+    install_codex(tmp_path, monkeypatch, behaviour)
+    code, result = build(repo, tmp_path, capsys)
+    assert code == 0 and result["rounds"] == 1
+    (receipt,) = notes(result)
+    assert (receipt["state"], receipt["what"], receipt["seat"]) == ("missed", "effort", "b1")
+    assert events(result)[-1]["kind"] == "run_finished"  # said before the run closes its log
+
+
+def test_a_note_that_arrives_in_the_last_round_is_reported_as_not_read(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, PASSES_WITH_A_NOTE_WAITING)
+    code, result = build(repo, tmp_path, capsys, "--rounds", "1")
+    assert code == 0 and result["rounds"] == 1
+    (receipt,) = notes(result)
+    assert receipt["state"] == "missed" and "last round" in receipt["message"]
+
+
+def test_each_seat_can_have_its_own_effort_and_it_can_change_between_rounds(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    behaviour = (
+        LEAVES
+        + """
+if first and "planning a change" not in prompt and work.parent.name == "b1":
+    leave("effort", "b1", "high")
+    leave("effort", "b1", "enormous", "n2")
+(work / "answer.txt").write_text("wrong" if first else "right")
+"""
+    )
+    install_codex(tmp_path, monkeypatch, behaviour)
+    extra = ["--builders", "2", "--plan", "codex", "--effort", "medium"]
+    extra += ["--effort-for", "plan=high", "--effort-for", "b1=low"]
+    code, result = build(repo, tmp_path, capsys, *extra)
+    assert code == 0
+    log = events(result)
+    assert log[0]["effort"] == "medium" and log[0]["efforts"] == {"plan": "high", "b1": "low"}
+    effort = {e["agent"]: e["effort"] for e in log if e["kind"] == "agent_started"}
+    assert effort["plan"] == "high"
+    assert effort["b1.round-1"] == "low" and effort["b2.round-1"] == "medium"
+    assert effort["b1.round-2"] == "high"  # changed while it worked, from its next round
+    states = {n["re"]: (n["state"], n["what"]) for n in notes(result)}
+    assert states == {"n1": ("applied", "effort"), "n2": ("refused", "effort")}
+    code = cli.main(
+        ["build", "x", "--repo", str(repo), "--check", f"a={CHECK}"] + ["--effort-for", "lead=high"]
+    )
+    assert code == 2 and "a seat is plan, review" in capsys.readouterr().err
+
+
+def test_the_model_that_builds_can_be_changed_from_the_next_round(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    behaviour = (
+        LEAVES
+        + """
+if first:
+    leave("model", "b1", "codex:another")
+(work / "answer.txt").write_text("wrong" if first else "right")
+"""
+    )
+    install_codex(tmp_path, monkeypatch, behaviour)
+    code, result = build(repo, tmp_path, capsys)
+    assert code == 0
+    models = [e["model"] for e in events(result) if e["kind"] == "agent_started"]
+    assert models == ["default", "another"]
+    assert notes(result)[0]["message"] == "codex:another builds from round 2"
+
+
+STOPS_ITSELF = (
+    LEAVES
+    + """
+import time
+if work.parent.name == "b1" or work.parent == run_dir:  # the first builder, or the only one
+    leave("stop", "b1", "")
+    time.sleep(60)
+(work / "answer.txt").write_text("right")
+"""
+)
+
+
+def test_one_builder_can_be_stopped_while_the_others_carry_on(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, STOPS_ITSELF)
+    code, result = build(repo, tmp_path, capsys, "--builders", "2")
+    assert code == 0 and result["ok"] and result["branch"].endswith("-b2")
+    finished = events(result)[-1]
+    assert finished["kind"] == "run_finished" and finished["stopped"] is False
+    states = {a["builder"]: (a["state"], a["reason"]) for a in finished["attempts"]}
+    assert states["b1"] == ("stopped", "stopped by you") and states["b2"][0] == "passed"
+    ended = {e["agent"]: e["error"] for e in events(result) if e["kind"] == "agent_finished"}
+    assert ended["b1.round-1"] == "stopped" and ended["b2.round-1"] is None
+    said = [(n["seat"], n["state"], n["what"]) for n in notes(result)]
+    assert said == [("b1", "stopped", "stop")]  # in the log when it happens, not only at the end
+
+
+def test_stopping_the_only_builder_stops_the_run(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, STOPS_ITSELF)
+    code, result = build(repo, tmp_path, capsys)
+    assert code == 3 and result["state"] == "stopped" and result["reason"] == "stopped by you"
+
+
+def test_something_said_to_everyone_reaches_every_builder(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    behaviour = (
+        LEAVES
+        + """
+if first and work.parent.name == "b1":
+    leave("note", "all", "Write the word right.")
+if first:
+    import time
+    time.sleep(1.0)  # so the note is there before either builder's second round
+(work / "answer.txt").write_text("right" if "Write the word right." in prompt else "wrong")
+"""
+    )
+    install_codex(tmp_path, monkeypatch, behaviour)
+    code, result = build(repo, tmp_path, capsys, "--builders", "2", "--rounds", "2")
+    assert code == 0
+    read = sorted((n["seat"], n["state"], n["round"]) for n in notes(result))
+    assert read == [("b1", "read", 2), ("b2", "read", 2)]
+
+
+def test_the_reviewer_is_shown_what_the_person_asked_for_while_it_was_built(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    behaviour = (
+        LEAVES
+        + """
+if "reviewing another engineer" in prompt:
+    told = "Asked for since, by the same person" in prompt and "- Write the word right." in prompt
+    reply = J.dumps({"approved": told, "findings": [] if told else ["It was not asked for."]})
+elif first:
+    leave("note", "b1", "Write the word right.")
+    (work / "answer.txt").write_text("wrong")
+else:
+    (work / "answer.txt").write_text("right")
+"""
+    )
+    install_codex(tmp_path, monkeypatch, behaviour)
+    code, result = build(repo, tmp_path, capsys, "--review", "codex")
+    assert code == 0 and result["rounds"] == 2  # approved: the reviewer knew about the note

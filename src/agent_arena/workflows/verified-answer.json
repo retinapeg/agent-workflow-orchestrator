@@ -1,0 +1,21 @@
+{
+  "name": "Verified answer",
+  "about": "One model answers by working it out, and a second must approve before it counts.",
+  "nodes": [
+    {
+      "id": "solve",
+      "kind": "agent",
+      "model": "$lead",
+      "access": "write",
+      "instructions": "You are answering a question for someone who will rely on the answer. Work it out rather than recalling it: where a number can be computed, compute it by running code, and say how. Be exact and do not pad. End with one line that starts with \"FINAL ANSWER:\" followed by the answer alone."
+    },
+    {"id": "second", "kind": "verify", "model": "$verifier"},
+    {"id": "deliver", "kind": "deliver"}
+  ],
+  "edges": [
+    {"from": "solve", "to": "second"},
+    {"from": "second", "to": "deliver", "when": "approved"},
+    {"from": "second", "to": "solve", "when": "refused", "max": 2}
+  ],
+  "limits": {"minutes": 30, "calls": 12}
+}

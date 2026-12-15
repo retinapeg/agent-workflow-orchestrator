@@ -1,22 +1,55 @@
-"""``team watch``: a local page that shows a run live.
+"""``team watch``: the local page that starts runs, shows them live and keeps their results.
 
-A small HTTP server bound to this machine only. It serves one page and three endpoints, all of
-which read the run directories on disk; it holds no state of its own, so it can be started and
-stopped at any time without affecting a run.
+A small HTTP server bound to this machine only. Everything it answers is read from the run
+directories on disk; it holds nothing that matters, so it can be started and stopped at any
+time without affecting a run or the queue.
 
-    GET  /                      the page
-    GET  /api/runs              the runs under the run root, newest first
+    GET  /                          the stage: the application's screen
+    GET  /stage/<file>              the files the stage is made of
+    GET  /classic                   the earlier page, kept while the stage takes over its jobs
+    GET  /api/version               backend revision and source hash captured at server startup
+    GET  /api/context?repo=         shareable records, newest first
+    POST /api/workflows/prepare     fill a template or open a checked, saved workflow
+    GET  /api/runs                  every run under the run root, summarised, newest first,
+                                    with the name, group, pin and archive mark you gave it
     GET  /api/events?run=&offset=   new events from byte ``offset`` of that run's log
-    POST /api/stop?run=         ask that run to stop (creates its STOP file)
     GET  /api/plan?layers=&models=  what a swarm of that shape would be
-    POST /api/start             start a run described by a JSON body
+    GET  /api/file?run=&name=       a run's answer.md, final.txt or question.md
+    GET  /api/diff?run=&branch=     what a build changed: its branch (or one of its attempts'
+                                    branches) against where it began
+    GET  /api/inbox?run=            what has been said to that run while it works
+    GET  /api/queue                 the runs lined up to start one after another
+    GET  /api/projects              the repositories builds work in
+    GET  /api/models                providers this machine can reach, the models its tools
+                                    really list, and what does not work yet
+    POST /api/models/refresh        check explicitly selected models with one real call each
+    POST /api/propose               the workflow that fits an objective, ready to start
+    POST /api/preflight             try a project's checks now, with no agent
+    POST /api/start                 start a run described by a JSON body
+    POST /api/accept?run=           move the project forward to a build's result (never pushes)
+    POST /api/stop?run=             ask that run to stop (creates its STOP file)
+    POST /api/session               name a run, group it, pin it or put it away (never deletes)
+    POST /api/tell                  say something to a build that is working: a note for a
+                                    builder, its effort, model or reviewer, or stop that one
+    POST /api/queue                 add to, reorder, hold or clear the queue
+    POST /api/projects              put a project on the list, or take one off it
+    POST /api/open                  show a run's or a project's folder in the file manager
+    GET  /api/workflows             the workflows that can be started by name: the tool's, yours
+    POST /api/workflows             keep a workflow under a name of your own, or take one away
+    POST /api/flow/check            check a workflow and say where each of its steps stands
+    POST /api/resume?run=           carry on a workflow run from where it stopped
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
+import shlex
+import shutil
+import subprocess
 import webbrowser
+from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
@@ -24,25 +57,58 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from . import launch
+from . import catalog, jobs, launch, projects, recipe, registry, sessions, workflows
+from . import context as shared
+from .agents import PROVIDERS
+from .build import EFFORTS, MAX_NOTE_CHARS, parse_agent
 from .errors import ArenaError
-from .runs import DEFAULT_RUN_ROOT, EVENTS_FILE, request_stop, stop_requested
+from .history import History
+from .runs import (
+    DEFAULT_RUN_ROOT,
+    EVENTS_FILE,
+    INBOX_KINDS,
+    post,
+    read_inbox,
+    request_stop,
+    stop_requested,
+)
+from .version import implementation_stamp
 
 DEFAULT_PORT = 8765
+APP_ID = "agent-workflow-orchestrator"
+API_VERSION = 3  # raised when the page needs something an older server cannot give
 MAX_CHUNK_BYTES = 2_000_000  # per poll; the page asks again straight away if there is more
 STOP_HEADER = "X-Team-Watch"
 MAX_BODY_BYTES = 300_000
-
-
-def list_runs(root: Path) -> list[dict[str, Any]]:
-    if not root.is_dir():
-        return []
-    runs = []
-    for path in root.iterdir():
-        log = path / EVENTS_FILE
-        if path.is_dir() and log.is_file():
-            runs.append({"name": path.name, "modified": log.stat().st_mtime})
-    return sorted(runs, key=lambda run: run["name"], reverse=True)
+RUN_FILES = ("answer.md", "final.txt", "question.md")
+MAX_FILE_BYTES = 1_000_000
+MAX_DIFF_CHARS = 300_000
+_COMMIT = re.compile(r"[0-9a-f]{7,64}")
+_BRANCH = re.compile(r"team/[A-Za-z0-9._/-]+")
+_BUILDER = re.compile(r"b[1-9]\d?")
+_SCRIPT = "text/javascript; charset=utf-8"
+# Every file the stage is made of. Nothing else under the package can be asked for.
+STAGE_FILES = {
+    "index.html": "text/html; charset=utf-8",
+    "stage.css": "text/css; charset=utf-8",
+    "app.mjs": _SCRIPT,
+    "composer.mjs": _SCRIPT,
+    "graph.mjs": _SCRIPT,
+    "layout.mjs": _SCRIPT,
+    "people.mjs": _SCRIPT,
+    "view.mjs": _SCRIPT,
+}
+# The earlier page is one file with its script inline. The stage is separate files, so its
+# scripts may come only from this server and nothing inline can run.
+PAGE_POLICY = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
+STAGE_POLICY = (
+    "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; "
+    "frame-ancestors 'none'"
+)
 
 
 def resolve_run(root: Path, name: str) -> Path:
@@ -80,12 +146,281 @@ def read_chunk(run_dir: Path, offset: int) -> dict[str, Any]:
     }
 
 
+def read_file(run_dir: Path, name: str) -> dict[str, Any]:
+    """One of the few files a run writes for people to read."""
+    if name not in RUN_FILES:
+        raise ArenaError(f"a run's readable files are {', '.join(RUN_FILES)}")
+    path = run_dir / name
+    if not path.is_file():
+        raise ArenaError(f"this run has no {name}")
+    with path.open("rb") as handle:
+        data = handle.read(MAX_FILE_BYTES + 1)
+    return {
+        "name": name,
+        "text": data[:MAX_FILE_BYTES].decode("utf-8", errors="replace"),
+        "truncated": len(data) > MAX_FILE_BYTES,
+    }
+
+
+def changes(run: dict[str, Any], attempt: str = "") -> dict[str, Any]:
+    """What a build changed, straight from Git: its branch against the commit it began at.
+
+    ``attempt`` names the branch of one of this run's builders, to look at an attempt that was
+    not the one chosen. Only this run's own branches can be asked for.
+    """
+    project, branch, base = run.get("project"), str(run.get("branch") or ""), str(run.get("base"))
+    if attempt:
+        own = f"team/{run.get('name')}"
+        if attempt != own and not attempt.startswith(own + "-"):
+            raise ArenaError("that branch does not belong to this run")
+        branch = attempt
+    if not project or not _BRANCH.fullmatch(branch) or not _COMMIT.fullmatch(base):
+        raise ArenaError("only a build has changes to show")
+    repo = Path(project["path"])
+    span = f"{base}..{branch}"
+    # Git's own diff only: a repository's configured diff programs are not run for a look.
+    plain = ("diff", "--no-ext-diff", "--no-textconv")
+    stat = projects.git_read(repo, *plain, "--stat", span)
+    if stat is None:
+        raise ArenaError(
+            f"cannot read {branch} in {repo}: the folder or the branch is no longer there"
+        )
+    patch = projects.git_read(repo, *plain, span) or ""
+    where = shlex.quote(str(repo))
+    # Kept already? True once the project's checked-out commit contains this branch's work.
+    inside = projects.git_read(repo, "branch", "--contains", branch, "--format=%(HEAD)")
+    return {
+        "repo": str(repo),
+        "branch": branch,
+        "base": base,
+        "kept": any(line.strip() == "*" for line in (inside or "").splitlines()),
+        "stat": stat,
+        "diff": patch[:MAX_DIFF_CHARS],
+        "truncated": len(patch) > MAX_DIFF_CHARS,
+        "look": f"git -C {where} diff {base[:10]}..{branch}",
+        "accept": f"git -C {where} merge {branch}",
+    }
+
+
+def accept(run: dict[str, Any]) -> dict[str, Any]:
+    """Move the project forward to a build's result, if that takes nothing but moving forward.
+
+    It is the user's yes to the work, so it is deliberately narrow: only a build that passed,
+    only when the project still sits on the commit the build began from, only a fast-forward.
+    Anything else is left for the user to combine by hand. Nothing is ever pushed.
+    """
+    project, branch, base = run.get("project"), str(run.get("branch") or ""), str(run.get("base"))
+    if not project or not _BRANCH.fullmatch(branch) or not _COMMIT.fullmatch(base):
+        raise ArenaError("only a build has a result to accept")
+    if run.get("state") != "done":
+        raise ArenaError("this build did not pass, so there is nothing to accept from here")
+    repo = Path(project["path"])
+    head = (projects.git_read(repo, "rev-parse", "HEAD") or "").strip()
+    current = (projects.git_read(repo, "rev-parse", "--abbrev-ref", "HEAD") or "").strip()
+    by_hand = f"git -C {shlex.quote(str(repo))} merge {branch}"
+    if not head:
+        raise ArenaError(f"cannot read the project at {repo}; nothing was changed")
+    if head != base:
+        raise ArenaError(
+            "The project has moved on since this build began (new commits, or another branch "
+            f"is checked out), so nothing was changed. To combine them yourself: {by_hand}"
+        )
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(repo), "merge", "--ff-only", branch],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ArenaError(f"Git could not be run ({exc}); nothing was changed") from exc
+    if done.returncode != 0:
+        why = (done.stderr.strip() or done.stdout.strip()).splitlines()[-1:] or ["no reason given"]
+        raise ArenaError(f"Git would not move the project forward ({why[0]}); nothing was changed")
+    return {"accepted": True, "branch": current, "repo": str(repo), "result": branch}
+
+
+def tell(run_dir: Path, summary: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    """Leave something for a build that is working. It acts on it before its next round.
+
+    Checked here so that nothing unusable reaches the run: the engine would only refuse it
+    later, out of sight.
+    """
+    if summary.get("state") != "running":
+        raise ArenaError("this run has finished, so there is nobody to tell")
+    if summary.get("mode") == "flow":
+        return {"entry": tell_flow(run_dir, body)}
+    if summary.get("mode") != "build":
+        raise ArenaError(
+            "only a build can be spoken to while it works: an answer is one call, with no "
+            "next round to read a note in"
+        )
+    kind, to = str(body.get("kind") or "note"), str(body.get("to") or "all")
+    value = str(body.get("value") or "").strip()
+    if kind not in INBOX_KINDS:
+        raise ArenaError(f"kind must be one of {', '.join(INBOX_KINDS)}")
+    if to != "all" and not _BUILDER.fullmatch(to):
+        raise ArenaError("say who it is for: all, or a builder such as b1")
+    if kind == "note":
+        if not value:
+            raise ArenaError("there is nothing to say")
+        if len(value) > MAX_NOTE_CHARS:
+            raise ArenaError(f"keep a note under {MAX_NOTE_CHARS} characters")
+    elif kind == "effort":
+        if value and value not in EFFORTS:
+            raise ArenaError(f"effort is one of {', '.join(EFFORTS)}, or empty for the default")
+    elif kind == "model":
+        parse_agent(value, "model")
+        if to == "all":
+            raise ArenaError("name the builder whose model changes, such as b1")
+    elif kind == "reviewer":
+        if value:
+            parse_agent(value, "reviewer", PROVIDERS[:4])
+    elif to == "all":  # stop
+        raise ArenaError("to stop everything, stop the run; this stops one builder")
+    return {"entry": post(run_dir, kind, to, value)}
+
+
+def tell_flow(run_dir: Path, body: dict[str, Any]) -> dict[str, Any]:
+    """Leave something for a workflow: a note, a stop for one take, or an edit to a step.
+
+    The run checks an edit like a workflow and answers for it in its log, so only its shape
+    is checked here.
+    """
+    kind, to = str(body.get("kind") or "note"), str(body.get("to") or "all")
+    value = str(body.get("value") or "").strip()
+    if kind == "note":
+        if not value:
+            raise ArenaError("there is nothing to say")
+        if len(value) > MAX_NOTE_CHARS:
+            raise ArenaError(f"keep a note under {MAX_NOTE_CHARS} characters")
+        if to not in ("all", "trunk") and not _BUILDER.fullmatch(to):
+            raise ArenaError("say who it is for: all, or a take such as b1")
+    elif kind == "stop":
+        if not _BUILDER.fullmatch(to):
+            raise ArenaError("to stop everything, stop the run; this stops one take, such as b1")
+    elif kind == "edit":
+        try:
+            change = json.loads(value)
+        except ValueError as exc:
+            raise ArenaError('an edit is a JSON object, such as {"effort": "high"}') from exc
+        if not isinstance(change, dict) or not change or not to or to == "all":
+            raise ArenaError("an edit names a step and what changes about it")
+    else:
+        raise ArenaError("a workflow takes a note, a stop for one take, or an edit to a step")
+    return post(run_dir, kind, to, value)
+
+
+def model_names(
+    root: Path, runs: list[dict[str, Any]], discovered: dict[str, Any] | None = None
+) -> list[str]:
+    """Names to offer: what the tools list, then anything past runs were started with."""
+    listed = [model["id"] for model in (discovered or registry.listing(root))["models"]]
+    earlier = [name for name in catalog.suggestions(runs) if name not in catalog.BUILT_IN]
+    return list(dict.fromkeys([*listed, *earlier]))
+
+
+def reveal(path: Path) -> None:
+    """Show a folder in the file manager, without ever running what is in it."""
+    if not path.is_dir():
+        raise ArenaError(f"cannot open {path}: it is no longer there")
+    finder = shutil.which("open")  # macOS; -R selects the folder in Finder rather than opening it
+    command = [finder, "-R", str(path)] if finder else [shutil.which("xdg-open") or "", str(path)]
+    if not command[0]:
+        raise ArenaError("there is no file manager to show that in")
+    subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def _page() -> bytes:
     return resources.files("agent_arena").joinpath("watch.html").read_bytes()
 
 
+def stage_file(name: str) -> tuple[bytes, str]:
+    """One of the stage's own files and its type. Read each time, so an edit shows on reload."""
+    if name not in STAGE_FILES:
+        raise ArenaError("not found")
+    return resources.files("agent_arena").joinpath("stage", name).read_bytes(), STAGE_FILES[name]
+
+
 def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    version = implementation_stamp()
+    history = History(root)
+
+    def started(body: dict[str, Any]) -> None:
+        """A build was started or queued: keep its settings with its project."""
+        if body.get("mode") == "build" and isinstance(body.get("repo"), str):
+            projects.remember(root, body["repo"], launch.build_settings(body))
+
+    def start(body: dict[str, Any]) -> dict[str, Any]:
+        asked = datetime.now(UTC).isoformat(timespec="milliseconds")
+        reply = launch.start(root, body)
+        # Ended already, badly, and left no run behind: it never got going. Say why.
+        if reply["exit"] not in (None, 0) and history.by_pid(reply["pid"], asked) is None:
+            tail = launch.log_tail(root / launch.INBOX / reply["log"], lines=4)
+            raise ArenaError(tail or "the run stopped before it started; nothing was recorded")
+        started(body)
+        return reply
+
+    tried: dict[tuple[str, str, tuple[str, ...]], list[dict[str, str]]] = {}
+
+    def preflight(body: dict[str, Any]) -> dict[str, Any]:
+        """Try the checks on the project as it stands. Remembered until the project moves."""
+        repo = str(body.get("repo") or "")
+        checks = tuple(str(line).strip() for line in body.get("checks") or [] if str(line).strip())
+        head = (projects.git_read(Path(repo).expanduser(), "rev-parse", "HEAD") or "").strip()
+        key = (repo, head, checks)
+        if key not in tried:
+            tried[key] = recipe.try_checks(repo, list(checks))
+        return {"checks": tried[key]}
+
+    def queue_action(body: dict[str, Any]) -> None:
+        action, item = body.get("action"), str(body.get("id") or "")
+        if action == "add":
+            request = body.get("request")
+            if not isinstance(request, dict):
+                raise ArenaError("nothing to add")
+            jobs.add(root, request)
+            started(request)
+            jobs.ensure_worker(root)
+        elif action == "remove":
+            jobs.remove(root, item)
+        elif action == "move":
+            jobs.move(root, item, -1 if body.get("steps") == -1 else 1)
+        elif action == "hold":
+            jobs.hold(root, True)
+        elif action == "resume":
+            jobs.hold(root, False)
+            jobs.ensure_worker(root)
+        elif action == "clear":
+            jobs.clear(root)
+        else:
+            raise ArenaError("unknown queue action")
+
+    def project_action(body: dict[str, Any]) -> None:
+        action, path = body.get("action"), str(body.get("path") or "")
+        if action == "add":
+            projects.add(root, path, str(body.get("name") or ""))
+        elif action == "remove":
+            projects.remove(root, path)
+        else:
+            raise ArenaError("unknown project action")
+
+    def open_folder(body: dict[str, Any]) -> None:
+        if body.get("run"):
+            reveal(resolve_run(root, str(body["run"])))
+            return
+        wanted = str(body.get("project") or "")
+        listed = {entry["path"] for entry in projects.listing(root, history.runs())}
+        if wanted not in listed:  # only folders the page already shows can be opened
+            raise ArenaError("that folder is not one of the listed projects")
+        reveal(Path(wanted))
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "team-watch"
@@ -93,17 +428,15 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
         def log_message(self, *_: Any) -> None:  # keep the terminal quiet
             return
 
-        def _send(self, status: int, body: bytes, content_type: str) -> None:
+        def _send(
+            self, status: int, body: bytes, content_type: str, policy: str = PAGE_POLICY
+        ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header(
-                "Content-Security-Policy",
-                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-            )
+            self.send_header("Content-Security-Policy", policy)
             self.end_headers()
             self.wfile.write(body)
 
@@ -118,57 +451,184 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
             self._json({"error": "this server only answers on localhost"}, HTTPStatus.FORBIDDEN)
             return False
 
+        def _body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or 0)
+            if not 0 < length <= MAX_BODY_BYTES:
+                raise ArenaError("the request is empty or too large")
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ArenaError("the request must be a JSON object")
+            return body
+
         def do_GET(self) -> None:  # noqa: N802 - name fixed by http.server
             if not self._local():
                 return
             url = urlsplit(self.path)
             query = parse_qs(url.query)
+            run_name = query.get("run", [""])[0]
             try:
-                if url.path == "/":
+                if url.path == "/classic":
                     self._send(HTTPStatus.OK, _page(), "text/html; charset=utf-8")
+                elif url.path in ("/", "/stage") or url.path.startswith("/stage/"):
+                    try:
+                        body_bytes, kind = stage_file(url.path[7:] or "index.html")
+                    except ArenaError:
+                        self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    self._send(HTTPStatus.OK, body_bytes, kind, STAGE_POLICY)
+                elif url.path == "/api/version":
+                    self._json(version)
+                elif url.path == "/api/context":
+                    repo = query.get("repo", [""])[0]
+                    path = shared.store_path(root, Path(repo) if repo else None)
+                    records = shared.Store(path).shared()
+                    self._json(
+                        {
+                            "records": [
+                                {
+                                    "kind": record["kind"],
+                                    "title": shared.redact(record["title"]),
+                                    "body": shared.redact(record["body"]),
+                                    "source": " · ".join(
+                                        shared.redact(str(v))
+                                        for v in record.get("source", {}).values()
+                                    ),
+                                }
+                                for record in reversed(records[-100:])
+                            ]
+                        }
+                    )
                 elif url.path == "/api/runs":
-                    self._json({"root": str(root), "runs": list_runs(root)})
+                    self._json(
+                        {
+                            "app": APP_ID,
+                            "api": API_VERSION,
+                            "root": str(root),
+                            "runs": sessions.decorate(history.runs(), root),
+                        }
+                    )
                 elif url.path == "/api/events":
-                    run_dir = resolve_run(root, query.get("run", [""])[0])
                     offset = int(query.get("offset", ["0"])[0])
-                    self._json(read_chunk(run_dir, offset))
+                    self._json(read_chunk(resolve_run(root, run_name), offset))
                 elif url.path == "/api/plan":
                     body: dict[str, Any] = {key: values[0] for key, values in query.items()}
                     body["code"] = body.get("code") == "1"
                     self._json(launch.plan(body))
+                elif url.path == "/api/file":
+                    name = query.get("name", [""])[0]
+                    self._json(read_file(resolve_run(root, run_name), name))
+                elif url.path == "/api/diff":
+                    resolve_run(root, run_name)
+                    attempt = query.get("branch", [""])[0]
+                    self._json(changes(history.get(run_name) or {}, attempt))
+                elif url.path == "/api/inbox":
+                    self._json({"entries": read_inbox(resolve_run(root, run_name))})
+                elif url.path == "/api/queue":
+                    self._json(jobs.snapshot(root, history))
+                elif url.path == "/api/projects":
+                    self._json({"projects": projects.listing(root, history.runs())})
+                elif url.path == "/api/workflows":
+                    self._json({"workflows": workflows.listing(root)})
+                elif url.path == "/api/models":
+                    found = registry.listing(root)
+                    self._json(
+                        {
+                            "providers": catalog.providers(),
+                            "models": model_names(root, history.runs(), found),
+                            "not_yet": catalog.not_yet(),
+                            # What the installed tools really offer, and what the last
+                            # check of each model found.
+                            "registry": found,
+                        }
+                    )
                 else:
                     self._json({"error": "not found"}, HTTPStatus.NOT_FOUND)
             except (ArenaError, ValueError) as exc:
                 self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            except OSError as exc:  # a file or folder went away mid-request: say so, stay up
+                self._json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
         def do_POST(self) -> None:  # noqa: N802 - name fixed by http.server
             if not self._local():
                 return
             url = urlsplit(self.path)
             # A plain cross-site form cannot set a custom header, so requiring one means only
-            # this page's own script can stop a run or start one.
-            if url.path not in {"/api/stop", "/api/start"} or self.headers.get(STOP_HEADER) != "1":
+            # this page's own script can start, stop or change anything.
+            posts = {"/api/stop", "/api/start", "/api/queue", "/api/projects", "/api/open"}
+            posts |= {"/api/propose", "/api/preflight", "/api/accept", "/api/tell"}
+            posts |= {"/api/session", "/api/models/refresh"}
+            posts |= {"/api/workflows/prepare", "/api/workflows", "/api/flow/check", "/api/resume"}
+            if url.path not in posts or self.headers.get(STOP_HEADER) != "1":
                 self._json({"error": "not allowed"}, HTTPStatus.FORBIDDEN)
                 return
-            if url.path == "/api/start":
-                try:
-                    length = int(self.headers.get("Content-Length") or 0)
-                    if not 0 < length <= MAX_BODY_BYTES:
-                        raise ArenaError("the request is empty or too large")
-                    body = json.loads(self.rfile.read(length))
-                    if not isinstance(body, dict):
-                        raise ArenaError("the request must be a JSON object")
-                    self._json(launch.start(root, body))
-                except (ArenaError, ValueError) as exc:
-                    self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
-                return
             try:
-                run_dir = resolve_run(root, parse_qs(url.query).get("run", [""])[0])
-            except ArenaError as exc:
+                if url.path == "/api/stop":
+                    request_stop(resolve_run(root, parse_qs(url.query).get("run", [""])[0]))
+                    self._json({"stop_requested": True})
+                elif url.path == "/api/start":
+                    self._json(start(self._body()))
+                elif url.path == "/api/models/refresh":
+                    requested = self._body()
+                    only = requested.get("only")
+                    if (
+                        not isinstance(only, list)
+                        or not only
+                        or not all(isinstance(m, str) and m for m in only)
+                    ):
+                        raise ArenaError("choose one or more model names to check")
+                    self._json({"registry": registry.refresh(root, only=only)})
+                elif url.path == "/api/session":
+                    marked = self._body()
+                    name = str(marked.get("run") or "")
+                    resolve_run(root, name)
+                    self._json({"session": sessions.update(root, name, marked)})
+                elif url.path == "/api/tell":
+                    said = self._body()
+                    name = str(said.get("run") or "")
+                    self._json(tell(resolve_run(root, name), history.get(name) or {}, said))
+                elif url.path == "/api/propose":
+                    self._json(recipe.propose(root, self._body()))
+                elif url.path == "/api/workflows/prepare":
+                    self._json(recipe.prepare_workflow(root, self._body()))
+                elif url.path == "/api/flow/check":
+                    asked = self._body()
+                    spec = asked.get("spec")
+                    if not isinstance(spec, dict):
+                        raise ArenaError("send the workflow as spec")
+                    task, repo = str(asked.get("text") or ""), str(asked.get("repo") or "")
+                    self._json(workflows.check(spec, task, repo))
+                elif url.path == "/api/workflows":
+                    wanted = self._body()
+                    name = str(wanted.get("name") or "")
+                    if wanted.get("action") == "remove":
+                        workflows.remove(root, name)
+                    else:
+                        workflows.save(root, name, wanted.get("spec"))
+                    self._json({"workflows": workflows.listing(root)})
+                elif url.path == "/api/resume":
+                    name = parse_qs(url.query).get("run", [""])[0]
+                    more = self._body() if int(self.headers.get("Content-Length") or 0) else {}
+                    limits = more.get("limits") if isinstance(more.get("limits"), dict) else None
+                    self._json(launch.resume(root, resolve_run(root, name), limits))
+                elif url.path == "/api/preflight":
+                    self._json(preflight(self._body()))
+                elif url.path == "/api/accept":
+                    name = parse_qs(url.query).get("run", [""])[0]
+                    resolve_run(root, name)
+                    self._json(accept(history.get(name) or {}))
+                elif url.path == "/api/queue":
+                    queue_action(self._body())
+                    self._json(jobs.snapshot(root, history))
+                elif url.path == "/api/projects":
+                    project_action(self._body())
+                    self._json({"projects": projects.listing(root, history.runs())})
+                else:
+                    open_folder(self._body())
+                    self._json({"opened": True})
+            except (ArenaError, ValueError) as exc:
                 self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
-                return
-            request_stop(run_dir)
-            self._json({"stop_requested": True})
+            except OSError as exc:
+                self._json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     return Handler
 
