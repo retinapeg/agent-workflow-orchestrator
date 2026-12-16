@@ -41,7 +41,8 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
 - **Stage opens in conversation.** Choose a project in the left sidebar or enter a local
   Git folder. The native app also has a folder picker. Use the bottom prompt for a question
   or a change. Enter submits, Shift+Enter adds a line and the expand button gives more room.
-  Search history to reopen runs. Unsent drafts stay in this window only.
+  Search history to reopen runs. Unsent drafts stay in this window only. Use the
+  three-dot menu and **Discard draft** to remove the current draft.
 - **Review before starting.** Sending a request checks it locally. A project question gets
   a read-only proposal. A coding task proposes an isolated build with checks, agent roles
   and limits. Inspect the project, commands and ceiling before **Approve & run**. Supply a
@@ -57,7 +58,8 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   available on eligible workflow checkpoints. A paused queued run also holds the queue.
 - **Review the result.** Open **View changes** and **Summary**. **Accept changes**
   applies the verified commit to the clean original local branch. Ask about a completed
-  check to inspect recorded evidence without calling a model. A question with a saved
+  check to open its exact failure output without calling a model. A failed review
+  shows the blocking finding even if the tests passed. A question with a saved
   session can continue after another approval.
 - **Advanced** shows the same draft or run on the node graph. Switch back with
   **Conversation**. The native window (`macapp.swift`) and browser use the same local

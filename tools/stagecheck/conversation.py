@@ -12,8 +12,9 @@ from pathlib import Path
 from engineering import PRICING, PROVIDERS, REQUEST, TESTS, original_tests, wait_for
 from workflows import HERE, app_server, environment, git
 
-from agent_arena.events import being_written
+from agent_arena.events import being_written, read_events
 from agent_arena.runs import request_stop
+from agent_arena.version import implementation_stamp
 
 # Pause the *fixture* on a repair, so steering and pausing are tested at a
 # reproducible point. The real workflow still has to check and review the result.
@@ -26,10 +27,12 @@ if Path(sys.argv[0]).name == "codex" and "workspace-write" not in sys.argv:
     session = "25a70521-1f21-4780-b567-2570dcd76314"
     if "resume" in sys.argv:
         assert session in sys.argv and 'sandbox_mode="read-only"' in sys.argv
-        text = "A multiple of 400 qualifies, including 2000."
+        text = "A multiple of 400 qualifies, including 2000.\n\n```python\nleap(2000)  # True\n```"
     else:
         assert "read-only" in sys.argv and str(home / "project") in sys.argv
-        text = "The `leap` function checks divisibility by 4, 100 and 400."
+        text = ("## Calendar rules\n\nThe `leap` function checks divisibility by 4, 100 and 400."
+                "\n\n- Years divisible by 4 qualify."
+                "\n- Century years must also be divisible by **400**.")
     print(json.dumps({"type":"thread.started", "thread_id":session}), flush=True)
     if "slow example" in prompt:
         (home / "slow").touch()
@@ -38,6 +41,27 @@ if Path(sys.argv[0]).name == "codex" and "workspace-write" not in sys.argv:
     print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":text}}))
     print(json.dumps({"type":"turn.completed","model":"fixture",
                       "usage":{"input_tokens":1000, "output_tokens":500}}))
+    raise SystemExit
+if (home / "negative-review").is_file():
+    if Path(sys.argv[0]).name == "codex":
+        assert "workspace-write" in sys.argv
+        work = Path(sys.argv[sys.argv.index("--cd") + 1])
+        with (work / "calendar_math.py").open("a") as source:
+            source.write("\n\ndef century(year):\n    return year % 10 == 0\n")
+        print(json.dumps({"type":"item.completed", "item":{"type":"agent_message",
+                          "text":"Added a century helper."}}))
+        print(json.dumps({"type":"turn.completed", "model":"fixture",
+                          "usage":{"input_tokens":1000, "output_tokens":500}}))
+    else:
+        assert Path(sys.argv[0]).name == "claude" and "## The change" in prompt
+        module = runpy.run_path("calendar_math.py")
+        assert all(module["leap"](y) == calendar.isleap(y) for y in range(1600, 2400))
+        assert module["century"](1990)
+        verdict = json.dumps({"approved":False, "findings":[
+            "The leap year rule is correct.",
+            "The helper incorrectly treats 1990 as a century. Require divisibility by 100."]})
+        print(json.dumps({"type":"system","subtype":"init","model":"claude-fixture"}))
+        print(json.dumps({"type":"result","result":verdict,"is_error":False,"total_cost_usd":0.10}))
     raise SystemExit
 if "Why the work came back" in prompt and Path(sys.argv[0]).name == "codex":
     (home / "repair").touch()
@@ -54,7 +78,14 @@ if Path(sys.argv[0]).name == "claude":
 def exercise(home: Path, shots: Path | None) -> None:
     marker = "prompt = sys.stdin.read()\n"
     assert PROVIDERS.count(marker) == 1
-    env = environment(home, PROVIDERS.replace(marker, marker + CONTROL))
+    verdict = '{"approved": not bad, "findings": bad}'
+    assert PROVIDERS.count(verdict) == 1
+    providers = PROVIDERS.replace(
+        verdict,
+        '{"approved": not bad, "findings": bad, '
+        '"reply":"Compared 800 years. The century rule matches the calendar."}',
+    )
+    env = environment(home, providers.replace(marker, marker + CONTROL))
     table = home / "pricing.toml"
     table.write_text(PRICING)
     env["AGENT_PRICING_FILE"] = str(table)
@@ -106,9 +137,27 @@ def exercise(home: Path, shots: Path | None) -> None:
             if being_written(log):
                 request_stop(log.parent)
                 wait_for("worker cleanup", lambda log=log: not being_written(log))
-    (state_file,) = (home / "runs").glob("*/state.json")
-    state = json.loads(state_file.read_text())
-    assert state["ended"]["state"] == "passed"
+    stamp = implementation_stamp()
+    states = [json.loads(f.read_text()) for f in (home / "runs").glob("*/state.json")]
+    workers = [
+        e["implementation"]
+        for s in states
+        for e in read_events(home / "runs" / s["run"] / "events.jsonl")
+        if e.get("kind") in ("run_started", "run_resumed")
+    ]
+    assert workers == [stamp] * 3, workers
+    assert sorted(s["ended"]["state"] for s in states) == ["failed", "passed"]
+    outcomes = {s["ended"]["state"]: s for s in states}
+    state, rejected = outcomes["passed"], outcomes["failed"]
+    assert rejected["spent"]["calls"] == 2
+    decision = next(
+        e
+        for e in read_events(home / "runs" / rejected["run"] / "events.jsonl")
+        if e.get("kind") == "run_finished"
+    )
+    assert not decision["ok"] and not decision["revision"]
+    assert decision["gates"] == {"tests": "pass", "review": "fail"}
+    assert "1990" in decision["reason"]
     assert state["spent"]["calls"] == 3 and (home / "steered").is_file()
     assert state["result"]["independent"] == {"b1.review": True}
     accepted = git(repo, "rev-parse", "HEAD")
@@ -117,8 +166,13 @@ def exercise(home: Path, shots: Path | None) -> None:
     assert git(repo, "status", "--porcelain") == git(other, "status", "--porcelain") == ""
     result = original_tests(repo, env)
     assert result.returncode == 0 and "Ran 4 tests" in result.stderr
-    assert (home / "dispatches").read_text().split() == ["codex", "codex", "claude"] + ["codex"] * 3
-    print("Offline conversation passed. Accepted the reviewed commit and re-ran all four tests.")
+    assert (home / "dispatches").read_text().split() == (
+        ["codex", "codex", "claude"] + ["codex"] * 3 + ["codex", "claude"]
+    )
+    print(
+        "Offline conversation passed. Accepted the reviewed commit, blocked a rejected change "
+        "and re-ran all four tests."
+    )
 
 
 if __name__ == "__main__":

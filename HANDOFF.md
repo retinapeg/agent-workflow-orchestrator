@@ -14,13 +14,18 @@ and follow [AGENTS.md](AGENTS.md) for publication and offline verification.
 
 **Daily use on testing.** Stage opens to a conversation with projects and run history
 on the left. Advanced shares its prompt, proposal, execution and approval checks. Drafts
-and unsent text are temporary. Completed work and continued questions use existing logs.
+and unsent text are temporary. Discarding a draft requires confirmation. Completed work
+and continued questions use existing logs. The timeline links a local explanation to the
+specific failed attempt and shows the final verified test count when available.
 Run `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/conversation.py` to reproduce
 the headless Chrome journey with local stand-ins. The browser exercised a failed test,
 steering, Pause, Resume, independent review and acceptance. The destination matched the
-reviewed commit and passed four tests. An offscreen WebKit check reached the same
-approval screen without launching work. Recheck the installed window and native picker
-before release. No live providers or release branches were used for this change.
+reviewed commit and passed four tests. A separate change passed the same tests but
+failed review. Stage showed the blocking finding and withheld acceptance. An offscreen
+WebKit check reached the approval screen without launching work. Recheck the installed
+window and native picker before release. No live providers or release branches were used.
+The offline gates passed with 548 Python tests, 20 skipped live tests, 60 JavaScript tests
+under both discovery commands, the Advanced browser journey and crash recovery.
 
 **Consolidation.** The integration base is `7d67be53`. The interrupted Stage work was
 superseded. The former control ledger, mobile interface, ring experiments and autonomous
@@ -89,8 +94,9 @@ Review custom commands and older path-only settings before approval.
 Use **Edit request** for replacement. Recheck the exact request under **Request to
 approve**. A question about proposed limits stays local. A changed Git HEAD blocks
 launch and prompts a fresh approval. Incomplete charges after a lost dispatch are
-unknown in history and local answers. Routing uses local rules. Check the displayed
-roles, access, limits and test commands when phrasing is ambiguous.
+unknown in history and local answers, including when other agents reported their costs.
+Routing uses local rules. Check the displayed roles, access, limits and test commands
+when phrasing is ambiguous.
 
 **Historical review.** The [audit](docs/AUDIT.md) covers `8ceb07cb` against baseline
 `c60a3737`. The separate interrupted snapshot `e5d56dc0` is archived.

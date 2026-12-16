@@ -200,7 +200,15 @@
 .chat-log .st-icard.is-bad { border-color: var(--st-bad); }
 .chat-log .st-icard .st-btn { white-space: normal; height: auto; min-height: 32px; padding-block: 5px; }
 .chat-log pre { background: var(--chat-mat); color: var(--chat-ink); padding: 10px 12px; max-width: 100%; margin: 9px 0; border-radius: 8px; overflow: auto; -webkit-user-select: text; user-select: text; }
-.chat-answer > div + div { white-space: pre-wrap; margin-top: 9px; font-size: 15px; }
+.chat-answer > div + div { margin-top: 9px; font-size: 15px; line-height: 1.6; }
+.chat-answer :is(p, li) { white-space: pre-wrap; }
+.chat-answer :is(p, ul, ol, h3) + :is(p, ul, ol, h3) { margin-top: 10px; }
+.chat-answer :is(ul, ol) { margin: 0; padding-left: 1.4em; }
+.chat-answer li + li { margin-top: 4px; }
+.chat-answer h3 { font-size: 16px; line-height: 1.45; font-weight: 600; }
+.chat-answer strong { font-weight: 600; }
+.chat-event:focus-visible { outline: 2px solid var(--chat-accent); border-radius: 6px; outline-offset: 4px; }
+.chat-log .chat-evidence-detail { padding: 10px 12px; border: 1px solid var(--chat-edge); }
 .chat-answer code { background: var(--chat-mat); border-radius: 5px; padding: 2px 4px; }
 .chat-log details:not(.chat-discovery) { margin-top: 5px; }
 .chat-log summary { cursor: pointer; color: var(--chat-soft); font-size: 12.5px; }

@@ -97,6 +97,7 @@ class Summary:
         self.preview = ""
         self.calls = 0
         self._pending: set[tuple[str, int]] = set()
+        self._missing_usage = False
         self.input_tokens = 0
         self.output_tokens = 0
         self.agent_seconds = 0.0
@@ -165,6 +166,10 @@ class Summary:
     def _finished(self, agent: _Agent, event: dict[str, Any]) -> None:
         calls = [call for call in event.get("calls") or [] if isinstance(call, dict)]
         cost = _money(event.get("cost_usd"))
+        # A stopped dispatch can leave only a failure record. Other agents'
+        # reported calls cannot be presented as the cost of the whole run.
+        if not calls and event.get("ok") is False and cost is None:
+            self._missing_usage = True
         self.agent_seconds += float(event.get("duration_seconds") or 0)
         if not self.preview and event.get("ok") and event.get("text"):
             self.preview = str(event["text"]).strip()[:PREVIEW_CHARS]
@@ -234,8 +239,10 @@ class Summary:
         calls = self.calls
         cost = sum((agent.cost for agent in priced), Decimal(0)) if priced else None
         unknown = len(used) - len(priced)
-        if self._pending or (
-            state in {"stopped", "interrupted", "failed"} and not calls and self._agents
+        if (
+            self._pending
+            or self._missing_usage
+            or (state in {"stopped", "interrupted", "failed"} and not calls and self._agents)
         ):
             cost = None
             unknown = max(unknown, 1)

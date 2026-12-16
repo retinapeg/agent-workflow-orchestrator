@@ -754,6 +754,88 @@ def _word_number(text: str, pattern: str, default: int) -> int:
 # --------------------------------------------------------------------------- 1. Conversation
 
 
+def _failure_events(log: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A command and its matching failed step describe one event. Keep later errors."""
+    results = []
+    commands: dict[tuple[str, str], dict[str, Any]] = {}
+    for event in log:
+        key = (event.get("lane", ""), event.get("step", ""))
+        kind = event.get("kind")
+        if kind == "run_resumed":
+            commands.clear()
+        elif kind == "step_started":
+            commands.pop(key, None)
+        elif kind == "check":
+            if event.get("step"):
+                commands[key] = event
+            if event.get("status") != "PASS":
+                results.append(event)
+        elif kind == "step_finished":
+            command = commands.pop(key, None)
+            if event.get("outcome") not in ("fail", "error"):
+                continue
+            if (
+                command
+                and command.get("status") == "FAIL"
+                and event["outcome"] == "fail"
+                and command.get("visit") == event.get("visit")
+                and command.get("revision") == event.get("revision")
+            ):
+                continue
+            results.append(event)
+    return results
+
+
+def _check_explanation(
+    failed: dict[str, Any], checks: list[dict[str, Any]], end: dict[str, Any], reviewed: bool
+) -> str:
+    """Quote the most relevant diagnostic, then report a verified result if one exists."""
+    label = str(failed.get("step") or failed.get("name") or "Check")
+    label = re.sub(r"^b\d+\.", "", label).replace("_", " ")
+    attempt = failed.get("round") or failed.get("visit")
+    when = f" on attempt {attempt}" if attempt else ""
+    outcome = "failed" if failed.get("status") == "FAIL" else "did not pass"
+    sentence = f"{label[:1].upper()}{label[1:]} {outcome}{when}."
+    output = str(failed.get("feedback") or "").splitlines()
+    error = next(
+        (
+            line.strip()
+            for line in reversed(output)
+            if re.match(
+                r"^\s*(?:[\w.]+(?:Error|Exception):|E\s+(?:assert|[\w.]+Error)|FAILED\s+\S+::)",
+                line,
+            )
+        ),
+        str(failed.get("detail") or "").strip(),
+    )
+    if error:
+        sentence += " " + error[:300]
+    revision = end.get("revision")
+    if not (revision and end.get("ok") and not end.get("stopped")):
+        return sentence
+    passed = next(
+        (
+            c
+            for c in reversed(checks)
+            if c.get("name") == failed.get("name")
+            and c.get("revision") == revision
+            and c.get("status") == "PASS"
+            and c.get("seq", 0) > failed.get("seq", 0)
+        ),
+        None,
+    )
+    if not passed:
+        return sentence
+    name = str(passed.get("step") or passed.get("name") or "")
+    gates = _as_dict(end.get("gates"))
+    if name in gates and gates[name] != "pass":
+        return sentence
+    count = passed.get("passed_tests")
+    what = f"{count} test{'s' if count != 1 else ''} passed" if count else "the check passed"
+    review = " and the reviewer approved it" if reviewed else ""
+    return f"{sentence}\nOn the final commit, {what}{review}."
+
+
 def _answer_from_run(root: Path, run_summary: dict[str, Any], question: str) -> dict[str, Any]:
     """Synthesize a direct, factual answer from a recorded run's local files (0 provider calls)."""
     name = str(run_summary.get("name") or "")
@@ -764,9 +846,7 @@ def _answer_from_run(root: Path, run_summary: dict[str, Any], question: str) -> 
     q_low = question.lower()
 
     checks = [e for e in log_events if e.get("kind") == "check"]
-    failed_checks = [c for c in checks if c.get("status") != "PASS"]
-    step_finishes = [e for e in log_events if e.get("kind") == "step_finished"]
-    failed_steps = [s for s in step_finishes if s.get("outcome") in ("fail", "error")]
+    failures = _failure_events(log_events)
     finished: dict[str, Any] = next(
         (
             e
@@ -788,6 +868,7 @@ def _answer_from_run(root: Path, run_summary: dict[str, Any], question: str) -> 
 
     links: list[dict[str, Any]] = []
     lines: list[str] = []
+    display = ""
 
     asking_fail = any(
         w in q_low for w in ("fail", "failed", "wrong", "reject", "refus", "error", "why", "stop")
@@ -799,47 +880,73 @@ def _answer_from_run(root: Path, run_summary: dict[str, Any], question: str) -> 
         w in q_low for w in ("diff", "change", "changed", "file", "branch", "commit", "deliver")
     )
 
-    if asking_fail and (
-        failed_checks
-        or failed_steps
-        or state in ("failed", "stopped", "out of budget", "interrupted")
-    ):
-        if failed_checks:
-            last_bad = failed_checks[-1]
-            cname = str(last_bad.get("name") or "check")
-            cdetail = str(last_bad.get("detail") or "non-zero exit").strip()
-            cround = last_bad.get("round")
-            where = f" (round {cround})" if cround else ""
-            lines.append(f"Check `{cname}`{where} failed with: {cdetail}")
+    if asking_fail and (failures or state in ("failed", "stopped", "out of budget", "interrupted")):
+        # A step called "review" may be an arbitrary command. Only a recorded review
+        # on the delivered revision can justify saying a reviewer approved it.
+        revision = finished.get("revision")
+        last_reviews = {
+            (event.get("lane"), event.get("step")): event
+            for event in log_events
+            if event.get("kind") == "step_finished" and event.get("type") == "review"
+        }
+        approved = [
+            step
+            for step in last_reviews.values()
+            if revision
+            and finished.get("ok")
+            and not finished.get("stopped")
+            and step.get("revision") == revision
+            and step.get("outcome") == "pass"
+            and gates.get(str(step.get("step"))) == "pass"
+        ]
+        if state in ("stopped", "out of budget", "interrupted") and reason:
+            display = reason
+        for failed in reversed(failures[-3:]):
+            command = failed.get("kind") == "check"
+            stype = "check" if command else str(failed.get("type") or "step")
+            step_name = str(failed.get("name" if command else "step") or stype)
+            detail = str(failed.get("detail") or "").strip()
+            if command:
+                if not display:
+                    display = _check_explanation(failed, checks, finished, bool(approved))
+                attempt = failed.get("round") or failed.get("visit")
+                where = f" (round {attempt})" if attempt else ""
+                lines.append(
+                    f"Check `{step_name}`{where} {failed.get('status') or 'failed'}: {detail}"
+                )
+            else:
+                if not display:
+                    action = (
+                        "requested changes"
+                        if stype == "review" and failed.get("outcome") == "fail"
+                        else "did not pass"
+                    )
+                    label = step_name.replace("_", " ").replace("-", " ")
+                    display = f"{label[:1].upper()}{label[1:]} {action}. {detail}".strip()
+                    if any(
+                        step.get("step") == step_name
+                        and step.get("lane") == failed.get("lane")
+                        and step.get("seq", 0) > failed.get("seq", 0)
+                        for step in approved
+                    ):
+                        display += "\nThe reviewer approved the final commit."
+                lines.append(
+                    f"Step `{step_name}` ({stype}) ended `{failed.get('outcome')}`: "
+                    f"{detail or 'not approved'}."
+                )
             links.append(
                 {
-                    "label": f"Inspect failing check `{cname}`",
+                    "label": f"Inspect failing check `{step_name}`"
+                    if command
+                    else f"Inspect `{step_name}` verdict",
                     "run": name,
-                    "open": "tests",
-                    "target": cname,
-                    "detail": cdetail,
+                    "open": "tests" if command else "step-evidence",
+                    "type": stype,
+                    "seq": failed.get("seq"),
+                    "target": step_name,
+                    "detail": detail,
                 }
             )
-        for bad_step in failed_steps[-2:]:
-            sname = str(bad_step.get("step") or "")
-            stype = str(bad_step.get("type") or "")
-            sdetail = str(bad_step.get("detail") or "").strip()
-            if stype == "check" and failed_checks:
-                continue
-            if sname:
-                lines.append(
-                    f"Step `{sname}` ({stype}) ended `{bad_step.get('outcome')}`: "
-                    f"{sdetail or 'not approved'}."
-                )
-                links.append(
-                    {
-                        "label": f"Inspect `{sname}` verdict",
-                        "run": name,
-                        "open": "step-evidence",
-                        "target": sname,
-                        "detail": sdetail,
-                    }
-                )
         if reason and not any(reason in line for line in lines):
             lines.append(f"Run `{name}` ended `{state}`: {reason}.")
     else:
@@ -899,9 +1006,17 @@ def _answer_from_run(root: Path, run_summary: dict[str, Any], question: str) -> 
         amount = None if run_summary.get("cost_unknown") else run_summary.get("cost_usd")
         cost = format_usd(amount, bool(run_summary.get("cost_estimated")))
         secs = run_summary.get("seconds")
+        if asking_cost:
+            count = (
+                f"{calls} model call{'s' if calls != 1 else ''}"
+                if calls
+                else "No model calls reported"
+            )
+            usage = f"{count} · {cost}" + (f" · {secs}s elapsed" if secs else "")
+            display = f"{display}\n{usage}" if display else usage
+        reported = f"{calls} model call(s)" if calls else "no model calls reported"
         lines.append(
-            f"Usage: {calls} model call(s), {cost}"
-            + (f", {secs}s elapsed." if secs is not None else ".")
+            f"Usage: {reported}, {cost}" + (f", {secs}s elapsed." if secs is not None else ".")
         )
 
     if facts and run_summary.get("mode") == "flow":
@@ -931,6 +1046,7 @@ def _answer_from_run(root: Path, run_summary: dict[str, Any], question: str) -> 
         "run": name,
         "question": question,
         "answer": "\n".join(lines),
+        **({"display": display} if display else {}),
         "links": links,
     }
 

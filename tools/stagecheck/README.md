@@ -7,8 +7,10 @@ Run `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/conversation.py .venv/ch
 for the everyday journey. A fresh Chrome profile drives the real local page with keyboard
 and pointer input. It uses two disposable Git projects and stand-in CLIs. The exercise
 checks approval, command discovery, limits, repair, steering, Pause, Resume, diff, local
-acceptance, search, continued questions and Stop. It compares the accepted commit with
-the reviewed one and reruns the original tests. It also opens the Advanced inspector
+acceptance, search, continued questions, Stop and discarding just one draft. It follows
+the evidence links to the exact failed check and review. A second change passes tests
+and fails review. Acceptance must stay unavailable and the destination must still match
+the original accepted commit and pass its four tests. The exercise opens the Advanced inspector
 and model list, edits a draft in multiple turns and moves the second project to a new
 commit. The stale approval must fail with zero further dispatches. Omit the last
 argument to skip screenshots.

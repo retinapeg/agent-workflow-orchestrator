@@ -23,20 +23,28 @@ const modelOf = (agent) => [agent.provider, agent.model].filter(Boolean).join(":
 const nameOf = (model) => model ? person(model).name : "";
 const brief = (text) => String(text || "").replace(/\s+/g, " ").trim().slice(0, 240);
 const rev = (sha) => String(sha || "").slice(0, 8);
+const elapsed = (value) => Number(value) < 1 ? "<1 s" : seconds(value);
+const stepName = (name) => String(name || "").replace(/^b\d+\./, "").replace(/[_-]+/g, " ")
+  .replace(/^./, (s) => s.toUpperCase());
 
 export function canAccept(run, change) {
   return Boolean(run.end?.ok && !run.end.stopped && run.end.revision &&
     run.end.revision === change?.revision && change?.accept && !change.kept && !change.error);
 }
 
-export function usageLabel(run, totals = {}) {
+export function usageLabel(run, totals = {}, live = false) {
   const end = run.end;
   const calls = end?.calls ?? totals.calls;
   const authoritative = end && Object.hasOwn(end, "cost_usd");
-  const amount = authoritative ? end.cost_usd : totals.priced ? totals.cost : null;
+  const incomplete = [...(run.agents?.values() || [])].some((a) => a.missingUsage || a.started && !a.finished);
+  // Workflow spending is recorded before dispatch. Other modes sum just
+  // reported charges, so a missing dispatch can make their totals partial.
+  const uncertain = incomplete && !(run.mode === "flow" && authoritative);
+  if (!calls && uncertain) return live ? "Waiting for usage" : "Usage not reported · Cost unknown";
+  const amount = uncertain ? null : authoritative ? end.cost_usd : totals.priced ? totals.cost : null;
   const cost = money(amount, totals.estimated);
   return join([calls != null && plural(calls, "call"), calls > 0 && (cost || "Cost unknown"),
-    end?.seconds != null && seconds(end.seconds)]);
+    end?.seconds != null && elapsed(end.seconds)]);
 }
 
 export function canContinue(run) {
@@ -49,17 +57,58 @@ function details(label, text) {
   return `<details><summary>${esc(label)}</summary><pre>${esc(text)}</pre></details>`;
 }
 
+function inline(text) {
+  return text.split(/(`[^`\n]+`)/g).map((part, i) => i % 2 ?
+    `<code>${esc(part.slice(1, -1))}</code>` :
+    esc(part).replace(/\*\*([^*\n]{1,240})\*\*/g, "<strong>$1</strong>")).join("");
+}
+
+// Render common answer structure locally. Every literal comes through esc.
+// Links and images remain inert text, and code never receives inline formatting.
 function answerText(text) {
-  // Only fenced code and inline code are formatted. Never render model HTML or fetch links.
-  return String(text).split(/^\s*```[^\n]*$/m).map((part, i) => i % 2 ?
-    `<pre>${esc(part.trimEnd().replace(/^\n/, ""))}</pre>` :
-    esc(part).replace(/`([^`\n]+)`/g, "<code>$1</code>")).join("");
+  const result = [];
+  let group = "", lines = [];
+  function flush() {
+    if (group === "pre") result.push(`<pre>${esc(lines.join("\n"))}</pre>`);
+    else if (group === "ol" || group === "ul") {
+      result.push(`<${group}>${lines.map((s) => `<li>${inline(s)}</li>`).join("")}</${group}>`);
+    } else if (group) result.push(`<p>${inline(lines.join("\n"))}</p>`);
+    lines = [];
+    group = "";
+  }
+  for (const line of String(text).split(/\r?\n/)) {
+    if (/^\s*```[^`]*$/.test(line)) {
+      const opening = group !== "pre";
+      flush();
+      if (opening) group = "pre";
+    } else if (group === "pre") lines.push(line);
+    else if (!line.trim()) flush();
+    else if (/^#{1,6}\s/.test(line)) {
+      flush();
+      result.push(`<h3>${inline(line.replace(/^#+\s+/, ""))}</h3>`);
+    } else {
+      const item = /^\s*([-*+]|\d+[.)])\s+(.+)/.exec(line);
+      const next = !item ? "p" : /^\d/.test(item[1]) ? "ol" : "ul";
+      if (next !== group) flush();
+      group = next;
+      lines.push(item ? item[2] : line);
+    }
+  }
+  flush();
+  return result.join("");
+}
+
+function responseText(agent, live, stopped) {
+  if (agent.text) return agent.text;
+  if (stopped && (!agent.error || /^stopped\.?$/i.test(agent.error))) return "Stopped before an answer was recorded.";
+  return agent.error || (agent.finished ? "No text returned." :
+    live ? nowLines(agent).at(-1) || "Working…" : "Interrupted before an answer was recorded.");
 }
 
 export function askHTML(run, live = false) {
   return [...run.agents.values()].map((agent) =>
     `<article class="chat-answer">${stageLabel(nameOf(modelOf(agent)) || "Answer")}
-      <div>${answerText(agent.text || agent.error || (agent.finished ? "No text returned." : live ? nowLines(agent).at(-1) || "Working…" : "Interrupted before an answer was recorded."))}</div>
+      <div>${answerText(responseText(agent, live, run.end?.stopped))}</div>
       ${agent.text && agent.error ? `<p class="st-bad">${esc(agent.error)}</p>` : ""}
       ${agentDetails(agent, false)}</article>`).join("");
 }
@@ -81,12 +130,19 @@ function entry(status, title, line = "", more = "", key = "") {
 
 function checkEntry(check) {
   const pass = check.status === "PASS";
+  if (pass && /^(?:b\d+\.)?untested$/.test(check.name) && check.command === "true") {
+    return entry("note", "No automated tests", "Review only", "", check.seq);
+  }
   const result = pass ? check.passedTests ? plural(check.passedTests, "test") + " passed" : "Passed"
     : check.status === "FAIL" ? "Failed" : check.status || "No verdict";
-  const label = join([check.name, result]);
+  const lane = (check.lane || check.name.split(".")[0]).match(/^b(\d+)$/);
+  const stage = lane && lane[1] !== "1" ? `Take ${lane[1]}` : "";
+  const label = join([stage, stepName(check.step || check.name), result]);
   const line = join([check.command, rev(check.revision)]);
+  const issue = !pass && check.feedback?.split("\n").find((s) =>
+    /^\s*(?:[\w.]+(?:Error|Exception):|E\s+(?:assert|[\w.]+Error)|FAILED\s+\S+::)/.test(s));
   const more = details(pass ? "Test details" : "Failure output", check.feedback || check.detail);
-  return entry(pass ? "pass" : "fail", label, line, more, check.seq);
+  return entry(pass ? "pass" : "fail", label, line, (issue ? `<p class="chat-reply">${esc(brief(issue))}</p>` : "") + more, check.seq);
 }
 
 function stepEntry(step, agents, live, end) {
@@ -97,26 +153,28 @@ function stepEntry(step, agents, live, end) {
   const status = active ? "running" : stopped ? "stopped" : failed ? "fail" : step.outcome === "pass" ? "pass" : "note";
   const gate = ["review", "verify"].includes(step.type);
   const agent = agents.at(-1);
-  const who = nameOf(step.model || (agent && modelOf(agent)));
-  const lane = /^b\d+$/.test(step.lane) && step.lane !== "b1" ? `Attempt ${step.lane.slice(1)}` : "";
+  const who = nameOf((agent && modelOf(agent)) || step.model);
+  const lane = /^b\d+$/.test(step.lane) && step.lane !== "b1" ? `Take ${step.lane.slice(1)}` : "";
   const kind = roles[step.type] || [step.step, step.step];
   let action = kind[active ? 0 : 1];
   if (step.type === "build" && step.visit > 1) action = active ? "Repairing the change" : "Revised the change";
   if (gate && status === "pass") action = step.type === "review" ? "Approved the change" : "Verification passed";
   if (failed) action = gate && step.outcome === "fail" ? "Requested changes" : `${step.step} failed`;
   if (stopped) action = `${step.step} interrupted`;
-  const independent = end?.independent?.[[step.lane, step.step].filter(Boolean).join(".")];
+  const independent = step.type === "review" &&
+    (!end?.revision || step.revision === end.revision) ?
+    end?.independent?.[[step.lane, step.step].filter(Boolean).join(".")] : undefined;
   const tag = independent === true ? "Independent review" : independent === false ? "Second look by a builder’s provider" : "";
   const findings = gate && step.outcome === "fail" && agent ? jsonIn(agent.text)?.findings : null;
   const current = agents.filter((one) => !one.finished);
   const doing = current.map((one) => {
     const line = nowLines(one).at(-1);
-    return current.length > 1 ? join([nameOf(modelOf(one)), line || "Working"]) : line;
+    return current.length > 1 || step.type === "swarm" ? join([nameOf(modelOf(one)), line || "Working"]) : line;
   }).filter(Boolean);
-  const headline = join([who, lane, action]);
+  const headline = join([step.type === "swarm" ? nameOf(step.model) : who, lane, action]);
   const detail = active ? doing.join("\n") || step.job :
-    failed || stopped ? step.detail || primaryRejectionFinding(findings) :
-    join([tag, rev(step.revision), step.seconds != null && seconds(step.seconds)]);
+    failed || stopped ? step.detail || primaryRejectionFinding(findings) || agent?.error :
+    join([tag, rev(step.revision), step.seconds != null && elapsed(step.seconds)]);
   let more = "";
   if (Array.isArray(findings) && findings.length > 1) more += details("All review findings", findings.join("\n"));
   if (step.type === "swarm") {
@@ -164,6 +222,10 @@ export function timelineHTML(run, said, live) {
   }
   const agents = [...run.agents.values()];
   if (run.mode === "flow") {
+    const latestReview = new Map();
+    for (const step of run.steps) {
+      if (step.type === "review") latestReview.set([step.lane,step.step].join("."),step);
+    }
     for (const step of run.steps) {
       if (step.type === "deliver" && step.outcome === "pass") continue;
       // A check can finish, then be rejected for the wrong candidate. Only
@@ -175,7 +237,8 @@ export function timelineHTML(run, said, live) {
           run.checks.some((c) => belongs(c) && c.status === step.outcome.toUpperCase() &&
             (!step.revision || c.revision === step.revision))) continue;
       const assigned = agents.filter(belongs);
-      add(step, stepEntry(step, assigned, live, run.end));
+      const latest = latestReview.get([step.lane,step.step].join(".")) === step;
+      add(step, stepEntry(step, assigned, live, latest ? run.end : null));
     }
   } else if (run.mode !== "ask") {
     for (const agent of agents) add(agent, directEntry(agent, live, run));
@@ -189,14 +252,38 @@ export function timelineHTML(run, said, live) {
     add(note, promptHTML(note.value, join(["Steering note", note.to !== "all" && note.to,
       receipts.length ? "" : live || run.end?.paused ? "Sent" : "No receipt"])));
     for (const receipt of receipts) {
-      const state = ({ answered: "Answered", received: "Received", read: "Read", missed: "Not used" })[receipt.state] || receipt.state;
-      const title = join([state, nameOf(receipt.by), receipt.step || receipt.seat]);
-      const body = receipt.state === "answered" || receipt.state === "missed" ? receipt.message : "";
-      add(receipt, entry("note", title, body, details("Reply evidence", receipt.raw)));
+      const state = ({ answered: "Replied to your note", received: "Received your note",
+        read: "Read your note", missed: "Note not used" })[receipt.state] || receipt.state;
+      const title = join([nameOf(receipt.by) || stepName(receipt.step || receipt.seat), state]);
+      const reply = receipt.state === "answered" || receipt.state === "missed" ? receipt.message : "";
+      const approved = receipt.evidence?.type === "review" && receipt.outcome === "pass";
+      const body = approved && /^approved[.:]\s*approved\.?$/i.test(reply) ? "The reviewer approved the change." : reply;
+      add(receipt, entry("note", title, body, details("Reply evidence", receipt.raw), receipt.seq));
     }
   }
   items.sort((a,b) => (Date.parse(a.time) - Date.parse(b.time)) || a.seq - b.seq);
   return items.map((item) => item.html).join("");
+}
+
+function gateLabel(run, name, status) {
+  const label = stepName(name);
+  if (status !== "pass") return `${label} · ${status === "fail" ? "Failed" : status}`;
+  const { revision } = run.end;
+  const latest = run.checks?.findLast((check) =>
+    check.step === name || check.name === name);
+  // A test count and review belong to exactly the commit that passed the gate.
+  if (revision && latest?.revision === revision && latest.status === "PASS" && latest.passedTests) {
+    const count = plural(latest.passedTests, "test") + " passed";
+    return /^tests?$/i.test(label) ? count : join([label, count]);
+  }
+  const accepted = run.steps?.findLast((step) =>
+    step.step === name && step.type === "review");
+  if (revision && accepted?.revision === revision && accepted?.outcome === "pass") {
+    const independent = run.end.independent?.[[accepted.lane,name].filter(Boolean).join(".")];
+    if (independent === true) return "Independent review passed";
+    if (independent === false) return "Second look passed";
+  }
+  return `${label} passed`;
 }
 
 export function resultHTML(run, summary, change, totals, busy, answer) {
@@ -214,12 +301,16 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
   const ref = String(run.meta?.destination?.ref || "").replace(/^refs\/heads\//, "");
   const label = kept ? "Changes accepted" : ok ? "Ready to accept" : state;
   const gates = Object.entries(end?.gates || {}).map(([name, status]) =>
-    `<span class="chat-gate${status === "pass" ? " is-pass" : status === "fail" ? " is-fail" : ""}">${esc(name)} · ${esc(status)}</span>`).join("");
+    `<span class="chat-gate${status === "pass" ? " is-pass" : status === "fail" ? " is-fail" : ""}">${esc(gateLabel(run, name, status))}</span>`).join("");
   const info = join([rev(end?.revision), usageLabel(run, totals)]);
   const reason = end?.reason || (!end ? "The worker ended without recording a result." : !end.ok ? end.final : "");
   const complete = end?.ok || end?.state === "unverified";
   const answerBlock = answer ? `<article class="chat-answer">${stageLabel(complete ? "Answer" : "Partial work")}<div>${answerText(answer)}</div></article>` : "";
-  const why = run.mode === "ask" && end?.ok ? "" : reason;
+  const rejection = end?.state === "failed" && run.steps?.findLast((step) =>
+    step.type === "review" && step.outcome === "fail" && end.gates?.[step.step] === "fail" &&
+    step.detail && reason?.includes(step.detail));
+  const why = run.mode === "ask" && end?.ok ? "" :
+    rejection ? `The reviewer requested changes. ${rejection.detail}` : reason;
   const target = run.meta.repo?.split("/").at(-1);
   const location = join([target, ref]);
   return `${answerBlock}<section class="chat-result${ok || kept ? " is-good" : ""}">

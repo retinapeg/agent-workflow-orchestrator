@@ -9,6 +9,7 @@ import { launch, sleep } from "./cdp.mjs";
 const [url, folder, port, shots, request] = process.argv.slice(2);
 assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/$/);
 const get = async (path) => (await fetch(url + "api/" + path)).json();
+const version = await get("version");
 const before = await get("runs");
 assert.equal(before.root, join(folder, "runs"));
 assert.deepEqual(before.runs, []);
@@ -100,6 +101,10 @@ try {
   await page.goto(url);
   await resize(1280, 820, "light");
   await visible(".chat-welcome");
+  const header = await text("[data-el=version]");
+  assert.ok(header.includes(version.commit), header);
+  assert.equal(header.includes("modified"), version.dirty === true);
+  console.log("Stage version", header, version.python_source_sha256);
   assert.ok(!await shown(".st-surface"));
   await shot("welcome-light");
   await resize(860,851);
@@ -196,6 +201,9 @@ try {
   await visible(action("keep"));
   assert.equal(await run(), workflow);
   assert.equal(calls(), 3);
+  await has(".chat-result", "4 tests passed");
+  await has(main, "Replied to your note");
+  await has(main, "Compared 800 years.");
   await shot("result-light");
   await resize(860,851);
   await shot("result");
@@ -216,7 +224,13 @@ try {
   await submit("Why did the check fail?");
   await has(".st-icard","Evidence");
   assert.equal(await run(), workflow);
+  await has(".st-icard .st-icard-b", "1900 is not a leap year");
+  await has(".st-icard .st-icard-b", "4 tests passed");
   await shot("evidence");
+  await click(".st-icard [data-open=tests]");
+  await has(".chat-event.is-fail details[open] pre", "1900 is not a leap year");
+  await shot("failure-evidence");
+  if (await shown(action("latest"))) await press("latest");
   assert.equal(calls(), 3);
 
   await press("rename-open");
@@ -269,11 +283,23 @@ try {
   const continued = await run();
   await click('.chat-draft[title^="Keep this request"]');
   assert.ok((await page.eval(item(prompt) + ".value")).startsWith("Keep this request"));
+  await press("more");
+  await click(".st-pop [data-do=discard]");
+  await click(".st-pop [data-do=cancel]");
+  assert.ok((await page.eval(item(prompt) + ".value")).startsWith("Keep this request"));
+  await press("more");
+  await click(".st-pop [data-do=discard]");
+  await click(".st-pop [data-do=confirm]");
+  assert.equal(await page.eval(item(prompt) + ".value"), "");
+  assert.ok(!await shown('.chat-draft[title^="Keep this request"]'));
+  assert.ok(await shown(".chat-draft"));
   await click(`.chat-groups [data-do=open-run][data-name="${continued}"]`);
   assert.notEqual(continued,ask);
   await page.goto(url + "#" + encodeURIComponent(continued));
   await has(main, "A multiple of 400");
   await has(main, "checks divisibility");
+  await has(".chat-answer li strong", "400");
+  await has(".chat-answer pre", "leap(2000)");
   await shot("continued");
   await press("new");
   await submit("Explain the slow example in this code using Codex. Do not edit anything.");
@@ -284,9 +310,36 @@ try {
   await press("stop");
   await click(".st-pop [data-do=yes]");
   await has(".chat-result", "Stopped");
+  await has(".chat-result", "Cost unknown");
+  assert.ok(!(await text(".chat-result")).includes("0 calls"));
   await shot("stopped");
   assert.equal(calls(), 6);
   assert.deepEqual(page.errors(), []);
+
+  // A passing test suite cannot override the reviewer's concrete counterexample.
+  writeFileSync(join(folder,"negative-review"), "");
+  await press("new");
+  await submit("Add a century helper in calendar_math.py. Use Codex to implement and Claude for independent review. Allow 2 calls, zero repairs and zero retries.");
+  await visible(action("start"));
+  await press("start");
+  await has(main, "Requested changes");
+  await has(".chat-event.is-fail p", "1990");
+  await has(main, "4 tests passed");
+  await has(".chat-result", "Failed");
+  await has(".chat-result", "The reviewer requested changes.");
+  await has(".chat-result", "1990");
+  assert.ok(!await shown(action("keep")));
+  assert.equal(calls(), 8);
+  await shot("review-findings");
+  const rejected = await run();
+  await submit("Why did the reviewer reject this change?");
+  await has(".st-icard .st-icard-b", "1990");
+  await click(".st-icard [data-open=step-evidence]");
+  await has(".chat-event.is-fail details[open] pre", "The leap year rule is correct.");
+  await has(".chat-event.is-fail details[open] pre", "1990");
+  assert.equal(await run(), rejected);
+  assert.equal(calls(), 8);
+  await shot("review-evidence");
 
   // Refine one objective, ask about its budget locally and replace it explicitly.
   await resize(1280,820);
@@ -377,7 +430,7 @@ try {
   await visible(action("start"));
   await resize(975,750);
   await shot("manual-ready");
-  assert.equal(calls(), 6);
+  assert.equal(calls(), 8);
   assert.deepEqual(page.errors(), []);
 
   // Only the throwaway second project moves. Old approval must fail and require a new click.
@@ -389,10 +442,10 @@ try {
   await visible(action("start"));
   assert.notEqual(await approval(), prior);
   await shot("stale");
-  assert.equal(calls(), 6);
+  assert.equal(calls(), 8);
   // Chromium logs a network error for the expected refusal of the stale POST.
   assert.ok(page.errors().length <= 1 && page.errors().every((e) => /Failed to load resource.*400/.test(e)), q(page.errors()));
-  console.log("Chrome passed conversation, approval, repair, steering, pause, resume, review, acceptance, history, Stop, edits, Advanced and stale approval.");
+  console.log("Chrome passed conversation, approval, repair, steering, pause, resume, review rejection, acceptance, history, Stop, edits, Advanced and stale approval.");
 } catch (error) {
   await shot("failure");
   console.error((await page.eval("document.body.innerText")).slice(-2200), page.errors());

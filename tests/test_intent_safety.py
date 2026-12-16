@@ -571,6 +571,181 @@ def test_questions_keep_named_models_and_refuse_unsupported_spending_controls(
     assert math["intent"] == "task" and math["answer"] is True
 
 
+def test_local_evidence_summarises_the_failed_check_and_only_a_matching_repair(
+    tmp_path: Path,
+) -> None:
+    query = {
+        "room": {"kind": "run", "name": "example"},
+        "conversational": True,
+        "models": CHAT_MODELS,
+        "text": "Why did the check fail?",
+    }
+
+    def inspect(revision: str, review_type: str = "review") -> dict[str, Any]:
+        root = tmp_path / revision / review_type
+        with EventLog(root / "example" / EVENTS_FILE) as log:
+            log.emit("run", "run_started", mode="flow", task="Adjust the calendar.")
+            log.emit(
+                "run",
+                "check",
+                name="b1.tests",
+                status="FAIL",
+                step="tests",
+                lane="b1",
+                round=1,
+                detail="exit 1",
+                feedback="AssertionError: the example is invalid\n\nFAILED (failures=1)",
+                revision="first",
+            )
+            log.emit(
+                "run",
+                "check",
+                name="b1.tests",
+                status="PASS",
+                step="tests",
+                lane="b1",
+                round=2,
+                passed_tests=4,
+                revision="second",
+            )
+            log.emit(
+                "run",
+                "step_finished",
+                type=review_type,
+                step="review",
+                lane="b1",
+                visit=1,
+                outcome="pass",
+                revision="second",
+            )
+            log.emit(
+                "run",
+                "run_finished",
+                ok=True,
+                revision=revision,
+                state="passed",
+                gates={"tests": "pass", "review": "pass"},
+                independent={"b1.review": True},
+            )
+        return intent.resolve(root, query)
+
+    result = inspect("second")
+    assert result["intent"] == "conversation" and not result["mutate_draft"]
+    assert "the example is invalid" in result["display"]
+    assert "4 tests passed" in result["display"] and "review" in result["display"]
+    failed = next(link for link in result["links"] if link["open"] == "tests")
+    assert failed["seq"] == 2 and "b1.tests" in result["answer"]
+    stale = inspect("other")
+    assert "4 tests passed" not in stale["display"]
+    assert "reviewer" not in inspect("second", "check")["display"]
+
+
+def test_local_evidence_matches_each_failed_visit_and_the_latest_decision(tmp_path: Path) -> None:
+    def explain() -> dict[str, Any]:
+        return intent.resolve(
+            tmp_path,
+            {
+                "room": {"kind": "run", "name": "example"},
+                "conversational": True,
+                "models": CHAT_MODELS,
+                "text": "Why did it fail?",
+            },
+        )
+
+    with EventLog(tmp_path / "example" / EVENTS_FILE) as log:
+        log.emit("run", "run_started", mode="flow", task="Adjust the calendar.")
+        for visit, detail in enumerate(["First problem", "Second problem"], start=1):
+            log.emit(
+                "run",
+                "step_finished",
+                step="read",
+                type="review",
+                lane="b1",
+                revision="old",
+                visit=visit,
+                outcome="fail",
+                detail=detail,
+            )
+        log.emit("run", "run_finished", ok=False, state="failed")
+        result = explain()
+        assert "Second problem" in result["display"] and "First problem" not in result["display"]
+        assert result["links"][0]["seq"] == 3
+        log.emit("run", "run_resumed")
+        first = {"step": "audit", "lane": "b1", "visit": 1, "revision": "old"}
+        log.emit("run", "step_started", type="verify", **first)
+        log.emit("run", "check", name="b1.audit", status="FAIL", detail="exit 1", **first)
+        log.emit("run", "step_finished", type="verify", outcome="fail", detail="exit 1", **first)
+        log.emit("run", "run_finished", ok=False, state="failed")
+        check = explain()
+        assert check["display"].startswith("Audit failed")
+        assert [
+            link["seq"] for link in check["links"] if link.get("target") in ("audit", "b1.audit")
+        ] == [7]
+        log.emit("run", "run_resumed")
+        second = {**first, "visit": 2}
+        log.emit("run", "step_started", type="check", **second)
+        log.emit("run", "check", name="b1.audit", status="PASS", detail="", **second)
+        log.emit(
+            "run",
+            "step_finished",
+            type="check",
+            outcome="error",
+            detail="approved an earlier candidate",
+            **second,
+        )
+        log.emit("run", "run_finished", ok=False, state="failed")
+        latest = explain()
+        assert "approved an earlier candidate" in latest["display"]
+        assert latest["links"][0]["seq"] == 13
+        log.emit("run", "run_resumed")
+        log.emit(
+            "run",
+            "run_finished",
+            ok=False,
+            state="out of budget",
+            stopped=True,
+            reason="Unknown cost after interruption",
+            calls=2,
+            cost_usd=None,
+        )
+        final = intent.resolve(
+            tmp_path,
+            {
+                "text": "Why did it stop and how much did it cost?",
+                "models": CHAT_MODELS,
+                "conversational": True,
+                "room": {"kind": "run", "name": "example"},
+            },
+        )
+        assert "Unknown cost after interruption" in final["display"]
+        assert "cost unknown" in final["display"]
+
+
+@pytest.mark.parametrize("mode", ["ask", "build", "swarm"])
+def test_partial_usage_never_claims_the_first_answer_is_the_total(
+    tmp_path: Path, mode: str
+) -> None:
+    with EventLog(tmp_path / "pair" / EVENTS_FILE) as log:
+        log.emit("run", "run_started", mode=mode, task="Compare.")
+        log.emit("first", "agent_started", provider="claude")
+        log.emit("first", "agent_finished", ok=True, cost_usd="0", calls=[{}])
+        log.emit("second", "agent_started", provider="codex")
+        log.emit("second", "agent_finished", ok=False, cost_usd=None, calls=[], error="stopped")
+        log.emit("run", "run_finished", ok=False, stopped=True, calls=1, cost_usd="0")
+    answer = intent.resolve(
+        tmp_path,
+        {
+            "text": "How much did that cost?",
+            "models": CHAT_MODELS,
+            "conversational": True,
+            "room": {"kind": "run", "name": "pair"},
+        },
+    )
+    run = History(tmp_path).runs()[0]
+    assert run["calls"] == 1 and run["cost_unknown"]
+    assert "cost unknown" in answer["display"] and "$0" not in answer["answer"]
+
+
 def test_usage_after_lost_dispatch_and_resume_is_not_the_old_charge(tmp_path: Path) -> None:
     root = tmp_path / "runs"
     history = History(root)

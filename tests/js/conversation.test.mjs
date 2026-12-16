@@ -187,3 +187,81 @@ test("a returned swarm answer may have failed its optional tests", () => {
   assert.equal(stateLabel(summary),"Checks failed");
   assert.match(resultHTML(run,summary,null,{}),/Checks failed/);
 });
+
+test("interrupted answers and invalid cost fields never present a free completed request", () => {
+  const stopped = fold(start("ask"), event("agent_started", {provider:"codex"},"a"),
+    event("agent_finished",{ok:false,error:"stopped",calls:[]},"a"),
+    event("run_finished",{ok:false,stopped:true}));
+  const label = usageLabel(stopped, {calls:0,cost:0,priced:true});
+  assert.doesNotMatch(label,/0 calls|\$0/);
+  assert.match(label,/Cost unknown/);
+  assert.match(askHTML(stopped), /before.*answer/i);
+  for (const amount of ["", " ", NaN, "invalid", -1, false, "Infinity", null]) {
+    const run = fold(start("ask"),event("agent_started",{provider:"codex"},"a"),
+      event("agent_finished",{ok:true,calls:[{}],cost_usd:amount},"a"));
+    const totals = graphOf(run, false, []).totals;
+    assert.match(usageLabel(run,totals),/Cost unknown/);
+  }
+});
+
+test("timeline describes test attempts and steering replies without internal labels", () => {
+  const step = {lane:"b1",step:"tests",type:"check",visit:1};
+  const run = fold(start("flow"),event("step_started", step),
+    event("check",{...step,name:"b1.tests",feedback:"several lines\nAssertionError: Invalid date\nFAILED (failures=1)",status:"FAIL"}),
+    event("step_finished",{...step,outcome:"fail"}),
+    event("note",{state:"answered",re:"note",by:"claude:fixture",seat:"b1",step:"review",outcome:"pass",evidence:{type:"review"},message:"Approved. approved"}));
+  const html = timelineHTML(run,[{id:"note",kind:"note",to:"all",value:"Check that input."}],false);
+  assert.match(html,/Tests · Failed/);
+  assert.match(html,/Replied to your note/);
+  assert.doesNotMatch(html,/b1\.tests|Approved\. approved/);
+  assert.match(html,/The reviewer approved the change/);
+});
+
+test("answer formatting keeps code literal and never fetches or inserts model HTML", () => {
+  const body = "## Why\n\n- First **finding**\n- `second` <img src=x>\n\n```js\n**literal**\n</pre>\n```\n![image](https://example.invalid/)";
+  const run = fold(start("ask"),event("agent_started",{provider:"codex"},"a"),
+    event("agent_finished",{ok:true,text:body},"a"));
+  const html = askHTML(run);
+  assert.match(html,/<li>First <strong>finding<\/strong><\/li>/);
+  assert.match(html,/<code>second<\/code>/);
+  assert.match(html,/<pre>.*\*\*literal\*\*\n&#60;\/pre&#62;/s);
+  assert.doesNotMatch(html,/<img|href=|<script|src="https/);
+});
+
+test("missing dispatch charges override partial non-workflow totals", () => {
+  for (const mode of ["ask","swarm","build"]) {
+    const run = fold(start(mode),
+      event("agent_started",{provider:"claude"},"one"),
+      event("agent_finished",{ok:true,calls:[{}],cost_usd:"0"},"one"),
+      event("agent_started",{provider:"codex"},"two"),
+      event("agent_finished",{ok:false,calls:[],cost_usd:null},"two"),
+      event("run_finished",{ok:false,stopped:true,calls:1,cost_usd:"0"}));
+    const label = usageLabel(run, graphOf(run,false,[]).totals);
+    assert.doesNotMatch(label,/\$0/);
+    assert.match(label,/Cost unknown/);
+  }
+  const cut = fold(start("ask"),event("agent_started",{provider:"codex"},"one"));
+  assert.match(resultHTML(cut, {state:"interrupted"}, null, {}),/Cost unknown/);
+  assert.match(usageLabel(cut,{},true),/Waiting/);
+  const exact = fold(start("flow"),event("agent_started",{provider:"codex"},"one"),
+    event("run_finished",{calls:1,cost_usd:"0.30"}));
+  assert.match(usageLabel(exact),/\$0.30/);
+});
+
+test("only the corresponding judge can claim an independent review", () => {
+  function visit(visit, revision, model) {
+    const common = {step:"judge",type:"review",lane:"b2",visit,revision,model};
+    return [event("step_started",common),event("step_finished",{...common,outcome:"pass"})];
+  }
+  const run = fold(start("flow"),...visit(1,"old","codex:fixture"),...visit(2,"new","claude:fixture"),
+    event("note",{state:"answered",re:"note",seat:"b2",step:"build",outcome:"fail",
+      evidence:{type:"build"},message:"Approved: approved"}),
+    event("run_finished",{ok:true,revision:"new",independent:{"b2.judge":true}}));
+  const html = timelineHTML(run,[{id:"note",kind:"note",to:"all",value:"Check it"}],false);
+  assert.equal(html.match(/Independent review/g)?.length,1);
+  assert.doesNotMatch(html,/The reviewer approved the change|Attempt 2/);
+  assert.match(html,/Take 2/);
+  const reviewOnly = fold(start("build"),event("check",{name:"untested",command:"true",status:"PASS"}));
+  assert.match(timelineHTML(reviewOnly,[],false),/No automated tests/);
+  assert.doesNotMatch(timelineHTML(reviewOnly,[],false),/Untested · Passed/);
+});

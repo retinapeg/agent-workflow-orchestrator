@@ -1420,7 +1420,7 @@ function paintConversation(graph) {
         const update = S.stopAsked ? "Stopping active work…" : S.pauseAsked ?
           "Pausing after active steps finish…" : graph.totals.working ? `${plural(graph.totals.working,"agent")} working` : "Working…";
         status = update;
-        html += `<p class="chat-meta">${esc(update)} · ${esc(usageLabel(run, graph.totals))}</p>`;
+        html += `<p class="chat-meta">${esc(update)} · ${esc(usageLabel(run, graph.totals, true))}</p>`;
       } else {
         html += resultHTML(run, summary, S.changes.get(run.name), graph.totals, S.busy, run.answer);
         status = run.end?.paused ? "Paused" : summary && stateLabel(summary);
@@ -1524,7 +1524,7 @@ function paintBar(graph) {
   const state = live ? S.stopAsked ? "Stopping…" : S.pauseAsked ? "Pausing…" : "Working"
     : S.run.end?.paused ? "Paused" : summary ? stateLabel(summary) : "";
   t2.textContent = [where, state].filter(Boolean).join(" · ");
-  read.textContent = S.advanced && totals.calls ? usageLabel(S.run, totals) : "";
+  read.textContent = S.advanced && totals.calls ? usageLabel(S.run, totals, isLive()) : "";
   let main = "";
   if (live) {
     if (summary?.can_pause || S.pauseAsked) main += `<button class="st-btn" data-do="pause" title="Finish active workflow steps and pause at a checkpoint"${S.pauseAsked || S.stopAsked ? " disabled" : ""}>${ICON.pause}${S.pauseAsked ? "Pausing…" : "Pause"}</button>`;
@@ -1868,12 +1868,21 @@ function paintIntentCard() {
   const dismiss = `<button class="st-x" type="button" data-do="dismiss-icard" aria-label="Dismiss">${ICON.x}</button>`;
 
   if (card?.kind === "conversation") {
-    const links = (card.links || []).map((l, idx) => `<button class="st-btn${idx === 0 ? " is-main" : ""}" type="button" data-do="evidence-link" data-index="${idx}">${esc(l.label)}</button>`).join("");
+    const labels = { run: "Open run", tests: "See failing check", "step-evidence": "See step",
+      change: "View changes", answer: "View answer", summary: "Summary" };
+    const links = (card.links || []).map((link, idx) => {
+      if (link.open === "run" && link.run === S.room.name) return "";
+      const action = link.open === "step-evidence" && link.type === "review" ? "See review" : labels[link.open];
+      const label = S.advanced ? link.label : action || link.label;
+      return `<button class="st-btn${idx === 0 ? " is-main" : ""}" type="button" data-do="evidence-link"
+        data-open="${esc(link.open)}" data-index="${idx}">${esc(label)}</button>`;
+    }).join("");
     const askModel = S.room.kind === "run" && canContinue(S.run) && !isLive()
       ? `<button class="st-btn" type="button" data-do="continue-ask" data-text="${esc(card.question)}">Preview model follow-up</button>` : "";
     const heading = card.source === "proposal" ? "Current proposal" : "Evidence from the run log";
     html = `<div class="st-icard-h">${ICON.doc}<span>${S.advanced ? esc(card.question) : heading}</span>${dismiss}</div>
-      <div class="st-icard-b">${esc(card.answer)}</div>
+      <div class="st-icard-b">${esc(card.display || card.answer)}</div>
+      ${card.display ? `<details><summary>Full evidence</summary><pre class="chat-evidence-detail">${esc(card.answer)}</pre></details>` : ""}
       ${links || askModel ? `<div class="st-prow">${links}${askModel}</div>` : ""}`;
   } else if (card?.kind === "diagnostics") {
     tone = card.conflicts?.length ? "is-bad" : "is-warm";
@@ -2632,6 +2641,21 @@ function undoFlowEdit() {
 function openEvidenceLink(link) {
   if (!link) return;
   const go = () => {
+    if (!S.advanced && link.seq && ["tests", "step-evidence"].includes(link.open)) {
+      const step = S.run?.steps.find((s) => s.endSeq === link.seq);
+      const seq = step?.seq || link.seq;
+      const target = [...$("thread").querySelectorAll("[data-event]")].find((el) => el.dataset.event === String(seq));
+      if (target) {
+        S.follow = false;
+        const detail = target.querySelector("details");
+        if (detail) detail.open = true;
+        target.tabIndex = -1;
+        target.focus({preventScroll:true});
+        target.scrollIntoView({block: "center"});
+        updateFollow();
+        return;
+      }
+    }
     if (link.open === "summary" && S.run?.end?.facts?.length) showSummary();
     else if (link.open === "change") showChange("");
     else if (link.open === "answer") showAnswer({});
@@ -3263,9 +3287,27 @@ root.addEventListener("click", (event) => {
     const qInfo = summarizeQueue(S.queue);
     const qBadge = qInfo.active ? ` (${qInfo.active})` : qInfo.held ? " (held)" : "";
     const models = S.advanced ? '<button data-do="models">Check which models answer…</button>' : "";
+    const current = S.room.kind === "draft" ? S.draft : null;
+    const discard = current && !S.busy && !S.resolving &&
+      (current.text || current.flow || current.turns.length || $("input").value.trim()) ?
+      '<button data-do="discard">Discard draft…</button>' : "";
     const again = here && !isLive() ? '<button data-do="again">Use this request again</button>' : "";
-    popover(button, `<div class="st-menu">${again}${effort}${session}${folder}${projFolder}${context}<button data-do="queue">Queue${esc(qBadge)}…</button><button data-do="usage">Usage & totals…</button>${models}<button data-do="notyet">What does not work yet</button></div>`, {
+    popover(button, `<div class="st-menu">${again}${discard}${effort}${session}${folder}${projFolder}${context}<button data-do="queue">Queue${esc(qBadge)}…</button><button data-do="usage">Usage & totals…</button>${models}<button data-do="notyet">What does not work yet</button></div>`, {
       again: () => againFrom(here.name),
+      discard: () => {
+        popover(button, `<b>Discard this draft?</b>
+          <p>The request and unsent text will be lost. Saved conversations and other drafts stay in place.</p>
+          <div class="st-prow"><button class="st-btn" data-do="cancel">Keep editing</button>
+            <button class="st-btn is-stop" data-do="confirm">Discard draft</button></div>`, {
+          cancel: () => $("input").focus(),
+          confirm: () => {
+            if (S.room.kind !== "draft" || !current || S.draft !== current || S.busy) return;
+            S.draft = null;
+            openDraft({repo:current.repo});
+          },
+        });
+        return "stay";
+      },
       context: () => showContext(repo),
       effort: () => {
         setTimeout(() => effortPopover(button), 0);

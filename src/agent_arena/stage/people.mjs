@@ -117,9 +117,9 @@ export function seconds(value) {
 }
 
 export function money(value, estimated) {
-  if (value === null || value === undefined || value === "") return "";
+  if (typeof value !== "number" && !(typeof value === "string" && value.trim())) return "";
   const amount = Number(value);
-  if (!Number.isFinite(amount)) return "";
+  if (!Number.isFinite(amount) || amount < 0) return "";
   const shown = amount >= 10 ? amount.toFixed(0) : amount.toFixed(2);
   return `${estimated ? "about " : ""}$${amount > 0 && amount < 0.01 ? "<0.01" : shown}`;
 }

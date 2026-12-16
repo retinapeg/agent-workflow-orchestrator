@@ -238,9 +238,16 @@ export function feed(run, event) {
     if (typeof event.text === "string" && event.text) agent.text = event.text.slice(0, MAX_TEXT);
     const calls = Array.isArray(event.calls) ? event.calls : [];
     agent.calls += calls.length;
+    if (!calls.length && event.ok === false && event.cost_usd == null) {
+      agent.missingUsage = true;
+      agent.priced = false;
+    }
     if (calls.length) {
-      if (event.cost_usd === null || event.cost_usd === undefined) agent.priced = false;
-      else agent.cost += Number(event.cost_usd) || 0;
+      const field = event.cost_usd;
+      const amount = typeof field === "number" || (typeof field === "string" && field.trim()) ?
+        Number(field) : NaN;
+      if (Number.isFinite(amount) && amount >= 0) agent.cost += amount;
+      else agent.priced = false;
     }
     agent.estimated = agent.estimated || event.cost_source === "table";
     agent.seconds += count(event.duration_seconds);
@@ -358,8 +365,8 @@ function sum(agents) {
     total.seconds += agent.seconds;
     total.read += agent.read;
     total.wrote += agent.wrote;
+    if (!agent.priced) total.priced = false;
     if (agent.calls) {
-      if (!agent.priced) total.priced = false;
       total.cost += agent.cost;
       total.estimated = total.estimated || agent.estimated;
     }
