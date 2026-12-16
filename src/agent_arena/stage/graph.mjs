@@ -133,12 +133,19 @@ export function feed(run, event) {
         time: event.time,
       });
     } else if (kind === "note" && event.re) {
-      // The run's answer to something left in its inbox: read, applied, refused or missed.
+      // The run's answer to something left in its inbox: received, answered, read, applied, refused or missed.
       run.receipts.set(`${event.re}|${event.seat || ""}`, {
         state: String(event.state || ""),
         seat: String(event.seat || ""),
         what: String(event.what || ""),
         round: event.round ?? null,
+        step: String(event.step || ""),
+        visit: event.visit ?? null,
+        by: String(event.by || ""),
+        outcome: String(event.outcome || ""),
+        revision: String(event.revision || ""),
+        evidence: event.evidence && typeof event.evidence === "object" ? event.evidence : null,
+        raw: String(event.raw || ""),
         time: event.time,
         message: String(event.message || ""),
       });
@@ -294,6 +301,19 @@ function partGiven(run, id, parent, index) {
   return typeof part === "string" ? jobLine(part) : "";
 }
 
+const POSITIVE_FINDING = /\b(correct|accurate|right|valid|sound|clean|good|well[- ]structured|passes|passed|matches|verified|confirmed|succeeded|clear|complete)\b/i;
+const DEFECT_FINDING = /\b(not|no|never|neither|nor|missing|lacks?|lacking|failed|fails?|failure|wrong|error|errors|bug|bugs|leak|leaks|leaked|exceed\w*|excessive|without|instead|unmet|incomplete|must|should|needs?|required?|requires|omit\w*|absent|broken|incorrect|inaccurate|invalid|unsound|unclear|mismatch\w*|conflict\w*|cannot|can't|didn't|doesn't|isn't|aren't|wasn't|weren't|won't|stale|unverified|untested|however|but|yet|although|though|except|only)\b/i;
+
+export function primaryRejectionFinding(findings) {
+  const cleaned = (Array.isArray(findings) ? findings : []).map((item) => String(item || "").trim()).filter(Boolean);
+  if (!cleaned.length) return "";
+  if (cleaned.length === 1) return cleaned[0];
+  for (const item of cleaned) {
+    if (DEFECT_FINDING.test(item) || !POSITIVE_FINDING.test(item)) return item;
+  }
+  return cleaned[0];
+}
+
 // The first JSON object in a model's reply, however it was wrapped. Null if there is none.
 export function jsonIn(text) {
   const source = String(text || "");
@@ -347,17 +367,35 @@ function seat(id, model, role, part, agents, extra = {}) {
   };
 }
 
-// What has been said to one seat, with what became of each thing: a note is delivered until
-// the run answers for it (read, or missed); a setting waits until it is applied.
-function saidTo(run, said, key, live) {
+// What has been said to one seat, with what became of each thing: a note is delivered/sent until
+// the run answers for it (received -> answered, read, or missed); a setting waits until applied.
+function saidTo(run, said, key, live, isFlow = false) {
   const notes = [];
   const waiting = [];
   for (const entry of said) {
     if (entry.to !== key && entry.to !== "all") continue;
     const receipt = run.receipts.get(`${entry.id}|${key}`);
-    const state = receipt ? receipt.state : live ? "delivered" : "missed";
+    const state = receipt ? receipt.state : live ? (isFlow ? "sent" : "delivered") : "missed";
     if (entry.kind === "note") {
-      notes.push({ id: entry.id, text: String(entry.value || ""), to: entry.to, time: entry.time, state, round: receipt ? receipt.round : null });
+      const responder = receipt && receipt.by ? person(receipt.by) : null;
+      notes.push({
+        id: entry.id,
+        text: String(entry.value || ""),
+        to: entry.to,
+        time: entry.time,
+        state,
+        round: receipt ? receipt.round : null,
+        step: receipt ? receipt.step : "",
+        visit: receipt ? receipt.visit : null,
+        by: receipt ? receipt.by : "",
+        responder: responder ? responder.name : "",
+        responderShort: responder ? responder.short : "",
+        reply: receipt && state === "answered" ? receipt.message : "",
+        outcome: receipt ? receipt.outcome : "",
+        revision: receipt ? receipt.revision : "",
+        evidence: receipt ? receipt.evidence : null,
+        raw: receipt ? receipt.raw : "",
+      });
     } else if (!receipt && live) {
       waiting.push({ id: entry.id, kind: entry.kind, value: String(entry.value || "") });
     } else if (receipt && receipt.state === "refused") {
@@ -532,7 +570,7 @@ function take(run, index, live, said) {
     const findings = verdict && Array.isArray(verdict.findings) ? verdict.findings.map(String) : [];
     reviewer.verdict = !lastReview || !lastReview.finished ? "" : verdict && verdict.approved === false ? "back" : "approved";
     reviewer.findings = findings;
-    reviewer.said = reviewer.verdict === "back" ? findings[0] || "Did not approve." : reviewer.verdict ? "Approved." : "";
+    reviewer.said = reviewer.verdict === "back" ? primaryRejectionFinding(findings) || "Did not approve." : reviewer.verdict ? "Approved." : "";
     reviewer.state = reviewer.live
       ? "working"
       : reviewer.verdict
@@ -651,8 +689,9 @@ export function planPoints(text) {
 
 // ---------------------------------------------------------------- a swarm
 
-function swarmMembers(run, live, rows) {
+function swarmMembers(run, live, rows, protocol = "divide") {
   const meta = run.meta;
+  const independent = protocol === "independent" || meta?.protocol === "independent";
   const children = new Map();
   for (const row of rows) {
     if (row.role === "plan") continue;
@@ -670,32 +709,53 @@ function swarmMembers(run, live, rows) {
     const model = row.model ? `${row.provider}:${row.model}` : row.provider;
     const planning = run.agents.get(`${row.id}:plan`);
     const own = run.agents.get(row.id);
+    const challenge = run.agents.get(`${row.id}:challenge`);
     // A worker's tile says what its lead gave it to do, as soon as the lead has said.
     const siblings = children.get(row.parent ?? "") || [];
-    const given = kids.length ? "" : partGiven(run, row.id, row.parent, siblings.indexOf(row));
+    const given = kids.length ? "" : independent ? (challenge ? "first report + peer challenge" : "independent first report") : partGiven(run, row.id, row.parent, siblings.indexOf(row));
     const one = seat(
       row.id,
       model,
       kids.length ? "leads" : "works",
-      kids.length ? `leads ${kids.length}` : given || "takes one part",
-      [planning, own].filter(Boolean),
+      kids.length ? (independent ? `reconciles ${kids.length}` : `leads ${kids.length}`) : given || "takes one part",
+      [planning, own, challenge].filter(Boolean),
       { slot: `layer:${row.layer}`, layer: row.layer },
     );
     if (!kids.length) {
-      one.state = !own ? (meta.draft ? "planned" : live || run.end ? "waiting" : "stopped") : own.finished ? (own.ok ? "done" : "failed") : "working";
+      if (challenge) {
+        one.state = challenge.finished ? (challenge.ok ? "done" : "failed") : "working";
+        if (one.state === "working") one.now = ["Challenging peer reports", ...one.now.slice(-1)];
+      } else {
+        one.state = !own ? (meta.draft ? "planned" : live || run.end ? "waiting" : "stopped") : own.finished ? (own.ok ? "done" : "failed") : "working";
+      }
       if (one.state === "waiting" && run.end) one.state = "stopped";
       return one;
     }
     const waiting = kids.filter((kid) => !done(kid.id)).length;
+    const challengesWaiting = independent ? kids.filter((kid) => !done(`${kid.id}:challenge`)).length : 0;
     if (own && own.finished) one.state = own.ok ? "done" : "failed";
     else if (own) one.state = "working";
     else if (planning && !planning.finished) one.state = "working";
-    else if (planning) one.state = run.end || !live ? "stopped" : "waiting";
+    else if (planning || (independent && kids.some((kid) => Boolean(run.agents.get(kid.id))))) one.state = run.end || !live ? "stopped" : "waiting";
     else one.state = meta.draft ? "planned" : live ? "waiting" : "stopped";
     one.said = own && own.finished ? firstWords(own.text) : "";
-    if (one.state === "working") one.now = own ? ["Writing the answer from the reports", ...one.now.slice(-1)] : ["Splitting the work into parts"];
+    if (one.state === "working") {
+      one.now = own
+        ? [independent ? "Reconciling evidence and dissent" : "Writing the answer from the reports", ...one.now.slice(-1)]
+        : ["Splitting the work into parts"];
+    }
     if (one.state === "waiting") {
-      const line = !planning ? "Waiting to start" : waiting ? `Waiting for ${waiting} of ${kids.length} reports` : "Reading the reports";
+      const line = independent
+        ? waiting
+          ? `Waiting for ${waiting} of ${kids.length} independent reports`
+          : challengesWaiting
+            ? `Waiting for ${challengesWaiting} of ${kids.length} peer challenges`
+            : "Reading frozen reports and challenges"
+        : !planning
+          ? "Waiting to start"
+          : waiting
+            ? `Waiting for ${waiting} of ${kids.length} reports`
+            : "Reading the reports";
       one.now = [line];
     }
     return one;
@@ -868,6 +928,8 @@ function flowGraph(run, live, said) {
   const stateOf = (last) => (!last ? (meta.draft || over ? "planned" : "waiting") : !last.finished ? (live ? "working" : "stopped") : last.outcome === "pass" ? "done" : last.outcome === "stopped" ? "stopped" : "failed");
   const partOf = (node, last, lane) => (last && last.job) || jobLine(node.instructions || "") || STEP_WORDS[node.kind] || node.kind;
 
+  const trunkHeard = saidTo(run, said, "trunk", live && !run.end, true);
+
   // One step done by one agent, standing on its own: a planner, a summary.
   function lone(id, role) {
     const node = byId.get(id);
@@ -877,6 +939,7 @@ function flowGraph(run, live, said) {
     one.effort = one.effort || (last && last.effort) || node.effort || "";
     one.state = stateOf(last);
     if (last && last.outcome === "error") one.error = one.error || last.detail;
+    one.notes = trunkHeard.notes.filter((note) => note.step === id);
     return one;
   }
 
@@ -886,7 +949,7 @@ function flowGraph(run, live, said) {
     const visits = visitsOf(id, lane);
     const last = visits[visits.length - 1];
     const root = `${lane ? `${lane}.` : ""}${id}-${last ? last.visit : 1}`;
-    const { lead, groups } = swarmMembers(run, live, workflowTeam(root, node));
+    const { lead, groups } = swarmMembers(run, live, workflowTeam(root, node), node.protocol || "divide");
     for (const one of flatSeats([lead, ...groups])) {
       one.step = id;
       one.lane = lane;
@@ -894,6 +957,7 @@ function flowGraph(run, live, said) {
     }
     lead.effort = lead.effort || node.effort || "";
     lead.state = stateOf(last);
+    if (!lane) lead.notes = trunkHeard.notes.filter((note) => note.step === id);
     return { lead, groups };
   }
 
@@ -909,7 +973,7 @@ function flowGraph(run, live, said) {
     const workIds = ids.filter((id) => !isTest(id) && !isJudge(id));
     const round = workIds.length ? lastVisit(workIds[0], lane) : 0;
     const rounds = workIds.length ? most(workIds[0]) : 0;
-    const heard = saidTo(run, said, lane || "trunk", live && !run.end);
+    const heard = saidTo(run, said, lane || "trunk", live && !run.end, true);
 
     let phase = "planned";
     let why = "";
@@ -958,7 +1022,7 @@ function flowGraph(run, live, said) {
         judge.effort = judge.effort || (last && last.effort) || node.effort || "";
         judge.verdict = !last || !last.finished ? "" : last.outcome === "pass" ? "approved" : last.outcome === "fail" ? "back" : "";
         judge.findings = verdict && Array.isArray(verdict.findings) ? verdict.findings.map(String) : [];
-        judge.said = judge.verdict === "back" ? judge.findings[0] || last.detail || "Did not approve." : judge.verdict ? "Approved." : "";
+        judge.said = judge.verdict === "back" ? primaryRejectionFinding(judge.findings) || last.detail || "Did not approve." : judge.verdict ? "Approved." : "";
         if (last && last.outcome === "error") judge.error = judge.error || last.detail;
         judge.state = judge.live
           ? "working"
@@ -994,7 +1058,6 @@ function flowGraph(run, live, said) {
       }
     }
     if (first) {
-      first.notes = heard.notes;
       first.waiting = heard.waiting;
       // The one who does the work stands for the whole take: waiting while it is judged.
       if (first.state !== "working" && first.state !== "failed") {
@@ -1003,6 +1066,22 @@ function flowGraph(run, live, said) {
       if (phase === "testing") first.now = ["The checks are running"];
       if (phase === "reviewing") first.now = ["Waiting for the verdict"];
       if (phase === "waiting" && !mine.length) first.now = ["Starting"];
+    }
+    const stretchSeats = flatSeats(members);
+    for (const note of heard.notes) {
+      if (note.step && !ids.includes(note.step)) continue;
+      let target = note.step ? stretchSeats.find((one) => one.step === note.step) : null;
+      if (!target) {
+        target =
+          stretchSeats.find((one) => one.state === "working") ||
+          (phase === "reviewing" || phase === "testing"
+            ? stretchSeats.find((one) => one.role === "reviews" && one.state === "waiting")
+            : null) ||
+          first ||
+          stretchSeats[0] ||
+          null;
+      }
+      if (target) target.notes = [...(target.notes || []), note];
     }
     const lastFail = [...mine].reverse().find((step) => step.finished && step.outcome === "fail");
     const back = lastFail && (round > 1 || phase === "back") ? (isTest(lastFail.step) ? "A check failed" : "It was sent back") : "";
@@ -1324,7 +1403,13 @@ export function transcript(run, one) {
     out.push({
       kind: "start",
       id,
-      label: id.endsWith(":plan") ? "Splitting the work" : round ? `Round ${round[2]}` : "",
+      label: id.endsWith(":plan")
+        ? "Splitting the work"
+        : id.endsWith(":challenge")
+          ? "Peer challenge"
+          : round
+            ? `Round ${round[2]}`
+            : "",
       task: agent.task,
       time: agent.started,
     });

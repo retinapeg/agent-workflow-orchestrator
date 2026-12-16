@@ -5,7 +5,21 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { contextUsage, createRun, draftRun, feedAll, flatSeats, graphOf, jobLine, jsonIn, planPoints, reviewerOf, testCounts, transcript } from "../../src/agent_arena/stage/graph.mjs";
+import {
+  contextUsage,
+  createRun,
+  draftRun,
+  feedAll,
+  flatSeats,
+  graphOf,
+  jobLine,
+  jsonIn,
+  planPoints,
+  primaryRejectionFinding,
+  reviewerOf,
+  testCounts,
+  transcript,
+} from "../../src/agent_arena/stage/graph.mjs";
 import { densityFor, fit, layout } from "../../src/agent_arena/stage/layout.mjs";
 import { activity, lastLine, money, person, plainMaths, seconds, shortPath } from "../../src/agent_arena/stage/people.mjs";
 
@@ -714,4 +728,108 @@ test("a workflow swarm shows nested teams and their actual assignments on a late
   assert.equal(worker.node.state, "working");
   assert.deepEqual(worker.node.runs, ["team-2.1.2"]);
   assert.ok(!layout(graph, { folded: new Set([worker.parent]) }).byId.has(worker.id));
+});
+
+test("workflow mail distinguishes sent, received and answered on the reviewer when builder already finished", () => {
+  const spec = {
+    nodes: [
+      { id: "build", kind: "build", model: ASTRA },
+      { id: "tests", kind: "check", command: "pytest" },
+      { id: "review", kind: "review", model: SONNET },
+      { id: "deliver", kind: "deliver" },
+    ],
+    edges: [
+      { from: "build", to: "tests", when: "always" },
+      { from: "tests", to: "review", when: "pass" },
+      { from: "review", to: "deliver", when: "approved" },
+    ],
+  };
+  const said = [{ id: "n9", kind: "note", to: "b1", value: "Did you check negative inputs?", time: at() }];
+  const evs = [
+    event("run", "run_started", { mode: "flow", task: "Add parser", repo: "/tmp/p", branch: "team/r", spec, lanes: ["b1"] }),
+    step("build", "build", "b1", 1, { model: ASTRA }),
+    started("b1.build-1", ASTRA, { step: "build", lane: "b1", visit: 1 }),
+    finished("b1.build-1", "Done."),
+    stepDone("build", "build", "b1", 1, "pass", "1 file(s) changed"),
+    step("tests", "check", "b1", 1),
+  ];
+
+  // 1. Sent while `tests` is running after `build` finished -> state is "sent" and routed to waiting reviewer.
+  let graph = graphOf(feedAll(createRun("r"), evs), true, said);
+  let all = nodes(graph);
+  assert.equal(all.get("b1.review").notes[0].state, "sent");
+  assert.equal(all.get("b1.build").notes.length, 0);
+
+  // 2. Reviewer starts and emits `received`.
+  evs.push(
+    check("b1.tests", "PASS", 1),
+    stepDone("tests", "check", "b1", 1, "pass", "1 passed"),
+    event("run", "note", { re: "n9", seat: "b1", state: "received", what: "note", step: "review", visit: 1, by: SONNET, message: "Did you check negative inputs?" }),
+    step("review", "review", "b1", 1, { model: SONNET }),
+    started("b1.review-1", SONNET, { step: "review", lane: "b1", visit: 1 }),
+  );
+  graph = graphOf(feedAll(createRun("r"), evs), true, said);
+  all = nodes(graph);
+  assert.equal(all.get("b1.review").notes[0].state, "received");
+  assert.equal(all.get("b1.review").notes[0].responder, "Claude Sonnet");
+  assert.equal(all.get("b1.build").notes.length, 0);
+
+  // 3. Reviewer finishes and emits `answered` with readable reply, inline evidence, and secondary raw JSON.
+  const rawJson = JSON.stringify({ approved: true, findings: [], reply: "Yes, negative values raise ValueError." }, null, 2);
+  evs.push(
+    finished("b1.review-1", rawJson),
+    event("run", "note", {
+      re: "n9",
+      seat: "b1",
+      state: "answered",
+      what: "note",
+      step: "review",
+      visit: 1,
+      by: SONNET,
+      outcome: "pass",
+      revision: "abc123def456",
+      evidence: { step: "review", visit: 1, outcome: "pass", revision: "abc123def456" },
+      raw: rawJson,
+      message: "Yes, negative values raise ValueError.",
+    }),
+    stepDone("review", "review", "b1", 1, "pass", "approved"),
+  );
+  graph = graphOf(feedAll(createRun("r"), evs), true, said);
+  all = nodes(graph);
+  const answered = all.get("b1.review").notes[0];
+  assert.equal(answered.state, "answered");
+  assert.equal(answered.responder, "Claude Sonnet");
+  assert.equal(answered.reply, "Yes, negative values raise ValueError.");
+  assert.equal(answered.evidence.revision, "abc123def456");
+  assert.match(answered.raw, /"approved": true/);
+});
+
+test("primaryRejectionFinding skips leading positive acknowledgement and independent swarm folds challenges", () => {
+  assert.equal(
+    primaryRejectionFinding([
+      "The arithmetic in all three parts is correct.",
+      "Workers did not exchange frozen reports before reconciling.",
+      "Output was too long.",
+    ]),
+    "Workers did not exchange frozen reports before reconciling.",
+  );
+
+  const spec = {
+    nodes: [{ kind: "swarm", id: "research", protocol: "independent", model: SONNET, workers: [ASTRA, SONNET, ASTRA], layers: [1, 3] }],
+    edges: [],
+  };
+  const run = feedAll(createRun("r"), [
+    event("run", "run_started", { mode: "flow", task: "Did it save human time?", spec }),
+    event("run", "step_started", { step: "research", visit: 1 }),
+    started("research-1.1", ASTRA),
+    finished("research-1.1", "First report 1"),
+    started("research-1.1:challenge", ASTRA),
+    finished("research-1.1:challenge", "Peer challenge 1"),
+  ]);
+  const graph = graphOf(run, true);
+  const w1 = graph.seats.find((s) => s.id === "research-1.1");
+  assert.equal(w1.calls, 2);
+  assert.equal(w1.part, "first report + peer challenge");
+  const tr = transcript(run, w1);
+  assert.ok(tr.some((item) => item.kind === "start" && item.label === "Peer challenge"));
 });

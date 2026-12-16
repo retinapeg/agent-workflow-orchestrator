@@ -11,6 +11,7 @@ import {
   flowProposal,
   inspector,
   limitsHTML,
+  moveStepPosition,
   pushHistory,
   removeStep,
   renameStep,
@@ -203,4 +204,37 @@ test("commitPendingLimits applies unapplied 8-hour/12-call/1-cycle/0-retry edits
   assert.equal(saved.context, "none");
   assert.deepEqual(saved.protect, ["tests/*", "docs/*"]);
   assert.equal(saved.overnight, true);
+});
+
+test("pointer node movement, pointer edge creation, and undo edit the exact same graph", () => {
+  const spec = engineer();
+  const flow = { spec, history: [] };
+
+  // 1. Move `review` node via pointer handler and confirm layout places box & strokes at new coords.
+  pushHistory(flow, "step:review");
+  assert.equal(moveStepPosition(flow.spec, "review", 620, 290), true);
+  const placedMoved = layout(composerGraph(flow.spec), { flow: "across", free: { w: 1000, h: 760 } });
+  const reviewBox = placedMoved.byId.get("step:review");
+  assert.equal(reviewBox.x, 620);
+  assert.equal(reviewBox.y, 290);
+  for (const stroke of placedMoved.strokes) assert.doesNotMatch(stroke.d, /NaN|undefined/);
+
+  // 2. Remove `tests` (disconnecting its edges), then reconnect or undo to restore node + coords + edges.
+  const beforeRemove = structuredClone(flow.spec);
+  pushHistory(flow, "step:tests");
+  removeStep(flow.spec, "tests");
+  assert.ok(!flow.spec.nodes.some((n) => n.id === "tests"));
+
+  // Pointer edge creation (`connect`) from `build` to `review` edits `spec.edges` directly without duplicates.
+  const buildStep = flow.spec.nodes.find((n) => n.id === "build");
+  pushHistory(flow, "step:build");
+  connect(flow.spec, buildStep, "review");
+  const edgeCount = flow.spec.edges.length;
+  connect(flow.spec, buildStep, "review");
+  assert.equal(flow.spec.edges.length, edgeCount, "duplicate drag does not add duplicate edge");
+
+  // Undo twice restores pre-connect and then pre-remove (restoring `tests` and all disconnected edges).
+  undoHistory(flow);
+  undoHistory(flow);
+  assert.deepEqual(flow.spec, beforeRemove);
 });

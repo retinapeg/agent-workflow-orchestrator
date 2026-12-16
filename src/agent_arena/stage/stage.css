@@ -529,8 +529,14 @@ button.st-loop:hover { color: var(--st-fg); box-shadow: inset 0 0 0 0.5px var(--
 .st-stick { position: absolute; left: 14px; top: calc(100% - 9px); max-width: 250px; padding: 4px 9px 4px 7px; border-radius: 10px; background: var(--st-accent); color: var(--st-accent-ink); font-size: 11px; line-height: 14px; display: flex; gap: 6px; align-items: center; white-space: nowrap; z-index: 3; box-shadow: 0 4px 12px -4px var(--st-shadow2); animation: st-pop 0.25s ease; pointer-events: none; }
 .st-stick span { overflow: hidden; text-overflow: ellipsis; }
 .st-stick.is-read { background: var(--st-tile2); color: var(--st-fg2); box-shadow: inset 0 0 0 0.5px var(--st-line2); }
+.st-stick.is-answered { background: var(--st-tile2); color: var(--st-fg); box-shadow: inset 0 0 0 1px var(--st-good); }
 .st-stick i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
 .st-stick.is-read i { display: none; }
+.st-msg-reply { margin-top: 6px; padding-top: 6px; border-top: 0.5px solid var(--st-line2); color: var(--st-fg); font-size: 12px; line-height: 17px; }
+.st-msg-ev { display: block; margin-top: 3px; color: var(--st-fg2); font-family: ui-monospace, Menlo, monospace; font-size: 10.5px; }
+.st-raw { margin-top: 5px; font-size: 11px; color: var(--st-fg2); }
+.st-raw summary { cursor: pointer; user-select: none; }
+.st-raw pre { margin: 4px 0 0; padding: 6px 8px; border-radius: 8px; background: var(--st-bg); font: 10.5px/15px ui-monospace, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 150px; overflow: auto; }
 .st-rv p { font-size: 11px; line-height: 14px; color: var(--st-fg2); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .st-rv .st-ch { margin-bottom: 4px; }
 .st-card.st-rv { padding: 8px 12px; cursor: default; }
@@ -563,7 +569,13 @@ button.st-loop:hover { color: var(--st-fg); box-shadow: inset 0 0 0 0.5px var(--
 .st-brow { justify-content: center; }
 .st-bav { padding: 1px; }
 .st-sug { max-height: 110px; overflow: auto; overflow-wrap: anywhere; }
-.st-wstep { display: flex; flex-direction: column; width: 100%; background: var(--st-tile); }
+.st-wstep { position: relative; display: flex; flex-direction: column; width: 100%; background: var(--st-tile); cursor: grab; }
+.st-n.is-dragging { transition: none !important; z-index: 20 !important; }
+.st-n.is-dragging .st-wstep { cursor: grabbing; }
+.st-port { position: absolute; right: -7px; top: calc(50% - 7px); width: 14px; height: 14px; border-radius: 50%; background: var(--st-tile2); box-shadow: inset 0 0 0 1.5px var(--st-fg3), 0 2px 6px var(--st-shadow2); cursor: crosshair; opacity: 0.85; transition: transform 0.15s, box-shadow 0.15s, background 0.15s; }
+.st-wstep:hover .st-port, .st-n.is-sel .st-port { opacity: 1; box-shadow: inset 0 0 0 2px var(--st-accent), 0 2px 6px var(--st-shadow2); }
+.st-port:hover { transform: scale(1.2); background: var(--st-accent); }
+.st-strokes path.is-draft-edge { stroke: var(--st-accent); stroke-width: 2; stroke-dasharray: 5 4; fill: none; }
 .st-wstep .st-ch { height: 24px; margin-bottom: 5px; }
 .st-wstep .st-ch b, .st-wstep > span:not(.st-ch) { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
 .st-wstep > span:not(.st-ch) { color: var(--st-fg2); font-size: 11px; line-height: 17px; }

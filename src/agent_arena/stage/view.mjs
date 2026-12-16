@@ -118,14 +118,19 @@ function stick(node) {
   const waiting = node.waiting || [];
   if (notes.length) {
     const note = notes[notes.length - 1];
+    const who = note.responderShort || node.who.short;
     const words = {
+      sent: `Sent · waiting for ${who}`,
       delivered: `${node.who.short} reads this before its next round`,
+      received: `Received by ${who}${note.step ? ` (${note.step})` : ""}`,
+      answered: `Answered by ${who}: ${note.reply || "see inspector"}`,
       read: note.round ? `Read in round ${note.round}` : "Read",
       missed: "Not read: it had finished",
       refused: "Could not be done",
     };
     const more = notes.length > 1 ? ` · ${notes.length} notes` : "";
-    return `<div class="st-stick${note.state === "delivered" ? "" : " is-read"}" title="${esc(note.text)}"><i></i><span>${esc(words[note.state] || note.state)}${more}</span></div>`;
+    const pending = note.state === "delivered" || note.state === "sent";
+    return `<div class="st-stick${pending ? "" : " is-read"}${note.state === "answered" ? " is-answered" : ""}" title="${esc(note.reply || note.text)}"><i></i><span>${esc(words[note.state] || note.state)}${more}</span></div>`;
   }
   const change = waiting.find((item) => item.kind !== "stop");
   if (change) {
@@ -234,7 +239,8 @@ function nodeHTML(box, context) {
       const lines = routes.map((route) => `<span class="${route.fails ? "is-fail" : ""}">${esc(route.text)}</span>`).join("");
       return `<button class="st-card st-wstep" title="${esc(node.detail)}">
         <span class="st-ch">${mark}<b>${esc(step.id)}</b><em>${esc(step.kind)}</em></span>
-        <span class="st-wdetail">${esc(node.detail)}</span>${lines || "<span>End</span>"}</button>`;
+        <span class="st-wdetail">${esc(node.detail)}</span>${lines || "<span>End</span>"}
+        <span class="st-port" data-port="out" title="Drag to connect to another step" aria-label="Connect ${esc(step.id)} to another step"></span></button>`;
     }
     case "seat":
       return seatHTML(node, box.mode, context);
@@ -320,7 +326,7 @@ export class Stage {
     const reshaped = size !== this.size;
     this.size = size;
     this._draw();
-    if (!this.moved || reshaped || context.refit) this.fitAll(Boolean(context.instant) || opening);
+    if (!context.keepView && (!this.moved || reshaped || context.refit)) this.fitAll(Boolean(context.instant) || opening);
   }
 
   _draw() {
@@ -466,8 +472,96 @@ export class Stage {
     for (const [key, entry] of this.elements) entry.el.classList.toggle("is-drop", key === id);
   }
 
+  _worldPoint(clientX, clientY) {
+    const rect = this.root.getBoundingClientRect();
+    return {
+      x: (clientX - rect.left - this.view.x) / this.view.k,
+      y: (clientY - rect.top - this.view.y) / this.view.k,
+    };
+  }
+
   _wire() {
     let drag = null;
+    let suppressClick = false;
+    this.world.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || !this.context.draft) return;
+      const port = event.target.closest("[data-port=out]");
+      const stepEl = event.target.closest(".st-n[data-kind=step]");
+      if (!stepEl || !stepEl.dataset.id) return;
+      const box = this.placed && this.placed.byId.get(stepEl.dataset.id);
+      if (!box) return;
+      if (port) {
+        event.stopPropagation();
+        event.preventDefault();
+        const fromId = stepEl.dataset.id;
+        const x1 = box.x + box.w;
+        const y1 = box.y + box.h / 2;
+        const draftPath = document.createElementNS(this.strokes.namespaceURI, "path");
+        draftPath.setAttribute("class", "is-draft-edge");
+        this.strokes.appendChild(draftPath);
+        let targetId = "";
+        const moveEdge = (ev) => {
+          const pt = this._worldPoint(ev.clientX, ev.clientY);
+          const reach = Math.max(24, Math.abs(pt.x - x1) / 2);
+          draftPath.setAttribute("d", `M${x1} ${y1} C${x1 + reach} ${y1} ${pt.x - reach} ${pt.y} ${pt.x} ${pt.y}`);
+          const hit = this.hit(ev.clientX, ev.clientY);
+          targetId = hit && hit.kind === "step" && hit.id !== fromId ? hit.id : "";
+          this.mark(targetId);
+        };
+        const endEdge = (ev) => {
+          window.removeEventListener("pointermove", moveEdge);
+          window.removeEventListener("pointerup", endEdge);
+          window.removeEventListener("pointercancel", endEdge);
+          draftPath.remove();
+          this.mark("");
+          const hit = this.hit(ev.clientX, ev.clientY);
+          const finalTarget = (hit && hit.kind === "step" && hit.id !== fromId ? hit.id : "") || targetId;
+          suppressClick = true;
+          setTimeout(() => { suppressClick = false; }, 0);
+          if (finalTarget) this.handlers.connectSteps?.(fromId, finalTarget);
+        };
+        window.addEventListener("pointermove", moveEdge);
+        window.addEventListener("pointerup", endEdge);
+        window.addEventListener("pointercancel", endEdge);
+        return;
+      }
+
+      // Pointer drag on a draft workflow step card moves the node on the canvas.
+      const startX = event.clientX;
+      const startY = event.clientY;
+      const origX = box.x;
+      const origY = box.y;
+      let moved = false;
+      let lastX = origX;
+      let lastY = origY;
+      const moveNode = (ev) => {
+        const dx = ev.clientX - startX;
+        const dy = ev.clientY - startY;
+        if (!moved && Math.hypot(dx, dy) < 5) return;
+        if (!moved) {
+          moved = true;
+          this.moved = true;
+          stepEl.classList.add("is-dragging");
+          this.handlers.beginMoveStep?.(stepEl.dataset.id);
+        }
+        lastX = Math.round((origX + dx / this.view.k) * 10) / 10;
+        lastY = Math.round((origY + dy / this.view.k) * 10) / 10;
+        this.handlers.moveStep?.(stepEl.dataset.id, lastX, lastY, false);
+      };
+      const endNode = () => {
+        window.removeEventListener("pointermove", moveNode);
+        window.removeEventListener("pointerup", endNode);
+        window.removeEventListener("pointercancel", endNode);
+        if (!moved) return;
+        stepEl.classList.remove("is-dragging");
+        suppressClick = true;
+        setTimeout(() => { suppressClick = false; }, 0);
+        this.handlers.moveStep?.(stepEl.dataset.id, lastX, lastY, true);
+      };
+      window.addEventListener("pointermove", moveNode);
+      window.addEventListener("pointerup", endNode);
+      window.addEventListener("pointercancel", endNode);
+    });
     this.surface.addEventListener("pointerdown", (event) => {
       if (event.button !== 0) return;
       if (event.target.closest("button, [data-act], .st-tile, .st-seat, .st-dotseat, .st-card, .st-you, .st-note, .st-addseat")) return;
@@ -520,6 +614,10 @@ export class Stage {
       pinch = event.scale;
     });
     this.world.addEventListener("click", (event) => {
+      if (suppressClick) {
+        event.stopPropagation();
+        return;
+      }
       const actor = event.target.closest("[data-act]");
       const node = event.target.closest(".st-n");
       if (actor) {

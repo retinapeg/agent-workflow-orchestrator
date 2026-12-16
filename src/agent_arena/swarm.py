@@ -21,12 +21,13 @@ Every model call goes through ``run_agent``, so the whole run is in one event lo
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shlex
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -45,6 +46,7 @@ from .runs import DEFAULT_RUN_ROOT, EVENTS_FILE, cancel_now, new_run_dir, stoppa
 
 FINAL_MARKER = "FINAL ANSWER:"
 DEFAULT_MAX_CALLS = 40
+PROTOCOLS = ("divide", "independent")
 CHECK_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "VIRTUAL_ENV")
 
 # Swarm agents get no tools. Said outright, because a model that assumes it can run code will
@@ -83,6 +85,30 @@ FINAL_INSTRUCTION = f"""
 
 End your reply with one line that starts with "{FINAL_MARKER}" followed by the answer alone, in \
 the form the question asks for. Put working, formulas and caveats above that line, not on it."""
+
+INDEPENDENT_REPORT_SYSTEM = """\
+You are one of several independent researchers given the exact same question and evidence. \
+You work in complete isolation: you see no peer reports and no grading answer. Examine the \
+evidence directly, check every number and assumption, separate measured quantities from \
+estimates, and write your own independent first report. Be exact and do not pad."""
+
+PEER_CHALLENGE_SYSTEM = """\
+Every researcher's first report was frozen before any exchange. Below are your own frozen \
+first report and your peers' frozen first reports. Run one bounded peer challenge: test each \
+peer's assumptions, arithmetic and claims against the evidence, identify any unsupported \
+inferences or missing controls, and state clearly whether you revise or stand by your finding."""
+
+RECONCILE_SYSTEM = """\
+You are reconciling an independent research study after all first reports were frozen and one \
+bounded peer challenge completed. Write a concise reconciliation using these headings:
+## Evidence
+Cite the specific evidence, numbers and frozen reports that withstand scrutiny.
+## Agreement
+State what the independent researchers established together.
+## Dissent
+Preserve any unresolved disagreement, methodological limitation or minority objection \
+honestly. Never hide dissent; write "None" only if every report and challenge converged \
+without objection."""
 
 
 @dataclass
@@ -207,34 +233,56 @@ def walk(node: Node) -> list[Node]:
     return [node, *(item for child in node.children for item in walk(child))]
 
 
-def count_calls(root: Node, code_rounds: int = 0) -> int:
+def _validate_independent_root(root: Node) -> None:
+    if len(root.children) < 2 or any(child.children for child in root.children):
+        raise ArenaError(
+            "independent protocol requires one lead and at least two flat researchers "
+            "(for example --layers 1,3)"
+        )
+
+
+def count_calls(root: Node, code_rounds: int = 0, *, protocol: str = "divide") -> int:
     """The most model calls the shape can make.
 
-    Every agent answers once, an agent with a team also plans once, and with code switched on
-    each answer can take up to ``code_rounds`` further calls (one after each run).
+    In ``divide`` protocol every agent answers once and each agent with a team also plans once.
+    In ``independent`` protocol every researcher writes one isolated first report and one bounded
+    peer challenge after freeze, and the lead reconciles once. With code switched on each answer
+    can take up to ``code_rounds`` further calls (one after each run).
     """
+    if protocol not in PROTOCOLS:
+        raise ArenaError(f"protocol must be one of {', '.join(PROTOCOLS)}")
+    if protocol == "independent":
+        _validate_independent_root(root)
+        return (2 * len(root.children) + 1) * (1 + code_rounds)
     nodes = walk(root)
     return len(nodes) * (1 + code_rounds) + sum(1 for node in nodes if node.children)
 
 
-def describe(root: Node) -> list[dict[str, Any]]:
+def describe(root: Node, *, protocol: str = "divide") -> list[dict[str, Any]]:
     """The planned tree, for the event log and the watch page."""
+    if protocol == "independent":
+        _validate_independent_root(root)
     rows: list[dict[str, Any]] = []
     for node in walk(root):
         base = {"parent": node.parent, "provider": node.provider, "model": node.model}
         role = "lead" if node.parent is None else "sub-lead" if node.children else "worker"
         rows.append({"id": node.id, "role": role, "layer": node.layer, **base})
-        if node.children:
+        if node.children and protocol != "independent":
             rows.append({"id": node.plan_id, "role": "plan", "layer": node.layer, **base})
             rows[-1]["parent"] = node.id
     return rows
 
 
-def render_tree(root: Node) -> str:
+def render_tree(root: Node, *, protocol: str = "divide") -> str:
+    if protocol == "independent":
+        _validate_independent_root(root)
     lines = []
     for node in walk(root):
         label = f"{node.provider}:{node.model}" if node.model else node.provider
-        calls = "plan + synthesise" if node.children else "answer"
+        if protocol == "independent":
+            calls = "reconcile" if node.children else "first report + peer challenge"
+        else:
+            calls = "plan + synthesise" if node.children else "answer"
         lines.append(f"{'  ' * node.layer}{node.id}  {label}  ({calls})")
     return "\n".join(lines)
 
@@ -264,6 +312,231 @@ def extract_final(text: str) -> str | None:
     return final or None
 
 
+def _report_digest(text: str) -> str:
+    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()[:16]
+
+
+def verify_independent_protocol(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    root_id: str = "lead",
+    expected_workers: Sequence[str] | None = None,
+    forbidden_inputs: Sequence[str] = (),
+) -> CheckResult:
+    """Deterministically verify an independent-research event log.
+
+    Checks:
+    1. Every expected researcher received the exact same question/evidence in Phase 1 with zero
+       peer leakage and zero forbidden grading answers.
+    2. Every researcher produced a non-empty Phase 1 report, and all Phase 1 reports finished and
+       were frozen (``reports_frozen`` with matching SHA-256 digests) strictly before any Phase 2
+       peer challenge started.
+    3. Exactly one bounded peer challenge ran per researcher after the freeze barrier, receiving
+       the frozen peer reports.
+    4. Lead reconciliation ran strictly after all peer challenges finished and cited both
+       evidence and dissent.
+    """
+    workers = list(expected_workers or [])
+    if not workers:
+        for ev in events:
+            if (
+                ev.get("kind") == "note"
+                and ev.get("phase") == "reports_frozen"
+                and ev.get("agent") == root_id
+            ):
+                digests = ev.get("digests")
+                if isinstance(digests, Mapping):
+                    workers = [str(k) for k in digests]
+                    break
+    if not workers:
+        prefix = f"{root_id}."
+        seen_w: list[str] = []
+        for ev in events:
+            aid = str(ev.get("agent") or "")
+            if (
+                ev.get("kind") == "agent_started"
+                and aid.startswith(prefix)
+                and ":" not in aid[len(prefix) :]
+                and "." not in aid[len(prefix) :]
+                and aid not in seen_w
+            ):
+                seen_w.append(aid)
+        workers = seen_w
+    if len(workers) < 2:
+        return CheckResult("protocol", "FAIL", "at least two independent researchers are required")
+
+    freeze = next(
+        (
+            ev
+            for ev in events
+            if ev.get("kind") == "note"
+            and ev.get("phase") == "reports_frozen"
+            and str(ev.get("agent") or "") == root_id
+        ),
+        None,
+    )
+
+    p1_starts: dict[str, list[Mapping[str, Any]]] = {w: [] for w in workers}
+    p1_finishes: dict[str, list[Mapping[str, Any]]] = {w: [] for w in workers}
+    ch_starts: dict[str, list[Mapping[str, Any]]] = {w: [] for w in workers}
+    ch_finishes: dict[str, list[Mapping[str, Any]]] = {w: [] for w in workers}
+    lead_starts: list[Mapping[str, Any]] = []
+    lead_finishes: list[Mapping[str, Any]] = []
+
+    for ev in events:
+        aid = str(ev.get("agent") or "")
+        kind = str(ev.get("kind") or "")
+        if aid == f"{root_id}:plan" and kind == "agent_started":
+            return CheckResult(
+                "protocol", "FAIL", "independent protocol must not split work through a planner"
+            )
+        if aid in p1_starts:
+            if kind == "agent_started":
+                p1_starts[aid].append(ev)
+            elif kind == "agent_finished":
+                p1_finishes[aid].append(ev)
+        elif aid.endswith(":challenge") and aid[: -len(":challenge")] in ch_starts:
+            wid = aid[: -len(":challenge")]
+            if kind == "agent_started":
+                ch_starts[wid].append(ev)
+            elif kind == "agent_finished":
+                ch_finishes[wid].append(ev)
+        elif aid == root_id:
+            if kind == "agent_started":
+                lead_starts.append(ev)
+            elif kind == "agent_finished":
+                lead_finishes.append(ev)
+
+    # 1. Check all Phase 1 reports exist and are non-empty.
+    p1_texts: dict[str, str] = {}
+    p1_tasks: set[str] = set()
+    for wid in workers:
+        if not p1_starts[wid] or not p1_finishes[wid]:
+            return CheckResult("protocol", "FAIL", f"missing first report from {wid}")
+        last_fin = p1_finishes[wid][-1]
+        text = str(last_fin.get("text") or "").strip()
+        if not last_fin.get("ok") or not text:
+            return CheckResult("protocol", "FAIL", f"empty or failed first report from {wid}")
+        p1_texts[wid] = text
+        first_task = str(p1_starts[wid][0].get("task") or "").strip()
+        p1_tasks.add(first_task)
+        combined_input = f"{p1_starts[wid][0].get('system') or ''}\n{first_task}"
+        for secret in forbidden_inputs:
+            if secret and secret in combined_input:
+                return CheckResult(
+                    "protocol", "FAIL", f"forbidden grading answer leaked into {wid} input"
+                )
+        if "## Peers' frozen first reports" in combined_input:
+            return CheckResult("protocol", "FAIL", f"peer report header leaked into {wid} Phase 1")
+
+    if len(p1_tasks) != 1:
+        return CheckResult(
+            "protocol", "FAIL", "researchers did not receive identical question and evidence"
+        )
+    shared_question = next(iter(p1_tasks))
+
+    # Cross-check that no researcher's Phase 1 prompt contained another researcher's report body.
+    for wid in workers:
+        prompt_text = (
+            f"{p1_starts[wid][0].get('system') or ''}\n{p1_starts[wid][0].get('task') or ''}"
+        )
+        for other_id, other_report in p1_texts.items():
+            if other_id == wid:
+                continue
+            probe = other_report[:120].strip()
+            if len(probe) >= 20 and probe not in shared_question and probe in prompt_text:
+                return CheckResult(
+                    "protocol", "FAIL", f"peer report from {other_id} leaked into {wid} Phase 1"
+                )
+
+    # 2. Check freeze barrier exists, has matching SHA-256 digests, and precedes every exchange.
+    if freeze is None:
+        return CheckResult("protocol", "FAIL", "first reports were not frozen before exchange")
+    freeze_seq = int(freeze.get("seq") or 0)
+    raw_digests = freeze.get("digests")
+    digests = dict(raw_digests) if isinstance(raw_digests, Mapping) else {}
+    for wid in workers:
+        fin_seq = int(p1_finishes[wid][-1].get("seq") or 0)
+        if fin_seq >= freeze_seq:
+            return CheckResult(
+                "protocol",
+                "FAIL",
+                f"{wid} finished after freeze barrier ({fin_seq} >= {freeze_seq})",
+            )
+        expected_sha = _report_digest(p1_texts[wid])
+        if digests.get(wid) != expected_sha:
+            return CheckResult("protocol", "FAIL", f"frozen digest mismatch for {wid}")
+
+    # 3. Check one bounded peer challenge per researcher after freeze.
+    max_challenge_end = freeze_seq
+    for wid in workers:
+        if not ch_starts[wid] or not ch_finishes[wid]:
+            return CheckResult("protocol", "FAIL", f"missing peer challenge from {wid}")
+        # Without code blocks, each researcher gets exactly 1 challenge call.
+        code_events = [
+            ev
+            for ev in events
+            if ev.get("kind") == "code" and ev.get("agent") == f"{wid}:challenge"
+        ]
+        if len(ch_starts[wid]) > 1 + len(code_events):
+            return CheckResult(
+                "protocol",
+                "FAIL",
+                f"unbounded peer challenge calls ({len(ch_starts[wid])}) for {wid}",
+            )
+        start_seq = int(ch_starts[wid][0].get("seq") or 0)
+        end_seq = int(ch_finishes[wid][-1].get("seq") or 0)
+        if start_seq <= freeze_seq:
+            return CheckResult(
+                "protocol",
+                "FAIL",
+                f"{wid}:challenge started before freeze ({start_seq} <= {freeze_seq})",
+            )
+        ch_fin = ch_finishes[wid][-1]
+        if not ch_fin.get("ok") or not str(ch_fin.get("text") or "").strip():
+            return CheckResult("protocol", "FAIL", f"empty or failed peer challenge from {wid}")
+        ch_task = str(ch_starts[wid][0].get("task") or "")
+        for peer_id in workers:
+            if peer_id != wid and digests[peer_id] not in ch_task:
+                return CheckResult(
+                    "protocol", "FAIL", f"{wid}:challenge did not receive frozen report {peer_id}"
+                )
+        max_challenge_end = max(max_challenge_end, end_seq)
+
+    # 4. Check lead reconciliation ran after challenges and cites evidence and dissent.
+    if not lead_starts or not lead_finishes:
+        return CheckResult("protocol", "FAIL", "missing lead reconciliation")
+    lead_start_seq = int(lead_starts[0].get("seq") or 0)
+    if lead_start_seq <= max_challenge_end:
+        return CheckResult(
+            "protocol",
+            "FAIL",
+            f"reconciliation started before peer challenges finished "
+            f"({lead_start_seq} <= {max_challenge_end})",
+        )
+    lead_fin = lead_finishes[-1]
+    lead_text = str(lead_fin.get("text") or "").strip()
+    if not lead_fin.get("ok") or not lead_text:
+        return CheckResult("protocol", "FAIL", "lead reconciliation failed or was empty")
+    low_lead = lead_text.lower()
+    has_evidence = "evidence" in low_lead or any(digests[w] in lead_text for w in workers)
+    has_dissent = any(
+        token in low_lead
+        for token in ("dissent", "disagree", "objection", "minority", "unresolved")
+    )
+    if not has_evidence or not has_dissent:
+        missing_part = "evidence" if not has_evidence else "dissent"
+        return CheckResult(
+            "protocol", "FAIL", f"lead reconciliation omitted explicit {missing_part}"
+        )
+
+    return CheckResult(
+        "protocol",
+        "PASS",
+        f"{len(workers)} independent reports frozen before 1 bounded peer challenge and reconciled",
+    )
+
+
 class Swarm:
     def __init__(
         self,
@@ -271,6 +544,7 @@ class Swarm:
         question: str,
         log: EventLog,
         *,
+        protocol: str = "divide",
         parallel: int = 3,
         runner: ProcessRunner | None = None,
         prices: PriceTable | None = None,
@@ -283,10 +557,17 @@ class Swarm:
         code: CodeRunner | None = None,
         code_rounds: int = 2,
         dispatch: Callable[[AgentSpec], AgentResult] | None = None,
+        forbidden_inputs: Sequence[str] = (),
     ) -> None:
         if parallel < 1:
             raise ArenaError("--parallel must be at least 1")
+        if protocol not in PROTOCOLS:
+            raise ArenaError(f"protocol must be one of {', '.join(PROTOCOLS)}")
+        if protocol == "independent":
+            _validate_independent_root(root)
         self.root, self.question, self.log = root, question, log
+        self.protocol = protocol
+        self._forbidden_inputs = tuple(forbidden_inputs)
         self._dispatch = dispatch
         self._gate = threading.BoundedSemaphore(parallel)
         self._runner = runner or ProcessRunner()
@@ -303,19 +584,53 @@ class Swarm:
         self._results_lock = threading.Lock()
 
     def run(self) -> SwarmResult:
+        checks: list[CheckResult] = []
         with tempfile.TemporaryDirectory(prefix="team-swarm-") as scratch:
             self._agent_dir = Path(scratch)
-            lead = self._solve(self.root, self.question)
+            if self.protocol == "independent":
+                lead = self._solve_independent(self.root, self.question)
+            else:
+                lead = self._solve(self.root, self.question)
+        ok = lead.ok
+        stopped = self._cancel.is_set()
+        if self.protocol == "independent" and not stopped:
+            from .events import read_events
+
+            recorded = list(read_events(self.log.path)) if self.log.path.is_file() else []
+            verified = verify_independent_protocol(
+                recorded,
+                root_id=self.root.id,
+                expected_workers=[c.id for c in self.root.children],
+                forbidden_inputs=self._forbidden_inputs,
+            )
+            self.log.emit(
+                RUN,
+                "check",
+                name=verified.name,
+                status=verified.status,
+                detail=verified.detail,
+            )
+            checks.append(verified)
+            if verified.status != "PASS":
+                ok = False
         return SwarmResult(
-            ok=lead.ok,
-            stopped=self._cancel.is_set(),
+            ok=ok,
+            stopped=stopped,
             answer=lead.text,
             final=extract_final(lead.text),
             results=self._results,
-            checks=[],
+            checks=checks,
         )
 
-    def _call(self, node: Node, agent_id: str, system: str, task: str) -> AgentResult:
+    def _isolated_cwd(self, name: str) -> Path:
+        safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in name)
+        place = self._agent_dir / safe
+        place.mkdir(parents=True, exist_ok=True)
+        return place
+
+    def _call(
+        self, node: Node, agent_id: str, system: str, task: str, *, cwd: Path | None = None
+    ) -> AgentResult:
         spec = AgentSpec(
             agent_id=agent_id,
             provider=node.provider,
@@ -326,7 +641,7 @@ class Swarm:
             effort=self._effort,
             timeout_seconds=self._timeout,
             max_output_tokens=self._max_tokens,
-            cwd=self._agent_dir,
+            cwd=cwd or self._agent_dir,
             script=self._script_for(agent_id),
         )
         with self._gate:  # held only while this one call runs, never while waiting on a team
@@ -361,13 +676,23 @@ class Swarm:
             self._script_turn[agent_id] = turn + 1
         return (script[min(turn, len(script) - 1)],)
 
-    def _answer(self, node: Node, system: str, task: str) -> AgentResult:
+    def _answer(
+        self,
+        node: Node,
+        system: str,
+        task: str,
+        *,
+        agent_id: str | None = None,
+        cwd: Path | None = None,
+        closing: str | None = None,
+    ) -> AgentResult:
         """One agent's answer to its task, running any code it asks for along the way."""
-        closing = FINAL_INSTRUCTION if node.parent is None else ""
+        aid = agent_id or node.id
+        end = (FINAL_INSTRUCTION if node.parent is None else "") if closing is None else closing
         if self._code is None:
-            return self._call(node, node.id, system + NO_TOOLS + closing, task)
-        system += tool_instructions(self._code, self._code_rounds) + closing
-        result = self._call(node, node.id, system, task)
+            return self._call(node, aid, system + NO_TOOLS + end, task, cwd=cwd)
+        system += tool_instructions(self._code, self._code_rounds) + end
+        result = self._call(node, aid, system, task, cwd=cwd)
         transcript = ""
         for used in range(1, self._code_rounds + 1):
             code = extract_run_block(result.text) if result.ok else None
@@ -375,7 +700,7 @@ class Swarm:
                 break
             outcome = self._code.run(code)
             self.log.emit(
-                node.id,
+                aid,
                 "code",
                 round=used,
                 code=code,
@@ -395,9 +720,122 @@ class Swarm:
                 else "You have no runs left: reply now with your answer and no run block."
             )
             result = self._call(
-                node, node.id, system, f"{task}\n\n## Your work so far{transcript}\n\n{status}"
+                node,
+                aid,
+                system,
+                f"{task}\n\n## Your work so far{transcript}\n\n{status}",
+                cwd=cwd,
             )
         return result
+
+    def _solve_independent(self, node: Node, question: str) -> AgentResult:
+        """Independent research: isolated reports -> freeze -> 1 challenge -> reconcile."""
+        children = node.children
+        count = len(children)
+
+        # Phase 1: identical question & evidence in separate contexts and isolated directories.
+        def run_first(pair: tuple[int, Node]) -> AgentResult:
+            idx, child = pair
+            return self._answer(
+                child,
+                INDEPENDENT_REPORT_SYSTEM,
+                question,
+                agent_id=child.id,
+                cwd=self._isolated_cwd(f"p1-{idx}-{child.id}"),
+                closing="",
+            )
+
+        with ThreadPoolExecutor(max_workers=count, thread_name_prefix=f"{node.id}-p1") as pool:
+            first_reports = list(pool.map(run_first, enumerate(children, start=1)))
+
+        if self._cancel.is_set():
+            return AgentResult(node.id, False, "", "stopped", [])
+
+        missing = [
+            child.id
+            for child, rep in zip(children, first_reports, strict=True)
+            if not rep.ok or not rep.text.strip()
+        ]
+        if missing:
+            reason = f"missing independent first report from {', '.join(missing)}"
+            self.log.emit(node.id, "note", message=f"Independent protocol failed: {reason}.")
+            return AgentResult(node.id, False, "", reason, [])
+
+        # Freeze barrier: commit SHA-256 digests of all Phase 1 reports before any exchange.
+        frozen: tuple[tuple[str, str, str], ...] = tuple(
+            (child.id, rep.text.strip(), _report_digest(rep.text))
+            for child, rep in zip(children, first_reports, strict=True)
+        )
+        self.log.emit(
+            node.id,
+            "note",
+            phase="reports_frozen",
+            protocol="independent",
+            count=count,
+            digests={wid: sha for wid, _, sha in frozen},
+            message=f"Froze {count} independent first reports before peer challenge.",
+        )
+
+        # Phase 2: one bounded peer challenge per researcher using frozen peer reports.
+        def run_challenge(pair: tuple[int, Node]) -> AgentResult:
+            idx, child = pair
+            own_id, own_text, own_sha = frozen[idx - 1]
+            peers = [
+                f"### Peer report {pid} (sha256:{psha})\n{ptext}"
+                for pid, ptext, psha in frozen
+                if pid != own_id
+            ]
+            challenge_task = (
+                f"## Question and evidence\n{question}\n\n"
+                f"## Your frozen first report ({own_id}, sha256:{own_sha})\n{own_text}\n\n"
+                "## Peers' frozen first reports\n\n" + "\n\n".join(peers)
+            )
+            return self._answer(
+                child,
+                PEER_CHALLENGE_SYSTEM,
+                challenge_task,
+                agent_id=f"{child.id}:challenge",
+                cwd=self._isolated_cwd(f"p2-{idx}-{child.id}"),
+                closing="",
+            )
+
+        with ThreadPoolExecutor(max_workers=count, thread_name_prefix=f"{node.id}-p2") as pool:
+            challenges = list(pool.map(run_challenge, enumerate(children, start=1)))
+
+        if self._cancel.is_set():
+            return AgentResult(node.id, False, "", "stopped", [])
+
+        missing_ch = [
+            f"{child.id}:challenge"
+            for child, ch in zip(children, challenges, strict=True)
+            if not ch.ok or not ch.text.strip()
+        ]
+        if missing_ch:
+            reason = f"missing peer challenge from {', '.join(missing_ch)}"
+            self.log.emit(node.id, "note", message=f"Independent protocol failed: {reason}.")
+            return AgentResult(node.id, False, "", reason, [])
+
+        # Phase 3: lead reconciliation citing evidence and preserving dissent.
+        frozen_block = "\n\n".join(
+            f"### Frozen first report {wid} (sha256:{sha})\n{text}" for wid, text, sha in frozen
+        )
+        challenge_block = "\n\n".join(
+            f"### Peer challenge by {child.id}\n{ch.text.strip()}"
+            for child, ch in zip(children, challenges, strict=True)
+        )
+        briefing = (
+            f"## Question and evidence\n{question}\n\n"
+            f"## Frozen first reports\n\n{frozen_block}\n\n"
+            f"## Bounded peer challenges\n\n{challenge_block}"
+        )
+        return self._answer(
+            node,
+            RECONCILE_SYSTEM,
+            briefing,
+            agent_id=node.id,
+            cwd=self._isolated_cwd(f"p3-{node.id}"),
+            closing=FINAL_INSTRUCTION,
+        )
 
     def _context(self, node: Node, task: str) -> str:
         if node.parent is None:
@@ -517,6 +955,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="a command that decides if the answer is right: exit 0 pass, 1 fail. {answer} and "
         "{final} are replaced by the paths of the full answer and the FINAL ANSWER line",
     )
+    parser.add_argument(
+        "--protocol",
+        choices=PROTOCOLS,
+        default="divide",
+        help="divide splits into sub-tasks (default); independent freezes isolated first reports "
+        "before one bounded peer challenge and reconciliation",
+    )
     parser.add_argument("--parallel", type=int, default=3, help="model calls running at once")
     parser.add_argument(
         "--max-calls",
@@ -540,6 +985,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 class Settings:
     """Everything about how a swarm runs that is not its shape or its question."""
 
+    protocol: str = "divide"
     parallel: int = 3
     effort: str | None = None
     timeout_seconds: int = 600
@@ -595,18 +1041,20 @@ def execute(
             RUN,
             "run_started",
             mode="swarm",
+            protocol=settings.protocol,
             question=question,
             layers=layers,
             parallel=settings.parallel,
-            planned_calls=count_calls(root, rounds),
+            planned_calls=count_calls(root, rounds, protocol=settings.protocol),
             code=settings.code.isolation if settings.code else None,
-            tree=describe(root),
+            tree=describe(root, protocol=settings.protocol),
         )
         with stoppable(run_dir, runner) as cancel:
             swarm = Swarm(
                 root,
                 question,
                 log,
+                protocol=settings.protocol,
                 parallel=settings.parallel,
                 runner=runner,
                 prices=settings.prices,
@@ -628,9 +1076,11 @@ def execute(
                 pool.shutdown()
         (run_dir / "answer.md").write_text(result.answer, encoding="utf-8")
         (run_dir / "final.txt").write_text((result.final or "") + "\n", encoding="utf-8")
-        if result.ok and not result.stopped:
+        if result.ok and not result.stopped and checks:
             runner.reset_cancellation()
-            result.checks = run_checks(list(checks), run_dir, log, runner, settings.check_timeout)
+            result.checks.extend(
+                run_checks(list(checks), run_dir, log, runner, settings.check_timeout)
+            )
         log.emit(
             RUN,
             "run_finished",
@@ -654,11 +1104,12 @@ def run(args: argparse.Namespace, out: TextIO | None = None) -> int:
     root = build_tree(layers, parse_models(args.models, len(layers)))
     checks = [parse_check(value) for value in args.check]
     rounds = args.code_rounds if args.code else 0
-    agents, calls = len(walk(root)), count_calls(root, rounds)
+    agents = len(walk(root))
+    calls = count_calls(root, rounds, protocol=args.protocol)
     size = f"{agents} agents, {'up to ' if rounds else ''}{calls} model calls"
 
     if args.dry_run:
-        print(render_tree(root), file=stream)
+        print(render_tree(root, protocol=args.protocol), file=stream)
         print(f"\n{size}, up to {args.parallel} at once", file=stream)
         return 0
     if calls > args.max_calls:
@@ -671,6 +1122,7 @@ def run(args: argparse.Namespace, out: TextIO | None = None) -> int:
     if listener is not None:
         print(size + (f". Agent code: {code.isolation}" if code else ""), file=stream)
     settings = Settings(
+        protocol=args.protocol,
         parallel=args.parallel,
         effort=args.effort,
         timeout_seconds=args.timeout,

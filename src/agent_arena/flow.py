@@ -419,6 +419,75 @@ def _first_line(text: str, limit: int = 300) -> str:
     return ""
 
 
+_POSITIVE_FINDING_RE = re.compile(
+    r"\b(correct|accurate|right|valid|sound|clean|good|well[- ]structured|passes|passed|"
+    r"matches|verified|confirmed|succeeded|clear|complete)\b",
+    re.IGNORECASE,
+)
+_DEFECT_FINDING_RE = re.compile(
+    r"\b(not|no|never|neither|nor|missing|lacks?|lacking|failed|fails?|failure|wrong|error|errors|"
+    r"bug|bugs|leak|leaks|leaked|exceed\w*|excessive|without|instead|unmet|incomplete|must|should|"
+    r"needs?|required?|requires|omit\w*|absent|broken|incorrect|inaccurate|invalid|unsound|"
+    r"unclear|mismatch\w*|conflict\w*|cannot|can't|didn't|doesn't|isn't|aren't|wasn't|weren't|"
+    r"won't|stale|unverified|untested|however|but|yet|although|though|except|only)\b",
+    re.IGNORECASE,
+)
+
+
+def primary_rejection_finding(findings: Sequence[str]) -> str:
+    """Select the first unmet requirement rather than a leading positive acknowledgement."""
+    cleaned = [str(item).strip() for item in findings if str(item).strip()]
+    if not cleaned:
+        return "It was not approved, and no reason was given."
+    if len(cleaned) == 1:
+        return cleaned[0]
+    for item in cleaned:
+        if _DEFECT_FINDING_RE.search(item) or not _POSITIVE_FINDING_RE.search(item):
+            return item
+    return cleaned[0]
+
+
+def format_note_reply(raw_text: str, detail: str, outcome: str) -> tuple[str, str]:
+    """Extract ``(readable_reply, raw_json)`` from a responder step's output."""
+    text = raw_text.strip()
+    if text:
+        try:
+            data = extract_json_object(text)
+        except ProviderError:
+            data = None
+        if isinstance(data, dict):
+            raw_json = json.dumps(data, indent=2)
+            explicit_reply = str(data.get("reply") or data.get("answer") or "").strip()
+            if explicit_reply:
+                return explicit_reply[:600], raw_json
+            raw_findings = data.get("findings")
+            findings = (
+                [str(item).strip() for item in raw_findings if str(item).strip()]
+                if isinstance(raw_findings, list)
+                else []
+            )
+            if findings:
+                if data.get("approved") is False:
+                    return primary_rejection_finding(findings)[:600], raw_json
+                return "; ".join(findings)[:600], raw_json
+            if isinstance(data.get("approved"), bool):
+                verdict_word = "Approved." if data["approved"] else "Did not approve."
+                return (f"{verdict_word} {detail}".strip() if detail else verdict_word)[
+                    :600
+                ], raw_json
+            return (detail or _first_line(text, 400)), raw_json
+        final = extract_final(text)
+        if final:
+            return final[:600], ""
+        prose = re.sub(r"```[\s\S]*?```", "", text).strip()
+        if prose:
+            first_para = prose.split("\n\n")[0].strip()
+            return " ".join(first_para.split())[:600], ""
+    if detail:
+        return detail[:600], ""
+    return ("Completed step." if outcome == "pass" else f"Step ended ({outcome})."), ""
+
+
 def _read_verdict(result: AgentResult) -> tuple[bool, list[str]] | None:
     """Approved or not, and why. None when the reply is not the verdict that was asked for."""
     if not result.ok:
@@ -489,6 +558,9 @@ class Engine:
         # A sibling can checkpoint while this lane is still in a provider or a
         # gate. Keep its pre-step state until the outcome and cursor agree.
         self._inflight: dict[str, dict[str, Any]] = {}
+        self._last_output: dict[str, str] = {}
+        self._active_notes: dict[str, list[dict[str, Any]]] = {}
+        self._candidate_revs: dict[str, str] = {}
         # A dollar ceiling allows just one in-flight price. Otherwise several
         # parallel workers could all spend the same remaining balance.
         self._gate = threading.BoundedSemaphore(
@@ -722,18 +794,30 @@ class Engine:
                 break
             if self._halted(w, node):
                 break
-            self._read_mail(w)
+            self._read_edits()
             node = self.flow.nodes[w.cursor]  # an edit may just have changed it
+            visit = w.visits.get(node.id, 0) + 1
+            step_model, _ = self._who(w, node, visit)
+            received_notes = (
+                self._receive_notes(w, node, visit, step_model) if step_model is not None else []
+            )
+            candidate_rev = self._revision(w)
             with self._lock:
                 self._inflight[w.lane] = asdict(w)
+                self._last_output.pop(w.lane, None)
+                self._active_notes[w.lane] = received_notes
+                self._candidate_revs[w.lane] = candidate_rev
             try:
                 outcome, detail = self._step(w, node)
+                self._answer_notes(w, node, visit, step_model, outcome, detail, received_notes)
                 with self._lock:
-                    self._route(w, node, outcome, detail)
+                    self._route(w, node, outcome, detail, candidate_rev=candidate_rev)
             finally:
                 with self._lock:
                     # Never expose the new visit before its cursor has moved.
-                    self._inflight.pop(w.lane)
+                    self._inflight.pop(w.lane, None)
+                    self._active_notes.pop(w.lane, None)
+                    self._candidate_revs.pop(w.lane, None)
             self._save()
         self._save()
 
@@ -840,6 +924,9 @@ class Engine:
                     spec, log, runner=self.runners[w.lane], prices=self.prices, cancel=halt
                 )
             finally:
+                with self._lock:
+                    if result is not None and result.text:
+                        self._last_output[w.lane] = result.text
                 self._settle(spec, result)
             # A completed builder still restores protected files and commits its work.
             # No new agent can dispatch once _broke is set. The verdict remains blocked.
@@ -936,25 +1023,115 @@ class Engine:
 
     # ------------------------------------------------------------------ what was said to it
 
-    def _read_mail(self, w: Walker) -> None:
-        """Notes for this walk and edits for the workflow, each acted on once."""
+    def _read_edits(self) -> None:
+        """Apply any queued workflow edits before the next step begins."""
+        with self._lock:
+            for entry in read_inbox(self.run_dir):
+                if entry.get("kind") != "edit":
+                    continue
+                key = f"|{entry['id']}"
+                if key not in self.mail:
+                    self.mail.add(key)
+                    self._edit(
+                        entry,
+                        str(entry.get("to") or ""),
+                        str(entry.get("value") or "").strip(),
+                    )
+
+    def _receive_notes(
+        self,
+        w: Walker,
+        node: Node,
+        visit: int,
+        model: tuple[str, str] | None,
+    ) -> list[dict[str, Any]]:
+        """Pick up inbox notes addressed to this walk when an agent step is about to run."""
+        picked: list[dict[str, Any]] = []
+        responder = model_name(model)
         with self._lock:
             for entry in read_inbox(self.run_dir):
                 kind, to = entry.get("kind"), str(entry.get("to") or "")
                 value = str(entry.get("value") or "").strip()
-                if kind == "edit":
-                    key = f"|{entry['id']}"
-                    if key not in self.mail:
-                        self.mail.add(key)
-                        self._edit(entry, to, value)
-                elif kind == "note" and to in (w.lane or "trunk", "all"):
+                if kind == "note" and to in (w.lane or "trunk", "all"):
                     key = f"{w.lane}|{entry['id']}"
                     if key not in self.mail:
                         self.mail.add(key)
                         w.notes.append(value)
-                        self._receipt(entry, w.lane or "trunk", "read", value)
+                        picked.append(entry)
+                        self._receipt(
+                            entry,
+                            w.lane or "trunk",
+                            "received",
+                            value,
+                            step=node.id,
+                            visit=visit,
+                            by=responder,
+                        )
+        return picked
 
-    def _receipt(self, entry: dict[str, Any], seat: str, state: str, message: str) -> None:
+    def _answer_notes(
+        self,
+        w: Walker,
+        node: Node,
+        visit: int,
+        model: tuple[str, str] | None,
+        outcome: str,
+        detail: str,
+        received: list[dict[str, Any]],
+    ) -> None:
+        """Emit ``answered`` receipts once the receiving step finishes (or roll back on stop)."""
+        if not received:
+            return
+        with self._lock:
+            if outcome == "stopped":
+                for entry in received:
+                    self.mail.discard(f"{w.lane}|{entry['id']}")
+                    val = str(entry.get("value") or "").strip()
+                    if val in w.notes:
+                        w.notes.remove(val)
+                return
+            raw_output = self._last_output.get(w.lane, "") or w.said
+            reply_text, raw_json = format_note_reply(raw_output, detail, outcome)
+            responder = model_name(model)
+            rev = self._revision(w)
+            evidence = {
+                "step": node.id,
+                "type": node.kind,
+                "visit": visit,
+                "lane": w.lane or "trunk",
+                "by": responder,
+                "outcome": outcome,
+                "revision": rev[:12],
+                "detail": detail[:240],
+            }
+            for entry in received:
+                self._receipt(
+                    entry,
+                    w.lane or "trunk",
+                    "answered",
+                    reply_text,
+                    step=node.id,
+                    visit=visit,
+                    by=responder,
+                    outcome=outcome,
+                    revision=rev,
+                    evidence=evidence,
+                    **({"raw": raw_json} if raw_json else {}),
+                )
+
+    def _read_mail(self, w: Walker) -> None:
+        """Compatibility wrapper: apply edits and receive notes when the cursor is an agent step."""
+        self._read_edits()
+        if w.cursor and w.cursor in self.flow.nodes:
+            node = self.flow.nodes[w.cursor]
+            visit = w.visits.get(node.id, 0) + 1
+            model, _ = self._who(w, node, visit)
+            if model is not None:
+                self._receive_notes(w, node, visit, model)
+
+    def _receipt(
+        self, entry: dict[str, Any], seat: str, state: str, message: str, **extra: Any
+    ) -> None:
         self.log.emit(
             RUN,
             "note",
@@ -963,6 +1140,7 @@ class Engine:
             seat=seat,
             state=state,
             what=str(entry.get("kind")),
+            **extra,
         )
 
     def _edit(self, entry: dict[str, Any], to: str, value: str) -> None:
@@ -1034,6 +1212,7 @@ class Engine:
         visit = w.visits.get(node.id, 0) + 1
         model, effort = self._who(w, node, visit)
         tags = {"step": node.id, "lane": w.lane, "visit": visit}
+        bound_rev = self._candidate_revs.get(w.lane) or self._revision(w)
         guidance = "\n\n".join(part for part in (node.role, node.instructions) if part)
         job = _first_line(w.part or guidance, 200)
         given = self._known(w, node) if model is not None else None
@@ -1044,6 +1223,7 @@ class Engine:
             model=model_name(model),
             effort=effort,
             job=job,
+            **({"revision": bound_rev} if node.kind in GATES else {}),
             **({"context": given} if given else {}),
             **tags,
         )
@@ -1079,7 +1259,7 @@ class Engine:
                 detail if outcome == "pass" else (w.feedback or detail),
                 w=w,
                 paths=w.files,
-                revision=self._revision(w),
+                revision=bound_rev,
                 source={"step": node.id, "by": model_name(model) or "a command"},
             )
         self.log.emit(
@@ -1089,6 +1269,7 @@ class Engine:
             outcome=outcome,
             detail=detail[:600],
             seconds=round(time.monotonic() - began, 1),
+            **({"revision": bound_rev} if node.kind in GATES else {}),
             **tags,
         )
         return outcome, detail
@@ -1154,7 +1335,9 @@ class Engine:
             source={"by": ", ".join(w.built_by)},
         )
 
-    def _route(self, w: Walker, node: Node, outcome: str, detail: str) -> None:
+    def _route(
+        self, w: Walker, node: Node, outcome: str, detail: str, *, candidate_rev: str = ""
+    ) -> None:
         """Where this walk goes after a step: along an edge, to its end, or nowhere."""
         if outcome == "stopped":
             self._halted(w, node)
@@ -1162,15 +1345,25 @@ class Engine:
                 w.status, w.reason = "stopped", detail or "stopped before it finished"
             return
         w.visits[node.id] = w.visits.get(node.id, 0) + 1
+        now_rev = self._revision(w)
+        bound_rev = candidate_rev or now_rev
         if outcome == "error":
             w.status, w.reason = "failed", f"{node.id}: {detail}"
             if node.kind in GATES:
                 w.gates[node.id] = "fail"
-                w.judged[node.id] = self._revision(w)
+                w.judged[node.id] = bound_rev
             return
         if node.kind in GATES:
+            w.judged[node.id] = bound_rev
+            if outcome == "pass" and candidate_rev and now_rev != candidate_rev:
+                w.gates[node.id] = "stale"
+                w.status = "failed"
+                w.reason = (
+                    f"{node.id} approved an earlier candidate ({candidate_rev[:8]}), "
+                    f"not the current candidate ({now_rev[:8]})"
+                )
+                return
             w.gates[node.id] = outcome
-            w.judged[node.id] = self._revision(w)
             if outcome == "fail":
                 mismatch = bool(
                     re.search(
@@ -1438,6 +1631,8 @@ class Engine:
         changed = self._commit(w, node, visit) if w.lane != TRUNK and access == "write" else 0
         if not result.ok and not changed:
             return "error", result.error or "the agent failed"
+        if not result.text.strip() and not changed:
+            return "error", "the agent exited without producing an answer or file change"
         w.said, w.feedback = result.text, ""
         return "pass", extract_final(result.text) or _first_line(result.text)
 
@@ -1451,7 +1646,7 @@ class Engine:
             root_id=self._agent_id(w, node, visit),
         )
         code = CodeRunner() if node.code else None
-        planned = count_calls(lead, 2 if code else 0)
+        planned = count_calls(lead, 2 if code else 0, protocol=node.protocol)
         left = self.flow.limits.calls - int(self.spent["calls"])
         if planned > left:
             with self._lock:
@@ -1468,6 +1663,7 @@ class Engine:
             lead,
             question,
             log,
+            protocol=node.protocol,
             parallel=self.flow.limits.parallel,
             runner=self.runners[w.lane],
             prices=self.prices,
@@ -1480,6 +1676,9 @@ class Engine:
         result = swarm.run()
         if self._stopping(w):
             return "stopped", ""
+        bad_protocol = next((c for c in result.checks if c.status != "PASS"), None)
+        if bad_protocol is not None:
+            return "error", f"independent protocol failed: {bad_protocol.detail}"
         if not result.ok or not result.answer.strip():
             failed = next((one.error for one in reversed(result.results) if one.error), None)
             return "error", f"the lead gave no answer ({failed or 'no reason given'})"
@@ -1662,6 +1861,14 @@ class Engine:
         name = self._agent_id(w, node, visit)
         verdict = None
         guidance = "\n\n".join(part for part in (node.role, node.instructions) if part)
+        has_new_notes = bool(self._active_notes.get(w.lane))
+        note_hint = (
+            '\n\nA note from the user appears under "Asked for since". Include a concise '
+            'plain-text "reply" field in your JSON response answering the user directly: '
+            '{"approved": true or false, "findings": ["..."], "reply": "..."}.'
+            if has_new_notes
+            else ""
+        )
         for attempt in (1, 2):
             result = self._call(
                 w,
@@ -1669,7 +1876,7 @@ class Engine:
                     agent_id=name if attempt == 1 else f"{name}.again",
                     provider=model[0],
                     model=model[1],
-                    system=system + (f"\n\n{guidance}" if guidance else ""),
+                    system=system + (f"\n\n{guidance}" if guidance else "") + note_hint,
                     task=task,
                     access=self._access(node, model, access),
                     cwd=place,
@@ -1697,7 +1904,7 @@ class Engine:
             return "pass", "approved"
         listed = "\n".join(f"- {finding}" for finding in findings)
         w.feedback = f"### {node.id} did not approve\n{listed}"
-        return "fail", findings[0][:300]
+        return "fail", primary_rejection_finding(findings)[:300]
 
     def _diff(self, place: Path) -> str:
         diff = git(place, "diff", f"{self.base}..HEAD")
@@ -1765,8 +1972,14 @@ class Engine:
         branch = str(self.result.get("branch") or "")
         if branch and self.repo is not None:
             changed = git(self.repo, "diff", "--name-only", f"{self.base}..{branch}").splitlines()
-            self.result["files_changed"] = len(changed)
             tip = git(self.repo, "rev-parse", branch).strip()
+            if not changed and tip == self.base:
+                self.result.update(winner="", branch="", files_changed=0)
+                return (
+                    "error",
+                    "there is nothing to deliver: the worker exited without changing any files",
+                )
+            self.result["files_changed"] = len(changed)
             self._note(
                 "artifact",
                 f"Delivered on {branch} at {tip[:8]}",
@@ -1992,9 +2205,9 @@ class Engine:
                 trunk.status, trunk.reason = "failed", f"no take got to {flow.deliver} ({why})"
                 return False
             winner = min(arrived, key=lambda w: (w.builds, w.lane))
-        self._inherit(trunk, self._current(winner))
         trunk.said = winner.said or trunk.said
         self.result.update(winner=winner.lane, branch=winner.branch)
+        self._inherit(trunk, self._current(winner), winner.judged)
         trunk.cursor, trunk.status = flow.deliver, "running"
         self._save()
         return True
@@ -2026,8 +2239,9 @@ class Engine:
                     outcome, detail = "error", clash
                     break
             carrier = Walker(MERGED, node.id, branch=branch, status="parked")
+            merge_rev = self._revision(carrier)
             for take in takes:
-                self._inherit(carrier, self._current(take))
+                self._inherit(carrier, self._current(take), {g: merge_rev for g in take.gates})
                 carrier.built_by = list(dict.fromkeys([*carrier.built_by, *take.built_by]))
             if outcome == "pass":
                 detail = f"{len(takes)} takes merged on {branch}"
@@ -2057,9 +2271,10 @@ class Engine:
 
     def _revision(self, w: Walker) -> str:
         """The version of the work a walk holds now: its branch's commit, or its answer."""
-        if self.repo is not None and w.branch:
+        branch = w.branch or (str(self.result.get("branch") or "") if w.lane == TRUNK else "")
+        if self.repo is not None and branch:
             with contextlib.suppress(ArenaError):
-                return git(self.repo, "rev-parse", "--verify", "-q", w.branch).strip()
+                return git(self.repo, "rev-parse", "--verify", "-q", branch).strip()
         return hashlib.sha256(w.said.encode()).hexdigest()[:16]
 
     def _current(self, w: Walker) -> dict[str, str]:
@@ -2075,12 +2290,16 @@ class Engine:
             for gate, how in w.gates.items()
         }
 
-    def _inherit(self, into: Walker, source: dict[str, str]) -> None:
-        """Take over gates judged on another walk: a take that was delivered or merged."""
+    def _inherit(
+        self, into: Walker, source: dict[str, str], revisions: Mapping[str, str] | None = None
+    ) -> None:
+        """Take over gates judged on another walk, preserving exact bound candidate revisions."""
+        target_rev = self._revision(into)
         for gate, how in source.items():
             both = (how, into.gates.get(gate))
             into.gates[gate] = "fail" if "fail" in both else "stale" if "stale" in both else how
-            into.judged[gate] = INHERITED
+            bound = (revisions or {}).get(gate) or target_rev
+            into.judged[gate] = bound
 
     def _gates(self) -> dict[str, str]:
         """Each gate in the workflow and how it stands on what was delivered."""

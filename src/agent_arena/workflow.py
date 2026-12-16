@@ -344,6 +344,13 @@ def _node(raw: object) -> tuple[Node, dict[str, Any]]:
             fields["protocol"] = raw["protocol"]
             if raw["protocol"] != "divide":
                 out["protocol"] = raw["protocol"]
+        if fields.get("protocol") == "independent":
+            effective_layers = fields.get("layers") or (1, len(fields["workers"]))
+            if len(effective_layers) != 2 or effective_layers[1] < 2:
+                raise ArenaError(
+                    f"{where}: independent protocol requires one lead and at least two flat "
+                    "researchers (layers [1, N] with N >= 2)"
+                )
     if raw.get("script"):
         script = raw["script"] if isinstance(raw["script"], list) else [raw["script"]]
         fields["script"] = tuple(_words(item, f"{where}: script") for item in script)

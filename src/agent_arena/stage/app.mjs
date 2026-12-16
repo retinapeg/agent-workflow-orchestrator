@@ -16,6 +16,7 @@ import {
   flowProposal,
   inspector,
   limitsHTML,
+  moveStepPosition,
   pushHistory,
   removeStep,
   renameStep,
@@ -953,7 +954,7 @@ function draftNotes(draft) {
   return notes;
 }
 
-function paint() {
+function paint(options = {}) {
   const room = S.room;
   let graph;
   let context;
@@ -985,9 +986,9 @@ function paint() {
   const reframed = framed(S.strip) !== S.frame;
   S.frame = framed(S.strip);
   paintDock(graph);
-  stage.setGraph(graph, { ...context, refit: reframed });
+  stage.setGraph(graph, { ...context, refit: reframed, keepView: Boolean(options.keepView) });
   stage.select(S.selected);
-  if (inspecting) stage.reveal(S.selected);
+  if (inspecting && !options.keepView) stage.reveal(S.selected);
   paintWelcome(graph);
   paintBar(graph);
   paintStrip();
@@ -1542,8 +1543,36 @@ function paintInspector(graph, node) {
       const working = busy && S.run.mode === "build";
       if (node.notes && node.notes.length) {
         body += '<div class="st-il">What you told it</div>';
-        const words = { delivered: "Delivered · read before its next round", read: "Read", missed: "Not read: it had finished", refused: "Could not be done" };
-        body += node.notes.map((note) => `<div class="st-msg is-you"><div>${esc(note.text)}</div><small>${esc(note.state === "read" ? `Read in round ${note.round}` : note.setting ? "Not used: it had finished before its next round" : words[note.state] || note.state)}${note.to === "all" ? " · sent to everyone" : ""}</small></div>`).join("");
+        const words = {
+          sent: "Sent · waiting for next agent step",
+          delivered: "Delivered · read before its next round",
+          received: "Received",
+          answered: "Answered",
+          read: "Read",
+          missed: "Not read: it had finished",
+          refused: "Could not be done",
+        };
+        body += node.notes
+          .map((note) => {
+            let status = "";
+            if (note.state === "read") status = `Read in round ${note.round}`;
+            else if (note.state === "received") {
+              status = `Received by ${note.responder || node.who.name}${note.step ? ` · ${note.step} visit ${note.visit || 1}` : ""}`;
+            } else if (note.state === "answered") {
+              status = `Answered by ${note.responder || node.who.name}${note.step ? ` · ${note.step} visit ${note.visit || 1}` : ""}`;
+            } else if (note.setting) {
+              status = "Not used: it had finished before its next round";
+            } else {
+              status = words[note.state] || note.state;
+            }
+            const ev = note.evidence;
+            const evBits = ev ? [ev.step && `step ${ev.step}`, ev.visit && `visit ${ev.visit}`, ev.outcome, ev.revision && `rev ${ev.revision}`].filter(Boolean) : [];
+            const replyBlock = note.reply
+              ? `<div class="st-msg-reply"><div>${esc(note.reply)}</div>${evBits.length ? `<small class="st-msg-ev">Evidence · ${esc(evBits.join(" · "))}</small>` : ""}${note.raw ? `<details class="st-raw"><summary>Raw JSON</summary><pre>${esc(note.raw)}</pre></details>` : ""}</div>`
+              : "";
+            return `<div class="st-msg is-you"><div>${esc(note.text)}</div><small>${esc(status)}${note.to === "all" ? " · sent to everyone" : ""}</small>${replyBlock}</div>`;
+          })
+          .join("");
       }
       if (working) {
         const waiting = (node.waiting || []).find((item) => item.kind === "effort");
@@ -2179,6 +2208,31 @@ const stage = new Stage(root, {
   zoomed(k) {
     const pc = root.querySelector(".st-pc");
     if (pc) pc.textContent = `${Math.round(k * 100)}%`;
+  },
+  beginMoveStep() {
+    if (S.room.kind === "draft" && S.draft?.flow) {
+      pushHistory(S.draft.flow, S.selected);
+    }
+  },
+  moveStep(boxId, x, y, commit) {
+    if (S.room.kind !== "draft" || !S.draft?.flow) return;
+    const stepId = String(boxId || "").replace(/^step:/, "");
+    if (!moveStepPosition(S.draft.flow.spec, stepId, x, y)) return;
+    paint({ keepView: true });
+    if (commit) checkDraft();
+  },
+  connectSteps(fromBoxId, toBoxId) {
+    if (S.room.kind !== "draft" || !S.draft?.flow) return;
+    const spec = S.draft.flow.spec;
+    const fromId = String(fromBoxId || "").replace(/^step:/, "");
+    const toId = String(toBoxId || "").replace(/^step:/, "");
+    const sourceStep = spec.nodes.find((node) => node.id === fromId);
+    const targetStep = spec.nodes.find((node) => node.id === toId);
+    if (!sourceStep || !targetStep || sourceStep === targetStep) return;
+    pushHistory(S.draft.flow, S.selected);
+    connect(spec, sourceStep, targetStep.id);
+    S.selected = "step:" + sourceStep.id;
+    checkDraft();
   },
 });
 

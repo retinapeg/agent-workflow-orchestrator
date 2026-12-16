@@ -308,6 +308,21 @@ export function layout(graph, options = {}) {
       y += item.h + SIZE.stackGap;
     }
   }
+  if (graph.positions) {
+    for (const box of boxes) {
+      if (box.kind !== "step") continue;
+      const stepId = box.node?.step?.id;
+      const pos = stepId && graph.positions[stepId];
+      if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+        box.x = pos.x;
+        box.y = pos.y;
+      }
+    }
+    if (boxes.length) {
+      chosen.width = Math.max(chosen.width, ...boxes.map((box) => box.x + box.w));
+      chosen.height = Math.max(chosen.height, ...boxes.map((box) => box.y + box.h));
+    }
+  }
   const byId = new Map(boxes.map((box) => [box.id, box]));
   const trunks = new Map();
   for (const [column, trunk] of chosen.trunks) for (const id of column.ids) trunks.set(id, trunk);
@@ -325,11 +340,13 @@ export function layout(graph, options = {}) {
     if (from.kind === "step" && to.kind === "step" && (flow === "across" ? to.x < from.x || to.x > from.x + from.w + SIZE.columnGap : to.y < from.y || to.y > from.y + from.h + 46)) {
       if (flow === "across") {
         const x1 = from.x + from.w / 2, x2 = to.x + to.w / 2;
-        const y = chosen.height + 18 + Math.abs(x1 - x2) / 16;
+        const lowY = Math.max(chosen.height, from.y + from.h, to.y + to.h);
+        const y = lowY + 18 + Math.abs(x1 - x2) / 16;
         d = `M${x1} ${from.y + from.h} C${x1} ${y} ${x2} ${y} ${x2} ${to.y + to.h}`;
       } else {
         const y1 = from.y + from.h / 2, y2 = to.y + to.h / 2;
-        const x = chosen.width + 18 + Math.abs(y1 - y2) / 16;
+        const farX = Math.max(chosen.width, from.x + from.w, to.x + to.w);
+        const x = farX + 18 + Math.abs(y1 - y2) / 16;
         d = `M${from.x + from.w} ${y1} C${x} ${y1} ${x} ${y2} ${to.x + to.w} ${y2}`;
       }
     } else if (to.x >= from.x + from.w - 1) {

@@ -46,23 +46,45 @@ export function removeStep(spec, id) {
   // Don't silently bypass a gate by joining its neighbours.
   spec.nodes = spec.nodes.filter((node) => node.id !== id);
   spec.edges = spec.edges.filter((edge) => edge.from !== id && edge.to !== id);
+  if (spec.layout) {
+    delete spec.layout[id];
+    if (!Object.keys(spec.layout).length) delete spec.layout;
+  }
 }
 
 export function renameStep(spec, step, id) {
   if (!/^[a-z][a-z0-9_-]{0,31}$/.test(id) || spec.nodes.some((other) => other !== step && other.id === id)) {
     throw new Error("Give the step a unique name of up to 32 lower-case letters, digits, - or _. Start with a letter.");
   }
+  const previous = step.id;
   for (const edge of spec.edges) {
-    if (edge.from === step.id) edge.from = id;
-    if (edge.to === step.id) edge.to = id;
+    if (edge.from === previous) edge.from = id;
+    if (edge.to === previous) edge.to = id;
+  }
+  if (spec.layout && Object.hasOwn(spec.layout, previous)) {
+    spec.layout[id] = spec.layout[previous];
+    delete spec.layout[previous];
   }
   step.id = id;
 }
 
 export function connect(spec, step, target) {
+  if (!step || !target || step.id === target) return null;
   const outcomes = gate(step) ? ["pass", "fail"] : ["always"];
   const when = outcomes.find((word) => !spec.edges.some((edge) => edge.from === step.id && failure(edge) === (word === "fail"))) || outcomes[0];
-  spec.edges.push({ from: step.id, to: target, when });
+  const existing = spec.edges.find((edge) => edge.from === step.id && edge.to === target && failure(edge) === (when === "fail"));
+  if (existing) return existing;
+  const edge = { from: step.id, to: target, when };
+  spec.edges.push(edge);
+  return edge;
+}
+
+export function moveStepPosition(spec, stepId, x, y) {
+  if (!spec?.nodes?.some((node) => node.id === stepId)) return false;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+  spec.layout ||= {};
+  spec.layout[stepId] = { x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10 };
+  return true;
 }
 
 // Task and project always come from the current room. A saved template must not later start
@@ -148,7 +170,7 @@ export function composerGraph(spec, shape) {
     if (step.effort) detail += " · " + step.effort;
     columns.push([{ id, kind: "step", first: !i, step, detail, routes }]);
   }
-  return { mode: "flow", state: "draft", columns, links, seats: [], totals: {}, task: spec.task };
+  return { mode: "flow", state: "draft", columns, links, seats: [], totals: {}, task: spec.task, positions: spec.layout || null };
 }
 
 const label = (title, el) => `<label class="st-wfield">${esc(title)}${el}</label>`;

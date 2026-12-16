@@ -682,6 +682,11 @@ def test_a_note_and_an_edit_sent_while_it_works_are_acted_on_and_answered(
     result = flow.execute(made, run_dir, repo=repo.resolve(), base=base, listener=listener)
     assert result["state"] == "passed"
     log = list(read_events(run_dir / "events.jsonl"))
+    note_events = [
+        (e["state"], e["message"], e.get("step"), e.get("by"))
+        for e in log
+        if e["kind"] == "note" and e.get("re") == sent["note"]
+    ]
     receipts = {
         e["re"]: (e["state"], e["message"]) for e in log if e["kind"] == "note" and e.get("re")
     }
@@ -690,7 +695,8 @@ def test_a_note_and_an_edit_sent_while_it_works_are_acted_on_and_answered(
         receipts[sent["bad"]][0] == "refused" and "takes cannot change" in receipts[sent["bad"]][1]
     )
     assert receipts[sent["edge"]] == ("applied", "tests to build: at most 1 times")
-    assert receipts[sent["note"]] == ("read", "Use lower case.")
+    assert note_events[0] == ("received", "Use lower case.", "build", "codex:default")
+    assert note_events[1][0] == "answered" and note_events[1][2] == "build"
     builds = [e for e in log if e["kind"] == "agent_started" and ".build-" in e["agent"]]
     assert [e["effort"] for e in builds] == ["high", "high"]
     assert "Use lower case." in builds[0]["task"]
@@ -1489,3 +1495,182 @@ def test_set_keeps_words_as_words(tmp_path: Path, capsys: Any) -> None:
         "ok.command=true",
     ]
     assert cli.main(argv) == 0 and json.loads(capsys.readouterr().out)["gates"] == {"ok": "pass"}
+
+
+def test_judge_rejection_summary_selects_first_unmet_requirement_over_positive_finding(
+    tmp_path: Path, capsys: Any
+) -> None:
+    verdict = json.dumps(
+        {
+            "approved": False,
+            "findings": [
+                "The arithmetic in all three parts is correct.",
+                "Researchers did not exchange reports before reconciling.",
+                "The reply exceeded six lines.",
+            ],
+        }
+    )
+    spec = {
+        "task": "Replicate the calculation across three researchers.",
+        "nodes": [
+            answer("FINAL ANSWER: 42", "FINAL ANSWER: 42"),
+            {"id": "verify", "kind": "verify", "model": "scripted", "script": [verdict]},
+            {"id": "deliver", "kind": "deliver"},
+        ],
+        "edges": [
+            {"from": "answer", "to": "verify"},
+            {"from": "verify", "to": "deliver", "when": "approved"},
+            {"from": "verify", "to": "answer", "when": "refused", "max": 1},
+        ],
+    }
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 1 and result["state"] == "failed"
+    assert "Researchers did not exchange reports before reconciling." in result["reason"]
+    assert "The arithmetic in all three parts is correct." not in result["reason"]
+    summary_text = (Path(result["run_dir"]) / "summary.md").read_text()
+    assert "Researchers did not exchange reports before reconciling." in summary_text
+    # Repair prompt still receives all three findings so nothing is lost.
+    repair = [
+        e for e in events(result) if e["kind"] == "agent_started" and e["agent"] == "answer-2"
+    ][0]
+    assert "The arithmetic in all three parts is correct." in repair["task"]
+    assert "Researchers did not exchange reports before reconciling." in repair["task"]
+
+
+def test_late_green_review_after_repair_is_rejected_and_empty_worker_exit_cannot_deliver(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    # 1. Worker exit 0 without changing any files cannot pass deliver.
+    install_codex(tmp_path, monkeypatch, "pass  # exits 0 without touching any file")
+    noop_spec = {
+        "task": "Create answer.txt",
+        "repo": str(repo),
+        "nodes": [
+            {"id": "build", "kind": "build", "model": "codex"},
+            {"id": "tests", "kind": "check", "command": "true"},
+            {"id": "deliver", "kind": "deliver"},
+        ],
+        "edges": [
+            {"from": "build", "to": "tests"},
+            {"from": "tests", "to": "deliver", "when": "pass"},
+        ],
+    }
+    code, noop_res = go(tmp_path, capsys, noop_spec)
+    assert code == 1 and noop_res["state"] == "failed" and not noop_res["ok"]
+    assert "without changing any files" in noop_res["reason"]
+
+    # Empty agent output with exit 0 also fails instead of passing empty text downstream.
+    empty_agent_spec = {
+        "task": "Explain the result",
+        "nodes": [answer("   "), {"id": "deliver", "kind": "deliver"}],
+        "edges": [{"from": "answer", "to": "deliver"}],
+    }
+    code_empty, empty_res = go(tmp_path, capsys, empty_agent_spec)
+    assert code_empty == 1 and empty_res["state"] == "failed"
+    assert "without producing an answer" in empty_res["reason"]
+
+    # 2. Late green review arriving after a repair advanced the candidate branch is rejected!
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+    run_dir = tmp_path / "runs" / "20261216T010000Z-flow-laterev"
+    run_dir.mkdir(parents=True)
+    spec = {
+        "task": "Write answer.txt",
+        "repo": str(repo),
+        "nodes": [
+            {"id": "build", "kind": "build", "model": "codex"},
+            {"id": "tests", "kind": "check", "command": IS_RIGHT},
+            {"id": "review", "kind": "review", "model": "scripted", "script": [APPROVE]},
+            {"id": "deliver", "kind": "deliver"},
+        ],
+        "edges": [
+            {"from": "build", "to": "tests"},
+            {"from": "tests", "to": "review", "when": "pass"},
+            {"from": "review", "to": "deliver", "when": "approved"},
+        ],
+    }
+
+    def advance_candidate_during_review(event: dict[str, Any]) -> None:
+        # Simulate a repair commit advancing b1's branch after review bound to candidate_rev!
+        if event.get("kind") == "step_started" and event.get("step") == "review":
+            worktree = run_dir / "b1" / "work"
+            (worktree / "unreviewed_repair.txt").write_text("changed after review started\n")
+            sh(worktree, "add", "unreviewed_repair.txt")
+            sh(worktree, "commit", "-q", "-m", "repair after review started")
+
+    made = flow.validate(spec)
+    base = sh(repo, "rev-parse", "HEAD").strip()
+    late_res = flow.execute(
+        made, run_dir, repo=repo.resolve(), base=base, listener=advance_candidate_during_review
+    )
+    assert not late_res["ok"] and late_res["state"] == "failed"
+    assert "approved an earlier candidate" in late_res["reason"]
+
+
+def test_reviewer_answers_note_after_builder_finishes_and_stop_resume_preserves_mail(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+    run_dir = tmp_path / "runs" / "20261216T020000Z-flow-revmail"
+    run_dir.mkdir(parents=True)
+    note_id = ""
+
+    review_reply = json.dumps(
+        {
+            "approved": True,
+            "findings": ["answer.txt matches expected output."],
+            "reply": "The builder already finished; answer.txt writes 'right' directly.",
+        }
+    )
+    spec = {
+        "task": "Write answer.txt",
+        "repo": str(repo),
+        "nodes": [
+            {"id": "build", "kind": "build", "model": "codex"},
+            {"id": "tests", "kind": "check", "command": IS_RIGHT},
+            {
+                "id": "review",
+                "kind": "review",
+                "model": "scripted:reviewer",
+                "script": [review_reply],
+            },
+            {"id": "deliver", "kind": "deliver"},
+        ],
+        "edges": [
+            {"from": "build", "to": "tests"},
+            {"from": "tests", "to": "review", "when": "pass"},
+            {"from": "review", "to": "deliver", "when": "approved"},
+        ],
+    }
+
+    def post_after_builder(event: dict[str, Any]) -> None:
+        nonlocal note_id
+        if event.get("kind") == "step_finished" and event.get("step") == "build" and not note_id:
+            # Builder has already finished! Note arrives before `tests` (`check`) and `review`.
+            entry = watch_tell_flow(run_dir, "How was answer.txt written?")
+            note_id = entry["id"]
+
+    from agent_arena import watch
+
+    def watch_tell_flow(rdir: Path, question: str) -> dict[str, Any]:
+        return watch.tell_flow(rdir, {"kind": "note", "to": "b1", "value": question})
+
+    made = flow.validate(spec)
+    base = sh(repo, "rev-parse", "HEAD").strip()
+    outcome = flow.execute(
+        made, run_dir, repo=repo.resolve(), base=base, listener=post_after_builder
+    )
+    assert outcome["ok"] and outcome["state"] == "passed"
+
+    log = list(read_events(run_dir / "events.jsonl"))
+    receipts = [e for e in log if e.get("kind") == "note" and e.get("re") == note_id]
+    assert [r["state"] for r in receipts] == ["received", "answered"]
+    # `tests` (a command check) must NOT swallow the note; `review` receives and answers it!
+    assert receipts[0]["step"] == "review" and receipts[0]["by"] == "scripted:reviewer"
+    assert receipts[1]["step"] == "review" and receipts[1]["by"] == "scripted:reviewer"
+    assert (
+        receipts[1]["message"]
+        == "The builder already finished; answer.txt writes 'right' directly."
+    )
+    assert receipts[1]["evidence"]["step"] == "review"
+    assert receipts[1]["evidence"]["revision"]
+    assert '"reply"' in receipts[1]["raw"]
