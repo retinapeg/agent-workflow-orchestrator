@@ -129,6 +129,23 @@ def test_review_only_marker_cannot_replace_the_next_builds_tests(
     assert check["command"] == "python3 -m unittest discover -s tests -q"
 
 
+def test_available_models_are_not_an_instruction_to_launch_every_builder(
+    tmp_path: Path, repo: Path
+) -> None:
+    available = [f"codex:variant{i}" for i in range(18)] + [CODEX, CLAUDE]
+    request = {"repo": str(repo), "text": "Fix shop.py.", "available_models": available}
+    spec = recipe.prepare_workflow(tmp_path, {**request, "name": "parallel"})["spec"]
+    builder = next(n for n in spec["nodes"] if n["kind"] == "build")
+    assert builder["takes"] == 2 and builder["models"] == [CODEX, CLAUDE]
+    chosen = {**request, "name": "engineering", "agent": ["codex:variant8"]}
+    plan, build, _, review, _ = recipe.prepare_workflow(tmp_path, chosen)["spec"]["nodes"]
+    assert build["model"] == "codex:variant8"
+    assert plan["kind"] == "plan" and review["kind"] == "review"
+    chosen["agent"] = [CLAUDE]
+    _, build, _, review, _ = recipe.prepare_workflow(tmp_path, chosen)["spec"]["nodes"]
+    assert build["model"] == CLAUDE and review["model"] == CODEX
+
+
 def test_a_project_with_no_runnable_tests_needs_a_command_or_a_reviewer(
     tmp_path: Path, repo: Path
 ) -> None:

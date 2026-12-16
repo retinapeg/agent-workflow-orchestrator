@@ -214,6 +214,7 @@ function blankDraft(from = {}) {
     team: from.team || "solo",
     flow: null,
     models: from.models,
+    roleSelections: {},
     agent: undefined,
     plan: undefined,
     review: undefined,
@@ -331,12 +332,15 @@ function assign(slot, model) {
     if (where === "0") draft.lead = model;
     else if (model && !draft.workers.includes(model)) draft.workers.push(model);
   }
+  // Switching templates should carry deliberate choices, not Solo's empty seats.
+  if (what === "agent") draft.roleSelections.agent = [...draft.agent];
+  if (what === "plan" || what === "review") draft.roleSelections[what] = model || "";
   propose();
 }
 
 function arrange(style) {
   const draft = S.draft;
-  Object.assign(draft, { team: style, models: undefined, agent: undefined, plan: undefined, review: undefined, lead: undefined, workers: undefined, layers: undefined, flow: null, proposal: null });
+  Object.assign(draft, { team: style, roleSelections: {}, models: undefined, agent: undefined, plan: undefined, review: undefined, lead: undefined, workers: undefined, layers: undefined, flow: null, proposal: null });
   S.selected = "";
   stage.moved = false;
   propose();
@@ -669,6 +673,9 @@ async function prepareFlow(name, panel = null) {
   const entry = S.workflows.find((item) => item.name === name);
   const repo = panel ? panel.querySelector("[name=repo]").value.trim() : entry?.needs_repo ? draft.repo : "";
   const body = { name, repo, text: $("input").value.trim() || draft.text };
+  if (entry?.builtin && entry.needs_repo) {
+    Object.assign(body, { models: draft.models, available_models: readyModels() }, draft.roleSelections);
+  }
   const showError = (message) => {
     if (panel) panel.querySelector("[role=alert]").textContent = message;
     else hint(message, true);
@@ -1995,7 +2002,7 @@ function projectPopover(anchor) {
 
 function setProject(path, explicitChoice = true) {
   const draft = S.draft;
-  Object.assign(draft, { repo: path, repoExplicit: Boolean(path && explicitChoice), models: undefined, agent: undefined, plan: undefined, review: undefined, lead: undefined, workers: undefined, layers: undefined, checks: undefined, untested: false });
+  Object.assign(draft, { repo: path, repoExplicit: Boolean(path && explicitChoice), roleSelections: {}, models: undefined, agent: undefined, plan: undefined, review: undefined, lead: undefined, workers: undefined, layers: undefined, checks: undefined, untested: false });
   keep("repo", path);
   stage.moved = false;
   if (draft.flow) {
@@ -2177,9 +2184,7 @@ async function submit() {
         repo: draftSnap.repo,
         repo_explicit: Boolean(draftSnap.repoExplicit),
         checks: draftSnap.checks,
-        agent: draftSnap.agent,
-        plan: draftSnap.plan,
-        review: draftSnap.review,
+        ...draftSnap.roleSelections,
         effort: draftSnap.effort,
         efforts: draftSnap.efforts,
         flow: draftSnap.flow ? {

@@ -51,8 +51,10 @@ implementation at `8ceb07cb`. Commit `c60a3737` is the shared baseline. The reco
 [audit examples](docs/AUDIT.md#reproduced-on-the-review-target) for diagnostics, negated
 edits and call limits. Explicit planner, builder and reviewer choices, independent review,
 time, call, dollar, repair and provider retry limits are carried into the checked graph.
-Queue and worker startup recheck the destination and approved inputs. Unrecognised
-wording remains possible. Inspect the proposed graph, commands and limits before launch.
+Engineering templates preserve selected roles. Provider exclusions apply to later
+attempts and nested workers. Queue and worker startup recheck the destination and
+approved inputs. Inspect the proposed graph, commands and limits before launch as
+unrecognised wording remains possible.
 
 **Implementation handoff.** Stage resolves intent locally before mutating a draft, blocks conflicting
 saved role instructions in both UI and backend, protects pending limits, supports independent

@@ -39,8 +39,8 @@ _NUMBERS = {
 _NUMBER = r"(?:-?\d+(?:\.\d+)?|" + "|".join(_NUMBERS) + ")"
 _PROVIDER = r"(?:claude|codex|gemini|anthropic|openai)(?::[\w.+-]*[\w-])?"
 _ROLES = {
-    "build": r"(?:implementation|implement(?:er|ing|s)?|build(?:er|ing|s)?|coding|writer)",
-    "review": r"(?:review(?:er|ing|s)?|verification|verify|verifier|judge)",
+    "build": r"(?:implementation|implement(?:er|ing|s)?|build(?:er|ing|s)?|coding|writer|fix)",
+    "review": r"(?:review(?:er|ing|ed|s)?|verification|verify|verifier|judge)",
     "plan": r"(?:plan(?:ner|ning|s)?)",
 }
 _UNITS = {
@@ -116,28 +116,41 @@ class Controls:
                 raise Clarify(f"Which limit on {key} should I use?")
             self.limits[key] = value
 
+    def builder(self, models: list[str], default: str) -> str:
+        """When only the reviewer is named, leave that provider free to review."""
+        if "build" in self.roles or "review" not in self.roles:
+            return self.roles.get("build", default)
+        judge = self.roles["review"].partition(":")[0]
+        return next(
+            (m for m in models if m.partition(":")[0] in WRITERS and m.partition(":")[0] != judge),
+            default,
+        )
+
     def apply_roles(self, nodes: list[dict[str, Any]], models: list[str]) -> None:
         """An explicit role replaces all per-take and later model overrides for that role."""
         for node in nodes:
             role = node["kind"]
             selected = self.roles.get(role)
-            if (
-                self.restricted
-                and node.get("model")
-                and any(m not in self.restricted for m in [node["model"], *node.get("models", [])])
-            ):
-                selected = selected or self.restricted[0]
+            if self.restricted and node.get("model"):
+                if node.get("workers"):
+                    node["workers"] = [
+                        m if m in self.restricted else self.restricted[0] for m in node["workers"]
+                    ]
+                if any(m not in self.restricted for m in [node["model"], *node.get("models", [])]):
+                    allowed = self.restricted
+                    if role == "build" or node.get("access") == "write":
+                        allowed = [m for m in allowed if m.partition(":")[0] in WRITERS]
+                        if not allowed:
+                            raise Clarify("Which available provider may write to the project?")
+                    selected = selected or allowed[0]
             if selected:
                 node["model"] = selected
                 node.pop("models", None)
-                if node.get("escalate"):
-                    node["escalate"] = [
-                        {"after": rule["after"], "effort": rule["effort"]}
-                        for rule in node["escalate"]
-                        if rule.get("effort")
-                    ]
-                    if not node["escalate"]:
-                        node.pop("escalate")
+            for rule in node.pop("escalate", []):
+                if selected or (self.restricted and rule.get("model") not in self.restricted):
+                    rule.pop("model", None)
+                if rule.get("model") or rule.get("effort"):
+                    node.setdefault("escalate", []).append(rule)
         writers = {
             name.split(":")[0]
             for node in nodes
@@ -231,7 +244,9 @@ def parse(text: str, models: list[str]) -> Controls:
             rf"{qualifier}{names}\b",
             low,
         )
-        chosen += re.findall(rf"\b{names}\s*(?:(?:by|with|using|to|is|=|:)\s*)({_PROVIDER})\b", low)
+        chosen += re.findall(
+            rf"\b{names}\s*(?:(?:by|from|with|using|to|is|=|:)\s*)({_PROVIDER})\b", low
+        )
         if role == "build":
             chosen += re.findall(
                 rf"\b(?:use|using)\s+(?:only\s+)?({_PROVIDER})(?:\s+only)?(?=\s*[,;.!?]|\s*$)", low

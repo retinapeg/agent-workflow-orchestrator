@@ -1208,9 +1208,14 @@ def compute_graph_diff(before: dict[str, Any], after: dict[str, Any]) -> dict[st
     }
 
 
-def _modify_workflow(before_spec: dict[str, Any], text: str, models: list[str]) -> dict[str, Any]:
+def _modify_workflow(
+    before_spec: dict[str, Any],
+    text: str,
+    models: list[str],
+    choices: controls.Controls | None = None,
+) -> dict[str, Any]:
     spec = copy.deepcopy(before_spec)
-    choices = controls.parse(text, models)
+    choices = choices or controls.parse(text, models)
     models = choices.restricted or models
     low = controls.edit_text(text)
     parts = workflows.roles(models)
@@ -1527,17 +1532,7 @@ def _engineering_proposal(
         else 1
     )
 
-    builder = choices.roles.get("build", parts["builder"])
-    if choices.independent and "review" in choices.roles and "build" not in choices.roles:
-        judge = choices.roles["review"].partition(":")[0]
-        builder = next(
-            (
-                m
-                for m in models
-                if m.partition(":")[0] in ("claude", "codex") and m.partition(":")[0] != judge
-            ),
-            builder,
-        )
+    builder = choices.builder(models, parts["builder"])
     reviewer = choices.roles.get("review") or next(
         (m for m in models if m.partition(":")[0] != builder.partition(":")[0]), builder
     )
@@ -1939,6 +1934,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         control_edit
         and existing_task
         and (draft_spec or draft.get("proposal"))
+        and not (_ENGINEERING_RE.search(text) and _CODE_TARGET_RE.search(text))
         and controls.parse(text, models).explicit
     ) or (
         _MODIFY_VERB_RE.search(text)

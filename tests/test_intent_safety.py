@@ -614,6 +614,102 @@ def test_create_and_engineering_obey_named_models_hours_review_and_no_repair(
     }
 
 
+@pytest.mark.parametrize(
+    "request_text",
+    [
+        "Use Claude to fix app.py. Have the change reviewed by Codex.",
+        "Fix app.py. Require an independent review from Codex.",
+    ],
+)
+def test_engineering_honours_the_named_reviewer_even_when_it_is_the_default_builder(
+    tmp_path: Path, sample_repo: Path, request_text: str
+) -> None:
+    body = {
+        "text": request_text,
+        "draft": {"repo": str(sample_repo)},
+        "models": ["codex:fixture", "claude:fixture"],
+    }
+    decision = intent.resolve(tmp_path, body)
+    assert decision["intent"] == "engineering"
+    request = {"name": "engineering", "repo": str(sample_repo), **body}
+    for spec in (
+        decision["spec"],
+        recipe.prepare_workflow(tmp_path, request)["spec"],
+        recipe.propose(tmp_path, request)["request"]["spec"],
+    ):
+        roles = {node["kind"]: node.get("model") for node in spec["nodes"]}
+        assert roles["build"] == "claude:fixture" and roles["review"] == "codex:fixture"
+
+
+def test_preparing_engineering_preserves_selected_roles_and_limits(
+    tmp_path: Path, sample_repo: Path
+) -> None:
+    body = {
+        "name": "engineering",
+        "text": "Fix app.py.",
+        "repo": str(sample_repo),
+        "models": ["codex:f", "claude:f"],
+        "agent": ["claude:f"],
+        "review": ["codex:f"],
+        "plan": "",
+        "limits": {"minutes": 7, "calls": 3, "retries": 0, "usd": "0.60"},
+    }
+    spec = recipe.prepare_workflow(tmp_path, body)["spec"]
+    assert [n["model"] for n in spec["nodes"] if "model" in n] == ["claude:f", "codex:f"]
+    assert body["limits"].items() <= spec["limits"].items()
+
+
+def test_provider_first_objective_replaces_the_previous_file(
+    tmp_path: Path, sample_repo: Path
+) -> None:
+    draft = {"repo": str(sample_repo), "text": "Fix app.py."}
+    body = {"models": ["codex:f", "claude:f"], "draft": draft}
+    previous = intent.resolve(tmp_path, {**body, "text": draft["text"]})["spec"]
+    request = "Use Claude to fix foo.py. Have the change reviewed by Codex."
+    decision = intent.resolve(
+        tmp_path, {**body, "text": request, "draft": {**draft, "flow": {"spec": previous}}}
+    )
+    assert decision["spec"]["task"] == request
+    assert previous["task"] == "Fix app.py."
+
+
+def test_excluded_provider_cannot_reappear_on_a_later_attempt_or_inside_a_swarm(
+    tmp_path: Path, sample_repo: Path
+) -> None:
+    spec = {
+        "task": "Fix app.py.",
+        "repo": str(sample_repo),
+        "nodes": [
+            {"id": "team", "kind": "swarm", "model": "claude:f", "workers": ["codex:f"]},
+            {
+                "id": "build",
+                "kind": "build",
+                "model": "claude:f",
+                "escalate": [{"after": 1, "model": "codex:f", "effort": "high"}],
+            },
+            {"id": "tests", "kind": "check", "command": "python3 -m unittest"},
+            {"id": "deliver", "kind": "deliver"},
+        ],
+        "edges": [
+            {"from": "team", "to": "build"},
+            {"from": "build", "to": "tests"},
+            {"from": "tests", "to": "build", "when": "fail", "max": 1},
+            {"from": "tests", "to": "deliver", "when": "pass"},
+        ],
+    }
+    body = {
+        "text": "Do not use Codex.",
+        "draft": {"text": spec["task"], "repo": str(sample_repo), "flow": {"spec": spec}},
+        "models": ["codex:f", "claude:f"],
+    }
+    edited = intent.resolve(tmp_path, body)
+    assert edited["intent"] == "modify"
+    team, build, *_ = edited["spec"]["nodes"]
+    assert build["model"] == "claude:f"
+    assert build["escalate"] == [{"after": 1, "effort": "high"}]
+    assert team["workers"] == ["claude:f"]
+
+
 def test_all_engineering_entry_points_keep_explicit_assignments_and_limits(
     tmp_path: Path, sample_repo: Path
 ) -> None:

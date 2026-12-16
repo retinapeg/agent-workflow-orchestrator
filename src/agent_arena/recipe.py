@@ -214,14 +214,32 @@ def prepare_workflow(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             for line in checks:
                 parse_check(line)
         models = _models(body)
-        spec = workflows.fill(spec, workflows.roles(models), checks)
         text = str(body.get("text") or "")
-        if workflows.needs_repo(spec) and controls.parse(text, models).explicit:
+        choices = controls.Controls()
+        if workflows.needs_repo(spec):
+            # The catalogue validates explicit selections. Only the selected team
+            # supplies defaults and the number of parallel builders.
+            available = (
+                models if body.get("models") else [*models, *_split(body.get("available_models"))]
+            )
+            choices = controls.parse(text, available)
+            choices.include_settings(body, choices.restricted or available)
+            if choices.restricted:
+                models = [m for m in models if m in choices.restricted] or choices.restricted[:1]
+        parts = workflows.roles(models)
+        parts["builder"] = choices.builder(models, parts["builder"])
+        if "build" in choices.roles:
+            parts["reviewer"] = next(
+                (m for m in models if _provider(m) != _provider(parts["builder"])),
+                parts["reviewer"],
+            )
+        spec = workflows.fill(spec, parts, checks)
+        if choices.explicit:
             from . import intent
 
-            spec = intent._modify_workflow({**spec, "task": text, "repo": repo}, text, models)[
-                "spec"
-            ]
+            spec = intent._modify_workflow(
+                {**spec, "task": text, "repo": repo}, text, models, choices
+            )["spec"]
     return workflows.check(
         spec,
         str(body.get("text") or ""),
