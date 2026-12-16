@@ -301,10 +301,11 @@ def resume(
     saved = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
     if not isinstance(saved, dict) or not isinstance(saved.get("spec"), dict):
         raise ArenaError("the workflow checkpoint has no specification")
-    from . import intent
+    from . import flow, intent
 
     validated_saved = validate(saved["spec"]).spec
     intent.assert_no_workflow_conflicts(validated_saved)
+    flow.check_checkpoint(run_dir, saved)
     argv = [*_flow_command(saved["spec"]), "--resume", str(run_dir)]
     for name, value in (limits or {}).items():
         if name not in (*LIMIT_RANGES, "usd") or isinstance(value, bool):

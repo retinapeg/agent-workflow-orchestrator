@@ -34,6 +34,7 @@ def _checkpoint(folder: Path) -> dict[str, Any]:
     data = json.loads((folder / flow.STATE_FILE).read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("spec"), dict):
         raise ArenaError("invalid workflow checkpoint")
+    flow.check_checkpoint(folder, data)
     return data
 
 
@@ -73,11 +74,9 @@ def _interrupted(folder: Path, owner: int, deadline: float) -> bool:
         # resume tomorrow must inherit that time too, even after the final crash.
         budget = saved["spec"]["limits"]["minutes"] * 60
         elapsed = round(budget - max(0.0, deadline - time.time()), 3)
-        if saved["spent"]["seconds"] < elapsed:
-            saved["spent"]["seconds"] = elapsed
-            scratch = folder / (flow.STATE_FILE + ".tmp")
-            scratch.write_text(json.dumps(saved, indent=1) + "\n", encoding="utf-8")
-            scratch.replace(folder / flow.STATE_FILE)
+        saved["spent"]["seconds"] = max(saved["spent"]["seconds"], elapsed)
+        saved["updated"] = None  # the supervisor already charged time through the interruption
+        flow.write_checkpoint(folder, saved)
         walkers = saved["walkers"]
         if (
             stop_requested(folder)

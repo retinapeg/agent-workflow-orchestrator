@@ -571,7 +571,16 @@ def test_accept_needs_both_the_test_and_the_actual_review_of_the_winner(
     revision = sh(repo, "rev-parse", result["branch"]).strip()
     assert revision == result["revision"] == delivery.recorded(folder).revision
     original = log.read_bytes()
-    for defect in ("missing", "malformed", "failed", "contradictory", "check", "stale", "lane"):
+    for defect in (
+        "missing",
+        "malformed",
+        "failed",
+        "contradictory",
+        "check",
+        "command",
+        "stale",
+        "lane",
+    ):
         rows = events(result)
         reviewed = next(e for e in rows if e["kind"] == "agent_finished" and e["step"] == "review")
         if defect == "missing":
@@ -584,6 +593,8 @@ def test_accept_needs_both_the_test_and_the_actual_review_of_the_winner(
             reviewed["text"] = '{"approved":true,"findings":["wrong result"]}'
         elif defect == "check":
             rows.remove(next(e for e in rows if e["kind"] == "check"))
+        elif defect == "command":
+            next(e for e in rows if e["kind"] == "check")["command"] = "true"
         elif defect == "stale":
             gate = next(e for e in rows if e["kind"] == "step_finished" and e["step"] == "review")
             gate["revision"] = sh(repo, "rev-parse", "HEAD").strip()
@@ -1525,7 +1536,7 @@ if "## The change" in prompt:
     lane = saved["walkers"]["b1"]
     assert lane["cursor"] == "review" and lane["builds"] == 1
     lane.update(cursor="build", builds=0, visits={}, gates={}, judged={}, built_by=[])
-    (run_dir / "state.json").write_text(json.dumps(saved))
+    flow.write_checkpoint(run_dir, saved)
 
     install_codex(
         tmp_path,

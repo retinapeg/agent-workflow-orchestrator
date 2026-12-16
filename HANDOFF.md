@@ -22,6 +22,14 @@ lock the Git refs before updating files. Older runs without this evidence and ru
 with review alone have no automatic acceptance. Treat the run folder and local Git
 configuration as trusted. Avoid other writers while applying a result.
 
+**Engineering recovery.** `team flow --resume RUN_DIR` checks the checkpoint, destination
+and candidate before continuing. Completed calls, commit identities, checks, repair
+decisions and spend survive an interruption. An unfinished command can run again.
+A lost call still consumes a slot and an unknown price blocks a dollar-limited run.
+Manual recovery after an unsupervised crash charges the unobserved interval. Use
+`--limit minutes=N` to extend the total if needed. Checkpoints from before this
+change lack the integrity record and cannot be resumed. Preserve their branches.
+
 **Review target.** The [agent audit guide](docs/AUDIT.md) pins the published `gemini/stage`
 implementation at `8ceb07cb`. Commit `c60a3737` is the shared baseline. The recovered
 `e5d56dc0` snapshot is a separate historical branch. Keep their results separate.

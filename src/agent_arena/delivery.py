@@ -118,12 +118,13 @@ def recorded(folder: Path) -> Delivery:
     ):
         raise missing
 
-    def checked(name: str, visit: int) -> bool:
+    def checked(name: str, visit: int, command: str | None = None) -> bool:
         evidence = checks.get(name, {})
         return (
             evidence.get("status") == "PASS"
             and evidence.get("revision") == revision
             and evidence.get("round") == visit
+            and (command is None or evidence.get("command") == command)
         )
 
     def approved(key: str | tuple[str, str], visit: int) -> bool:
@@ -162,7 +163,7 @@ def recorded(folder: Path) -> Delivery:
             ):
                 raise missing
             if node.get("command"):
-                if not checked(f"{lane}.{name}", gate["visit"]):
+                if not checked(f"{lane}.{name}", gate["visit"], node["command"]):
                     raise missing
             elif not approved((lane, name), gate["visit"]):
                 raise missing

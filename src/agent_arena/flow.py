@@ -89,14 +89,14 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, TextIO
 
 from . import context as shared
 from . import handoffs, intent, workflows
-from .agents import AgentResult, AgentSpec, quota_refusal, run_agent
+from .agents import STOPPED, AgentResult, AgentSpec, quota_refusal, run_agent
 from .ask import LivePrinter, format_usd, load_prices
 from .build import (
     BUILD_SYSTEM,
@@ -123,7 +123,7 @@ from .build import (
 )
 from .coderun import CodeRunner
 from .errors import ArenaError, ProviderError
-from .events import RUN, EventLog, Listener, being_written
+from .events import RUN, EventLog, Listener, being_written, read_events
 from .pricing import PriceTable
 from .process import ProcessResult, ProcessRunner
 from .replies import extract_json_object
@@ -155,6 +155,7 @@ from .version import implementation_stamp
 from .workflow import (
     GATES,
     LIMIT_RANGES,
+    Edge,
     Flow,
     Node,
     budget_issue,
@@ -391,6 +392,8 @@ class Walker:
     judged: dict[str, str] = field(default_factory=dict)  # gate -> the version of the work it saw
     visits: dict[str, int] = field(default_factory=dict)
     taken: dict[str, int] = field(default_factory=dict)  # edge key -> times taken
+    pending_edge: str = ""  # decided, but waiting for cycle allowance
+    tip: str = ""  # last recorded candidate on this lane
     gates: dict[str, str] = field(default_factory=dict)  # gate -> how it last came out
     notes: list[str] = field(default_factory=list)
     objective_conflicts: int = 0
@@ -451,6 +454,7 @@ class Engine:
         self.repo, self.base = repo, base
         self.resumed = saved is not None
         saved = saved or {}
+        self._manual_retry = bool(saved.get("ended")) and not recovering
         self.target = saved.get("destination") or target or (destination(repo) if repo else None)
         self.walkers: dict[str, Walker] = {
             lane: Walker(**data) for lane, data in (saved.get("walkers") or {}).items()
@@ -475,14 +479,25 @@ class Engine:
         }
         self.mail: set[str] = set(saved.get("mail") or [])  # "reader|entry id" already dealt with
         self._carried = float(self.spent.get("seconds") or 0.0)
+        if saved.get("updated") and not saved.get("ended") and not recovering:
+            # An unsupervised crash has no trustworthy stop time. Keep the whole
+            # unaccounted interval. Deliberate stops have a terminal checkpoint.
+            self._carried += max(0.0, time.time() - saved["updated"])
         self._began = time.monotonic()
         self._lock = threading.RLock()
         # A sibling can checkpoint while this lane is still in a provider or a
         # gate. Keep its pre-step state until the outcome and cursor agree.
         self._inflight: dict[str, dict[str, Any]] = {}
         self._last_output: dict[str, str] = {}
-        self._active_notes: dict[str, list[dict[str, Any]]] = {}
+        self._active_notes: dict[str, list[dict[str, Any]]] = saved.get("active_notes", {})
         self._candidate_revs: dict[str, str] = {}
+        self._replies: dict[str, dict[str, Any]] = saved.get("replies", {})
+        self._claims: dict[str, dict[str, Any]] = saved.get("claims", {})
+        self._occurrences: dict[str, int] = {}
+        self._checked: dict[str, dict[str, Any]] = {}
+        self._commits: dict[str, dict[str, str]] = saved.get("commits", {})
+        self._ending: dict[str, dict[str, Any]] = {}
+        self._unpublished = saved.get("unpublished")
         # A dollar ceiling allows just one in-flight price. Otherwise several
         # parallel workers could all spend the same remaining balance.
         self._gate = threading.BoundedSemaphore(
@@ -506,9 +521,7 @@ class Engine:
             )
         self._arrived = threading.Event()  # a take has reached deliver: the others may stop
         self._broke = ""  # which limit was reached
-        # A lost response might have been billed. Never refund a claimed call.
-        self.spent["unpriced"] += self.spent.get("pending", 0)
-        self.spent["pending"] = 0
+        self.spent.setdefault("pending", 0)
         # Only deliberate, manual resume clears a provider refusal.
         if recovering:
             self._broke = self.spent.get("quota_pause", "")
@@ -540,6 +553,12 @@ class Engine:
     def run(self) -> dict[str, Any]:
         # Refusing recovery must leave the previous writer's checkout intact.
         strays = self.ledger.stop_strays() if self.resumed else 0
+        if self.resumed:
+            self._recover_results()
+            if self.repo:
+                self._verify_resume()
+            # Keep any newly recovered writer tree before replacing its checkout.
+            self._journal_spend()
         try:
             self._open(strays)
             with stoppable(self.run_dir, self.crew) as cancel:
@@ -557,9 +576,93 @@ class Engine:
         finally:
             self._tidy()
 
+    def _recover_results(self) -> None:
+        """A process can die after a durable result but before it updates the checkpoint."""
+        finished: dict[int, dict[str, Any]] = {}
+        for event in read_events(self.log.path):
+            kind = event["kind"]
+            lane = event.get("lane")
+            if kind == "run_finished":
+                if event.get("state") in ("passed", "unverified"):
+                    raise ArenaError("This run already finished. There is nothing to carry on.")
+                finished.clear()
+                self._checked.clear()
+            elif kind == "agent_finished" and "dispatch" in event:
+                finished[event["dispatch"]] = event
+            elif lane is not None:
+                if kind in ("step_started", "step_finished"):
+                    self._checked.pop(lane, None)
+                elif kind == "check" and "command" in event:
+                    self._checked[lane] = event
+        for key, claim in list(self._claims.items()):
+            reply = finished.get(claim["slot"])
+            result = None
+            if (
+                reply
+                and reply.get("agent") == claim["agent"]
+                and reply.get("lane") == claim["lane"]
+                and type(reply.get("ok")) is bool
+                and all(f.name in reply for f in fields(AgentResult) if f.name != "agent_id")
+            ):
+                result = AgentResult(
+                    agent_id=reply["agent"],
+                    **{f.name: reply[f.name] for f in fields(AgentResult) if f.name != "agent_id"},
+                )
+            if result is None:
+                del self._claims[key]  # a lost response may still have been billed
+            else:
+                self._settle(key, result)
+        # Older checkpoints can have claimed calls without any reply identity.
+        self.spent["unpriced"] += self.spent["pending"]
+        self.spent["pending"] = 0
+
+    def _verify_resume(self) -> None:
+        """Check stored identities before cleaning up, writing events or spending a call."""
+        assert self.repo is not None
+        if (
+            destination(self.repo) != self.target
+            or git(self.repo, "rev-parse", "HEAD").strip() != self.base
+        ):
+            raise ArenaError("The original project or destination changed since this run began.")
+        for lane, w in self.walkers.items():
+            if not w.branch or (w.needs and not w.based_on):
+                continue
+            actual = self._revision(w)
+            commit = self._commits.get(lane, {})
+            expected = w.tip
+            for record in self._replies.values():
+                if record["lane"] == lane and record.get("head"):
+                    expected = record["head"]
+            if (
+                commit.get("id")
+                and w.cursor
+                and commit["id"]
+                == self._agent_id(w, self.flow.nodes[w.cursor], w.visits.get(w.cursor, 0) + 1)
+            ):
+                if commit.get("revision"):
+                    expected = commit["revision"]
+                elif actual and actual != commit["parent"]:
+                    # A kill after git commit but before its return. Require the exact
+                    # staged tree and parent, not just a matching commit message.
+                    identity = git(self.repo, "show", "-s", "--format=%P %T", actual).strip()
+                    if identity == f"{commit['parent']} {commit['tree']}":
+                        expected = commit["revision"] = actual
+            if not actual or actual != expected:
+                raise ArenaError(f"The recorded candidate for {lane} changed or is missing.")
+            w.tip = actual
+
     def _open(self, strays: int) -> None:
         flow, run = self.flow, self.run_dir.name
         if self.resumed:
+            if self._unpublished:
+                # A kill between the checkpoint and the event must not lose the verdict.
+                event = self._unpublished
+                if not any(
+                    e.get("kind") == "step_finished" and event.items() <= e.items()
+                    for e in read_events(self.log.path)
+                ):
+                    self._checked.pop(event["lane"], None)
+                    self.log.emit(RUN, "step_finished", **event)
             if not self.recovering:
                 with contextlib.suppress(OSError):
                     (self.run_dir / STOP_FILE).unlink()
@@ -588,12 +691,18 @@ class Engine:
             for lane, walker in self.walkers.items():
                 if walker.status not in ("stopped", "broke", "failed"):
                     continue
-                if walker.status == "failed":
-                    walker.taken = {}  # carried on by hand: its loops may go round again
                 at = flow.nodes.get(walker.cursor or "")
                 # The trunk failed because its takes did: it waits for them again. The takes
                 # and their branches are kept; they are never begun a second time.
                 waits = lane == TRUNK and takes and at is not None and at.kind == "build"
+                if walker.status == "failed" and not waits:
+                    # A deliberate retry of a failed command can open its own repair
+                    # loop again. Never poll a rejected reviewer for a different answer.
+                    if not self._manual_retry or at is None or not at.command:
+                        continue
+                    for edge in flow.edges:
+                        if edge.source == at.id and edge.when == "fail":
+                            walker.taken.pop(edge.key, None)
                 held = bool(walker.needs) and not walker.based_on  # it never got its checkout
                 walker.status = "waiting" if waits else "held" if held else "running"
                 walker.reason = ""
@@ -710,6 +819,13 @@ class Engine:
             if w.cursor is None:
                 w.status = "done"
                 break
+            if w.pending_edge:
+                edge = next((e for e in self.flow.edges if e.key == w.pending_edge), None)
+                if not edge or edge.source != w.cursor:
+                    raise ArenaError("the pending repair edge changed")
+                self._follow(w, edge)
+                self._save()
+                continue
             node = self.flow.nodes[w.cursor]
             if w.lane == TRUNK and node.kind == "build":
                 self._fork(w, node)
@@ -722,14 +838,33 @@ class Engine:
                 break
             if self._halted(w, node):
                 break
-            self._read_edits()
+            replaying = any(r["lane"] == w.lane for r in self._replies.values())
+            if not replaying:
+                self._read_edits()
             node = self.flow.nodes[w.cursor]  # an edit may just have changed it
             visit = w.visits.get(node.id, 0) + 1
             step_model, _ = self._who(w, node, visit)
             received_notes = (
-                self._receive_notes(w, node, visit, step_model) if step_model is not None else []
+                self._active_notes.get(w.lane, [])
+                if replaying
+                else (
+                    self._receive_notes(w, node, visit, step_model)
+                    if step_model is not None
+                    else []
+                )
             )
             candidate_rev = self._revision(w)
+            if replaying:
+                # A writer can have committed directly. Its contribution is measured
+                # from the candidate before it started, including after a crash.
+                candidate_rev = next(
+                    (
+                        r["before"]
+                        for r in self._replies.values()
+                        if r["lane"] == w.lane and r["before"]
+                    ),
+                    candidate_rev,
+                )
             with self._lock:
                 self._inflight[w.lane] = asdict(w)
                 self._last_output.pop(w.lane, None)
@@ -740,13 +875,20 @@ class Engine:
                 self._answer_notes(w, node, visit, step_model, outcome, detail, received_notes)
                 with self._lock:
                     self._route(w, node, outcome, detail, candidate_rev=candidate_rev)
+                    if outcome != "stopped":
+                        self._replies = {
+                            key: record
+                            for key, record in self._replies.items()
+                            if record["lane"] != w.lane
+                        }
+                    self._inflight.pop(w.lane, None)
+                    self._save(event=self._ending.pop(w.lane))
             finally:
                 with self._lock:
                     # Never expose the new visit before its cursor has moved.
                     self._inflight.pop(w.lane, None)
                     self._active_notes.pop(w.lane, None)
                     self._candidate_revs.pop(w.lane, None)
-            self._save()
         self._save()
 
     def _halted(self, w: Walker, node: Node) -> bool:
@@ -763,9 +905,16 @@ class Engine:
                 state="stopped",
                 what="stop",
             )
-        elif self._over(node, dispatch=not (self.resumed and node.kind == "build")):
-            # A resumed builder may only need to recognize its prior commit.
-            # _dispatch always checks again before claiming a real call.
+        elif self._over(
+            node,
+            dispatch=not (
+                self.resumed
+                and (
+                    node.kind == "build" or any(r["lane"] == w.lane for r in self._replies.values())
+                )
+            ),
+        ):
+            # Replaying a settled call costs no slot. New dispatches always check again.
             w.status, w.reason = "broke", self._broke
         elif w.lane not in (TRUNK, MERGED) and not self.flow.merge and self._arrived.is_set():
             w.status, w.reason = "lost", "stopped: another take got there first"
@@ -823,13 +972,50 @@ class Engine:
         data = json.loads(checkpoint.read_text(encoding="utf-8"))
         self.spent["seconds"] = round(self._elapsed(), 3)
         data["spent"] = self.spent
+        data["spec"] = self.flow.spec
+        data["mail"] = sorted(self.mail)
+        for lane, walker in self._inflight.items():
+            data["walkers"][lane] = walker
         self._write_state(data)
 
     def _dispatch(self, w: Walker, spec: AgentSpec, log: EventLog) -> AgentResult:
         """One claim per attempt, including swarm plans, leaves, synthesis and retries."""
         halt = self.halts.get(w.lane, self.cancel)
+        binding = approval(
+            [
+                spec.provider,
+                spec.model,
+                spec.effort,
+                spec.system,
+                spec.task,
+                spec.access,
+                spec.script,
+            ],
+            "" if spec.access == "write" else self._candidate_revs[w.lane],
+            None,
+        )
         with self._gate:
             with self._lock:
+                # A swarm member can make several calls under one name for code rounds.
+                name = spec.agent_id
+                index = self._occurrences.get(name, 0) + 1
+                self._occurrences[name] = index
+                key = name if index == 1 else f"{name}#{index}"
+                prior = self._replies.get(key)
+                if prior is not None:
+                    if prior["binding"] != binding or prior["lane"] != w.lane:
+                        raise ArenaError(
+                            "The interrupted step's inputs changed. Cannot reuse its reply."
+                        )
+                    if prior.get("tree"):
+                        place = self._dir(w.lane)
+                        if self._revision(w) != prior["head"]:
+                            raise ArenaError("The writer's candidate changed before recovery.")
+                        git(place, "read-tree", "-m", "-u", prior["head"], prior["tree"])
+                    reply = AgentResult(**prior["result"])
+                    self._last_output[w.lane] = reply.text
+                    log.emit(RUN, "note", message=f"Recovered completed call {spec.agent_id}.")
+                    return reply
                 if self._over() or self._stopping(w):
                     raise ArenaError(self._broke or "stopped before dispatch")
                 ceiling = self.flow.limits.usd
@@ -845,70 +1031,100 @@ class Engine:
                 spec = replace(spec, timeout_seconds=min(spec.timeout_seconds, left))
                 self.spent["calls"] += 1
                 self.spent["pending"] += 1
+                slot = self.spent["calls"]
+                self._claims[key] = {
+                    "agent": name,
+                    "slot": slot,
+                    "provider": spec.provider,
+                    "lane": w.lane,
+                    "binding": binding,
+                    "before": self._candidate_revs[w.lane]
+                    if w.branch and spec.access == "write"
+                    else "",
+                }
                 self._journal_spend()
             result: AgentResult | None = None
             try:
                 result = run_agent(
-                    spec, log, runner=self.runners[w.lane], prices=self.prices, cancel=halt
+                    spec,
+                    log.tagged(dispatch=slot),
+                    runner=self.runners[w.lane],
+                    prices=self.prices,
+                    cancel=halt,
                 )
+                return result
             finally:
                 with self._lock:
-                    if result is not None and result.text:
-                        self._last_output[w.lane] = result.text
-                self._settle(spec, result)
-            # A completed builder still restores protected files and commits its work.
-            # No new agent can dispatch once _broke is set. The verdict remains blocked.
-            return result
+                    self._settle(key, result)
+                    self._journal_spend()
 
-    def _settle(self, spec: AgentSpec, result: AgentResult | None) -> None:
-        with self._lock:
-            self.spent["pending"] -= 1
-            cost: Decimal | None = None
-            if (
-                result is not None
-                and result.cost_usd is not None
-                and not result.cost_note
-                and not result.cost_missing
-                and (
-                    result.cost_source == "cli"
-                    or (
-                        result.cost_source == "table"
-                        and result.calls
-                        and all(c.get("model_source") == "reported" for c in result.calls)
-                    )
+    def _settle(self, key: str, result: AgentResult | None) -> None:
+        """Record a completed call and its charge in the same checkpoint."""
+        claim = self._claims[key]
+        lane = claim["lane"]
+        if result is not None and result.error != STOPPED and not quota_refusal(result.error):
+            record = {**claim, "result": asdict(result)}
+            if claim["before"]:
+                place = self._dir(lane)
+                w = self.walkers[lane]
+                if (
+                    Path(git(place, "rev-parse", "--show-toplevel").strip()) != place.resolve()
+                    or git(place, "symbolic-ref", "HEAD").strip() != f"refs/heads/{w.branch}"
+                    or self.repo is None
+                    or git(place, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                    != git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                ):
+                    raise ArenaError("The writer's checkout changed before settlement.")
+                git(place, "add", "-A")
+                record["head"] = git(place, "rev-parse", "HEAD").strip()
+                record["tree"] = git(place, "write-tree").strip()
+            self._replies[key] = record
+            self._last_output[lane] = result.text
+        del self._claims[key]
+        self.spent["pending"] -= 1
+        cost: Decimal | None = None
+        if (
+            result is not None
+            and result.cost_usd is not None
+            and not result.cost_note
+            and not result.cost_missing
+            and (
+                result.cost_source == "cli"
+                or (
+                    result.cost_source == "table"
+                    and result.calls
+                    and all(c.get("model_source") == "reported" for c in result.calls)
                 )
-            ):
-                with contextlib.suppress(InvalidOperation):
-                    candidate = Decimal(str(result.cost_usd))
-                    if candidate.is_finite() and candidate >= 0:
-                        cost = candidate
-            elif (
-                spec.provider == "scripted"
-                and result is not None
-                and not result.calls
-                and result.cost_usd is None
-                and not result.cost_missing
-                and not result.cost_note
-            ):
-                cost = Decimal(0)
-            if cost is None:
-                self.spent["unpriced"] += 1
-                if self.flow.limits.usd is not None:
-                    self._broke = (
-                        f"Unknown cost for {spec.agent_id}. Stopped to enforce the dollar limit."
-                    )
-                    self.log.emit(RUN, "note", message=self._broke)
-            else:
-                total = Decimal(self.spent["usd"]) + cost
-                self.spent["usd"] = str(total)
-                if self.flow.limits.usd is not None and total > self.flow.limits.usd:
-                    self._broke = f"the limit of ${self.flow.limits.usd} was exceeded"
-            if result and not result.ok and quota_refusal(result.error):
-                pause = f"{spec.provider} usage limit reached. Resume after the allowance resets."
-                self.spent["quota_pause"] = pause
-                self._broke = self._broke or pause
-                self.log.emit(RUN, "note", message=pause, warning="quota")
-            self._journal_spend()
+            )
+        ):
+            with contextlib.suppress(InvalidOperation):
+                candidate = Decimal(str(result.cost_usd))
+                if candidate.is_finite() and candidate >= 0:
+                    cost = candidate
+        elif (
+            claim["provider"] == "scripted"
+            and result is not None
+            and not result.calls
+            and result.cost_usd is None
+            and not result.cost_missing
+            and not result.cost_note
+        ):
+            cost = Decimal(0)
+        if cost is None:
+            self.spent["unpriced"] += 1
+            if self.flow.limits.usd is not None:
+                self._broke = f"Unknown cost for {key}. Stopped to enforce the dollar limit."
+                self.log.emit(RUN, "note", message=self._broke)
+        else:
+            total = Decimal(self.spent["usd"]) + cost
+            self.spent["usd"] = str(total)
+            if self.flow.limits.usd is not None and total > self.flow.limits.usd:
+                self._broke = f"the limit of ${self.flow.limits.usd} was exceeded"
+        if result and not result.ok and quota_refusal(result.error):
+            pause = f"{claim['provider']} usage limit reached. Resume after the allowance resets."
+            self.spent["quota_pause"] = pause
+            self._broke = self._broke or pause
+            self.log.emit(RUN, "note", message=pause, warning="quota")
 
     # ------------------------------------------------------------------ places
 
@@ -925,12 +1141,20 @@ class Engine:
         assert self.repo is not None
         where = self._dir(lane)
         git(self.repo, "worktree", "remove", "--force", str(where), check=False)
-        git(self.repo, "worktree", "prune", check=False)
         where.parent.mkdir(parents=True, exist_ok=True)
         if detach:
             git(self.repo, "worktree", "add", "-q", "--detach", str(where), ref)
         elif create:
-            git(self.repo, "worktree", "add", "-q", "-B", ref, str(where), start or self.base)
+            initial = start or self.base
+            existing = git(
+                self.repo, "rev-parse", "--verify", "-q", f"refs/heads/{ref}", check=False
+            ).strip()
+            if existing:
+                if not self.resumed or existing != git(self.repo, "rev-parse", initial).strip():
+                    raise ArenaError(f"Cannot replace an existing candidate branch: {ref}")
+                git(self.repo, "worktree", "add", "-q", str(where), ref)
+            else:
+                git(self.repo, "worktree", "add", "-q", "-b", ref, str(where), initial)
         else:
             git(self.repo, "worktree", "add", "-q", str(where), ref)
 
@@ -1144,17 +1368,18 @@ class Engine:
         guidance = "\n\n".join(part for part in (node.role, node.instructions) if part)
         job = _first_line(w.part or guidance, 200)
         given = self._known(w, node) if model is not None else None
-        self.log.emit(
-            RUN,
-            "step_started",
-            type=node.kind,
-            model=model_name(model),
-            effort=effort,
-            job=job,
-            **({"revision": bound_rev} if node.kind in GATES else {}),
-            **({"context": given} if given else {}),
-            **tags,
-        )
+        if w.lane not in self._checked:
+            self.log.emit(
+                RUN,
+                "step_started",
+                type=node.kind,
+                model=model_name(model),
+                effort=effort,
+                job=job,
+                **({"revision": bound_rev} if node.kind in GATES else {}),
+                **({"context": given} if given else {}),
+                **tags,
+            )
         began = time.monotonic()
         decisions = (
             self.flow.spec.get("role_decisions")
@@ -1205,9 +1430,7 @@ class Engine:
                 revision=bound_rev,
                 source={"step": node.id, "by": model_name(model) or "a command"},
             )
-        self.log.emit(
-            RUN,
-            "step_finished",
+        self._ending[w.lane] = dict(
             type=node.kind,
             outcome=outcome,
             detail=detail[:600],
@@ -1338,19 +1561,9 @@ class Engine:
             if (edge.source, edge.when) != (node.id, outcome):
                 continue
             most = self.flow.bounds[edge.key]
-            if most is not None:
-                if w.taken.get(edge.key, 0) >= most:
-                    continue  # used up: the next edge for this outcome, if there is one
-                with self._lock:
-                    if self.spent["cycles"] >= self.flow.limits.cycles:
-                        self._broke = (
-                            f"the limit of {self.flow.limits.cycles} loop cycles was reached"
-                        )
-                        w.status, w.reason = "broke", self._broke
-                        return
-                    self.spent["cycles"] += 1
-                w.taken[edge.key] = w.taken.get(edge.key, 0) + 1
-            w.cursor = edge.target
+            if most is not None and w.taken.get(edge.key, 0) >= most:
+                continue  # used up: the next edge for this outcome, if there is one
+            self._follow(w, edge)
             return
         leaving = [e for e in self.flow.edges if (e.source, e.when) == (node.id, outcome)]
         if outcome == "pass":
@@ -1363,6 +1576,20 @@ class Engine:
         else:
             w.status, w.reason = "failed", f"{node.id} failed: {detail}"
 
+    def _follow(self, w: Walker, edge: Edge) -> None:
+        """A completed gate has already chosen its edge. Resume that decision exactly once."""
+        with self._lock:
+            if self.flow.bounds[edge.key] is not None:
+                if self.spent["cycles"] >= self.flow.limits.cycles:
+                    self._broke = f"the limit of {self.flow.limits.cycles} loop cycles was reached"
+                    w.pending_edge = edge.key
+                    w.status, w.reason = "broke", self._broke
+                    return
+                self.spent["cycles"] += 1
+                w.taken[edge.key] = w.taken.get(edge.key, 0) + 1
+            w.pending_edge = ""
+            w.cursor = edge.target
+
     def _call(
         self, w: Walker, spec: AgentSpec, log: EventLog, *, retries: int | None = None
     ) -> AgentResult:
@@ -1373,7 +1600,12 @@ class Engine:
             again = spec if attempt == 1 else _renamed(spec, f"{spec.agent_id}.try{attempt}")
             result = self._dispatch(w, again, log)
             failed_outright = not result.ok and not result.text.strip()
-            if not failed_outright or attempt == tries or self._stopping(w) or self._over():
+            if (
+                not failed_outright
+                or attempt == tries
+                or self._stopping(w)
+                or (f"{spec.agent_id}.try{attempt + 1}" not in self._replies and self._over())
+            ):
                 break
             if "timed out" in (result.error or ""):
                 break  # the same wait again would cost the same and likely end the same
@@ -1476,11 +1708,7 @@ class Engine:
             result = self._call(
                 w,
                 AgentSpec(
-                    agent_id=name
-                    if attempt == 1
-                    else f"{name}.again"
-                    if attempt == 2
-                    else f"{name}.try{attempt}",
+                    agent_id=_attempt_id(name, attempt),
                     provider=model[0],
                     model=model[1],
                     system=system,
@@ -1502,7 +1730,7 @@ class Engine:
             if not result.ok or not result.text.strip():
                 if (
                     attempt < tries
-                    and not self._over(node)
+                    and (_attempt_id(name, attempt + 1) in self._replies or not self._over(node))
                     and "timed out" not in (result.error or "")
                 ):
                     wrong = result.error or "the planner wrote nothing"
@@ -1522,7 +1750,9 @@ class Engine:
             else:
                 kept = (result.text, parts)
                 wrong = "\n".join(f"- {open_.message}" for open_ in handoffs.handoffs(parts))
-            if not wrong or self._over(node):
+            if not wrong or (
+                _attempt_id(name, attempt + 1) not in self._replies and self._over(node)
+            ):
                 break
             if attempt < tries:
                 log.emit(RUN, "note", message=f"The plan was sent back to its planner: {wrong}")
@@ -1565,6 +1795,10 @@ class Engine:
     ) -> tuple[str, str]:
         place = self._place(w, node, visit)
         access = self._access(node, model, node.access)
+        recovered = self._committed_visit(w, node, visit, log)
+        if recovered:
+            w.said, w.feedback = recovered["text"], ""
+            return "pass", extract_final(w.said) or _first_line(w.said)
         guidance = "\n\n".join(part for part in (node.role, node.instructions) if part)
         result = self._call(
             w,
@@ -1584,7 +1818,11 @@ class Engine:
         )
         if self._stopping(w):
             return "stopped", ""
-        changed = self._commit(w, node, visit) if w.lane != TRUNK and access == "write" else 0
+        changed = (
+            self._commit(w, node, visit, model_name(model))
+            if w.lane != TRUNK and access == "write"
+            else 0
+        )
         if changed and model_name(model) not in w.built_by:
             w.built_by.append(model_name(model))
         if not result.ok and not changed:
@@ -1605,6 +1843,7 @@ class Engine:
         )
         code = CodeRunner() if node.code else None
         planned = count_calls(lead, 2 if code else 0, protocol=node.protocol)
+        planned -= sum(r["lane"] == w.lane for r in self._replies.values())
         left = self.flow.limits.calls - int(self.spent["calls"])
         if planned > left:
             with self._lock:
@@ -1646,6 +1885,10 @@ class Engine:
     def _do_build(
         self, w: Walker, node: Node, visit: int, log: EventLog, model: Any, effort: str | None
     ) -> tuple[str, str]:
+        if self._committed_visit(w, node, visit, log):
+            w.builds += 1
+            w.feedback = ""
+            return "pass", "already committed"
         place = self._dir(w.lane)
         job = BuildJob(repo=place, task=self.flow.task, agent=model, checks=self.flow.checks)
         plan = str(self.context.get("plan") or "")
@@ -1673,21 +1916,6 @@ class Engine:
             )
         guidance = "\n\n".join(part for part in (node.role, node.instructions) if part)
         system = BUILD_SYSTEM + (f"\n\n{guidance}" if guidance else "")
-        subject = f"team flow: {node.id}, visit {visit}"
-        head = git(place, "rev-parse", "HEAD", check=False).strip()
-        own = head not in {self.base, *w.based_on.values()}  # not where this take started from
-        last = git(place, "log", "-1", "--format=%s", check=False).strip()
-        if self.resumed and own and last == subject:
-            # The run was cut short after this visit's work was committed and before that was
-            # written down. The work is there: it is not asked for, or committed, a second time.
-            log.emit(
-                RUN,
-                "note",
-                message=f"{node.id}, visit {visit}, was already committed when the run was "
-                "cut short; it is not done again.",
-            )
-            self._record_build(w, model)
-            return "pass", "already committed"
         result = self._call(
             w,
             AgentSpec(
@@ -1720,21 +1948,38 @@ class Engine:
                     part=w.name,
                     paths=beyond[:32],
                 )
-        changed = self._commit(w, node, visit)
+        changed = self._commit(w, node, visit, model_name(model))
         if not result.ok and not changed:
             # Nothing was written, so going round again would fail the same way.
             return "error", result.error or "the agent failed"
-        self._record_build(w, model)
-        return "pass", f"{changed} file(s) changed"
-
-    @staticmethod
-    def _record_build(w: Walker, model: tuple[str, str]) -> None:
         w.builds += 1
         w.feedback = ""
         if model_name(model) not in w.built_by:
             w.built_by.append(model_name(model))
+        return "pass", f"{changed} file(s) changed"
 
-    def _commit(self, w: Walker, node: Node, visit: int) -> int:
+    def _committed_visit(
+        self, w: Walker, node: Node, visit: int, log: EventLog
+    ) -> dict[str, str] | None:
+        committed = self._commits.get(w.lane, {})
+        if (
+            not self.resumed
+            or committed.get("id") != self._agent_id(w, node, visit)
+            or committed.get("revision") != self._revision(w)
+        ):
+            return None
+        log.emit(
+            RUN,
+            "note",
+            message=f"{node.id}, visit {visit}, was already committed when the run was cut short.",
+        )
+        if committed["by"] not in w.built_by:
+            w.built_by.append(committed["by"])
+        w.warned = committed["warned"]
+        self._last_output[w.lane] = committed["text"]
+        return committed
+
+    def _commit(self, w: Walker, node: Node, visit: int, by: str) -> int:
         place = self._dir(w.lane)
         w.warned = ""
         restored = restore_protected(place, self.base, self.flow.protect, self.flow.checks)
@@ -1748,14 +1993,33 @@ class Engine:
                 "stay as they are.\n"
             )
         changed = changed_paths(place)
+        record = {
+            "id": self._agent_id(w, node, visit),
+            "by": by,
+            "warned": w.warned,
+            "text": self._last_output.get(w.lane, ""),
+        }
         if changed:
             git(place, "add", "-A")
+            with self._lock:
+                self._commits[w.lane] = {
+                    **record,
+                    "parent": git(place, "rev-parse", "HEAD").strip(),
+                    "tree": git(place, "write-tree").strip(),
+                }
+                self._journal_spend()
             git(place, "commit", "-q", "-m", f"team flow: {node.id}, visit {visit}")
         tip = self._revision(w)
         require_candidate(place, w.branch, tip)
         if protected_changes(place, self.base, self.flow.protect, self.flow.checks, tip):
             raise ArenaError("the candidate changed protected acceptance files")
-        return len(changed) or int(tip != self._candidate_revs[w.lane])
+        count = len(changed) or int(tip != self._candidate_revs[w.lane])
+        if count:
+            with self._lock:
+                w.tip = tip
+                self._commits[w.lane] = {**record, "revision": tip}
+                self._journal_spend()
+        return count
 
     def _independent(self, w: Walker, node: Node, model: tuple[str, str], log: EventLog) -> None:
         """Say so when whoever judges the work is from the provider that built some of it.
@@ -1785,6 +2049,21 @@ class Engine:
         self, w: Walker, node: Node, visit: int, log: EventLog, place: Path, argv: tuple[str, ...]
     ) -> tuple[str, str]:
         """A command that must exit 0, run in the same sandbox as a build's checks."""
+        previous = self._checked.pop(w.lane, None)
+        if previous:
+            if (
+                previous["step"] != node.id
+                or previous["visit"] != visit
+                or previous["round"] != visit
+                or previous["command"] != shlex.join(argv)
+                or previous["revision"] != (self._candidate_revs[w.lane] if w.branch else "")
+                or previous["status"] not in ("PASS", "FAIL")
+            ):
+                raise ArenaError("The completed check does not match the interrupted step.")
+            if previous["status"] == "PASS":
+                return "pass", previous["detail"]
+            w.feedback = previous["feedback"]
+            return "fail", previous["detail"]
         job = BuildJob(
             repo=place,
             task="",
@@ -1848,11 +2127,7 @@ class Engine:
                 result = self._call(
                     w,
                     AgentSpec(
-                        agent_id=name
-                        if attempt == 1
-                        else f"{name}.again"
-                        if attempt == 2
-                        else f"{name}.try{attempt}",
+                        agent_id=_attempt_id(name, attempt),
                         provider=model[0],
                         model=model[1],
                         system=system + (f"\n\n{guidance}" if guidance else "") + note_hint,
@@ -1869,7 +2144,11 @@ class Engine:
                 if self._stopping(w):
                     return "stopped", ""
                 verdict = _read_verdict(result, allow_reply=has_new_notes)
-                if verdict is not None or attempt == tries or self._over():
+                if (
+                    verdict is not None
+                    or attempt == tries
+                    or (_attempt_id(name, attempt + 1) not in self._replies and self._over())
+                ):
                     break
                 why = result.error or "the reply was not the JSON that was asked for"
                 log.emit(
@@ -2033,6 +2312,7 @@ class Engine:
                 node.id,
                 status="held" if needs else "running",
                 branch=branch,
+                tip="" if needs else self.base,
                 said=trunk.said,
                 notes=list(trunk.notes),
                 part=_part_text(part) if part else "",
@@ -2110,6 +2390,7 @@ class Engine:
                     w.status, w.reason = "failed", f"what it needs does not go together: {clash}"
                     continue
                 w.based_on = {n.name or n.lane: self._revision(n) for n in needed}
+                w.tip = self._revision(w)
                 w.built_by = list(dict.fromkeys(m for n in needed for m in n.built_by))
                 w.status = "running"
                 short = ", ".join(f"{name} at {sha[:8]}" for name, sha in w.based_on.items())
@@ -2219,6 +2500,7 @@ class Engine:
                     outcome, detail = "error", clash
                     break
             carrier = Walker(MERGED, node.id, branch=branch, status="parked")
+            carrier.tip = self._revision(carrier)
             for take in takes:
                 self._inherit(carrier, self._current(take), take.judged)
                 carrier.built_by = list(dict.fromkeys([*carrier.built_by, *take.built_by]))
@@ -2281,9 +2563,12 @@ class Engine:
         """Each gate in the workflow and how it stands on what was delivered."""
         seen = self._current(self.walkers[TRUNK])
         if not self.result.get("winner"):
-            # Nothing was delivered. Say which gate stopped it, wherever it was judged.
+            # With one candidate its earlier tests still count even if review failed.
+            # Never combine passes from different candidates.
             for lane, walker in self.walkers.items():
-                if lane != TRUNK:
+                if lane != TRUNK and len(self.flow.lanes) == 1:
+                    seen.update(self._current(walker))
+                elif lane != TRUNK:
                     seen.update(
                         {gate: "fail" for gate, how in walker.gates.items() if how == "fail"}
                     )
@@ -2429,12 +2714,15 @@ class Engine:
         self._save({"state": state, "reason": reason})
         return {**outcome, "run_dir": str(self.run_dir), "answer": "" if branch else trunk.said}
 
-    def _save(self, ended: dict[str, Any] | None = None) -> None:
+    def _save(
+        self, ended: dict[str, Any] | None = None, *, event: dict[str, Any] | None = None
+    ) -> None:
         """The checkpoint: enough to carry the run on from the step it was at."""
         with self._lock:
             self.spent["seconds"] = round(self._elapsed(), 3)
             data = {
-                "version": 2,
+                "version": 3,
+                "unpublished": event,
                 "owner": os.getpid(),
                 "run": self.run_dir.name,
                 "spec": self.flow.spec,
@@ -2453,11 +2741,36 @@ class Engine:
                 "ended": ended,
             }
             self._write_state(data)
+            if event:
+                self.log.emit(RUN, "step_finished", **event)
 
     def _write_state(self, data: dict[str, Any]) -> None:
-        scratch = self.run_dir / (STATE_FILE + ".tmp")
-        scratch.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
-        os.replace(scratch, self.run_dir / STATE_FILE)
+        data.update(
+            updated=time.time(),
+            replies=self._replies,
+            claims=self._claims,
+            commits=self._commits,
+            active_notes={lane: notes for lane, notes in self._active_notes.items() if notes},
+        )
+        write_checkpoint(self.run_dir, data)
+
+
+def write_checkpoint(folder: Path, data: dict[str, Any]) -> None:
+    """Detect partial or out-of-band changes, including edits to a saved balance."""
+    data.pop("digest", None)
+    data["digest"] = approval(data, folder.name, None)
+    scratch = folder / (STATE_FILE + ".tmp")
+    scratch.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
+    os.replace(scratch, folder / STATE_FILE)
+
+
+def check_checkpoint(folder: Path, data: dict[str, Any]) -> None:
+    content = dict(data)
+    digest = content.pop("digest", None)
+    if data.get("run") != folder.name or digest != approval(content, folder.name, None):
+        raise ArenaError(
+            "The workflow checkpoint changed or lacks integrity evidence. Cannot resume."
+        )
 
 
 _GIT_IDENTITY = {
@@ -2466,6 +2779,12 @@ _GIT_IDENTITY = {
     "GIT_COMMITTER_NAME": os.environ.get("GIT_COMMITTER_NAME", "team flow"),
     "GIT_COMMITTER_EMAIL": os.environ.get("GIT_COMMITTER_EMAIL", "team-flow@localhost"),
 }
+
+
+def _attempt_id(name: str, attempt: int) -> str:
+    if attempt == 1:
+        return name
+    return f"{name}.again" if attempt == 2 else f"{name}.try{attempt}"
 
 
 def _renamed(spec: AgentSpec, agent_id: str) -> AgentSpec:
@@ -2709,6 +3028,8 @@ def execute(
             or (run_dir / STOP_FILE).exists()
         ):
             raise ArenaError("automatic recovery refused: ownership changed or the run stopped")
+        if saved is not None:
+            check_checkpoint(run_dir, saved)
         with EventLog(run_dir / EVENTS_FILE, listener) as log, _ends_on_terminate(run_dir):
             engine = Engine(
                 flow,
@@ -2762,7 +3083,9 @@ def run(
     if args.resume:
         run_dir = find_run(root, args.resume)
         saved = json.loads((run_dir / STATE_FILE).read_text(encoding="utf-8"))
-        assert saved is not None
+        if not isinstance(saved, dict):
+            raise ArenaError("Invalid workflow checkpoint.")
+        check_checkpoint(run_dir, saved)
         ended = (saved.get("ended") or {}).get("state")
         if ended in ("passed", "unverified"):
             raise ArenaError(f"{run_dir.name} finished ({ended}); there is nothing to carry on")

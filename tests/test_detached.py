@@ -173,7 +173,7 @@ def checkpoint(folder: Path, pid: int) -> None:
         "ended": None,
         "walkers": {"": {"status": "running", "cursor": "test"}},
     }
-    (folder / flow.STATE_FILE).write_text(json.dumps(data))
+    flow.write_checkpoint(folder, data)
     with EventLog(folder / EVENTS_FILE) as log:
         log.emit(RUN, "run_started", pid=os.getpid(), mode="flow")
 
