@@ -23,13 +23,15 @@ from __future__ import annotations
 import ast
 import json
 import shlex
-import subprocess
+import shutil
 from pathlib import Path
 from typing import Any
 
 from . import catalog, controls, launch, projects, registry, workflows
+from .ask import earlier_sessions
 from .build import WRITERS, BuildJob, parse_agent, preflight
 from .errors import ArenaError
+from .history import History
 from .swarm import parse_check
 
 STYLES = ("solo", "pair", "team")
@@ -64,14 +66,20 @@ def usual_model(provider: str) -> str:
 
 
 def can_import(python: str, module: str) -> bool:
-    """Does that interpreter have the module? Asked by running it, the only sure way."""
-    try:
-        done = subprocess.run(
-            [python, "-c", f"import {module}"], capture_output=True, timeout=15, check=False
-        )
-    except (OSError, subprocess.SubprocessError):
+    """Look for an installed package without executing a project's interpreter on preview."""
+    binary = shutil.which(python)
+    if not binary:
         return False
-    return done.returncode == 0
+    prefix = Path(binary).parent.parent
+    return any(
+        package.is_file()
+        for layout in (
+            "lib/python*/site-packages",
+            "lib/python*/dist-packages",
+            "Lib/site-packages",
+        )
+        for package in prefix.glob(f"{layout}/{module}/__init__.py")
+    )
 
 
 def _unittest_suite(path: Path, root: Path) -> bool:
@@ -114,23 +122,32 @@ def _python_tests(repo: Path) -> list[str]:
             return [f"tests={shlex.quote(python)} -m pytest -q"]
     # No pytest anywhere: the standard library's runner will do if the tests are written for it.
     roots = [repo / name for name in ("tests", "test") if (repo / name).is_dir()]
-    if len(roots) == 1 and not any(repo.glob("test_*.py")):
+    if len(roots) == 1 and not any(repo.glob("test_*.py")) and not any(repo.glob("*_test.py")):
         root = roots[0]
+        if any(not f.name.startswith("test") for f in root.rglob("*_test.py")):
+            return []  # unittest's default discovery would silently omit these tests
         files = list(root.rglob("test*.py"))
         if files and all(_unittest_suite(file, root) for file in files):
             return [f"tests={shlex.quote(interpreters[0])} -m unittest discover -s {root.name} -q"]
     return []
 
 
+def has_python_tests(repo: Path) -> bool:
+    patterns = ("test_*.py", "*_test.py")
+    return any(any(repo.glob(pattern)) for pattern in patterns) or any(
+        any((repo / folder).rglob(pattern)) for folder in ("test", "tests") for pattern in patterns
+    )
+
+
 def detect_checks(repo: Path) -> list[str]:
-    """The command that tests this project, if its files say what that is and it can be run."""
+    """Suggest commands from the project's files. Approval and actual checks come later."""
     config = ""
     for name in ("pyproject.toml", "setup.cfg", "tox.ini"):
         try:
             config += (repo / name).read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-    python_tests = any(repo.glob("test*/test_*.py")) or any(repo.glob("test_*.py"))
+    python_tests = has_python_tests(repo)
     if (repo / "pytest.ini").is_file() or (repo / "conftest.py").is_file() or "pytest" in config:
         python_tests = True
     if python_tests:
@@ -138,12 +155,22 @@ def detect_checks(repo: Path) -> list[str]:
         if found:
             return found
     try:
-        scripts = json.loads((repo / "package.json").read_text(encoding="utf-8")).get("scripts")
+        package = json.loads((repo / "package.json").read_text(encoding="utf-8"))
+        scripts = package.get("scripts")
     except (OSError, ValueError, AttributeError):
         scripts = None
     script = scripts.get("test") if isinstance(scripts, dict) else None
-    if isinstance(script, str) and script.strip() and "no test specified" not in script:
-        return ["tests=npm test --silent"]
+    if isinstance(script, str) and script.strip() and "no test specified" not in script.lower():
+        # Never interpolate arbitrary manifest text into the suggested command.
+        commands = {"npm": "npm test --silent", "pnpm": "pnpm test", "yarn": "yarn test"}
+        manager = str(package.get("packageManager") or "").partition("@")[0]
+        if not manager:
+            locks = {"npm": "package-lock.json", "pnpm": "pnpm-lock.yaml", "yarn": "yarn.lock"}
+            present = [name for name, lock in locks.items() if (repo / lock).is_file()]
+            if len(present) > 1:
+                return []
+            manager = present[0] if present else "npm"
+        return [f"tests={commands[manager]}"] if manager in commands else []
     if (repo / "go.mod").is_file():
         return ["tests=go test ./..."]
     if (repo / "Cargo.toml").is_file():
@@ -180,7 +207,10 @@ def _models(body: dict[str, Any]) -> list[str]:
     chosen = _split(body.get("models"))
     for model in chosen:
         parse_agent(model, "model", ("claude", "codex", "anthropic", "openai", "scripted"))
-    unique = list(dict.fromkeys(chosen)) or ready_models()
+    unique = list(dict.fromkeys(chosen))
+    if body.get("answer") is True and ("models" in body or body.get("continue")):
+        return unique
+    unique = unique or ready_models()
     rank = {name: place for place, name in enumerate(BUILD_FIRST)}
     return sorted(unique, key=lambda model: rank.get(_provider(model), len(rank)))
 
@@ -212,16 +242,31 @@ def _test_lines(value: object) -> list[str]:
     return [line for line in _lines(value) if line != UNTESTED]
 
 
-def _checks_for(root: Path, repo: Path, body: dict[str, Any]) -> tuple[list[str], str]:
-    """The checks to use and where they came from: the user, the last build here, the files."""
+def _checks_for(
+    root: Path, repo: Path, body: dict[str, Any], saved: dict[str, Any] | None = None
+) -> tuple[list[str], str]:
+    """Prefer explicit commands, then the last build in this checkout, then its files."""
     given = _test_lines(body.get("checks"))
     if given:
         return given, "your command"
-    for project in projects.load(root):
-        if project["path"] == str(repo) and (saved := _test_lines(project.get("checks"))):
-            return saved, "as in the last build here"
+    if saved is None:
+        saved = projects.settings_for(root, repo)
+    previous = _test_lines(saved.get("checks"))
+    if previous:
+        return previous, "as in the last build here"
     found = detect_checks(repo)
     return found, "found in the project" if found else "none"
+
+
+def _project_settings(
+    root: Path, repo: Path, body: dict[str, Any]
+) -> tuple[list[str], str, list[str]]:
+    """Select commands and protection from the same checkout snapshot."""
+    saved = projects.settings_for(root, repo)
+    value = body.get("protect", saved.get("protect", []))
+    protect = _lines(value) if isinstance(value, list) else str(value or "").split()
+    checks, source = _checks_for(root, repo, body, saved)
+    return checks, source, protect
 
 
 def prepare_workflow(root: Path, body: dict[str, Any]) -> dict[str, Any]:
@@ -236,8 +281,12 @@ def prepare_workflow(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         checks = []
         if any(n.get("command") == "$checks" for n in spec["nodes"]):
             checks = _test_lines(body.get("checks"))
-            if not checks and repo:
-                checks, _ = _checks_for(root, Path(repo).expanduser().resolve(), body)
+            if repo:
+                chosen = Path(repo).expanduser().resolve()
+                top = projects.repository_root(chosen) or chosen
+                checks, _, protect = _project_settings(root, top, body)
+                if protect:
+                    spec["protect"] = protect
             if not checks:
                 raise ArenaError("give this project a check written as name=command")
             for line in checks:
@@ -313,7 +362,7 @@ def _build(root: Path, body: dict[str, Any], text: str, models: list[str]) -> di
     if "review" in body:
         reviewers = _split(body["review"])
 
-    checks, source = _checks_for(root, repo, body)
+    checks, source, protect = _project_settings(root, repo, body)
     untested = bool(body.get("untested")) and not checks
     problems: list[str] = []
     if not text:
@@ -324,10 +373,9 @@ def _build(root: Path, body: dict[str, Any], text: str, models: list[str]) -> di
             "give a test command."
         )
     elif not checks and not untested:
-        python_tests = any(repo.glob("test*/test_*.py")) or any(repo.glob("test_*.py"))
+        python_tests = has_python_tests(repo)
         why = (
-            "This project has Python tests, but neither its own .venv nor python3 has pytest, "
-            "so they cannot be run from here."
+            "No Python test runner was detected. The tests cannot be run from here yet."
             if python_tests
             else "No test command was found for this project."
         )
@@ -373,7 +421,7 @@ def _build(root: Path, body: dict[str, Any], text: str, models: list[str]) -> di
         "builders": len(builders),
         "rounds": rounds,
         "checks": "\n".join(checks or [UNTESTED]),
-        "protect": str(body.get("protect") or ""),
+        "protect": protect,
     }
     if isinstance(body.get("efforts"), dict) and body["efforts"]:
         # Effort for a seat where it differs from the rest: plan, review, b1, b2, ...
@@ -396,7 +444,8 @@ def _build(root: Path, body: dict[str, Any], text: str, models: list[str]) -> di
 def _answer(body: dict[str, Any], text: str, models: list[str]) -> dict[str, Any]:
     style = _style(body, models)
     problems = [] if text else ["Say what you want done."]
-    models = sorted(models, key=lambda model: _provider(model) != "claude")  # Claude leads
+    if body.get("answer") is not True:
+        models = sorted(models, key=lambda model: _provider(model) != "claude")  # Claude leads
     if style == "team":  # a lead, and workers that take the models in turn
         lead, workers = models[0], ",".join(models)
         # Customize: either may be named outright.
@@ -451,16 +500,61 @@ def _answer(body: dict[str, Any], text: str, models: list[str]) -> dict[str, Any
     }
 
 
+def _chat(root: Path, body: dict[str, Any], text: str, models: list[str]) -> dict[str, Any]:
+    """Ask with read tools. A continuation must use the same project and saved sessions."""
+    from . import intent
+
+    if body.get("team") == "team":
+        raise ArenaError("A project question can ask individual models. Use Advanced for a swarm.")
+    if body.get("limits"):
+        raise ArenaError("Choose a workflow in Advanced to set limits on a read-only answer.")
+    cwd = str(body.get("cwd") or body.get("repo") or "").strip()
+    previous = str(body.get("continue") or "")
+    if cwd:
+        folder = Path(cwd).expanduser().resolve()
+        top = projects.repository_root(folder)
+        if not folder.is_dir() or (top is None and not previous):
+            raise ArenaError("Select a Git project for this question or choose no project.")
+        cwd = str(folder if previous else top)
+    if previous:
+        run = History(root).get(previous)
+        if not run or run["mode"] != "ask" or run["state"] == "running":
+            raise ArenaError("Choose a finished conversation to continue.")
+        original = (run["project"] or {}).get("path", "")
+        if original != cwd:
+            raise ArenaError("Continue in the original project or start a new conversation.")
+        _, sessions = earlier_sessions(root, str(root / previous))
+        if "models" not in body:
+            models = run["models"]
+    options = controls.answer_controls(text, models)
+    models = options.restricted or models
+    if previous and (not models or any(model not in sessions for model in models)):
+        raise ArenaError("The selected model kept no session. Start a new conversation.")
+    team = body.get("team")
+    if not team or team == "auto":
+        team = "pair" if previous else "solo"
+    plan = _answer({**body, "team": team}, text, models)
+    if "calls" in options.limits and plan["calls"] > options.limits["calls"]:
+        raise ArenaError("The selected models exceed your call limit. Ask fewer models.")
+    if cwd:
+        plan["request"]["cwd"] = cwd
+    if body.get("effort"):
+        plan["request"]["effort"] = str(body["effort"])
+    return intent.bind_proposal({**plan, "models": models, "ready": not plan["problems"]})
+
+
 def propose(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     """The workflow that fits this request, ready to start or to adjust."""
     from . import intent
 
     text = str(body.get("text") or "").strip()
     models = _models(body)
-    if not models:
+    if not models and not (body.get("answer") is True and body.get("continue")):
         raise ArenaError(
             "No model is ready on this Mac. Install and sign in to Claude Code or Codex first."
         )
+    if body.get("answer") is True:
+        return _chat(root, body, text, models)
     with_repo = bool(str(body.get("repo") or "").strip())
     if with_repo and (body.get("limits") or controls.parse(text, models).explicit):
         decision = intent._engineering_proposal(root, text, body["repo"], models, settings=body)

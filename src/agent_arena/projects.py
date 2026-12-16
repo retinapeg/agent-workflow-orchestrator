@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .build import destination
 from .errors import ArenaError
 
 STORE = "_projects.json"
@@ -90,6 +91,23 @@ def remove(root: Path, path: str) -> None:
     _save(root, [item for item in load(root) if item["path"] != path])
 
 
+def _same_checkout(project: dict[str, Any], repo: Path) -> bool:
+    """Older settings have a path. New ones also identify the checkout at that path."""
+    if not project.get("checkout"):
+        return True
+    try:
+        return bool(project["checkout"] == destination(repo)["checkout"])
+    except (OSError, ArenaError):
+        return False
+
+
+def settings_for(root: Path, repo: Path) -> dict[str, Any]:
+    project = next((item for item in load(root) if item["path"] == str(repo)), {})
+    if not _same_checkout(project, repo):
+        return {}
+    return {key: project[key] for key in SETTINGS if key in project}
+
+
 def remember(root: Path, repo: str, settings: dict[str, Any]) -> None:
     """Keep what a build in ``repo`` was started with, so the form can offer it next time."""
     top = repository_root(Path(repo).expanduser())
@@ -97,9 +115,16 @@ def remember(root: Path, repo: str, settings: dict[str, Any]) -> None:
         return
     # Exactly what was used, empty fields included: "no reviewer" is a choice to remember too.
     kept = {key: settings[key] for key in SETTINGS if settings.get(key) is not None}
+    try:
+        kept["checkout"] = destination(top)["checkout"]
+    except (OSError, ArenaError):
+        return  # the project disappeared after the launch
     saved = load(root)
     for item in saved:
         if item["path"] == str(top):
+            if item.get("checkout", kept["checkout"]) != kept["checkout"]:
+                for key in SETTINGS:
+                    item.pop(key, None)
             item.update(kept)
             break
     else:
@@ -142,6 +167,10 @@ def listing(root: Path, runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Saved projects first, then repositories only known from past builds; newest work first."""
     projects: dict[str, dict[str, Any]] = {}
     for item in load(root):
+        if not _same_checkout(item, Path(item["path"])):
+            for key in SETTINGS:
+                item.pop(key, None)
+        item.pop("checkout", None)
         projects[item["path"]] = {**item, "saved": True, "runs": 0, "last": None}
     for run in reversed(runs):  # oldest first, so `last` ends on the newest
         project = run.get("project")

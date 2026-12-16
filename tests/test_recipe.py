@@ -237,6 +237,30 @@ def test_unittest_mock_does_not_make_pytest_tests_discoverable_by_unittest(repo:
     assert recipe.detect_checks(repo) == []
 
 
+def test_node_commands_use_known_managers_and_decline_ambiguous_locks(tmp_path: Path) -> None:
+    package = tmp_path / "package.json"
+    package.write_text('{"scripts": {"test": "node --test"}}')
+    (tmp_path / "pnpm-lock.yaml").touch()
+    assert recipe.detect_checks(tmp_path) == ["tests=pnpm test"]
+    (tmp_path / "yarn.lock").touch()
+    assert recipe.detect_checks(tmp_path) == []
+    package.write_text('{"scripts": {"test": "node --test"}, "packageManager": "yarn@4"}')
+    assert recipe.detect_checks(tmp_path) == ["tests=yarn test"]
+    package.write_text('{"scripts": {"test": "node --test"}, "packageManager": "custom"}')
+    assert recipe.detect_checks(tmp_path) == []
+
+
+def test_nested_pytest_files_must_not_be_ignored_by_discovery(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    extra = repo / "tests" / "nested" / "example_test.py"
+    extra.parent.mkdir()
+    extra.write_text("def test_value(): assert True")
+    assert recipe.detect_checks(repo) == []
+    monkeypatch.setattr(recipe, "can_import", lambda python, module: True)
+    assert recipe.detect_checks(repo) == ["tests=python3 -m pytest -q"]
+
+
 def test_unittest_fallback_must_not_miss_part_of_a_suite(repo: Path) -> None:
     tests = repo / "tests"
     other = tests / "test_class.py"

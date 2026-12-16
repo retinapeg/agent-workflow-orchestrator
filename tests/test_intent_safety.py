@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from agent_arena import flow, intent, jobs, launch, recipe, watch, workflows
+from agent_arena import flow, intent, jobs, launch, projects, recipe, watch, workflows
 from agent_arena.agents import AgentResult, AgentSpec
 from agent_arena.errors import ArenaError
 from agent_arena.events import EventLog, read_events
@@ -24,6 +24,7 @@ from agent_arena.runs import EVENTS_FILE, post
 from .conftest import git
 
 PAGE = {"X-Team-Watch": "1", "Content-Type": "application/json"}
+CHAT_MODELS = ["codex:fixture", "claude:fixture"]
 
 
 def _recording_provider(records: list[AgentSpec]):
@@ -119,6 +120,390 @@ def _http_post(url: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
             return resp.status, json.loads(resp.read())
     except urllib.error.HTTPError as err:
         return err.code, json.loads(err.read())
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "How does this API work?",
+        "Explain app.py.",
+        "Why does the parser reject dates?",
+        "Review this project without making changes.",
+        "How would I fix app.py?",
+        "Please do not edit files. Explain what this class does.",
+        "Show me how to implement a parser, read-only.",
+        "Don't fix app.py. What is wrong with it?",
+        "Can you explain how to add a CLI flag?",
+        "Only show me how to update app.py.",
+        "I don't want to change app.py.",
+    ],
+)
+def test_conversational_project_questions_never_propose_a_writer(
+    tmp_path: Path, sample_repo: Path, text: str
+) -> None:
+    repo = str(sample_repo)
+    body = {"conversational": True, "text": text, "models": CHAT_MODELS}
+    for explicit in (False, True):
+        decision = intent.resolve(
+            tmp_path, {**body, "draft": {"repo": repo, "repo_explicit": explicit}}
+        )
+        assert decision["intent"] == "task" and decision["answer"] is True
+        assert decision["cwd"] == decision["repo"] == repo
+        assert "spec" not in decision
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Add a dark mode toggle.",
+        "Can you add a button to the homepage?",
+        "Please update the download flow.",
+        "Change number() to return 42.",
+        "Remove the redundant menu item.",
+        "Fix app.py, but don't change the tests.",
+        "Implement a read-only view.",
+        "Create a GitHub Actions workflow for linting.",
+        "Create a flow chart in README.md.",
+    ],
+)
+def test_conversational_changes_propose_checked_work_or_ask_for_a_project(
+    tmp_path: Path, sample_repo: Path, text: str
+) -> None:
+    body = {"conversational": True, "text": text, "models": CHAT_MODELS}
+    unresolved = intent.resolve(tmp_path, body)
+    assert unresolved["intent"] == "engineering" and unresolved["question"]
+    assert not unresolved["repo"]
+    draft = {"repo": str(sample_repo), "checks": ["unit=make test", "lint=make lint"]}
+    result = intent.resolve(tmp_path, {**body, "draft": draft})
+    assert result["intent"] == "engineering"
+    assert result["spec"]["task"] == text
+    steps = result["spec"]["nodes"]
+    assert [n["command"] for n in steps if n["kind"] == "check"] == ["make test", "make lint"]
+    assert [n["model"] for n in steps if n["kind"] in ("build", "review")] == CHAT_MODELS
+    assert result["spec"]["limits"]["calls"] and result["spec"]["limits"]["minutes"]
+
+
+def test_conversation_respects_intent_boundaries_and_existing_workflows(
+    tmp_path: Path, sample_repo: Path
+) -> None:
+    draft: dict[str, Any] = {"repo": str(sample_repo)}
+    body = {"conversational": True, "models": CHAT_MODELS, "draft": draft}
+
+    def decide(text: str) -> dict[str, Any]:
+        return intent.resolve(tmp_path, {**body, "text": text})
+
+    assert decide("Fix it.")["intent"] == "clarify"
+    assert decide("Test whether the swarm interface works.")["intent"] == "diagnostics"
+    assert decide("Why did the last build fail?")["intent"] == "conversation"
+    assert decide("What is the capital of Italy?")["detached_repo"] == draft["repo"]
+    assert decide("Add a menu. Limit to 3 calls and 5 calls.")["intent"] == "clarify"
+    for workflow in (
+        "Create a verified workflow. Use Claude only.",
+        "Design a workflow with three independent researchers. Do not use Codex.",
+    ):
+        creation = decide(workflow)
+        assert creation["intent"] == "create"
+        for node in creation["spec"]["nodes"]:
+            if "model" in node:
+                assert {node["model"], *node.get("workers", [])} == {CHAT_MODELS[1]}
+    plan = decide("Add a menu. No retries. Use at most 3 calls and 7 minutes.")
+    limits = plan["spec"]["limits"]
+    assert (limits["calls"], limits["minutes"], limits["retries"]) == (3, 7, 0)
+    draft["flow"] = {"spec": plan["spec"], "mode": "engineering"}
+    assert decide("Do not remove the review.")["spec"] == plan["spec"]
+    for question in ("Don't edit anything, just explain app.py.", "How does app.py work?"):
+        direct = decide(question)
+        assert direct["intent"] == "task" and direct["answer"] is True and "spec" not in direct
+    draft["flow"] = {
+        "saved": "parser",
+        "spec": {
+            "nodes": [
+                {
+                    "id": "solve",
+                    "kind": "agent",
+                    "model": CHAT_MODELS[0],
+                    "instructions": "Solve x-1=0",
+                }
+            ],
+            "edges": [],
+        },
+    }
+    assert decide("Explain app.py.")["intent"] == "conflict"
+    advanced = intent.resolve(
+        tmp_path, {"text": "Add a menu.", "models": CHAT_MODELS, "draft": {"repo": draft["repo"]}}
+    )
+    assert advanced["intent"] == "task" and "answer" not in advanced
+
+
+def test_questions_keep_named_models_and_refuse_unsupported_spending_controls(
+    tmp_path: Path, sample_repo: Path
+) -> None:
+    body = {
+        "models": CHAT_MODELS,
+        "conversational": True,
+        "draft": {"repo": str(sample_repo), "repo_explicit": True},
+    }
+    question = "Ask Claude to explain app.py. At most one call."
+    decision = intent.resolve(tmp_path, {**body, "text": question})
+    assert decision["answer"] and decision["models"] == [CHAT_MODELS[1]]
+    request = {"answer": True, "text": question, "models": CHAT_MODELS}
+    no_models = {"models": [], "text": "Explain app.py."}
+    assert intent.resolve(tmp_path, {**body, **no_models})["intent"] == "clarify"
+    with pytest.raises(ArenaError, match="No model"):
+        recipe.propose(tmp_path, {**request, **no_models})
+    plan = recipe.propose(tmp_path, request)
+    assert plan["request"]["agents"] == CHAT_MODELS[1]
+    for avoid in ("Don't ask Codex.", "Do not call Codex.", "Don't use Codex."):
+        answer = {**request, "text": f"{avoid} Explain app.py."}
+        assert recipe.propose(tmp_path, answer)["request"]["agents"] == CHAT_MODELS[1]
+    for words in (
+        "Explain app.py. No model calls.",
+        "Explain app.py. Spend at most $0.40.",
+        "Explain app.py. Limit to 2 minutes.",
+        "Ask Gemini to explain app.py.",
+        "Explain app.py. Zero API model calls.",
+        "Don't use Claude or Codex. Explain app.py.",
+        "No live model calls. Explain this project.",
+        "Explain this project but do not use live providers.",
+        "Explain app.py for $1 max.",
+        "Explain app.py. USD 0.",
+        "Explain app.py with Codex and Claude.",
+    ):
+        clarify = intent.resolve(tmp_path, {**body, "text": words})
+        assert clarify["intent"] == "clarify" and not clarify["mutate_draft"]
+        with pytest.raises(ArenaError):
+            recipe.propose(tmp_path, {**request, "text": words})
+    with pytest.raises(ArenaError, match="call limit"):
+        recipe.propose(tmp_path, {**request, "team": "pair", "text": "Explain. At most one call."})
+    math = intent.resolve(tmp_path, {**body, "text": "What is $5 plus $7?"})
+    assert math["intent"] == "task" and math["answer"] is True
+
+
+def test_chat_scope_for_evidence_questions_and_explicit_changes(
+    tmp_path: Path, sample_repo: Path
+) -> None:
+    root = tmp_path / "runs"
+    repo = str(sample_repo)
+    with EventLog(root / "first" / EVENTS_FILE) as log:
+        log.emit("run", "run_started", mode="flow", task="Fix app.py.", repo=repo)
+        log.emit("one", "agent_finished", ok=True, cost_usd="0", calls=[{}])
+        log.emit("two", "agent_finished", ok=True, cost_usd=None, calls=[{}])
+        log.emit("run", "check", name="tests", status="PASS")
+        log.emit("run", "run_finished", ok=True, state="passed")
+    with EventLog(root / "second" / EVENTS_FILE) as log:
+        log.emit("run", "run_started", mode="flow", task="Unrelated", repo=str(tmp_path))
+        log.emit("run", "check", name="private", status="FAIL")
+        log.emit("run", "run_finished", ok=False, state="failed")
+    body = {"conversational": True, "models": CHAT_MODELS, "draft": {"repo": repo}}
+    for words in ("Why did the last check fail?", "What changed?"):
+        result = intent.resolve(root, {**body, "text": words})
+        assert result["run"] == "first" and "private" not in result["answer"]
+    cost = intent.resolve(root, {**body, "text": "How much did this cost?"})
+    assert "cost unknown" in cost["answer"] and "$0" not in cost["answer"]
+    usage = intent.resolve(root, {**body, "text": "What was the usage?"})
+    assert "2 model call(s)" in usage["answer"] and "cost unknown" in usage["answer"]
+    inquiry = intent.resolve(root, {**body, "text": "Explain the tests in this repo."})
+    assert inquiry["intent"] == "task" and inquiry["answer"] is True and inquiry["cwd"] == repo
+    missing = intent.resolve(root, {**body, "text": "What changed?", "selected_run": "gone"})
+    assert missing["intent"] == "clarify"
+    change = intent.resolve(
+        root,
+        {
+            **body,
+            "room": {"kind": "run", "name": "first"},
+            "draft": {"repo": str(tmp_path), "checks": ["stale=make stale"]},
+            "text": "Add a button. Don't split the task.",
+        },
+    )
+    assert change["intent"] == "engineering" and change["repo"] == repo
+    build = next(n for n in change["spec"]["nodes"] if n["kind"] == "build")
+    assert not build.get("split") and build.get("takes", 1) == 1
+    assert "stale" not in str(change["spec"])
+
+
+def test_read_only_proposal_binds_question_project_models_and_continuation(
+    api_server: tuple[str, Path], sample_repo: Path, offline_cli: None
+) -> None:
+    url, root = api_server
+    repo = str(sample_repo)
+    status, added = _http_post(
+        url + "/api/projects", {"action": "add", "path": str(sample_repo / "tests")}
+    )
+    assert status == 200 and added["path"] == repo
+    question = {"text": "Explain app.py.", "models": CHAT_MODELS, "answer": True, "cwd": repo}
+    status, first = _http_post(url + "/api/propose", question)
+    assert status == 200 and first["ready"] and first["calls"] == 1
+    request = first["request"]
+    assert request["mode"] == "ask" and request["cwd"] == repo
+    assert request["revision"] == first["revision"]
+    assert request["repo_head"] == git(sample_repo, "rev-parse", "HEAD")
+    assert "--cwd" in launch.command(root, request, root / "question.md")
+    assert not History(root).runs()
+    previous = "previous"
+    with EventLog(root / previous / EVENTS_FILE) as log:
+        log.emit("run", "run_started", mode="ask", question="Explain app.py.", cwd=repo)
+        for model in CHAT_MODELS:
+            provider, _, name = model.partition(":")
+            log.emit(provider, "agent_started", provider=provider, model=name)
+            log.emit(provider, "agent_finished", ok=True, session="local-fixture")
+        log.emit("run", "run_finished", ok=True)
+    room = {"kind": "run", "name": previous}
+    entry = {"room": room, "conversational": True, "models": CHAT_MODELS}
+    reply = intent.resolve(root, {**entry, "text": "Can you give an example?"})
+    assert reply["intent"] == "conversation" and reply["answer"] and reply["offer_continuation"]
+    assert not reply["mutate_draft"]
+    for new_task in ("Can you fix app.py?", "Add a button."):
+        change = intent.resolve(root, {**entry, "text": new_task})
+        assert change["intent"] == "engineering" and change["repo"] == repo
+    for question_text in (
+        "How much did this cost?",
+        "What did that cost?",
+        "What was the cost?",
+        "How many calls did you make?",
+        "Show me the last run.",
+    ):
+        evidence = intent.resolve(root, {**entry, "text": question_text})
+        assert evidence["intent"] == "conversation" and not evidence.get("offer_continuation")
+    denied = intent.resolve(root, {**entry, "text": "What else? Limit to $0.20."})
+    assert denied["intent"] == "clarify" and not denied["mutate_draft"]
+    follow = {**question, "text": "Why?", "team": "pair", "continue": previous}
+    status, only = _http_post(
+        url + "/api/propose",
+        {"answer": True, "text": "Continue with Claude only.", "continue": previous, "cwd": repo},
+    )
+    assert status == 200 and only["request"]["agents"] == CHAT_MODELS[1]
+    status, second = _http_post(url + "/api/propose", follow)
+    assert status == 200 and second["ready"] and second["calls"] == 2
+    request = second["request"]
+    assert request["agents"].split() == CHAT_MODELS
+    assert request["continue"] == previous and request["cwd"] == repo
+    assert "local-fixture" not in json.dumps(second)
+    launch.check(root, request)
+    for key, value in (("cwd", ""), ("continue", ""), ("text", "Changed"), ("agents", "codex:f")):
+        with pytest.raises(ArenaError, match="Stale|moved"):
+            launch.check(root, {**request, key: value})
+    with EventLog(root / "later" / EVENTS_FILE) as log:
+        log.emit("run", "run_started", mode="ask", cwd=repo, continues=previous, question="Why?")
+        log.emit("run", "run_finished", ok=True)
+    later = History(root).get("later")
+    assert later and later["continues"] == previous and later["project"]["path"] == repo
+    for invalid in (
+        {"continue": "../previous"},
+        {"continue": "later"},
+        {"models": ["codex:other"]},
+        {"cwd": str(sample_repo.parent)},
+        {"team": "team"},
+    ):
+        status, denied = _http_post(url + "/api/propose", {**follow, **invalid})
+        assert status == 400 or not denied["ready"]
+    git(sample_repo, "checkout", "-qb", "other")
+    with pytest.raises(ArenaError, match="Stale|branch"):
+        launch.check(root, request)
+    assert not (root / launch.INBOX).exists()
+
+
+def test_preview_never_executes_a_project_interpreter(sample_repo: Path) -> None:
+    marker = sample_repo / "started"
+    interpreter = sample_repo / ".venv" / "bin" / "python"
+    interpreter.parent.mkdir(parents=True)
+    interpreter.write_text('#!/bin/sh\ntouch "$(dirname "$0")/../../started"\n')
+    interpreter.chmod(0o755)
+    package = sample_repo / ".venv" / "lib" / "python3.13" / "site-packages" / "pytest"
+    package.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    assert recipe.detect_checks(sample_repo) == [f"tests={interpreter} -m pytest -q"]
+    assert not marker.exists()
+
+
+def test_engineering_remembers_checks_and_protection_only_for_the_approved_project(
+    api_server: tuple[str, Path], sample_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url, root = api_server
+    body = {
+        "text": "Update the calendar.",
+        "models": CHAT_MODELS,
+        "conversational": True,
+    }
+    draft = {
+        "repo": str(sample_repo),
+        "checks": ["unit=make test", "lint=make lint"],
+        "protect": ["support/*", "test data/*.csv"],
+    }
+    ready = intent.resolve(root, {**body, "draft": draft})
+    assert projects.load(root) == []  # discovery never saves a draft
+    checked = ready["checked"]
+    request = {
+        "mode": "flow",
+        "repo": str(sample_repo),
+        "spec": ready["spec"],
+        "text": body["text"],
+        "repo_head": checked["repo_head"],
+        "revision": checked["revision"],
+    }
+    monkeypatch.setattr(jobs, "ensure_worker", lambda root: None)
+    status, _ = _http_post(url + "/api/queue", {"action": "add", "request": request})
+    assert status == 200
+    for path in (sample_repo, sample_repo / "tests"):
+        proposed = intent.resolve(root, {**body, "draft": {"repo": str(path)}})
+        assert proposed["checks"]["lines"] == draft["checks"]
+        assert proposed["spec"]["protect"] == draft["protect"]
+    edited = {"repo": str(sample_repo), "checks": ["other=make check"], "protect": []}
+    override = intent.resolve(root, {**body, "draft": edited})
+    assert override["checks"]["lines"] == edited["checks"] and not override["spec"].get("protect")
+
+    # A different Git checkout can later occupy the same folder.
+    sample_repo.rename(sample_repo.with_name("old"))
+    sample_repo.mkdir()
+    (sample_repo / "go.mod").touch()
+    git(sample_repo, "init", "-q", "-b", "main")
+    git(sample_repo, "add", "go.mod")
+    git(sample_repo, "commit", "-qm", "replacement")
+    other = intent.resolve(root, {**body, "draft": {"repo": str(sample_repo)}})
+    assert other["checks"]["lines"] == ["tests=go test ./..."]
+    assert not other["spec"].get("protect")
+    assert "checks" not in projects.listing(root, [])[0]
+
+
+def test_read_only_draft_cannot_gain_a_writer_from_a_limit_edit(
+    tmp_path: Path, sample_repo: Path
+) -> None:
+    repo = str(sample_repo)
+    question = "Explain app.py."
+    plan = recipe.propose(
+        tmp_path, {"text": question, "answer": True, "cwd": repo, "models": CHAT_MODELS}
+    )
+    response = intent.resolve(
+        tmp_path,
+        {
+            "text": "At most 2 calls.",
+            "models": CHAT_MODELS,
+            "conversational": True,
+            "draft": {"text": question, "repo": repo, "proposal": plan},
+        },
+    )
+    assert response["intent"] == "modify"
+    spec = response["spec"]
+    assert spec["repo"] == repo and spec["task"] == question
+    answer, deliver = spec["nodes"]
+    assert answer["kind"] == "agent" and answer["model"] == CHAT_MODELS[0]
+    assert answer.get("access", "read") == "read" and deliver["kind"] == "deliver"
+    assert spec["limits"]["calls"] == 2
+    for extra in ({"continue": "prior"}, {"agents": " ".join(CHAT_MODELS)}):
+        draft = {
+            "text": question,
+            "repo": repo,
+            "proposal": {"request": {**plan["request"], **extra}},
+        }
+        refused = intent.resolve(
+            tmp_path,
+            {
+                "text": "At most 2 calls.",
+                "models": CHAT_MODELS,
+                "conversational": True,
+                "draft": draft,
+            },
+        )
+        assert refused["intent"] == "clarify" and not refused["mutate_draft"]
 
 
 def test_saved_swarm_conflicting_algebra_role_is_flagged_and_blocked_before_dispatch(

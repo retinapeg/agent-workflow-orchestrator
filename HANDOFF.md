@@ -63,6 +63,13 @@ after the repair commit and a fresh Stage server resumes it. The reviewer compar
 $0.30 ceiling. The exercise refuses the failed SHA, accepts the verified one and
 reruns all four tests in the destination. It uses no live allowance.
 
+**Conversational requests.** With `conversational: true`, `/api/intent` routes code changes
+to checked Engineering and project questions to a read-only proposal. Run evidence stays
+local. A continued answer requires a saved session in the original project and a fresh
+approval. Offline tests cover revision binding and static test discovery without running
+project interpreters. Engineering reuses approved checks and protected paths per checkout.
+Review custom commands and older path-only settings before approval.
+
 **Historical review.** The [audit](docs/AUDIT.md) covers `8ceb07cb` against baseline
 `c60a3737`. The separate interrupted snapshot `e5d56dc0` is archived.
 

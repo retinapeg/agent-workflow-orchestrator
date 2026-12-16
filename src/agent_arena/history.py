@@ -89,6 +89,7 @@ class Summary:
         self.ended: dict[str, Any] | None = None
         self.can_pause = False
         self.project: dict[str, str] | None = None
+        self.continues: str | None = None
         self.branch = ""
         self.base = ""
         self.checks: dict[str, str] = {}
@@ -141,8 +142,12 @@ class Summary:
         pid = event.get("pid")
         self.pid = pid if isinstance(pid, int) and not isinstance(pid, bool) else None
         self.title = _title(event.get("question") or event.get("task")) or self.title
-        if event.get("repo"):
-            repo = str(event["repo"])
+        path = event.get("repo")
+        if self.mode == "ask":
+            path = event.get("cwd") or path
+            self.continues = str(event.get("continues") or "") or None
+        if path:
+            repo = str(path)
             self.project = {"name": str(event.get("name") or Path(repo).name), "path": repo}
         self.branch = str(event.get("branch") or "")
         self.base = str(event.get("base") or "")
@@ -261,6 +266,7 @@ class Summary:
             "checks": dict(self.checks),
             "preview": self.preview,
             "project": self.project,
+            "continues": self.continues,
             "branch": str((ended or {}).get("branch") or self.branch),
             "base": self.base,
             "revision": str((ended or {}).get("revision") or ""),

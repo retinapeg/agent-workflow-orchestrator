@@ -38,13 +38,23 @@ _NUMBERS = {
 }
 _NUMBER = r"(?:-?\d+(?:\.\d+)?|" + "|".join(_NUMBERS) + ")"
 _PROVIDER = r"(?:claude|codex|gemini|anthropic|openai)(?::[\w.+-]*[\w-])?"
+_PROVIDERS = rf"{_PROVIDER}\b(?:\s*(?:,\s*(?:or|and)?|\bor\b|\band\b)\s*{_PROVIDER}\b)*"
+_EXCLUDED = re.compile(
+    rf"\b(?:(?:do not|don't|never|must not)\s+(?:use|ask|call)|without|no|avoid|exclude)\s+"
+    rf"({_PROVIDERS})"
+)
+_NO_CALLS = re.compile(
+    r"\b(?:(?:do not|don't|never)\s+(?:call|ask|use)|without(?: using)?|no|zero|0)\s+"
+    r"(?:(?:any|a|an|live|paid|external|api|model|agent|provider)\s+)*"
+    r"(?:models?|providers?|calls?)\b(?!\s+retr(?:y|ies)\b)"
+)
 _ROLES = {
     "build": r"(?:implementation|implement(?:er|ing|s)?|build(?:er|ing|s)?|coding|writer|fix)",
     "review": r"(?:review(?:er|ing|ed|s)?|verification|verify|verifier|judge)",
     "plan": r"(?:plan(?:ner|ning|s)?)",
 }
 _UNITS = {
-    "calls": r"(?:(?:total|agent|model|provider|api)\s+)*calls?",
+    "calls": r"(?:(?:total|live|paid|external|agent|model|provider|api)\s+)*calls?",
     "minutes": r"(?:minutes?|mins?)",
     "hours": r"(?:hours?|hrs?)",
     "retries": r"(?:(?:agent|provider|model)\s+)?retr(?:y|ies)",
@@ -175,6 +185,8 @@ def parse(text: str, models: list[str]) -> Controls:
     """Parse explicit units and role assignments, keeping provider retries separate from repairs."""
     low = text.lower().replace("’", "'").replace("claude code", "claude")
     choices = Controls()
+    if _NO_CALLS.search(low):
+        raise Clarify("The proposed work would use a model. Keep it as a preview?")
     for key, unit in _UNITS.items():
         amounts = re.findall(rf"(?<![\w.-])({_NUMBER})[\s-]*{unit}\b", low)
         amounts += re.findall(
@@ -216,9 +228,8 @@ def parse(text: str, models: list[str]) -> Controls:
     def matches(model: str, name: str) -> bool:
         return name in (model.lower(), model.partition(":")[0].lower())
 
-    exclude = rf"\b(?:(?:do not|don't|never)\s+use|without|no|avoid)\s+({_PROVIDER})\b"
-    blocked = re.findall(exclude, low)
-    low = re.sub(exclude, "", low)
+    blocked = [name for group in _EXCLUDED.findall(low) for name in re.findall(_PROVIDER, group)]
+    low = _EXCLUDED.sub("", low)
     only = _one(
         set(
             re.findall(rf"\bonly\s+({_PROVIDER})\b", low)
@@ -294,4 +305,40 @@ def parse(text: str, models: list[str]) -> Controls:
             )
         if negative or required:
             setattr(choices, role, bool(required))
+    return choices
+
+
+def answer_controls(text: str, models: list[str]) -> Controls:
+    """A direct answer has no workflow budget. Never discard a requested cap or provider."""
+    low = text.lower().replace("’", "'").replace("claude code", "claude")
+    if _NO_CALLS.search(low):
+        raise Clarify("This question would use a model. Keep it as a preview?")
+    # Avoid treating dollar amounts inside ordinary maths and pricing questions as caps.
+    if not re.search(
+        rf"\b{_PROVIDER}\b|\b(?:budget|spend|limit|cap|at most|up to|maximum|no more than|"
+        rf"under|within|do not exceed|retries|max|usd)\b|for\s*\$|\$\s*0(?:\.0+)?(?![\d.])|"
+        rf"\b{_NUMBER}[\s-]*(?:{_UNITS['calls']}|minutes?|hours?)\b",
+        low,
+    ):
+        return Controls()
+    choices = parse(text, models)
+    if choices.limits.keys() - {"calls", "retries"} or choices.limits.get("retries"):
+        raise Clarify(
+            "A direct answer cannot enforce that limit. Use a read-only workflow in Advanced?"
+        )
+    allowed = choices.restricted or models
+    # The control parser handles builder, planner and reviewer roles. A direct question
+    # can also name the answering model, for example "Ask Claude to explain app.py".
+    positive = _EXCLUDED.sub("", low)
+    groups = re.findall(rf"\b(?:ask|use|using|have|with)\s+(?:only\s+)?({_PROVIDERS})", positive)
+    named = [name for group in groups for name in re.findall(_PROVIDER, group)]
+    named += re.findall(rf"^(?:please\s+)?({_PROVIDER})\s*[:,]", low)
+    if named:
+        name = _one(set(named), "answering model")
+        selected = next(
+            (m for m in allowed if name in (m.lower(), m.partition(":")[0].lower())), None
+        )
+        if not selected:
+            raise Clarify("That model is unavailable for this question. Which model may answer?")
+        choices.restricted = [selected]
     return choices

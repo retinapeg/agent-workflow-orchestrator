@@ -74,7 +74,7 @@ from . import (
 )
 from . import context as shared
 from .agents import PROVIDERS
-from .build import EFFORTS, MAX_NOTE_CHARS, parse_agent
+from .build import EFFORTS, MAX_NOTE_CHARS, is_test, parse_agent
 from .errors import ArenaError
 from .history import History
 from .runs import (
@@ -344,7 +344,25 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
     def started(body: dict[str, Any]) -> None:
         """A build was started or queued: keep its settings with its project."""
         if body.get("mode") == "build" and isinstance(body.get("repo"), str):
-            projects.remember(root, body["repo"], launch.build_settings(body))
+            settings = launch.build_settings(body)
+            if isinstance(body.get("protect"), list):
+                settings["protect"] = body["protect"]  # retain spaces inside each pattern
+            projects.remember(root, body["repo"], settings)
+        if body.get("mode") == "flow":
+            spec = body["spec"]
+            repo = body.get("repo") or spec.get("repo")
+            if spec.get("name") != "Engineering" or not repo:
+                return
+            nodes = spec["nodes"]
+            checks = [
+                f"{step['id']}={step['command']}"
+                for step in nodes
+                if step["kind"] == "check" and is_test(step["id"], shlex.split(step["command"]))
+            ]
+            if checks and any(step["kind"] == "build" for step in nodes):
+                projects.remember(
+                    root, repo, {"checks": checks, "protect": spec.get("protect", [])}
+                )
 
     def start(body: dict[str, Any]) -> dict[str, Any]:
         key = str(body.get("launch_key") or body.get("revision") or "").strip()
@@ -409,12 +427,13 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
         else:
             raise ArenaError("unknown queue action")
 
-    def project_action(body: dict[str, Any]) -> None:
+    def project_action(body: dict[str, Any]) -> str:
         action, path = body.get("action"), str(body.get("path") or "")
         if action == "add":
-            projects.add(root, path, str(body.get("name") or ""))
+            return str(projects.add(root, path, str(body.get("name") or ""))["path"])
         elif action == "remove":
             projects.remove(root, path)
+            return ""
         else:
             raise ArenaError("unknown project action")
 
@@ -653,8 +672,8 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
                     queue_action(self._body())
                     self._json(jobs.snapshot(root, history))
                 elif url.path == "/api/projects":
-                    project_action(self._body())
-                    self._json({"projects": projects.listing(root, history.runs())})
+                    chosen = project_action(self._body())
+                    self._json({"projects": projects.listing(root, history.runs()), "path": chosen})
                 else:
                     open_folder(self._body())
                     self._json({"opened": True})

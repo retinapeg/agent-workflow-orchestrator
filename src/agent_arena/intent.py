@@ -399,6 +399,8 @@ def repo_head_of(repo: str) -> str:
 
 
 def _project(request: dict[str, Any]) -> str:
+    if request.get("mode") == "ask" and request.get("cwd"):
+        return str(request["cwd"]).strip()
     return str(request.get("repo") or _as_dict(request.get("spec")).get("repo") or "").strip()
 
 
@@ -547,6 +549,10 @@ _CONVERSATION_RE = re.compile(
     r"|(?:which\s+(?:check|test|gate|step|take|model|reviewer)\s+"
     r"(?:failed|passed|rejected|approved|ran|answered))"
     r"|(?:how\s+much\s+did\s+(?:it|this|that|the\s+(?:last\s+)?(?:run|build))\s+(?:cost|spend|take))"
+    r"|(?:what\s+did\s+(?:it|that|this|the\s+(?:last\s+)?run)\s+cost)"
+    r"|(?:what\s+(?:is|was)\s+(?:the\s+)?(?:cost|usage)(?=\s*[?.!]*$))"
+    r"|(?:how\s+many\s+(?:model\s+)?calls\s+(?:did\s+(?:you|it|we)\s+make|were\s+(?:made|used)))"
+    r"|(?:show\s+(?:me\s+)?(?:the\s+)?(?:last|latest|previous|selected)\s+run)"
     r"|(?:did\s+(?:the\s+)?(?:tests?|checks?|review|gates?)\s+pass)"
     r")\b",
     re.IGNORECASE,
@@ -576,6 +582,90 @@ _CODE_TARGET_RE = re.compile(
     r"\b(?:repo|repository|branch|commit|cli|api|endpoint|module|function|class|refactor|pytest|unittest|ruff|mypy)\b)",
     re.IGNORECASE,
 )
+
+# A chat question in a project is an ask with read tools. Only an instruction to
+# change code should propose a writer. Graph commands and saved roles are handled
+# separately, before this default is consulted.
+_REQUEST_PREFIX = re.compile(
+    r"^(?:(?:please|only|just|(?:can|could|would|will) you|i(?:'d like| want| need) you to)\s+)+"
+)
+_NO_WRITES = re.compile(
+    r"\b(?:read[- ]only(?=$|[.,!?:;]|\s+(?:please|review|inspection|analysis|question|audit))"
+    r"|no (?:code |file )?(?:changes|edits|modifications|writes)"
+    r"|(?:do not|don't) want (?:you )?to (?:modify|change|fix|edit|update|write)"
+    r"|(?:do not|don't|never|without)\s+(?:"
+    r"mak(?:e|ing)\s+(?:any )?(?:code |file )?(?:changes?|edits?)"
+    r"|(?:edit(?:ing)?|chang(?:e|ing)|writ(?:e|ing)|modify(?:ing)?|touch(?:ing)?)"
+    r"\s+(?:to )?(?:(?:any|the|my|this|our) )?(?:files?|code|anything|repo(?:sitory)?|project)))\b"
+)
+_CHANGE = re.compile(
+    r"^(?:add|build|change|create|delete|edit|extend|fix|implement|integrate|make|migrate|"
+    r"modify|move|patch|refactor|remove|rename|repair|replace|rewrite|support|update|wire)\b"
+)
+_QUESTION = re.compile(
+    r"^(?:explain|describe|inspect|review|summari[sz]e|audit|suggest|propose|explore|"
+    r"show|tell|find|compare|analyse|analyze|list|outline|investigate|help me understand)\b"
+)
+_PROJECT_TOPIC = re.compile(
+    r"\b(?:project|code|source|codebase|parser|file|tests?|server|app|widget|ui|handler|component"
+    r"|implementation|bug|package|directory|folder|database|diff|script|config|architecture)\b",
+    re.IGNORECASE,
+)
+_VAGUE_TARGET = re.compile(
+    r"(?:fix|run|test|check|do|try|repair)\s+(?:it|that|this)\.?", re.IGNORECASE
+)
+
+
+def _chat_action(text: str, repo: str) -> str:
+    """Distinguish questions from requests for changes and preserve ambiguous draft edits."""
+    words = " ".join(text.lower().replace("’", "'").split())
+    request = _REQUEST_PREFIX.sub("", words)
+    if (
+        _NO_WRITES.search(words)
+        or _QUESTION.match(request)
+        or re.match(
+            r"^(?:add \d+ (?:and|to) \d+|(?:create|make) (?:an? )?(?:list|summary|plan|outline))\b",
+            request,
+        )
+    ):
+        return "answer"
+    if _CHANGE.match(request):
+        return "change"
+    if _PURE_QUESTION_RE.match(words) and not words.startswith("do not "):
+        return "answer"
+    if re.match(r"^(?:don't|do not|never)\s+(?:modify|change|fix|edit|update|write)\b", request):
+        return "answer"
+    if _ENGINEERING_RE.search(words) or (
+        repo and re.match(r"^(?:write|redesign|style|optimi[sz]e|clean up|improve)\b", request)
+    ):
+        return "change"
+    return ""
+
+
+def _chat_answer(text: str, draft: dict[str, Any], models: list[str]) -> dict[str, Any]:
+    repo = str(draft.get("repo") or "").strip()
+    if not models:
+        raise controls.Clarify("No model is ready for this question. Check the models in Advanced.")
+    options = controls.answer_controls(text, models)
+    result: dict[str, Any] = {
+        "intent": "task",
+        "mutate_draft": True,
+        "text": text,
+        "answer": True,
+        "cwd": repo,
+        "repo": repo,
+    }
+    if options.restricted:
+        result["models"] = options.restricted[:1]
+    if (
+        repo
+        and not draft.get("repo_explicit")
+        and _PURE_QUESTION_RE.search(text)
+        and not _CODE_TARGET_RE.search(text)
+        and not _PROJECT_TOPIC.search(text)
+    ):
+        return {**result, "cwd": "", "repo": "", "detached_repo": repo}
+    return result
 
 
 def is_diagnostic_request(text: str) -> bool:
@@ -656,7 +746,7 @@ def _answer_from_run(root: Path, run_summary: dict[str, Any], question: str) -> 
         w in q_low for w in ("fail", "failed", "wrong", "reject", "refus", "error", "why", "stop")
     )
     asking_cost = any(
-        w in q_low for w in ("cost", "spend", "spent", "token", "call", "budget", "price")
+        w in q_low for w in ("cost", "spend", "spent", "token", "call", "budget", "price", "usage")
     )
     asking_diff = any(
         w in q_low for w in ("diff", "change", "changed", "file", "branch", "commit", "deliver")
@@ -759,7 +849,8 @@ def _answer_from_run(root: Path, run_summary: dict[str, Any], question: str) -> 
 
     if asking_cost or not lines:
         calls = int(run_summary.get("calls") or 0)
-        cost = format_usd(run_summary.get("cost_usd"), bool(run_summary.get("cost_estimated")))
+        amount = None if run_summary.get("cost_unknown") else run_summary.get("cost_usd")
+        cost = format_usd(amount, bool(run_summary.get("cost_estimated")))
         secs = run_summary.get("seconds")
         lines.append(
             f"Usage: {calls} model call(s), {cost}"
@@ -853,7 +944,6 @@ def _extract_topic_from_create(text: str) -> str:
 def _create_workflow(
     root: Path, text: str, repo: str, models: list[str], prior_task: str = ""
 ) -> dict[str, Any]:
-    parts = workflows.roles(models)
     low = text.lower()
     count = _word_number(
         low,
@@ -885,6 +975,8 @@ def _create_workflow(
     if needs_code_build and not re.search(r"\b(?:researchers?|investigat\w*|analysts?)\b", low):
         return _engineering_proposal(root, text, repo, models, objective=extracted_task)
     choices = controls.parse(text, models)
+    models = choices.restricted or models
+    parts = workflows.roles(models)
     max_repairs = _word_number(
         low, r"\b(zero|no|one|two|three|\d+)\s+(?:repairs?|retries|loops?|returns?)\b", 1
     )
@@ -1029,11 +1121,13 @@ def draft_to_flow_spec(draft: dict[str, Any], models: list[str]) -> dict[str, An
     text = str(draft.get("text") or request.get("text") or "").strip()
     repo = str(draft.get("repo") or request.get("repo") or "").strip()
     mode = str(request.get("mode") or "")
+    if mode == "ask" and "cwd" in request:
+        repo = str(request["cwd"] or "")
     if not mode and not text and not repo:
         return None
 
     parts = workflows.roles(models)
-    if mode == "build" or repo:
+    if mode == "build" or (repo and mode != "ask"):
         builder = (
             str(request.get("agent") or parts["builder"]).split(",")[0].strip() or parts["builder"]
         )
@@ -1080,10 +1174,13 @@ def draft_to_flow_spec(draft: dict[str, Any], models: list[str]) -> dict[str, An
         edges.append(
             {"from": prev, "to": "deliver", **({"when": when} if when != "always" else {})}
         )
+        value = request.get("protect") or []
+        protect = value if isinstance(value, list) else str(value).split()
         return {
             "name": "Engineering",
             "task": text,
             **({"repo": repo} if repo else {}),
+            **({"protect": protect} if protect else {}),
             "nodes": nodes,
             "edges": edges,
             "limits": {"minutes": 90, "calls": 30, "rounds": rounds},
@@ -1109,11 +1206,16 @@ def draft_to_flow_spec(draft: dict[str, Any], models: list[str]) -> dict[str, An
 
     if not text:
         return None
+    answerer = (str(request.get("agents") or "").split() or [parts["lead"]])[0]
+    answer = {"id": "answer", "kind": "agent", "model": answerer}
+    if request.get("effort"):
+        answer["effort"] = request["effort"]
     return {
         "name": "Custom",
         "task": text,
+        **({"repo": repo} if repo else {}),
         "nodes": [
-            {"id": "answer", "kind": "agent", "model": parts["lead"]},
+            answer,
             {"id": "deliver", "kind": "deliver"},
         ],
         "edges": [{"from": "answer", "to": "deliver"}],
@@ -1469,33 +1571,36 @@ def _engineering_proposal(
     task = text.strip() if objective is None else objective
 
     # Check if user named a known project in their prompt when repo was blank.
-    known_projects = [
-        p for p in projects.listing(root, History(root).runs()) if p.get("exists") is not False
-    ]
     chosen_repo = repo.strip()
-    if not chosen_repo:
-        for proj in known_projects:
-            pname = str(proj.get("name") or "").lower()
-            if pname and len(pname) > 2 and re.search(rf"\b{re.escape(pname)}\b", low):
-                chosen_repo = str(proj["path"])
-                break
-
     top = projects.repository_root(Path(chosen_repo).expanduser()) if chosen_repo else None
+    known_projects = (
+        [] if top else [p for p in projects.listing(root, History(root).runs()) if p.get("git")]
+    )
+    if not chosen_repo:
+        matches = [
+            p["path"]
+            for p in known_projects
+            if len(p["name"]) > 2 and re.search(rf"\b{re.escape(p['name'].lower())}\b", low)
+        ]
+        if len(matches) == 1:
+            top = Path(matches[0])
     resolved_repo = str(top) if top else ""
 
     checks: list[str] = []
     checks_source = "none"
+    explicit = settings.get("protect") or []
+    protect = explicit if isinstance(explicit, list) else str(explicit).split()
     missing_prereqs: list[str] = []
     if top is not None:
         from . import recipe as recipe_mod
 
-        checks, checks_source = recipe_mod._checks_for(root, top, settings)
+        checks, checks_source, protect = recipe_mod._project_settings(root, top, settings)
         for line in checks:
             parse_check(line)
         if not checks:
-            has_py = any(top.glob("test*/test_*.py")) or any(top.glob("test_*.py"))
+            has_py = recipe_mod.has_python_tests(top)
             missing_prereqs.append(
-                "Python test files exist, but neither .venv nor python3 has pytest installed. "
+                "Python test files exist, but no usable Python test runner was detected. "
                 "Supply a name=command test check."
                 if has_py
                 else (
@@ -1516,17 +1621,31 @@ def _engineering_proposal(
     if choices.review is not None:
         wants_review = choices.review
 
+    team_request = re.sub(
+        r"\b(?:do not|don't|never|without|avoid|no)\s+(?:use\s+)?"
+        r"(?:split(?:ting)?|divid(?:e|ing)|shar(?:e|ing) parts|merg(?:e|ing) branches|"
+        r"(?:two|three|\d+|parallel|competing)\s+(?:builders?|takes?|implementers?))\b",
+        "",
+        low.replace("’", "'"),
+    )
     wants_parallel = bool(
         re.search(
-            r"\b(two|three|\d+|parallel|competing)\s+(?:builders?|takes?|implementers?)\b", low
+            r"\b(two|three|\d+|parallel|competing)\s+(?:builders?|takes?|implementers?)\b",
+            team_request,
         )
     )
     wants_split = bool(
-        re.search(r"\b(split|divide\s+across|share\s+parts|merge\s+branches)\b", low)
+        re.search(
+            r"\b(split(?![- ](?:view|screen|pane|button))|divide\s+across|"
+            r"share\s+parts|merge\s+branches)\b",
+            team_request,
+        )
     )
     takes = (
         _word_number(
-            low, r"\b(two|three|four|\d+)\s+(?:parallel\s+)?(?:builders?|takes?|implementers?)\b", 2
+            team_request,
+            r"\b(two|three|four|\d+)\s+(?:parallel\s+)?(?:builders?|takes?|implementers?)\b",
+            2,
         )
         if (wants_parallel or wants_split)
         else 1
@@ -1638,9 +1757,8 @@ def _engineering_proposal(
         },
     }
     choices.apply_roles(nodes, models)
-    if settings.get("protect"):
-        value = settings["protect"]
-        spec["protect"] = value if isinstance(value, list) else str(value).split()
+    if protect:
+        spec["protect"] = protect
     for node in nodes:
         if "model" in node:
             seat = "b1" if node["kind"] == "build" else node["kind"]
@@ -1863,26 +1981,68 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     raw_models = body.get("models")
     models = _available_models(root, raw_models if isinstance(raw_models, list) else None)
     runs = History(root).runs()
+    chat = body.get("conversational") is True
+    evidence = bool(_CONVERSATION_RE.search(text))
+    create_workflow = bool(_CREATE_RE.search(text)) and not (
+        chat and re.search(r"\b(?:github actions|flow chart)\b", text, re.I)
+    )
+    if chat and selected_run and not any(r["name"] == selected_run for r in runs):
+        raise controls.Clarify("That run is no longer available. Which conversation should I use?")
 
     # 1. Viewing a finished run: default to local evidence conversation so an explanation request
     # never creates a new build draft or silently calls a model.
     if room.get("kind") == "run" and selected_run:
         target = _pick_evidence_run(runs, selected_run, text)
+        if chat and target:
+            # A different draft may be parked behind this run. None of its settings apply.
+            path = (target.get("project") or {}).get("path", "")
+            draft = {"repo": path, "repo_explicit": bool(path)}
+            if (
+                target["state"] != "running"
+                and not (evidence or create_workflow or is_diagnostic_request(text))
+                and not _VAGUE_TARGET.fullmatch(text)
+                and _chat_action(text, path) == "change"
+            ):
+                return _engineering_proposal(root, text, path, models)
         if (
             target
             and target.get("state") != "running"
-            and not (_CREATE_RE.search(text) or is_diagnostic_request(text))
+            and not (create_workflow or is_diagnostic_request(text))
             and (
-                _CONVERSATION_RE.search(text)
+                evidence
                 or target.get("mode") != "ask"
                 or "?" in text
                 or not _ENGINEERING_RE.search(text)
             )
         ):
-            return _answer_from_run(root, target, text)
+            result = _answer_from_run(root, target, text)
+            if (
+                chat
+                and target["name"] == selected_run
+                and target["mode"] == "ask"
+                and target.get("finished")
+                and not evidence
+            ):
+                options = controls.answer_controls(text, target["models"])
+                result["offer_continuation"] = True
+                if options.restricted:
+                    result["models"] = options.restricted
+            return result
 
     # 2. Explicit evidence / failure / history question from any room (leaves draft untouched!).
-    if _CONVERSATION_RE.search(text):
+    repo = str(draft.get("repo") or "").strip()
+    if chat and repo and not selected_run:
+        # A question about the current project's tests need not refer to a previous run.
+        if re.search(
+            r"\b(?:this (?:project|repo(?:sitory)?)|test command)\b", text, re.I
+        ) and not re.search(
+            r"\b(?:last|latest|previous|fail\w*|pass\w*|reject\w*|delivered)\b", text, re.I
+        ):
+            evidence = False
+        if evidence:
+            top = projects.repository_root(Path(repo).expanduser())
+            runs = [r for r in runs if (r["project"] or {}).get("path") == str(top or repo)]
+    if evidence:
         target = _pick_evidence_run(runs, selected_run, text)
         if target is None:
             return {
@@ -1891,7 +2051,9 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
                 "run": "",
                 "question": text,
                 "answer": (
-                    "No recorded runs exist yet, so there is no check or build result to inspect."
+                    "No recorded runs for this project yet."
+                    if chat and repo
+                    else "No recorded runs exist yet. There is no result to inspect."
                 ),
                 "links": [],
             }
@@ -1902,7 +2064,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         return _diagnostics_response(root, text, draft, models)
 
     # 4. Natural-language workflow creation.
-    if _CREATE_RE.search(text) or re.search(
+    if create_workflow or re.search(
         r"^ask\s+(?:\d+|two|three|four|five)\s+models?\b.*\bindependently\b", text, re.I
     ):
         prior_task = str(draft.get("text") or "").strip()
@@ -1913,6 +2075,14 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     draft_flow = _as_dict(draft.get("flow"))
     draft_spec = _as_dict(draft_flow.get("spec"))
     existing_task = str(draft.get("text") or draft_spec.get("task") or "").strip()
+    action = _chat_action(text, repo) if chat else ""
+    if (
+        action == "answer"
+        and draft_flow.get("mode") == "engineering"
+        and not draft_flow.get("saved")
+        and _NO_WRITES.search(text.lower().replace("’", "'"))
+    ):
+        return _chat_answer(text, draft, models)
     explicit_graph_edit = bool(
         re.search(
             r"\b("
@@ -1940,6 +2110,15 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         _MODIFY_VERB_RE.search(text)
         and (explicit_graph_edit or (existing_task and not _ENGINEERING_RE.search(text)))
     ):
+        pending = _as_dict(_as_dict(draft.get("proposal")).get("request"))
+        if (
+            chat
+            and pending.get("mode") == "ask"
+            and (pending.get("continue") or len(str(pending.get("agents") or "").split()) > 1)
+        ):
+            raise controls.Clarify(
+                "A workflow cannot preserve these conversation sessions. Keep the current answer?"
+            )
         lifted = draft_to_flow_spec(draft, models)
         if lifted is None or not lifted.get("nodes"):
             return {
@@ -1958,9 +2137,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         return _modify_workflow(lifted, text, models)
 
     # 6. Ambiguous bare pronoun / underspecified target with no context ("Fix it", "Run it").
-    if re.fullmatch(
-        r"\s*(?:fix|run|test|check|do|try|repair)\s+(?:it|that|this)\.?\s*", text, re.IGNORECASE
-    ):
+    if _VAGUE_TARGET.fullmatch(text):
         choices = []
         if runs:
             choices.append(
@@ -1987,7 +2164,10 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     # 7. Engineering task (with or without a remembered project!).
     raw_flow = draft.get("flow")
     flow_box: dict[str, Any] | None = raw_flow if isinstance(raw_flow, dict) else None
-    repo = str(draft.get("repo") or "").strip()
+    if chat and flow_box is None:
+        if action == "change":
+            return _engineering_proposal(root, text, repo, models, settings=draft)
+        return _chat_answer(text, draft, models)
     if not flow_box and (
         _ENGINEERING_RE.search(text)
         or (repo and not _PURE_QUESTION_RE.search(text) and controls.parse(text, models).explicit)
@@ -2014,6 +2194,13 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
                 "conflicts": conflicts,
                 "ambiguous": ambiguous,
             }
+        if action == "answer" and workflows.needs_repo(active_spec):
+            if flow_box.get("mode") == "engineering" and not flow_box.get("saved"):
+                return _chat_answer(text, draft, models)
+            if _NO_WRITES.search(text.lower().replace("’", "'")):
+                raise controls.Clarify(
+                    "This workflow changes code. Start a new conversation to ask read-only?"
+                )
         if workflows.needs_repo(active_spec) and not ambiguous:
             options = controls.parse(text, models)
             if options.explicit:
