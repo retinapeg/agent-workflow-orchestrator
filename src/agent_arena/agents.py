@@ -314,6 +314,7 @@ class _LineFeed:
         self._handle = handle
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._buffer = ""
+        self.malformed = False
 
     def __call__(self, channel: str, chunk: bytes) -> None:
         if channel != "stdout":
@@ -322,14 +323,21 @@ class _LineFeed:
         *lines, self._buffer = self._buffer.split("\n")
         for line in lines:
             line = line.strip()
-            if not line.startswith("{"):
+            if not line:
                 continue
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
+                self.malformed = True
                 continue
             if isinstance(event, dict):
                 self._handle(event)
+            else:
+                self.malformed = True
+
+    def finish(self) -> None:
+        # A terminal failure can be the last line, without a trailing newline.
+        self("stdout", b"\n")
 
 
 def _dict(value: Any) -> dict[str, Any]:
@@ -481,10 +489,17 @@ def _run_claude(
                     if isinstance(text, str) and text:
                         log.emit(spec.agent_id, "text", text=text)
             state["streamed"] = False
+        elif kind == "error":
+            state["failed"] = str(event.get("error") or "error")
         elif kind == "result":
+            if state["final"] is not None:
+                state["failed"] = "multiple results"
             if isinstance(event.get("result"), str):
                 state["final"] = event["result"]
-            if event.get("is_error"):
+            if event.get("is_error", False) is not False or event.get("subtype") not in (
+                None,
+                "success",
+            ):
                 diagnostics = " ".join(
                     str(event.get(k) or "") for k in ("subtype", "error", "result", "errors")
                 )
@@ -495,6 +510,7 @@ def _run_claude(
                 )
 
     session = str(uuid.uuid4()) if spec.remember and not spec.session else None
+    feed = _LineFeed(handle)
     result = runner.run(
         claude_argv(spec, session),
         cwd=spec.cwd or Path.cwd(),
@@ -502,8 +518,9 @@ def _run_claude(
         max_output_bytes=MAX_CLI_OUTPUT_BYTES,
         stdin_text=_prompt(spec),
         env=sanitized_environment(CLI_ENV),
-        on_output=_LineFeed(handle),
+        on_output=feed,
     )
+    feed.finish()
     parsed = parse_claude_stream(result.stdout)
     summary = parsed["summary"]
     cost = summary.get("cli_reported_cost")
@@ -518,6 +535,10 @@ def _run_claude(
         outcome.error = f"Claude Code reported {state['failed']}"
     if outcome.error is None and not parsed["terminal_event"]:
         outcome.error = "Claude Code ended without a result event"
+    if outcome.error is None and (
+        feed.malformed or summary["is_error"] or summary["subtype"] not in (None, "success")
+    ):
+        outcome.error = "Claude Code returned an invalid or failed result"
     return outcome
 
 
@@ -584,6 +605,10 @@ def _run_codex(
 
     def handle(event: dict[str, Any]) -> None:
         kind = event.get("type")
+        if state.get("completed"):
+            state["failed"] = "unexpected event after turn completion"
+        if kind == "turn.completed":
+            state["completed"] = True
         if kind == "thread.started" and (spec.remember or spec.session):
             state["session"] = event.get("thread_id") or None
         if state["model"] is None:  # use the model's real name if Codex ever states it
@@ -614,6 +639,7 @@ def _run_codex(
                 message = message.get("message") or json.dumps(message)
             state["failed"] = str(message or kind)
 
+    feed = _LineFeed(handle)
     result = runner.run(
         codex_argv(spec),
         cwd=spec.cwd or Path.cwd(),
@@ -621,8 +647,9 @@ def _run_codex(
         max_output_bytes=MAX_CLI_OUTPUT_BYTES,
         stdin_text=_prompt(spec),
         env=sanitized_environment(CLI_ENV),
-        on_output=_LineFeed(handle),
+        on_output=feed,
     )
+    feed.finish()
     parsed = parse_codex_stream(result.stdout, spec.model)
     if state["model"]:
         for call in parsed["calls"]:
@@ -638,6 +665,10 @@ def _run_codex(
         outcome.error = _process_failure(result, "Codex")
     if outcome.error is None and not outcome.text:
         outcome.error = "Codex ended without an answer"
+    if outcome.error is None and (
+        feed.malformed or not parsed["terminal_event"] or parsed["summary"]["is_error"]
+    ):
+        outcome.error = "Codex ended without a valid completed turn"
     return outcome
 
 

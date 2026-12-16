@@ -46,22 +46,45 @@ def primary_rejection_finding(findings: Sequence[str]) -> str:
     return cleaned[0]
 
 
-def read_verdict(result: AgentResult) -> tuple[bool, list[str]] | None:
-    """Approved or not, and why. None when the reply is not the verdict JSON asked for."""
-    if not result.ok:
+def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate verdict field")
+    return fields
+
+
+def read_verdict(
+    result: AgentResult, *, allow_reply: bool = False
+) -> tuple[bool, list[str]] | None:
+    """Only a successful, single, unambiguous verdict can grant approval.
+
+    Findings are blocking by contract. Never try to infer approval from prose, a
+    substring of a longer message, or the last occurrence of a duplicate key.
+    """
+    if not result.ok or result.error is not None:
         return None
     try:
-        data = extract_json_object(result.text)
-    except ProviderError:
+        data = json.loads(result.text, object_pairs_hook=_unique_keys)
+    except (ValueError, TypeError, RecursionError):
         return None
-    if not isinstance(data.get("approved"), bool):
+    if not isinstance(data, dict) or not isinstance(data.get("approved"), bool):
         return None
-    found = data.get("findings")
-    findings = (
-        [str(item).strip() for item in found or [] if str(item).strip()]
-        if isinstance(found, list)
-        else []
-    )
+    if allow_reply and "reply" in data:
+        reply = data.pop("reply")
+        if not isinstance(reply, str) or not reply.strip():
+            return None
+        if data["approved"] and (
+            _DEFECT_FINDING_RE.search(reply)
+            or re.search(r"\b(reject\w*|refus\w*|unsafe)\b", reply, re.I)
+        ):
+            return None
+    if data.keys() != {"approved", "findings"} or not isinstance(data["findings"], list):
+        return None
+    if any(not isinstance(item, str) or not item.strip() for item in data["findings"]):
+        return None
+    findings = [item.strip() for item in data["findings"]]
+    if data["approved"] and findings:
+        return None
     if not data["approved"] and not findings:
         findings = ["It was not approved, and no reason was given."]
     return data["approved"], findings
@@ -77,6 +100,8 @@ def format_note_reply(raw_text: str, detail: str, outcome: str) -> tuple[str, st
             data = None
         if isinstance(data, dict):
             raw_json = json.dumps(data, indent=2)
+            if "approved" in data and outcome not in ("pass", "fail"):
+                return detail or "No valid verdict.", raw_json
             explicit_reply = str(data.get("reply") or data.get("answer") or "").strip()
             if explicit_reply:
                 return explicit_reply[:600], raw_json

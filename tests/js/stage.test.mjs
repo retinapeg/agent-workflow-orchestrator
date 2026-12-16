@@ -139,6 +139,27 @@ test("failed checks and a refused review send the work back, and the graph says 
   assert.equal(all.get("b2").back, "The reviewer sent it back");
 });
 
+test("reviewer text alone cannot turn a failed, missing or stale verdict into approval", () => {
+  const start = [buildStart(), started("b1.round-1", ASTRA), finished("b1.round-1", "Done."),
+    check("b1.tests", "PASS", 1), started("b1.review-1", SONNET)];
+  for (const end of [
+    finished("b1.review-1", "not JSON"),
+    finished("b1.review-1", '{"approved": true, "findings": []}', { ok: false, error: "exit 7" }),
+    finished("b1.review-1", '{"approved": true, "findings": ["broken"]}'),
+    finished("b1.review-1", '{"approved": true, "findings": []}'),
+  ]) {
+    const all = nodes(graphOf(feedAll(createRun("run"), [...start, end]), true));
+    assert.notEqual(all.get("b1.reviewer").verdict, "approved");
+    assert.notEqual(all.get("b1").phase, "passed");
+  }
+  const events = [...start, finished("b1.review-1", '{"approved": true, "findings": []}'),
+    event("b1.review-1", "review", { approved: true, findings: [], revision: "tested" })];
+  const graph = () => nodes(graphOf(feedAll(createRun("run"), events), true));
+  assert.equal(graph().get("b1.reviewer").verdict, "approved");
+  events.push(started("b1.round-2", ASTRA));
+  assert.notEqual(graph().get("b1.reviewer").verdict, "approved");
+});
+
 test("when the run ends, the chosen take and what became of the others come from the engine", () => {
   const events = [
     buildStart(),
@@ -596,6 +617,17 @@ test("each take shows where it is: building, a failed check going back, a refuse
   const result = graph.columns[3][0];
   assert.deepEqual([result.state, result.title, result.files, result.take], ["chosen", "Take A is chosen", 3, "b1"]);
   assert.deepEqual([graph.state, graph.outcome], ["done", "passed"]);
+});
+
+test("a workflow reviewer error and an approval before repair never show a pass", () => {
+  const run = feedAll(createRun("r"), [shopStart(),
+    step("review", "review", "b1", 1), stepDone("review", "review", "b1", 1, "error", "no verdict")]);
+  const take = () => nodes(graphOf(run, true));
+  assert.equal(take().get("b1").phase, "failing");
+  feedAll(run, [step("review", "review", "b1", 2), stepDone("review", "review", "b1", 2, "pass")]);
+  assert.equal(take().get("b1.review").verdict, "approved");
+  feedAll(run, [step("build", "build", "b1", 2)]);
+  assert.notEqual(take().get("b1.review").verdict, "approved");
 });
 
 test("a step cut short by a kill and done again is one visit, not two", () => {

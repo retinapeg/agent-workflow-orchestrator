@@ -309,6 +309,35 @@ def test_codex_reported_failure(tmp_path: Path, log: EventLog) -> None:
     assert not result.ok and result.error == "Codex reported: usage limit reached"
 
 
+@pytest.mark.parametrize(
+    "provider,terminal",
+    [
+        ("codex", []),
+        ("codex", [{"type": "turn.completed"}, {"type": "turn.failed"}]),
+        ("codex", [{"type": "turn.completed"}, {"type": "error", "message": "failed"}]),
+        ("claude", [{"type": "result", "is_error": True}]),
+        ("claude", [{"type": "result", "subtype": "error_max_turns"}]),
+    ],
+)
+def test_incomplete_or_failed_stream_cannot_approve(
+    tmp_path: Path, log: EventLog, provider: str, terminal: list[dict[str, Any]]
+) -> None:
+    from agent_arena.verdicts import read_verdict
+
+    approval = '{"approved": true, "findings": []}'
+    if provider == "codex":
+        message = {"type": "item.completed", "item": {"type": "agent_message", "text": approval}}
+        events = [message, *terminal]
+    else:
+        events = [{**terminal[0], "result": approval}]
+    stream = "\n".join(json.dumps(e) for e in events)  # no trailing newline
+    cli = tmp_path / provider
+    cli.write_text(f"#!{sys.executable}\nprint({stream!r}, end='')\n")
+    cli.chmod(0o700)
+    result = run_agent(AgentSpec("review", provider, "m", "q", executable=str(cli)), log)
+    assert result.text == approval and not result.ok and read_verdict(result) is None
+
+
 def test_codex_argv_sandbox_follows_access(tmp_path: Path) -> None:
     read = codex_argv(AgentSpec("a", "codex", "m", "q"))
     assert read[read.index("--sandbox") + 1] == "read-only" and read[-1] == "-"

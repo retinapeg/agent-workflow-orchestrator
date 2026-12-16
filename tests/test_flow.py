@@ -243,6 +243,40 @@ def test_a_model_can_be_the_verifier_and_a_verdict_that_cannot_be_read_is_not_a_
     assert asked_twice == ["answer-1", "verify-1", "verify-1.again"]
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        APPROVE + " but I reject it",
+        "I reject this.\n```json\n" + APPROVE + "\n```",
+        '{"approved":false,"approved":true,"findings":[]}',
+        '{"approved":true,"findings":["wrong result"],"findings":[]}',
+        '{"approved":true}',
+        '{"approved":1,"findings":[]}',
+        '{"approved":true,"findings":null}',
+        '{"approved":true,"findings":"missing tests"}',
+        '{"approved":true,"findings":[null]}',
+        '{"approved":true,"findings":["must fix rounding"]}',
+        '{"approved":true,"findings":[],"rejected":true}',
+        '{"approved":true,"findings":[],"reply":"Do not approve."}',
+    ],
+)
+def test_ambiguous_review_fails_closed_without_a_retry(
+    tmp_path: Path, capsys: Any, text: str
+) -> None:
+    spec = {
+        "task": "q",
+        "limits": {"retries": 0},
+        "nodes": [
+            answer("42"),
+            {"id": "judge", "kind": "verify", "model": "scripted", "script": [text]},
+        ],
+        "edges": [{"from": "answer", "to": "judge"}],
+    }
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 1 and result["gates"] == {"judge": "fail"}
+    assert result["calls"] == 2 and "no verdict" in result["reason"]
+
+
 def test_a_gate_that_never_ran_leaves_the_run_unverified(tmp_path: Path, capsys: Any) -> None:
     spec = {
         "task": "q",
@@ -643,6 +677,30 @@ name = "a.txt" if "a.txt" in part else "b.txt"
     assert parts == {"b1": "Write a.txt holding A", "b2": "Write b.txt holding B"}  # its actual job
     states = {lane["lane"]: lane["state"] for lane in result["lanes"]}
     assert states == {"b1": "merged", "b2": "merged", "m": "parked"}
+
+
+def test_individual_reviews_cannot_approve_a_subsequent_merge(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        """
+part = prompt.split("## Your part")[1]
+(work / ("a.txt" if "a.txt" in part else "b.txt")).write_text("ok")
+""",
+    )
+    spec = split_spec(repo, "test -f a.txt -a -f b.txt")
+    spec["nodes"].insert(
+        2, {"id": "review", "kind": "review", "model": "scripted", "script": [APPROVE]}
+    )
+    spec["edges"][1:2] = [
+        {"from": "build", "to": "review"},
+        {"from": "review", "to": "merge", "when": "pass"},
+    ]
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 4 and result["state"] == "unverified"
+    assert result["gates"] == {"review": "stale", "both": "pass"}
 
 
 def test_takes_that_do_not_merge_end_the_run_and_say_which_files(
@@ -1606,8 +1664,9 @@ def test_late_green_review_after_repair_is_rejected_and_empty_worker_exit_cannot
     assert "approved an earlier candidate" in late_res["reason"]
 
 
+@pytest.mark.parametrize("contradiction", [False, True])
 def test_reviewer_answers_note_after_builder_finishes_and_stop_resume_preserves_mail(
-    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, contradiction: bool
 ) -> None:
     install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
     run_dir = tmp_path / "runs" / "20261216T020000Z-flow-revmail"
@@ -1617,8 +1676,10 @@ def test_reviewer_answers_note_after_builder_finishes_and_stop_resume_preserves_
     review_reply = json.dumps(
         {
             "approved": True,
-            "findings": ["answer.txt matches expected output."],
-            "reply": "The builder already finished; answer.txt writes 'right' directly.",
+            "findings": [],  # Positive commentary belongs in the reply, never in blocking findings.
+            "reply": "Tests fail. Must fix."
+            if contradiction
+            else "The builder already finished; answer.txt writes 'right' directly.",
         }
     )
     spec = {
@@ -1659,6 +1720,10 @@ def test_reviewer_answers_note_after_builder_finishes_and_stop_resume_preserves_
     outcome = flow.execute(
         made, run_dir, repo=repo.resolve(), base=base, listener=post_after_builder
     )
+    if contradiction:
+        assert not outcome["ok"] and outcome["gates"]["review"] == "fail"
+        assert "no verdict" in outcome["reason"]
+        return
     assert outcome["ok"] and outcome["state"] == "passed"
 
     log = list(read_events(run_dir / "events.jsonl"))

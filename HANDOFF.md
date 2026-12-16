@@ -2,6 +2,13 @@
 
 ## Start here · 16 December 2026
 
+**Engineering milestone (local, offline).** Review and model verification now require a
+successful, complete provider response containing one JSON verdict. An approval has
+`"approved": true` and `"findings": []`. Blocking findings require rejection. A live note
+can have a separate `reply`. Unusable responses never leave the checks to approve alone.
+Review retries respect `limits.retries`. Reviews of separate parts cannot approve a later
+merge. Place final gates after the merge. The tests use local providers only.
+
 **Review target.** The [agent audit guide](docs/AUDIT.md) pins the published `gemini/stage`
 implementation at `8ceb07cb`. Commit `c60a3737` is the shared baseline. The recovered
 `e5d56dc0` snapshot is a separate historical branch. Keep their results separate.

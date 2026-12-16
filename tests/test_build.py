@@ -158,6 +158,34 @@ else:
     assert sh(repo, "show", f"{result['branch']}:README.md") == "honest"
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "sys.exit(7)",
+        "reply = 'looks good'",
+        """reply = '{"approved":true,"findings":["wrong answer"]}'""",
+    ],
+)
+def test_required_review_cannot_default_to_checks_alone(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, reply: str
+) -> None:
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        f"""
+if "## The change" in prompt:
+    {reply}
+else:
+    (work / "answer.txt").write_text("right")
+""",
+    )
+    code, result = build(repo, tmp_path, capsys, "--review", "codex")
+    assert result["checks"] == {"answer": "PASS"}
+    assert code == 1 and not result["ok"] and result["state"] == "agent_failed"
+    assert result["rounds"] == 1 and "review" in result["reason"].lower()
+    assert not any(e.get("approved") for e in events(result))
+
+
 def test_uncommitted_changes_are_left_alone_and_noted(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:

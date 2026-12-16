@@ -53,11 +53,10 @@ from typing import Any, TextIO
 from .agents import PROVIDERS, AgentResult, AgentSpec, run_agent
 from .ask import LivePrinter, format_usd, load_prices
 from .coderun import SANDBOX_EXEC, sandbox_profile
-from .errors import ArenaError, ProviderError
+from .errors import ArenaError
 from .events import RUN, EventLog, Listener
 from .pricing import PriceTable
 from .process import ProcessRunner, ProcessTerminationError, sanitized_environment
-from .replies import extract_json_object
 from .runs import (
     DEFAULT_RUN_ROOT,
     EVENTS_FILE,
@@ -68,6 +67,7 @@ from .runs import (
     stoppable,
 )
 from .swarm import CheckResult, CheckSpec, parse_check
+from .verdicts import read_verdict
 
 WRITERS = ("claude", "codex")  # the providers that can edit files
 CHECK_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "VIRTUAL_ENV")
@@ -108,8 +108,8 @@ the code does not support, invented results or numbers, tests weakened to pass, 
 behaviour outside the tests.
 
 Reply with only a JSON object: {"approved": true or false, "findings": ["...", "..."]}. \
-Approve unless a finding is something the author must fix. Each finding must be specific \
-enough to act on."""
+Report only blocking findings, each specific enough to act on. Approval requires an empty \
+findings list. If anything needs fixing set approved to false."""
 
 
 @dataclass(frozen=True)
@@ -457,15 +457,16 @@ def review(
     reviewer: tuple[str, str] | None = None,
     cancel: threading.Event | None = None,
     notes: tuple[str, ...] = (),
-) -> list[str]:
-    """Findings that block acceptance. An empty list means approved (or the review was unusable).
+) -> list[str] | None:
+    """An empty list means approved. None means no usable verdict.
 
     ``notes`` are what the person told the builder while it worked. The reviewer is shown them
     as part of what was asked, or it would send back work for doing what it was told.
     """
     chosen = reviewer or job.reviewer
     assert chosen is not None
-    diff = git(worktree, "diff", f"{base}..HEAD")
+    revision = git(worktree, "rev-parse", "HEAD").strip()
+    diff = git(worktree, "diff", f"{base}..{revision}")
     if len(diff) > MAX_DIFF_CHARS:
         diff = diff[:MAX_DIFF_CHARS] + "\n... [diff cut] ..."
     provider, model = chosen
@@ -494,19 +495,12 @@ def review(
     )
     outcome = run_agent(spec, log, runner=runner, prices=prices, cancel=cancel)
     results.append(outcome)
-    try:
-        verdict = extract_json_object(outcome.text) if outcome.ok else None
-    except ProviderError:
+    verdict = read_verdict(outcome)
+    if (cancel and cancel.is_set()) or git(worktree, "rev-parse", "HEAD").strip() != revision:
         verdict = None
-    if cancel is not None and cancel.is_set():
-        return []
-    if verdict is None or not isinstance(verdict.get("approved"), bool):
-        log.emit(RUN, "note", message="The review could not be read; the checks decide alone.")
-        return []
-    if verdict["approved"]:
-        return []
-    findings = [str(item) for item in verdict.get("findings") or [] if str(item).strip()]
-    return findings or ["The reviewer did not approve but gave no findings."]
+    approved, findings = verdict or (False, ["Review failed, was stale or had no valid verdict."])
+    log.emit(spec.agent_id, "review", revision=revision, approved=approved, findings=findings)
+    return findings if verdict is not None else None
 
 
 def run_build(
@@ -858,7 +852,7 @@ def _work(
         if stop_here():
             return
         if not failing and reviewer is not None:
-            findings = review(
+            reviewed = review(
                 job,
                 worktree,
                 base,
@@ -874,6 +868,11 @@ def _work(
             )
             if stop_here():
                 return
+            if reviewed is None:
+                result.state = "agent_failed"
+                result.reason = "Required review failed, was stale or had no valid verdict."
+                return
+            findings = reviewed
         if not failing and not findings:
             unread = inbox is not None and inbox.waiting(
                 lambda entry: mine(entry) and entry.get("kind") == "note", seat

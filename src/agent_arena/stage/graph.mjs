@@ -180,7 +180,10 @@ export function feed(run, event) {
       ok: null,
       error: null,
       text: "",
+      review: null,
     });
+  } else if (kind === "review") {
+    agent.review = event;
   } else if (kind === "text") {
     const text = String(event.text || "");
     if (agent.text.length < MAX_TEXT) agent.text += text;
@@ -484,8 +487,11 @@ function take(run, index, live, said) {
   const latest = mine.filter((check) => check.round === round);
   const builderAgent = rounds.length ? rounds[rounds.length - 1][1] : null;
   const reviewAgent = (reviews.find(([number]) => number === round) || [])[1] || null;
-  const lastReview = reviews.length ? reviews[reviews.length - 1][1] : null;
-  const verdict = lastReview && lastReview.finished ? jsonIn(lastReview.text) : null;
+  // An agent's last words can be partial or contradictory. Only the engine
+  // records an approval. Older logs can still explain explicit refusals.
+  const verdict = reviewAgent?.finished && (reviewAgent.review || jsonIn(reviewAgent.text));
+  const approved = reviewAgent?.ok && reviewAgent.review?.approved === true &&
+    reviewAgent.review.revision && Array.isArray(reviewAgent.review.findings) && !reviewAgent.review.findings.length;
   const attempt = ((run.end && run.end.attempts) || []).find((one) => one.builder === key);
   const failing = latest.filter((check) => check.status !== "PASS");
 
@@ -509,7 +515,7 @@ function take(run, index, live, said) {
     else if (builderAgent && !builderAgent.finished) phase = "building";
     else if (reviewAgent && !reviewAgent.finished) phase = "reviewing";
     else if (latest.length < names.length && !reviewAgent) phase = "testing";
-    else if (!failing.length && (!reviewerModel || (verdict && verdict.approved))) phase = "passed";
+    else if (!failing.length && (!reviewerModel || approved)) phase = "passed";
     else phase = "back";
   }
 
@@ -568,7 +574,7 @@ function take(run, index, live, said) {
     );
     reviewer.effort = reviewer.effort || efforts.review || "";
     const findings = verdict && Array.isArray(verdict.findings) ? verdict.findings.map(String) : [];
-    reviewer.verdict = !lastReview || !lastReview.finished ? "" : verdict && verdict.approved === false ? "back" : "approved";
+    reviewer.verdict = approved ? "approved" : verdict?.approved === false ? "back" : "";
     reviewer.findings = findings;
     reviewer.said = reviewer.verdict === "back" ? primaryRejectionFinding(findings) || "Did not approve." : reviewer.verdict ? "Approved." : "";
     reviewer.state = reviewer.live
@@ -987,7 +993,9 @@ function flowGraph(run, live, said) {
       else if (!mine.length) phase = "waiting";
       else if (current) phase = isTest(current.step) ? "testing" : isJudge(current.step) ? "reviewing" : "building";
       else if (lastDone && lastDone.outcome === "fail") phase = "back";
-      else if (lastDone && edges.some((edge) => edge.from === lastDone.step && (edge.to === deliver || edge.to === merge) && edge.when !== "fail" && edge.when !== "refused")) phase = "passed";
+      else if (lastDone?.outcome === "error") phase = "failing";
+      else if (lastDone?.outcome === "stopped") phase = "stopped";
+      else if (lastDone?.outcome === "pass" && edges.some((edge) => edge.from === lastDone.step && (edge.to === deliver || edge.to === merge) && edge.when !== "fail" && edge.when !== "refused")) phase = "passed";
       else phase = "waiting";
     }
 
@@ -1020,7 +1028,9 @@ function flowGraph(run, live, said) {
         const part = node.kind === "review" ? (count === 1 ? "reviews it" : `reviews Take ${LETTERS[index]}`) : partOf(node, null, lane);
         const judge = seat(`${key}.${id}`, node.model || "", "reviews", part, agents, { step: id, lane });
         judge.effort = judge.effort || (last && last.effort) || node.effort || "";
-        judge.verdict = !last || !last.finished ? "" : last.outcome === "pass" ? "approved" : last.outcome === "fail" ? "back" : "";
+        const superseded = run.end?.gates?.[id] === "stale" ||
+          mine.slice(mine.lastIndexOf(last) + 1).some((step) => workIds.includes(step.step));
+        judge.verdict = !last?.finished ? "" : last.outcome === "pass" && !superseded ? "approved" : last.outcome === "fail" ? "back" : "";
         judge.findings = verdict && Array.isArray(verdict.findings) ? verdict.findings.map(String) : [];
         judge.said = judge.verdict === "back" ? primaryRejectionFinding(judge.findings) || last.detail || "Did not approve." : judge.verdict ? "Approved." : "";
         if (last && last.outcome === "error") judge.error = judge.error || last.detail;

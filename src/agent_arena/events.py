@@ -22,6 +22,7 @@ Event kinds
 ``note``             something the orchestrator did that is worth knowing (not a failure)
 ``code``             Python the agent asked to run, and what it printed
 ``check``            a deterministic check's name, status (PASS, FAIL, UNKNOWN) and detail
+``review``           a build's validated verdict on a specific commit
 ``agent_finished``   ok, final text, per-call usage, cost, duration
 ``run_finished``     run-level totals
 
@@ -59,6 +60,7 @@ KINDS = frozenset(
         "note",
         "code",
         "check",
+        "review",
         "agent_finished",
         "run_finished",
     }

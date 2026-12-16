@@ -161,7 +161,6 @@ from .workflow import (
 )
 
 TRUNK, MERGED = "", "m"  # the walk before the takes begin, and the one after they are merged
-INHERITED = "inherited"  # a gate judged on another walk, whose work this one took over
 # The tools that read a repository's AGENTS.md by themselves, as found by asking each one
 # (tests/test_live.py). The engine gives it to every other agent, so all work from one source.
 LOADS_AGENTS_MD: frozenset[str] = frozenset({"codex"})
@@ -185,8 +184,8 @@ it after you. Do not take its claims on trust: recompute what can be recomputed,
 be tested, and look for what is wrong, unsupported or missing.
 
 Reply with only a JSON object: {"approved": true or false, "findings": ["...", "..."]}. \
-Approve only if you checked it yourself and found it right. Each finding must be specific \
-enough to act on."""
+Approve only if you checked it yourself and found it right. For approval return an empty \
+findings list. For rejection give specific findings the author can act on."""
 
 SUMMARY_SYSTEM = """\
 You are writing the few lines someone reads in the morning about work that ran unattended. \
@@ -1163,8 +1162,10 @@ class Engine:
                 outcome, detail = "error", str(exc)
         if outcome != "stopped" and self._stopping(w):
             outcome, detail = "stopped", ""
-        if outcome == "error" and self._over():
+        if outcome == "error" and self._over(dispatch=False):
             outcome, detail = "stopped", self._broke  # it was cut off by the limit, not by a fault
+        if node.kind in GATES and outcome == "pass" and self._revision(w) != bound_rev:
+            outcome, detail = "error", f"approved an earlier candidate ({bound_rev[:8]})"
         if node.kind in GATES and outcome in ("pass", "fail"):
             several = w.lane not in (TRUNK, MERGED) and len(self.flow.lanes) > 1
             who = f" for {w.name or w.lane}" if several else ""
@@ -1544,6 +1545,8 @@ class Engine:
         if self._stopping(w):
             return "stopped", ""
         changed = self._commit(w, node, visit) if w.lane != TRUNK and access == "write" else 0
+        if changed and model_name(model) not in w.built_by:
+            w.built_by.append(model_name(model))
         if not result.ok and not changed:
             return "error", result.error or "the agent failed"
         if not result.text.strip() and not changed:
@@ -1772,7 +1775,7 @@ class Engine:
         place: Path,
         access: str,
     ) -> tuple[str, str]:
-        """Ask for a verdict. One that cannot be read is asked for once more, then is no pass."""
+        """An unreadable verdict never passes. Retry only within the user's allowance."""
         name = self._agent_id(w, node, visit)
         verdict = None
         guidance = "\n\n".join(part for part in (node.role, node.instructions) if part)
@@ -1784,11 +1787,16 @@ class Engine:
             if has_new_notes
             else ""
         )
-        for attempt in (1, 2):
+        tries = 1 + self.flow.limits.retries
+        for attempt in range(1, tries + 1):
             result = self._call(
                 w,
                 AgentSpec(
-                    agent_id=name if attempt == 1 else f"{name}.again",
+                    agent_id=name
+                    if attempt == 1
+                    else f"{name}.again"
+                    if attempt == 2
+                    else f"{name}.try{attempt}",
                     provider=model[0],
                     model=model[1],
                     system=system + (f"\n\n{guidance}" if guidance else "") + note_hint,
@@ -1804,14 +1812,11 @@ class Engine:
             )
             if self._stopping(w):
                 return "stopped", ""
-            verdict = _read_verdict(result)
-            if verdict is not None or self._over():
+            verdict = _read_verdict(result, allow_reply=has_new_notes)
+            if verdict is not None or attempt == tries or self._over():
                 break
-            if attempt == 1:
-                why = result.error or "the reply was not the JSON that was asked for"
-                log.emit(
-                    RUN, "note", message=f"{node.id} gave no verdict ({why}); asking once more."
-                )
+            why = result.error or "the reply was not the JSON that was asked for"
+            log.emit(RUN, "note", message=f"{node.id} gave no verdict ({why}); asking once more.")
         if verdict is None:
             return "error", "gave no verdict that could be read, so nothing was approved"
         approved, findings = verdict
@@ -2154,9 +2159,8 @@ class Engine:
                     outcome, detail = "error", clash
                     break
             carrier = Walker(MERGED, node.id, branch=branch, status="parked")
-            merge_rev = self._revision(carrier)
             for take in takes:
-                self._inherit(carrier, self._current(take), {g: merge_rev for g in take.gates})
+                self._inherit(carrier, self._current(take), take.judged)
                 carrier.built_by = list(dict.fromkeys([*carrier.built_by, *take.built_by]))
             if outcome == "pass":
                 detail = f"{len(takes)} takes merged on {branch}"
@@ -2201,20 +2205,16 @@ class Engine:
         """
         now = self._revision(w)
         return {
-            gate: "stale" if how == "pass" and w.judged.get(gate) not in (now, INHERITED) else how
+            gate: "stale" if how == "pass" and w.judged.get(gate) != now else how
             for gate, how in w.gates.items()
         }
 
-    def _inherit(
-        self, into: Walker, source: dict[str, str], revisions: Mapping[str, str] | None = None
-    ) -> None:
+    def _inherit(self, into: Walker, source: dict[str, str], revisions: Mapping[str, str]) -> None:
         """Take over gates judged on another walk, preserving exact bound candidate revisions."""
-        target_rev = self._revision(into)
         for gate, how in source.items():
             both = (how, into.gates.get(gate))
             into.gates[gate] = "fail" if "fail" in both else "stale" if "stale" in both else how
-            bound = (revisions or {}).get(gate) or target_rev
-            into.judged[gate] = bound
+            into.judged[gate] = revisions.get(gate, "")
 
     def _gates(self) -> dict[str, str]:
         """Each gate in the workflow and how it stands on what was delivered."""
