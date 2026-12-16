@@ -7,6 +7,10 @@ requirement. Status refers to the behavior in that row.
 - **partial** means some behavior is missing or has only been exercised with stand-ins.
 - **missing** means the requested outcome is absent or has yet to be demonstrated.
 
+See the [agent audit guide](AUDIT.md) for reproduced routing and edit failures on `8ceb07cb`.
+The cases below cover specific prompts and environments. They do not establish that every
+paraphrase preserves the intended workflow or spending limits.
+
 Last updated 16 December 2026. See [HANDOFF.md](../HANDOFF.md) for verification,
 [the native audit](USABILITY.md) for the historical six installed journeys and
 [the live suite](../tests/test_live.py) for opt-in provider coverage.

@@ -8,9 +8,10 @@ six-journey usability audit. Update documentation and matrix rows in the same co
 ## Start here
 
 1. Check `git status --short --branch` and `git rev-parse --short=8 HEAD`.
-   `publish/one-desktop-app` is the public desktop snapshot (distinct from `main` and from local
-   development history). Keep the authorised checkout intact and never fetch or publish private history.
-2. Read [HANDOFF.md](HANDOFF.md) for the active checkpoint and remaining limits.
+   Review `gemini/stage` against `publish/one-desktop-app` (`c60a3737`). GitHub defaults to
+   an older `main`. Keep the authorised checkout intact and never fetch or publish private history.
+2. Use [the audit guide](docs/AUDIT.md) for exact revisions, reproductions and evidence limits.
+   Read [HANDOFF.md](HANDOFF.md) for the implementation handoff.
 3. Verify offline first with `env -u TEAM_LIVE .venv/bin/python -m pytest -q`. Keep provider probes
    and live tests strictly opt-in.
 

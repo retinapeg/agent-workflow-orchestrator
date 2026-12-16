@@ -4,11 +4,13 @@ The macOS app and its `team` command coordinate Claude Code and Codex on questio
 engineering projects. Builders work on isolated branches. The engine checks the results
 against explicit gates before delivery.
 
-> **Agents start here.** This desktop snapshot lives on `publish/one-desktop-app`.
-> GitHub's default branch `main` contains an earlier application. Read the
-> [working rules](AGENTS.md), then the [current handoff](HANDOFF.md).
-> The [capability matrix](docs/MATRIX.md) records evidence and the
-> [usability audit](docs/USABILITY.md) gives the next acceptance cases.
+> **Reviewing Stage? Start with the [agent audit guide](docs/AUDIT.md).**
+> This branch is `gemini/stage`. The guide pins the code under review at `8ceb07cb`,
+> links the interrupted checkpoint and gives offline reproductions for routing and graph edits.
+> The desktop baseline is `publish/one-desktop-app`. GitHub opens an older version on `main`.
+>
+> [Working rules](AGENTS.md) · [Handoff](HANDOFF.md) · [Capability matrix](docs/MATRIX.md) ·
+> [Earlier native usability audit](docs/USABILITY.md)
 
 The Stage window and `team flow` share one workflow engine. Stage resolves conversation,
 workflow creation, graph edits, engineering tasks and diagnostics locally with zero provider

@@ -2,7 +2,16 @@
 
 ## Start here · 16 December 2026
 
-**Status.** Stage now resolves user intent locally before mutating a draft, blocks conflicting
+**Review target.** The [agent audit guide](docs/AUDIT.md) pins the published `gemini/stage`
+implementation at `8ceb07cb`. Commit `c60a3737` is the shared baseline. The recovered
+`e5d56dc0` snapshot is a separate historical branch. Keep their results separate.
+
+**Open issues reproduced on `8ceb07cb`.** “Test the swarm interface.” resolves to a task.
+Negated edits can remove a review or retry, and a requested three-call limit can stay at seven.
+See the [offline reproduction](docs/AUDIT.md#reproduced-on-the-review-target) before relying on
+the narrower examples below.
+
+**Implementation handoff.** Stage resolves intent locally before mutating a draft, blocks conflicting
 saved role instructions in both UI and backend, protects pending limits, supports independent
 research with frozen first reports and bounded peer challenge, binds gate verdicts to exact
 candidates, routes live workflow mail to the actual answering step, repairs canvas graph editing
@@ -14,10 +23,10 @@ native `WKWebView` window click-through remain pending explicit live authorisati
 **Lineage and baseline.** Read [AGENTS.md](AGENTS.md) first, use [docs/MATRIX.md](docs/MATRIX.md)
 for per-capability status, treat [docs/USABILITY.md](docs/USABILITY.md) as the historical
 15 December 2026 usability audit, and see [docs/overnight-2026-12-15.json](docs/overnight-2026-12-15.json)
-for the recorded eight-hour stand-in recovery run. Branch `gemini/stage` branches from public
-snapshot `publish/one-desktop-app` (`c60a3737`, baseline `HEAD:src`
-`c019768d77263fc8382bc6ecb60c597f0c34b334` and `HEAD:tests`
-`9c39dc63f027323701c5fb630a37f04109e5e98b`) with no remote and no private history.
+for the recorded eight-hour stand-in recovery run. The public baseline is
+`publish/one-desktop-app` (`c60a3737`), with source tree
+`c019768d77263fc8382bc6ecb60c597f0c34b334` and tests tree
+`9c39dc63f027323701c5fb630a37f04109e5e98b`.
 
 **What changed.**
 
@@ -59,7 +68,8 @@ snapshot `publish/one-desktop-app` (`c60a3737`, baseline `HEAD:src`
   diff/merge commands to `stage/panels.mjs`, retiring `watch.html` and `PAGE_POLICY`
   (`'unsafe-inline'`) while keeping `/classic` serving Stage under `STAGE_POLICY` (`script-src 'self'`).
 
-**Verification summary (offline + headless Chrome).**
+**Verification reported by the implementer.** See the [independent checks](docs/AUDIT.md#verification-boundaries)
+for the results reproduced during publication.
 
 - `.venv/bin/ruff check src tests design` and `.venv/bin/ruff format --check src tests design`: clean.
 - `MYPYPATH=src .venv/bin/mypy --config-file pyproject.toml src/agent_arena`: **36 source files** clean (baseline 34; added `intent.py` and `verdicts.py`).
