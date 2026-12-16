@@ -77,6 +77,20 @@ CHECK_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "VIRTUAL_ENV")
 MAX_FEEDBACK_CHARS = 6000
 MAX_DIFF_CHARS = 60_000
 MAX_NOTE_CHARS = 4000
+# Keep the project's own instructions readable, but never let a builder rewrite
+# the next agent's startup files. Adapted from the controller's isolation rule.
+AGENT_FILES = {
+    "agents.md",
+    "agents.override.md",
+    "claude.md",
+    "claude.local.md",
+    "gemini.md",
+    ".agents",
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".mcp.json",
+}
 # Every level either tool takes. Which of them a given model takes is the registry's to say
 # (registry.py); the tools themselves refuse one they do not know.
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
@@ -290,10 +304,11 @@ def changed_paths(worktree: Path) -> list[str]:
 def _test_file(path: str, checks: tuple[CheckSpec, ...], *, added: bool = False) -> bool:
     """Existing suites and named harnesses, plus files that control discovery."""
     file = Path(path)
+    folded = Path(path.casefold())
     if not added and (
-        {"test", "tests", "__tests__", "spec", "specs"} & set(file.parts[:-1])
+        {"test", "tests", "__tests__", "spec", "specs"} & set(folded.parts[:-1])
         or re.search(r"(^test[_\-.]|[_.-](?:test|spec)\.|Tests?\.)", file.name)
-        or file.name in {"tests.py", "conftest.py", "pytest.ini", ".pytest.ini", "tox.ini"}
+        or folded.name in {"tests.py", "conftest.py", "pytest.ini", ".pytest.ini", "tox.ini"}
     ):
         return True
     for check in checks:
@@ -303,10 +318,11 @@ def _test_file(path: str, checks: tuple[CheckSpec, ...], *, added: bool = False)
             return True
         if tool in {"make", "gmake"} and file.name in {"Makefile", "GNUmakefile", "makefile"}:
             return True
-        pytest = "pytest" in args or "-mpytest" in args or tool in {"pytest", "py.test"}
-        unittest = "unittest" in args or "-munittest" in args
+        runner = _python_runner(check.argv)
+        pytest = runner == "pytest" or "pytest" in args or "-mpytest" in args
+        unittest = runner == "unittest" or "unittest" in args or "-munittest" in args
         if pytest and (
-            file.name
+            folded.name
             in {
                 "conftest.py",
                 "pytest.ini",
@@ -318,15 +334,19 @@ def _test_file(path: str, checks: tuple[CheckSpec, ...], *, added: bool = False)
                 "tox.ini",
                 "pytest.py",
                 "pytest.pyc",
+                "_pytest.py",
+                "_pytest.pyc",
             }
-            or path.startswith(("pytest/", "_pytest/"))
+            or {"pytest", "_pytest"}.intersection(folded.parts[:-1])
         ):
             return True
-        if unittest and (path in {"unittest.py", "unittest.pyc"} or path.startswith("unittest/")):
+        if unittest and (
+            folded.name in {"unittest.py", "unittest.pyc"} or "unittest" in folded.parts[:-1]
+        ):
             return True
         if added:
             continue  # New tests are welcome. Do not let them replace the runner.
-        if unittest and file.match("test*.py"):
+        if unittest and folded.match("test*.py"):
             return True
         module = ".".join(file.with_suffix("").parts)
         if (
@@ -359,7 +379,9 @@ def protected_changes(
     return [
         path
         for status, path in zip(pairs, pairs, strict=True)
-        if _test_file(path, checks, added=status == "A")
+        if AGENT_FILES.intersection(Path(path.casefold()).parts)
+        or Path(path.casefold()).match("skills/*/skill.md")
+        or _test_file(path, checks, added=status == "A")
         or (status != "A" and any(fnmatch(path, pattern) for pattern in patterns))
     ]
 
@@ -419,6 +441,64 @@ def is_test(name: str, argv: Sequence[str]) -> bool:
     return name != "untested" and bool(argv) and Path(argv[0]).name != "true"
 
 
+def _python_runner(argv: Sequence[str]) -> str:
+    """Only direct runners or Python's module argument, never script arguments."""
+    if not argv:
+        return ""
+    tool = Path(argv[0]).name.casefold()
+    if re.fullmatch(r"python[0-9.]*", tool):
+        args = argv[1:]
+        while args:
+            flag = args[0]
+            if module := re.fullmatch(r"-[BEIOPsSu]*m(.*)", flag):
+                tool = module[1] or (args[1] if len(args) > 1 else "")
+                break
+            if flag in {"-W", "-X"}:
+                args = args[2:]
+            elif re.fullmatch(r"-(?:[BEIOPsSu]+|[WX].+)", flag):
+                args = args[1:]
+            else:
+                return ""
+    if tool in {"pytest", "py.test"}:
+        return "pytest"
+    return "unittest" if tool == "unittest" else ""
+
+
+def _passes(runner: str, output: str) -> int:
+    """Positive test evidence from native summaries, adapted from d904230e."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", output).strip()
+    if runner == "unittest":
+        match = re.search(r"^Ran (\d{1,9}) tests? in [\d.]+s\s+OK(?: \(([^)]*)\))?\Z", text, re.M)
+        if not match:
+            return 0
+        passed = int(match[1])
+        for item in match[2].split(", ") if match[2] else []:
+            skip = re.fullmatch(r"(?:skipped|expected failures)=(\d{1,9})", item)
+            if not skip:
+                return 0
+            passed -= int(skip[1])
+        return max(0, passed)
+    tail = text.rpartition("\n")[2].strip("= ")
+    summary = re.fullmatch(r"(.+) in [\d.]+s(?: \([\d:]+\))?", tail)
+    if not summary:
+        return 0
+    passed = 0
+    for item in summary[1].split(", "):
+        outcome = re.fullmatch(
+            r"(\d{1,9}) (passed|skipped|xfailed|xpassed|deselected|warnings?)", item
+        )
+        if not outcome:
+            return 0
+        if outcome[2] == "passed":
+            passed += int(outcome[1])
+    return passed
+
+
+def has_test_evidence(argv: Sequence[str], event: dict[str, Any]) -> bool:
+    count = event.get("passed_tests")
+    return not _python_runner(argv) or (type(count) is int and count > 0)
+
+
 def run_build_checks(
     job: BuildJob,
     worktree: Path,
@@ -428,7 +508,7 @@ def run_build_checks(
     label: str = "",
     revision: str = "",
 ) -> list[tuple[CheckResult, str]]:
-    """Run every check in the worktree. Exit 0 is PASS; anything else, or a timeout, is FAIL."""
+    """Require exit 0 and positive test evidence from recognised Python runners."""
     sandbox = job.sandbox_checks and sys.platform == "darwin" and Path(SANDBOX_EXEC).exists()
     # Temporary files go beside the worktree, not in it (they would be committed) and not in
     # the system temp directory (the sandbox does not allow writing there).
@@ -438,6 +518,8 @@ def run_build_checks(
     results = []
     for check in job.checks:
         argv = list(check.argv)
+        tool = _python_runner(argv)
+        passed = 0
         try:
             with verification_tree(worktree, revision) as place:
                 if sandbox:
@@ -461,6 +543,13 @@ def run_build_checks(
                 status = "PASS" if done.exit_code == 0 else "FAIL"
                 last = output.splitlines()[-1][:300] if output else ""
                 detail = last if status == "PASS" else f"exit {done.exit_code}: {last}"
+                if tool and status == "PASS":
+                    passed = _passes(tool, done.stderr if tool == "unittest" else done.stdout)
+                    if not passed:
+                        status, detail = (
+                            "FAIL",
+                            f"No passing tests confirmed by {tool}. Check discovery and output.",
+                        )
         except (ArenaError, OSError) as exc:
             status, detail, output = "FAIL", f"{type(exc).__name__}: {exc}", ""
         result = CheckResult(check.name, status, detail)
@@ -472,6 +561,7 @@ def run_build_checks(
                 command=shlex.join(check.argv),
                 status=status,
                 detail=detail,
+                **({"passed_tests": passed} if tool and status == "PASS" else {}),
                 **({"feedback": feedback([(result, output)], [])} if status == "FAIL" else {}),
                 round=round_number,
                 sandboxed=sandbox,

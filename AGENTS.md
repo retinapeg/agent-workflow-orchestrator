@@ -5,22 +5,33 @@ verification evidence live in [HANDOFF.md](HANDOFF.md); per-requirement status l
 [docs/MATRIX.md](docs/MATRIX.md); [docs/USABILITY.md](docs/USABILITY.md) preserves the historical
 six-journey usability audit. Update documentation and matrix rows in the same commit as code changes.
 
-## Start here
+## Checkout and branches
 
-1. Check `git status --short --branch` and `git rev-parse --short=8 HEAD`.
-   Review `gemini/stage` against `publish/one-desktop-app` (`c60a3737`). GitHub defaults to
-   an older `main`. Keep the authorised checkout intact and never fetch or publish private history.
-2. Use [the audit guide](docs/AUDIT.md) for exact revisions, reproductions and evidence limits.
-   Read [HANDOFF.md](HANDOFF.md) for the implementation handoff.
-3. Verify offline first with `env -u TEAM_LIVE .venv/bin/python -m pytest -q`. Keep provider probes
-   and live tests strictly opt-in.
+Use `~/Projects/agent-workflow-orchestrator` and its `.venv/bin/team` for development and
+launch. Check `git rev-parse --show-toplevel HEAD`, `git status --short --branch -uall` and
+`git worktree list` before editing. Preserve outstanding work and read [HANDOFF.md](HANDOFF.md).
+The [audit](docs/AUDIT.md) describes an earlier revision.
+
+GitHub has exactly three permanent branches.
+
+| Branch | Role |
+| --- | --- |
+| `testing` | Active development. Start changes here. |
+| `staging` | Integrate a selected `testing` commit and run the full offline gates. |
+| `main` | Stable application. Promote the exact verified `staging` commit and verify GitHub's SHA. |
+
+Keep promotions fast-forward where possible. Resolve divergence on `testing` and reverify.
+Do not create or push permanent feature branches without explicit permission. Temporary
+isolated local worktrees are permitted. Keep them local, coordinate one writer per checkout
+and retire them only after preserving work and checking for active processes.
 
 ## Rules
 
-1. Work in one authorised checkout and branch at a time. Create no extra worktrees or background
-   daemons, and touch nothing outside the checkout (`~/Applications`, `~/.team/runs`, real projects).
-2. Never push, merge into `main`, force-push, rewrite history or delete branches unless explicitly
-   instructed in the active conversation.
+1. Before switching branches, check for active runs, queued work and other writers. The
+   launcher follows this checkout. Restart after a Python change and match the Stage header
+   and `/api/version` to Git HEAD. Never publish private development or recovery history.
+2. Obtain explicit permission before pushing, promoting, deleting branches, rewriting history
+   or force-pushing. Keep probes and live-provider tests opt-in. Run offline verification first.
 3. Never display an unverified model or capability, and never mark a matrix requirement `done` from
    stand-in tests alone. Distinguish engine stand-ins, headless browser checks, native window checks
    and real-provider runs. Stage drives Claude Code and Codex; do not claim Gemini runtime support.
@@ -40,7 +51,8 @@ MYPYPATH=src .venv/bin/mypy --config-file pyproject.toml src/agent_arena
 node --test tests/js
 node --test tests/js/*.test.mjs
 env -u TEAM_LIVE .venv/bin/python -m pytest -q
-.venv/bin/python tools/stagecheck/workflows.py
+env -u TEAM_LIVE .venv/bin/python tools/stagecheck/workflows.py
+env -u TEAM_LIVE .venv/bin/python tools/stagecheck/engineering.py
 ```
 
 `node --test tests/js/*.test.mjs` cross-checks directory discovery across Node 24+ releases.

@@ -228,3 +228,26 @@ def test_try_checks_runs_them_on_the_project_as_it_is(tmp_path: Path, repo: Path
     assert git(repo, "worktree", "list").count("\n") == 0  # the scratch checkout is gone
     with pytest.raises(ArenaError, match="no check"):
         recipe.try_checks(str(repo), [])
+
+
+def test_unittest_mock_does_not_make_pytest_tests_discoverable_by_unittest(repo: Path) -> None:
+    (repo / "tests/test_example.py").write_text(
+        "from unittest.mock import Mock\n\ndef test_something(): assert Mock()\n"
+    )
+    assert recipe.detect_checks(repo) == []
+
+
+def test_unittest_fallback_must_not_miss_part_of_a_suite(repo: Path) -> None:
+    tests = repo / "tests"
+    other = tests / "test_class.py"
+    other.write_text(
+        "from unittest.mock import Mock\nclass TestFoo:\n    def test_bad(self): assert False\n"
+    )
+    assert recipe.detect_checks(repo) == []
+    other.unlink()
+    nested = tests / "nested"
+    nested.mkdir()
+    (nested / "test_example.py").write_bytes((tests / "test_shop.py").read_bytes())
+    assert recipe.detect_checks(repo) == []
+    (nested / "__init__.py").touch()
+    assert recipe.detect_checks(repo) == ["tests=python3 -m unittest discover -s tests -q"]

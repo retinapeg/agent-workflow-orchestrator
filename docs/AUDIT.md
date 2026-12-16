@@ -1,9 +1,9 @@
-# Stage audit · 16 December 2026
+# Historical Stage audit · 16 December 2026
 
-**Review `gemini/stage` at [`8ceb07cb`](https://github.com/retinapeg/agent-workflow-orchestrator/tree/8ceb07cbad64d394b1124a478185dff44a3262ec).**
-The publication commit above it changes Markdown only. GitHub opens an older application on `main`.
+**Audit target on the former `gemini/stage` branch at [`8ceb07cb`](https://github.com/retinapeg/agent-workflow-orchestrator/tree/8ceb07cbad64d394b1124a478185dff44a3262ec).**
+The following documentation commit changed Markdown only. See [HANDOFF.md](../HANDOFF.md) for the current release.
 [Download the exact source archive](https://github.com/retinapeg/agent-workflow-orchestrator/archive/8ceb07cbad64d394b1124a478185dff44a3262ec.zip) if Git history is unavailable.
-The name Gemini identifies this development branch. The desktop product targets Claude Code and Codex.
+Gemini was the name of the development branch. The desktop product targets Claude Code and Codex.
 
 ## Brief for a reviewing agent
 
@@ -24,18 +24,19 @@ come from automation and cannot establish minutes saved.
 
 | Revision | Purpose |
 | --- | --- |
-| [`c60a3737`](https://github.com/retinapeg/agent-workflow-orchestrator/tree/c60a3737038db0f54fff483739d8b8ff1ce74e11) | Shared public desktop baseline on `publish/one-desktop-app`. |
-| [`e5d56dc0`](https://github.com/retinapeg/agent-workflow-orchestrator/commit/e5d56dc0041d6ad82cb09de84162bac85e911473) | Interrupted 15 December snapshot on `checkpoint/gemini-stage-20261215-1450`. All 15 recovered files, +3,753 / −128. Historical evidence only. |
+| [`c60a3737`](https://github.com/retinapeg/agent-workflow-orchestrator/tree/c60a3737038db0f54fff483739d8b8ff1ce74e11) | Shared public desktop baseline from the former `publish/one-desktop-app` branch. |
+| `e5d56dc0` (private recovery bundle) | Interrupted 15 December snapshot on `checkpoint/gemini-stage-20261215-1450`. All 15 recovered files, +3,753 / −128. Historical evidence only. |
 | [`8ceb07cb`](https://github.com/retinapeg/agent-workflow-orchestrator/compare/c60a3737038db0f54fff483739d8b8ff1ce74e11...8ceb07cbad64d394b1124a478185dff44a3262ec) | Review target. Five commits after the baseline. The full comparison includes removed generated HTML. Focus on the 27 changed files in `src` and `tests` first. |
 
-The recovery commit and the current implementation diverged from the baseline. A three-dot
+The recovery commit and the audit target diverged from the baseline. A three-dot
 comparison between them would miss the recovered changes. Use two explicit endpoints in a
 disposable clone. Skip the Git commands when reading an archive.
 
 ```bash
-git fetch origin gemini/stage checkpoint/gemini-stage-20261215-1450 publish/one-desktop-app
+git fetch origin main
 git log --reverse --oneline c60a3737..8ceb07cb
 git diff --stat c60a3737 8ceb07cb -- src tests
+# Only in a restored copy of the pre-consolidation bundle
 git diff e5d56dc0 8ceb07cb -- src tests
 git rev-parse 8ceb07cb:src 8ceb07cb:tests
 ```

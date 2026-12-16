@@ -20,6 +20,7 @@ Every one of those is a single ``team build`` (or, with no repository, ``team as
 
 from __future__ import annotations
 
+import ast
 import json
 import shlex
 import subprocess
@@ -73,6 +74,32 @@ def can_import(python: str, module: str) -> bool:
     return done.returncode == 0
 
 
+def _unittest_suite(path: Path, root: Path) -> bool:
+    """Decline ambiguous fallback discovery without importing any project code."""
+    if path.is_symlink() or not path.stem.isidentifier():
+        return False
+    for folder in path.parent.relative_to(root).parts:
+        root /= folder
+        if not (root / "__init__.py").is_file():
+            return False
+    try:
+        nodes = ast.parse(path.read_bytes()).body
+    except (OSError, SyntaxError, ValueError):
+        return False
+    cases = False
+    for node in nodes:
+        if isinstance(node, ast.ClassDef):
+            if any(ast.unparse(base).split(".")[-1].endswith("TestCase") for base in node.bases):
+                cases = True
+            elif node.name.startswith("Test"):
+                return False
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name.startswith(
+            "test"
+        ):
+            return False
+    return cases
+
+
 def _python_tests(repo: Path) -> list[str]:
     """How to run a Python project's tests with an interpreter that can actually do it.
 
@@ -86,10 +113,12 @@ def _python_tests(repo: Path) -> list[str]:
         if can_import(python, "pytest"):
             return [f"tests={shlex.quote(python)} -m pytest -q"]
     # No pytest anywhere: the standard library's runner will do if the tests are written for it.
-    for folder in ("tests", "test"):
-        files = list((repo / folder).glob("test_*.py"))
-        if any("unittest" in file.read_text(encoding="utf-8", errors="replace") for file in files):
-            return [f"tests={shlex.quote(interpreters[0])} -m unittest discover -s {folder} -q"]
+    roots = [repo / name for name in ("tests", "test") if (repo / name).is_dir()]
+    if len(roots) == 1 and not any(repo.glob("test_*.py")):
+        root = roots[0]
+        files = list(root.rglob("test*.py"))
+        if files and all(_unittest_suite(file, root) for file in files):
+            return [f"tests={shlex.quote(interpreters[0])} -m unittest discover -s {root.name} -q"]
     return []
 
 

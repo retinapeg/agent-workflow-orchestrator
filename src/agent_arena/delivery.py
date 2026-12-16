@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .agents import AgentResult
-from .build import destination, git, is_test
+from .build import destination, git, has_test_evidence, is_test
 from .errors import ArenaError
 from .events import RUN, being_written, read_events
 from .runs import EVENTS_FILE
@@ -134,6 +134,7 @@ def recorded(folder: Path) -> Delivery:
             and evidence.get("round") == visit
             and bool(command)
             and evidence.get("command") == command
+            and has_test_evidence(shlex.split(command), evidence)
         )
 
     def approved(key: str | tuple[str, str], visit: int, verdict: dict[str, Any]) -> bool:

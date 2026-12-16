@@ -4,10 +4,8 @@ The macOS app and its `team` command coordinate Claude Code and Codex on questio
 engineering projects. Builders work on isolated branches. The engine checks the results
 against explicit gates before delivery.
 
-> **Reviewing Stage? Start with the [agent audit guide](docs/AUDIT.md).**
-> This branch is `gemini/stage`. The guide pins the code under review at `8ceb07cb`,
-> links the interrupted checkpoint and gives offline reproductions for routing and graph edits.
-> The desktop baseline is `publish/one-desktop-app`. GitHub opens an older version on `main`.
+> **`main` is the stable application.** Develop on `testing` and verify releases on `staging`.
+> The [historical audit](docs/AUDIT.md) covers `8ceb07cb`.
 >
 > [Working rules](AGENTS.md) · [Handoff](HANDOFF.md) · [Capability matrix](docs/MATRIX.md) ·
 > [Earlier native usability audit](docs/USABILITY.md)
@@ -20,7 +18,8 @@ role choices, checks and limits before starting a run.
 
 ## Install
 
-From this branch, use Python 3.11 or newer. Create a virtual environment only if needed.
+Use Python 3.11 or newer. Work from the canonical checkout at
+`~/Projects/agent-workflow-orchestrator`. Create the virtual environment only if needed.
 
 ```bash
 python3 -m venv .venv
@@ -35,7 +34,9 @@ in `~/Applications`, run `team app --install` with the virtual environment activ
 
 ## The application
 
-Open **Agent Workflow Orchestrator** from Spotlight or the Dock. No terminal is needed.
+Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser UI run
+`.venv/bin/team watch --port 8790` from the checkout. Match the Stage header to
+`git rev-parse --short=8 HEAD` after restarting.
 
 - Its screen is **the stage**: the agents of one piece of work as live tiles, grouped into takes
   and teams. A strip on the left holds what is running or pinned, **History** holds everything
@@ -113,6 +114,8 @@ Run `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/engineering.py` to exerc
 the Stage APIs offline. The [reproduction guide](HANDOFF.md) covers the forced worker
 interruption and how to retain the disposable project. On your own project, commit
 the original tests before launch. Add custom harnesses and fixtures to `protect`.
+Leave the standard summary enabled for direct pytest and unittest commands. At least one
+test must pass. Builders must leave assistant instructions and configuration unchanged.
 
 ## Workflows
 
@@ -209,18 +212,21 @@ Before a change is called done:
 MYPYPATH=src .venv/bin/mypy --config-file pyproject.toml src/agent_arena
 node --test tests/js && node --test tests/js/*.test.mjs
 env -u TEAM_LIVE .venv/bin/python -m pytest -q
+env -u TEAM_LIVE .venv/bin/python tools/stagecheck/workflows.py
+env -u TEAM_LIVE .venv/bin/python tools/stagecheck/engineering.py
 ```
 
 ## Earlier work
 
-Earlier implementations remain in Git.
-
-- The two-agent contest, `team bench` and earlier queue examples are historical.
-  For the earlier code see the [snapshot base](https://github.com/retinapeg/agent-workflow-orchestrator/tree/765904e2c350028aa54aa514b8de737ea4e00f21).
-- [`archive/autobuild-v0.3.2`](https://github.com/retinapeg/agent-workflow-orchestrator/tree/archive/autobuild-v0.3.2) preserves Autobuild.
-- `refactor/desktop-swarm` at `9a10da8` supplied the dispatch accounting and source
-  identification patterns. `recovery/2026-12-12-history-101140` at `d904230e` supplied
-  worker supervision and idle-sleep handling. See HANDOFF.md for the integration decision.
+- The [previous main](https://github.com/retinapeg/agent-workflow-orchestrator/tree/765904e2c350028aa54aa514b8de737ea4e00f21)
+  retains the contest, queue samples, `[bench]` dependencies and retired commands
+  `hack`, `dev`, `doctor`, `status`, `results`, `open`, `verify`, `integrate` and `bench`.
+  The current `team accept` updates the original clean checkout. Check the revision
+  when migrating because both packages report version 0.4.0.
+- [Autobuild](https://github.com/retinapeg/agent-workflow-orchestrator/tree/0f0b05e5c9f27669b58ebcc35c774e50f83a074c)
+  is historical. Desktop swarm `9a10da8` informed dispatch accounting and source
+  identification. Recovery `d904230e` informed supervision and verification.
+  See [HANDOFF.md](HANDOFF.md) for the integration decision.
 
 ## License
 

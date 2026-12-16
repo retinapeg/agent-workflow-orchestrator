@@ -2,7 +2,23 @@
 
 ## Start here · 16 December 2026
 
-**Engineering milestone (local, offline).** Review and model verification now require a
+**Canonical checkout.** Use `~/Projects/agent-workflow-orchestrator` and its own `.venv`.
+Launch with `.venv/bin/team watch --port 8790` or open the installed macOS application.
+Confirm the Stage header matches `git rev-parse --short=8 HEAD`. The launcher follows the
+checked-out branch. Stop or finish active work before switching.
+
+**Release path.** Develop on `testing`, verify the candidate on `staging` and promote that
+exact commit to stable `main`. These are the only permanent GitHub branches. Use temporary
+local worktrees for isolation. Obtain explicit permission for any permanent feature branch
+and follow [AGENTS.md](AGENTS.md) for publication and offline verification.
+
+**Consolidation.** The integration base is `7d67be53`. The interrupted Stage work was
+superseded. The former control ledger, mobile interface, ring experiments and autonomous
+engineering runtime are historical. Their data formats and scheduling differ from Stage.
+The release retains the desktop engine with narrowly adapted verification safeguards from
+`d904230e` and `444518e2`. Recovery histories remain in private backups.
+
+**Engineering milestone (offline).** Review and model verification now require a
 successful, complete provider response containing one JSON verdict. An approval has
 `"approved": true` and `"findings": []`. Blocking findings require rejection. A live note
 can have a separate `reply`. Unusable responses never leave the checks to approve alone.
@@ -16,6 +32,10 @@ from the starting commit, including committed edits and deletions. Checks and re
 use separate clean checkouts of the same commit. Each command must be self-contained.
 Use `protect` for custom wrappers, fixtures and nonstandard tests. Verify the starting
 commit contains them. These controls assume trusted Git metadata and check commands.
+Builders cannot replace project instructions, assistant configuration or skill instructions
+for the next agent. Direct pytest and unittest checks must report at least one actual pass
+in a standard summary. Verification records the count for resume and Keep. Recheck older
+Python runs without this evidence. Use an explicit command for ambiguous mixed suites.
 
 **Acceptance.** Stage and `team accept RUN_DIR --revision FULL_COMMIT` check the
 original checkout, destination branch, clean base, chosen branch and full commit.
@@ -43,9 +63,8 @@ after the repair commit and a fresh Stage server resumes it. The reviewer compar
 $0.30 ceiling. The exercise refuses the failed SHA, accepts the verified one and
 reruns all four tests in the destination. It uses no live allowance.
 
-**Review target.** The [agent audit guide](docs/AUDIT.md) pins the published `gemini/stage`
-implementation at `8ceb07cb`. Commit `c60a3737` is the shared baseline. The recovered
-`e5d56dc0` snapshot is a separate historical branch. Keep their results separate.
+**Historical review.** The [audit](docs/AUDIT.md) covers `8ceb07cb` against baseline
+`c60a3737`. The separate interrupted snapshot `e5d56dc0` is archived.
 
 **Engineering controls.** Local regression tests now cover the original
 [audit examples](docs/AUDIT.md#reproduced-on-the-review-target) for diagnostics, negated
@@ -68,8 +87,8 @@ native `WKWebView` window click-through remain pending explicit live authorisati
 **Lineage and baseline.** Read [AGENTS.md](AGENTS.md) first, use [docs/MATRIX.md](docs/MATRIX.md)
 for per-capability status, treat [docs/USABILITY.md](docs/USABILITY.md) as the historical
 15 December 2026 usability audit, and see [docs/overnight-2026-12-15.json](docs/overnight-2026-12-15.json)
-for the recorded eight-hour stand-in recovery run. The public baseline is
-`publish/one-desktop-app` (`c60a3737`), with source tree
+for the recorded eight-hour stand-in recovery run. The historical desktop baseline is
+`c60a3737`, with source tree
 `c019768d77263fc8382bc6ecb60c597f0c34b334` and tests tree
 `9c39dc63f027323701c5fb630a37f04109e5e98b`.
 
@@ -113,7 +132,7 @@ for the recorded eight-hour stand-in recovery run. The public baseline is
   diff/merge commands to `stage/panels.mjs`, retiring `watch.html` and `PAGE_POLICY`
   (`'unsafe-inline'`) while keeping `/classic` serving Stage under `STAGE_POLICY` (`script-src 'self'`).
 
-**Verification reported by the implementer.** See the [independent checks](docs/AUDIT.md#verification-boundaries)
+**Historical verification at `8ceb07cb`.** See the [independent checks](docs/AUDIT.md#verification-boundaries)
 for the results reproduced during publication.
 
 - `.venv/bin/ruff check src tests design` and `.venv/bin/ruff format --check src tests design`: clean.
@@ -124,7 +143,7 @@ for the results reproduced during publication.
 
 **Remaining limits and how the next agent or engineer continues.**
 
-1. Verify `git status --short --branch` (clean `gemini/stage`) and run the offline gates in
+1. Verify `git status --short --branch` (expected branch and clean tree) and run the offline gates in
    [AGENTS.md](AGENTS.md) with `env -u TEAM_LIVE`.
 2. **Pending live-provider and installed-window verification**: when authorised to spend provider
    allowance, run `TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q` (specifically

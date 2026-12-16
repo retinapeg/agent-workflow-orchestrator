@@ -113,6 +113,7 @@ from .build import (
     destination,
     feedback,
     git,
+    has_test_evidence,
     is_test,
     probe_sandbox,
     protected_changes,
@@ -2061,6 +2062,7 @@ class Engine:
                 or previous["command"] != shlex.join(argv)
                 or previous["revision"] != (self._candidate_revs[w.lane] if w.branch else "")
                 or previous["status"] not in ("PASS", "FAIL")
+                or (previous["status"] == "PASS" and not has_test_evidence(argv, previous))
             ):
                 raise ArenaError("The completed check does not match the interrupted step.")
             if previous["status"] == "PASS":
