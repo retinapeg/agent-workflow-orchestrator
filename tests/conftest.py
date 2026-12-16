@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -36,3 +37,23 @@ def git(repo: Path, *args: str) -> str:
     if result.returncode != 0:
         raise AssertionError(result.stderr.decode())
     return result.stdout.decode().strip()
+
+
+@pytest.fixture
+def offline_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Expose local model discovery even on a host with no CLIs. Forbid dispatch."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name in ("claude", "codex"):
+        cli = tools / name
+        cli.write_text(
+            "#!/bin/sh\n"
+            'if [ "$*" = --help ]; then echo "--model <model> e.g. \'sonnet\'"; exit 0; fi\n'
+            'touch "$0.called"\nexit 1\n'
+        )
+        cli.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tools), prepend=os.pathsep)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    yield
+    assert not list(tools.glob("*.called"))

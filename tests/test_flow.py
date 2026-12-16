@@ -1073,6 +1073,7 @@ def test_every_loop_is_bounded_and_the_file_can_be_checked_without_running(
     assert cli.main(["flow", str(path)]) == 2 and "not valid JSON" in capsys.readouterr().err
 
 
+@pytest.mark.usefixtures("offline_cli")
 def test_a_workflow_that_comes_with_the_tool_is_run_by_name_with_settings_of_your_own(
     tmp_path: Path, capsys: Any
 ) -> None:

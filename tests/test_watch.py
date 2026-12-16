@@ -301,6 +301,7 @@ def test_projects_can_be_added_listed_and_taken_off(
     assert status == 200 and body["projects"] == [] and repo.is_dir()
 
 
+@pytest.mark.usefixtures("offline_cli")
 def test_models_lists_providers_and_names_to_offer(server: str) -> None:
     status, body = call(f"{server}/api/models")
     assert status == 200
@@ -350,6 +351,7 @@ def test_a_run_that_dies_before_it_starts_is_reported_with_its_reason(
     assert status == 400 and "Boom: it broke" in body["error"]
 
 
+@pytest.mark.usefixtures("offline_cli")
 def test_an_objective_becomes_a_proposal_that_can_be_started_as_it_is(server: str) -> None:
     status, plan = post(
         f"{server}/api/propose", {"text": "What is 2 + 2?", "models": ["scripted"]}, PAGE
