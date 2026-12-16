@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .agents import PROVIDERS
+from .ask import earlier_sessions
 from .build import EFFORTS, approval, parse_agent, parse_agents, parse_efforts
 from .errors import ArenaError
 from .events import being_written
@@ -136,10 +137,13 @@ def command(root: Path, body: dict[str, Any], request: Path) -> list[str]:
                 raise ArenaError(f"folder not found: {folder}")
             argv += ["--cwd", str(Path(folder).expanduser())]
         earlier = _text(body, "continue")
-        if earlier:  # carry on an earlier conversation: a run's name, under this root
-            if "/" in earlier or not (root / earlier / "events.jsonl").is_file():
-                raise ArenaError(f"no such conversation to carry on: {earlier}")
-            argv += ["--continue", str(root / earlier)]
+        if body.get("continue") or body.get("continuation_digest"):
+            if not earlier or not body.get("revision"):
+                raise ArenaError("Stale conversation. Preview the follow-up again.")
+            prior = earlier_sessions(root, earlier, folder)
+            if prior.digest_for(agents) != body.get("continuation_digest"):
+                raise ArenaError("Stale conversation. Preview the follow-up again.")
+            argv += ["--continue", earlier]
     elif mode == "swarm":
         shape = plan(body)
         limit = _int(body, "max_calls", 60, 1, 5000)
@@ -238,6 +242,9 @@ def prepare(root: Path, body: dict[str, Any]) -> tuple[list[str], Path]:
     if spec or body.get("mode") == "build":
         digest = approval(spec or text, validated["repo_head"], validated["destination"])
         argv += ["--approved", digest]
+    elif validated["mode"] == "ask" and validated.get("continuation_digest"):
+        content = [text, validated["continuation_digest"]]
+        argv += ["--approved", approval(content, validated["repo_head"], validated["destination"])]
     inbox.mkdir(parents=True, exist_ok=True)
     request.write_text(text + "\n", encoding="utf-8")
     if spec:

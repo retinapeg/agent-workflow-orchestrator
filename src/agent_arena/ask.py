@@ -8,10 +8,15 @@ event log.
 from __future__ import annotations
 
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 import sys
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from importlib import resources
 from pathlib import Path
@@ -19,7 +24,7 @@ from typing import Any, TextIO
 
 from .agents import PROVIDERS, AgentError, AgentResult, AgentSpec, run_agents
 from .errors import ArenaError
-from .events import RUN, EventLog, read_events
+from .events import RUN, EventLog, being_written, read_events
 from .pricing import ENV_VAR, PriceTable, default_pricing_path, load_price_table
 from .process import ProcessRunner
 from .runs import DEFAULT_RUN_ROOT, EVENTS_FILE, cancel_now, new_run_dir, stoppable
@@ -133,34 +138,148 @@ def load_prices(path: str | None) -> PriceTable | None:
         return load_price_table(packaged)
 
 
-def earlier_sessions(root: Path, wanted: str) -> tuple[str, dict[str, str]]:
-    """The run being carried on, and the session each of its agents left: model -> session.
+@dataclass(frozen=True)
+class Conversation:
+    """One snapshot. Keep provider session IDs out of requests, commands and errors."""
 
-    A conversation is a chain of runs. Each agent's session is its provider's own record of
-    the conversation so far, so carrying on costs no re-reading and loses nothing.
-    """
-    run_dir = Path(wanted).expanduser()
-    if not (run_dir / EVENTS_FILE).is_file():
-        run_dir = root.expanduser() / Path(wanted).name
-    if not (run_dir / EVENTS_FILE).is_file():
-        raise ArenaError(f"--continue {wanted}: no such run")
-    models: dict[str, str] = {}
+    folder: Path
+    models: list[str]
+    sessions: dict[str, str] = field(repr=False)
+    fingerprint: str
+
+    @property
+    def name(self) -> str:
+        return self.folder.name
+
+    def digest_for(self, selected: list[str]) -> str:
+        if (
+            not selected
+            or len(set(selected)) != len(selected)
+            or any(model not in self.sessions for model in selected)
+        ):
+            raise ArenaError("Stale conversation. A selected model has no unique saved session.")
+        # A provider may mutate its session even on a failed or interrupted reply.
+        # Its first child already advances that turn. Other models remain independent.
+        for child in self.folder.parent.iterdir():
+            path = child / EVENTS_FILE
+            if (
+                child == self.folder
+                or child.is_symlink()
+                or path.is_symlink()
+                or not path.is_file()
+            ):
+                continue
+            try:
+                with path.open("rb") as handle:
+                    started = json.loads(handle.readline())
+            except (FileNotFoundError, NotADirectoryError, ValueError):
+                continue
+            if not isinstance(started, dict) or started.get("continues") != self.name:
+                continue
+            used = started.get("models")
+            if not isinstance(used, list) or not used or any(model in used for model in selected):
+                raise ArenaError(
+                    "Stale conversation. A follow-up already started. "
+                    "Open the latest answer or ask a new question."
+                )
+        stamp = json.dumps([self.name, self.fingerprint, selected])
+        return hashlib.sha256(stamp.encode()).hexdigest()
+
+
+@contextmanager
+def _reserve_turn(prior: Conversation | None) -> Iterator[None]:
+    """Serialize the last check and the flushed child header, never the provider call."""
+    if prior is None:
+        yield
+        return
+    with (prior.folder / EVENTS_FILE).open("rb") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ArenaError("A follow-up is starting. Check the latest answer.") from exc
+        yield
+
+
+def _conversation_events(path: Path) -> Iterator[dict[str, Any]]:
+    try:
+        yield from read_events(path)
+    except (TypeError, UnicodeError) as exc:
+        raise ArenaError("This conversation log is damaged. Ask a new question.") from exc
+
+
+def earlier_sessions(root: Path, wanted: str, cwd: str, *, cli: bool = False) -> Conversation:
+    """Read a completed question once, deriving its fingerprint and sessions together."""
+    if not wanted.strip():
+        raise ArenaError("Choose a conversation from the run history.")
+    folder = root.expanduser() / wanted
+    if cli:
+        explicit = Path(wanted).expanduser()
+        if "/" in wanted or not (folder / EVENTS_FILE).is_file():
+            folder = explicit
+        elif (explicit / EVENTS_FILE).is_file() and not folder.samefile(explicit):
+            raise ArenaError("Two conversations match that name. Supply the full --continue path.")
+    elif wanted in (".", "..") or Path(wanted).name != wanted:
+        raise ArenaError("Choose a conversation from the run history.")
+    path = folder / EVENTS_FILE
+    if not cli and (folder.is_symlink() or path.is_symlink()):
+        raise ArenaError("Choose a conversation from the run history.")
+    invalid = "Choose a successfully completed question to continue."
+    if not path.is_file():
+        raise ArenaError(invalid)
+    if being_written(path):
+        raise ArenaError("This turn is in use. Check the latest answer or try again.")
+    agents: dict[str, str] = {}
+    completed: set[str] = set()
     sessions: dict[str, str] = {}
-    for event in read_events(run_dir / EVENTS_FILE):
-        if event.get("kind") == "agent_started":
-            model = str(event.get("model") or "")
-            models[str(event["agent"])] = f"{event.get('provider')}:{model}" if model else ""
-        elif event.get("kind") == "agent_finished" and event.get("session"):
-            sessions[models.get(str(event["agent"]), "")] = str(event["session"])
-    if not sessions:
-        raise ArenaError(
-            f"{run_dir.name} kept no session to carry on (it was run before conversations "
-            "could be continued, or by a provider that has none)"
-        )
-    return run_dir.name, sessions
+    fingerprint = hashlib.sha256()
+    finished = False
+    for index, event in enumerate(_conversation_events(path), 1):
+        if event.get("seq") != index or finished:
+            raise ArenaError(invalid)
+        fingerprint.update(json.dumps(event, sort_keys=True).encode())
+        kind, agent = event.get("kind"), str(event.get("agent") or "")
+        if index == 1:
+            if agent != RUN or kind != "run_started" or event.get("mode") != "ask":
+                raise ArenaError(invalid)
+            if (event.get("cwd") or event.get("repo") or "") != cwd:
+                raise ArenaError("Stale conversation. Continue in the original project.")
+        elif kind in ("run_started", "run_resumed"):
+            raise ArenaError(invalid)
+        elif kind == "agent_started":
+            model = f"{event.get('provider')}:{event.get('model') or ''}"
+            if not agent or agent in agents or model in agents.values():
+                raise ArenaError(invalid)
+            agents[agent] = model
+        elif kind == "agent_finished":
+            model = agents.get(agent, "")
+            if not model or agent in completed or event.get("ok") is not True:
+                raise ArenaError(invalid)
+            completed.add(agent)
+            session = event.get("session")
+            if (
+                isinstance(session, str)
+                and session.strip()
+                and model.startswith(("codex:", "claude:"))
+                and model.partition(":")[2]
+            ):
+                sessions[model] = session
+        elif kind == "run_finished":
+            finished = (
+                agent == RUN
+                and event.get("ok") is True
+                and not (event.get("stopped") or event.get("paused"))
+                and event.get("state") in (None, "done", "passed", "unverified")
+                and completed == agents.keys()
+            )
+            if not finished:
+                raise ArenaError(invalid)
+    if not finished or not sessions:
+        raise ArenaError(invalid)
+    return Conversation(folder.resolve(), list(agents.values()), sessions, fingerprint.hexdigest())
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--approved", help=argparse.SUPPRESS)
     parser.add_argument("question", help="the question, or a path to a file containing it")
     parser.add_argument(
         "--agent",
@@ -179,8 +298,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--continue",
         dest="continues",
         metavar="RUN",
-        help="carry on the conversation of an earlier `team ask` run (its folder or its name): "
-        "each agent picks up its own session where it left off",
+        help="continue a successful answer by run name or folder. Use the same --cwd and "
+        "select agents that saved a session",
     )
     parser.add_argument("--parallel", type=int, default=3, help="agents running at once")
     parser.add_argument("--effort", help="reasoning effort, passed to providers that take one")
@@ -197,32 +316,56 @@ def run(args: argparse.Namespace, out: TextIO | None = None) -> int:
     supplied = Path(args.question).expanduser()
     question = supplied.read_text(encoding="utf-8") if supplied.is_file() else args.question
     root = Path(args.out) if args.out else DEFAULT_RUN_ROOT
-    earlier, sessions = earlier_sessions(root, args.continues) if args.continues else ("", {})
-    run_dir = new_run_dir(root, "ask")
-    if args.cwd:
-        cwd = Path(args.cwd).expanduser().resolve()
-        if not cwd.is_dir():
-            raise ArenaError(f"--cwd {args.cwd}: no such folder")
-    else:
-        cwd = run_dir / "scratch"  # somewhere of its own: never the folder it was started in
-        cwd.mkdir()
-    specs = [
-        parse_agent(value, index, question, args, cwd, sessions.get(value))
-        for index, value in enumerate(args.agent, 1)
-    ]
-    listener = None if args.quiet or args.json else LivePrinter(stream)
-    with EventLog(run_dir / EVENTS_FILE, listener) as log:
-        log.emit(
-            RUN,
-            "run_started",
-            mode="ask",
-            agents=[spec.agent_id for spec in specs],
-            models=list(args.agent),
-            question=question,
-            cwd=str(cwd) if args.cwd else None,
-            continues=earlier or None,
-            parallel=args.parallel,
+    cwd = Path(args.cwd).expanduser().resolve() if args.cwd else None
+    if cwd and not cwd.is_dir():
+        raise ArenaError(f"--cwd {args.cwd}: no such folder")
+    earlier = None
+    if args.continues is not None or args.approved is not None:
+        earlier = earlier_sessions(
+            root, args.continues or "", str(cwd or ""), cli=args.approved is None
         )
+    with ExitStack() as logs:
+        with _reserve_turn(earlier):
+            if earlier:
+                digest = earlier.digest_for(args.agent)
+                if args.approved is not None:
+                    from .build import approval, destination
+                    from .intent import repo_head_of
+
+                    head = repo_head_of(str(cwd or ""))
+                    target = destination(cwd) if cwd and head else None
+                    if (
+                        approval([question.removesuffix("\n"), digest], head, target)
+                        != args.approved
+                    ):
+                        raise ArenaError(
+                            "The approved question, conversation or project changed. Preview again."
+                        )
+            run_dir = new_run_dir(root, "ask")
+            if not cwd:
+                cwd = (
+                    run_dir / "scratch"
+                )  # somewhere of its own: never the folder it was started in
+                cwd.mkdir()
+            specs = [
+                parse_agent(
+                    value, index, question, args, cwd, earlier.sessions[value] if earlier else None
+                )
+                for index, value in enumerate(args.agent, 1)
+            ]
+            listener = None if args.quiet or args.json else LivePrinter(stream)
+            log = logs.enter_context(EventLog(run_dir / EVENTS_FILE, listener))
+            log.emit(
+                RUN,
+                "run_started",
+                mode="ask",
+                agents=[spec.agent_id for spec in specs],
+                models=list(args.agent),
+                question=question,
+                cwd=str(cwd) if args.cwd else None,
+                continues=earlier.name if earlier else None,
+                parallel=args.parallel,
+            )
         runner = ProcessRunner()
         with stoppable(run_dir, runner) as cancel:
             pool = ThreadPoolExecutor(max_workers=1)

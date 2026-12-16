@@ -75,8 +75,13 @@ reruns all four tests in the destination. It uses no live allowance.
 
 **Conversational requests.** With `conversational: true`, `/api/intent` routes code changes
 to checked Engineering and project questions to a read-only proposal. Run evidence stays
-local. A continued answer requires a saved session in the original project and a fresh
-approval. Offline tests cover revision binding and static test discovery without running
+local. Stage continues only successful answers in the original project. Approval binds
+the prior log and selected sessions. A changed or missing session blocks dispatch, including
+from the queue. Preview older queued follow-ups again. Each model can continue a turn
+once. Open its latest answer or start fresh after a failed attempt, since providers may
+change a session in place. This check uses the local run history. Keep CLI follow-ups
+under the same `--out` root and use the original `--cwd` when the prior answer had one.
+Offline tests cover revision binding and static test discovery without running
 project interpreters. Engineering reuses approved checks and protected paths per checkout.
 Review custom commands and older path-only settings before approval.
 

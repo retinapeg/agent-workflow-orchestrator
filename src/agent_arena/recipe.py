@@ -31,7 +31,6 @@ from . import catalog, controls, launch, projects, registry, workflows
 from .ask import earlier_sessions
 from .build import WRITERS, BuildJob, parse_agent, preflight
 from .errors import ArenaError
-from .history import History
 from .swarm import parse_check
 
 STYLES = ("solo", "pair", "team")
@@ -516,24 +515,18 @@ def _chat(root: Path, body: dict[str, Any], text: str, models: list[str]) -> dic
         if not folder.is_dir() or (top is None and not previous):
             raise ArenaError("Select a Git project for this question or choose no project.")
         cwd = str(folder if previous else top)
-    if previous:
-        run = History(root).get(previous)
-        if not run or run["mode"] != "ask" or run["state"] == "running":
-            raise ArenaError("Choose a finished conversation to continue.")
-        original = (run["project"] or {}).get("path", "")
-        if original != cwd:
-            raise ArenaError("Continue in the original project or start a new conversation.")
-        _, sessions = earlier_sessions(root, str(root / previous))
-        if "models" not in body:
-            models = run["models"]
+    earlier = earlier_sessions(root, previous, cwd) if previous else None
+    if earlier and "models" not in body:
+        models = earlier.models
     options = controls.answer_controls(text, models)
     models = options.restricted or models
-    if previous and (not models or any(model not in sessions for model in models)):
-        raise ArenaError("The selected model kept no session. Start a new conversation.")
     team = body.get("team")
     if not team or team == "auto":
         team = "pair" if previous else "solo"
     plan = _answer({**body, "team": team}, text, models)
+    if earlier:
+        request = plan["request"]
+        request["continuation_digest"] = earlier.digest_for(request["agents"].split())
     if "calls" in options.limits and plan["calls"] > options.limits["calls"]:
         raise ArenaError("The selected models exceed your call limit. Ask fewer models.")
     if cwd:
@@ -548,6 +541,8 @@ def propose(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     from . import intent
 
     text = str(body.get("text") or "").strip()
+    if body.get("continue"):
+        body = {**body, "answer": True}
     models = _models(body)
     if not models and not (body.get("answer") is True and body.get("continue")):
         raise ArenaError(

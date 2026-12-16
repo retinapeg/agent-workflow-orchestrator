@@ -435,6 +435,7 @@ def canonical_proposal_payload(request: dict[str, Any], repo_head: str = "") -> 
             "parallel",
             "max_calls",
             "continue",
+            "continuation_digest",
             "cwd",
         ):
             if key in request and request[key] not in (None, "", [], {}):
