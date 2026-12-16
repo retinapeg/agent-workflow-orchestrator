@@ -15,6 +15,13 @@ use separate clean checkouts of the same commit. Each command must be self-conta
 Use `protect` for custom wrappers, fixtures and nonstandard tests. Verify the starting
 commit contains them. These controls assume trusted Git metadata and check commands.
 
+**Acceptance.** Stage and `team accept RUN_DIR --revision FULL_COMMIT` check the
+original checkout, destination branch, clean base, chosen branch and full commit.
+They reread command results and required reviewer responses from the run log, then
+lock the Git refs before updating files. Older runs without this evidence and runs
+with review alone have no automatic acceptance. Treat the run folder and local Git
+configuration as trusted. Avoid other writers while applying a result.
+
 **Review target.** The [agent audit guide](docs/AUDIT.md) pins the published `gemini/stage`
 implementation at `8ceb07cb`. Commit `c60a3737` is the shared baseline. The recovered
 `e5d56dc0` snapshot is a separate historical branch. Keep their results separate.

@@ -96,9 +96,10 @@ test("usage periods filter accurately and unknown costs are never displayed as z
   assert.match(allHTML, /Show as a table/);
 });
 
-test("terminalDiffHTML renders copyable git diff and merge commands", () => {
-  const html = terminalDiffHTML({ look: "git -C '/repo' diff abc..team/r", accept: "git -C '/repo' merge team/r" });
+test("terminalDiffHTML renders copyable diff and pinned acceptance commands", () => {
+  const html = terminalDiffHTML({ look: "git -C '/repo' diff abc..def", accept: "team accept '/run' --revision def" });
   assert.match(html, /The same from a terminal/);
-  assert.match(html, /data-do="copy-cmd" data-cmd="git -C &#39;\/repo&#39; diff abc\.\.team\/r"/);
-  assert.match(html, /data-do="copy-cmd" data-cmd="git -C &#39;\/repo&#39; merge team\/r"/);
+  assert.match(html, /data-do="copy-cmd" data-cmd="git -C &#39;\/repo&#39; diff abc\.\.def"/);
+  assert.match(html, /data-do="copy-cmd" data-cmd="team accept &#39;\/run&#39; --revision def"/);
+  assert.doesNotMatch(terminalDiffHTML({ look: "git diff", accept: "" }), /Accept/);
 });

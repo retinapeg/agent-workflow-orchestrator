@@ -1,0 +1,257 @@
+"""Keep only the commit proved by a completed run, on its original local branch."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .agents import AgentResult
+from .build import destination, git
+from .errors import ArenaError
+from .events import RUN, being_written, read_events
+from .runs import EVENTS_FILE
+from .verdicts import read_verdict
+
+OID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+
+@dataclass(frozen=True)
+class Delivery:
+    repo: Path
+    target: dict[str, str]
+    base: str
+    branch: str
+    revision: str
+
+    def check(self) -> None:
+        if (
+            destination(self.repo) != self.target
+            or git(self.repo, "rev-parse", "HEAD").strip() != self.base
+        ):
+            raise ArenaError("The project has moved on or changed branch; nothing was changed.")
+        if (
+            git(
+                self.repo, "rev-parse", "--verify", f"refs/heads/{self.branch}", check=False
+            ).strip()
+            != self.revision
+        ):
+            raise ArenaError(
+                "The candidate branch moved or disappeared. Verify the new commit first."
+            )
+        if git(self.repo, "status", "--porcelain", "--untracked-files=normal"):
+            raise ArenaError("The project has local changes. Nothing was accepted.")
+        if git(self.repo, "merge-base", self.base, self.revision).strip() != self.base:
+            raise ArenaError("The candidate is not a fast-forward from the recorded base.")
+        changes = git(
+            self.repo, "diff", "--name-status", "-z", "--no-renames", self.base, self.revision
+        ).split("\0")[:-1]
+        if not changes:
+            raise ArenaError("No change to accept.")
+        # read-tree may silently overwrite ignored files, including a whole directory.
+        for kind, path in zip(changes[::2], changes[1::2], strict=True):
+            if kind != "A":
+                continue
+            new = self.repo / path
+            if os.path.lexists(new):
+                raise ArenaError("A new path conflicts with a local file or directory.")
+            for parent in new.parents:
+                if parent == self.repo:
+                    break
+                if parent.is_symlink() or (parent.exists() and not parent.is_dir()):
+                    raise ArenaError("A new path conflicts with a local file.")
+
+
+def recorded(folder: Path) -> Delivery:
+    """Re-read the evidence. A cached summary, branch tip or worker exit alone proves nothing."""
+    log = folder / EVENTS_FILE
+    if folder.is_symlink() or log.is_symlink() or being_written(log):
+        raise ArenaError("A finished, local run is required.")
+    start: dict[str, Any] = {}
+    last: dict[str, Any] = {}
+    checks = {}
+    steps = {}
+    reviews = {}
+    answers = {}
+    missing = ArenaError("Missing or inconsistent verification evidence. Run the gates again.")
+    for seq, event in enumerate(read_events(log), 1):
+        if event.get("seq") != seq:
+            raise missing
+        last = event
+        kind = event.get("kind")
+        if event.get("agent") == RUN:
+            if kind == "run_started":
+                if seq != 1:
+                    raise missing
+                start = event
+            elif kind == "check":
+                checks[event.get("name")] = event
+            elif kind == "step_finished":
+                steps[event.get("lane"), event.get("step")] = event
+        elif kind == "agent_finished":
+            key = (event.get("lane"), event.get("step")) if "step" in event else event["agent"]
+            answers[key] = event
+        elif kind == "review":
+            reviews[event.get("agent")] = event
+    if (
+        last.get("kind") != "run_finished"
+        or last.get("agent") != RUN
+        or last.get("ok") is not True
+        or last.get("state") != "passed"
+        or last.get("stopped") is not False
+    ):
+        raise ArenaError("This build did not pass, so there is nothing to accept from here.")
+    base, revision = str(start.get("base")), str(last.get("revision"))
+    branch, target = str(last.get("branch")), start.get("destination")
+    if (
+        not re.fullmatch(r"[A-Za-z0-9._-]+", folder.name)
+        or not OID.fullmatch(base)
+        or not OID.fullmatch(revision)
+        or not Path(start["repo"]).is_absolute()
+        or not isinstance(target, dict)
+        or not str(target.get("ref")).startswith("refs/heads/")
+        or not re.fullmatch(r"team/" + re.escape(folder.name) + r"(?:-b[1-9]\d?)?", branch)
+        or f"refs/heads/{branch}" == target["ref"]
+    ):
+        raise missing
+
+    def checked(name: str, visit: int) -> bool:
+        evidence = checks.get(name, {})
+        return (
+            evidence.get("status") == "PASS"
+            and evidence.get("revision") == revision
+            and evidence.get("round") == visit
+        )
+
+    def approved(key: str | tuple[str, str], visit: int) -> bool:
+        response = answers.get(key)
+        if not response or response.get("ok") is not True or response.get("visit", visit) != visit:
+            return False
+        reply = AgentResult(response["agent"], True, response["text"], response["error"])
+        return read_verdict(reply, allow_reply=isinstance(key, tuple)) == (True, [])
+
+    first_branch = f"team/{folder.name}"
+    if start.get("mode") == "flow":
+        lane = last.get("winner")
+        lanes = start["lanes"]
+        gates = {
+            n["id"]: n for n in start["spec"]["nodes"] if n["kind"] in ("check", "review", "verify")
+        }
+        expected = first_branch if len(lanes) == 1 or lane == "m" else f"{first_branch}-{lane}"
+        if (
+            not lane
+            or not lanes
+            or (lane not in lanes and lane != "m")
+            or start.get("branch") != first_branch
+            or branch != expected
+            or last.get("gates") != dict.fromkeys(gates, "pass")
+        ):
+            raise missing
+        if not any(n.get("command") for n in gates.values()):
+            raise ArenaError("No command tested this commit.")
+        for name, node in gates.items():
+            gate = steps.get((lane, name), {})
+            if (
+                gate.get("outcome") != "pass"
+                or gate.get("type") != node["kind"]
+                or gate.get("revision") != revision
+                or not gate.get("visit")
+            ):
+                raise missing
+            if node.get("command"):
+                if not checked(f"{lane}.{name}", gate["visit"]):
+                    raise missing
+            elif not approved((lane, name), gate["visit"]):
+                raise missing
+    elif start.get("mode") == "build":
+        label = branch.removeprefix(first_branch).lstrip("-")
+        prefix = label + "." if label else ""
+        count = last.get("rounds")
+        builders = start["builders"]
+        if (
+            not count
+            or start["branch"] != (first_branch if builders == 1 else first_branch + "-b1")
+            or (not label and builders != 1)
+            or (label and (builders == 1 or int(label[1:]) > builders))
+            or not isinstance(start.get("reviewers"), list)
+            or not start.get("checks")
+            or len(set(start["checks"])) != len(start["checks"])
+            or start["checks"] == ["untested"]
+            or not all(checked(prefix + name, count) for name in start["checks"])
+        ):
+            raise missing
+        reviewer = f"{prefix}review-{count}"
+        review = reviews.get(reviewer, {})
+        if (start["reviewers"] or review) and (
+            review.get("approved") is not True
+            or review.get("findings") != []
+            or review.get("revision") != revision
+            or not approved(reviewer, count)
+        ):
+            raise missing
+    else:
+        raise missing
+    return Delivery(Path(start["repo"]), target, base, branch, revision)
+
+
+def accept(folder: Path, expected: str) -> dict[str, Any]:
+    """Lock both refs by old object ID before touching the index or worktree."""
+    try:
+        result = recorded(folder)
+    except (KeyError, TypeError, AttributeError, ValueError) as exc:
+        raise ArenaError("Invalid verification evidence.") from exc
+    if result.revision != expected:
+        raise ArenaError("The verified commit differs from the one you viewed.")
+    result.check()
+    repo, base, revision = result.repo, result.base, result.revision
+    # Git holds HEAD, its target, and the candidate until commit or abort.
+    # A two-tree checkout rejects collisions and leaves unrelated local files alone.
+    with subprocess.Popen(
+        [
+            "git",
+            "--no-replace-objects",
+            "-C",
+            str(repo),
+            "update-ref",
+            "--stdin",
+            "-m",
+            "team: accept verified change",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as txn:
+        assert txn.stdin and txn.stdout
+        txn.stdin.write(
+            f"start\nverify refs/heads/{result.branch} {revision}\n"
+            f"update HEAD {revision} {base}\nprepare\n"
+        )
+        txn.stdin.flush()
+        if txn.stdout.readline() != "start: ok\n" or txn.stdout.readline() != "prepare: ok\n":
+            raise ArenaError("Git could not lock the original destination and candidate.")
+        result.check()
+        git(repo, "read-tree", "-m", "-u", base, revision)
+        if git(repo, "write-tree") != git(repo, "rev-parse", f"{revision}^{{tree}}"):
+            raise ArenaError("The index changed during acceptance. Inspect the checkout.")
+        out, err = txn.communicate("commit\n")
+        if txn.returncode or out != "commit: ok\n":
+            raise ArenaError(
+                f"Git could not confirm acceptance. Inspect the index and files. {err[:300]}"
+            )
+    if (
+        git(repo, "rev-parse", "HEAD").strip() != revision
+        or destination(repo) != result.target
+        or git(repo, "status", "--porcelain", "--untracked-files=normal")
+    ):
+        raise ArenaError("Git changed during acceptance. Inspect HEAD before continuing.")
+    return {
+        "accepted": True,
+        "branch": result.target["ref"].removeprefix("refs/heads/"),
+        "repo": str(repo),
+        "result": result.branch,
+        "revision": revision,
+    }

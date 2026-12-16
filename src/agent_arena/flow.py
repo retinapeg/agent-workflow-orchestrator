@@ -80,6 +80,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -108,6 +109,7 @@ from .build import (
     Crew,
     build_prompt,
     changed_paths,
+    destination,
     feedback,
     git,
     probe_sandbox,
@@ -605,6 +607,7 @@ class Engine:
                 pid=self.pid,
                 implementation=implementation_stamp(),
                 mode="flow",
+                destination=destination(self.repo) if self.repo else None,
                 name=flow.name or (self.repo.name if self.repo else ""),
                 task=flow.task,
                 repo=str(self.repo) if self.repo else None,
@@ -1926,8 +1929,8 @@ class Engine:
     ) -> tuple[str, str]:
         branch = str(self.result.get("branch") or "")
         if branch and self.repo is not None:
-            changed = git(self.repo, "diff", "--name-only", f"{self.base}..{branch}").splitlines()
-            tip = git(self.repo, "rev-parse", branch).strip()
+            tip = git(self.repo, "rev-parse", "--verify", f"refs/heads/{branch}").strip()
+            changed = git(self.repo, "diff", "--name-only", self.base, tip).splitlines()
             if protected_changes(self.repo, self.base, self.flow.protect, self.flow.checks, tip):
                 return "error", "the candidate changed protected acceptance files"
             if not changed:
@@ -1936,7 +1939,7 @@ class Engine:
                     "error",
                     "there is nothing to deliver: the worker exited without changing any files",
                 )
-            self.result["files_changed"] = len(changed)
+            self.result.update(files_changed=len(changed), revision=tip)
             self._note(
                 "artifact",
                 f"Delivered on {branch} at {tip[:8]}",
@@ -2229,8 +2232,9 @@ class Engine:
         """The version of the work a walk holds now: its branch's commit, or its answer."""
         branch = w.branch or (str(self.result.get("branch") or "") if w.lane == TRUNK else "")
         if self.repo is not None and branch:
-            with contextlib.suppress(ArenaError):
-                return git(self.repo, "rev-parse", "--verify", "-q", branch).strip()
+            return git(
+                self.repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}", check=False
+            ).strip()
         return hashlib.sha256(w.said.encode()).hexdigest()[:16]
 
     def _current(self, w: Walker) -> dict[str, str]:
@@ -2278,6 +2282,14 @@ class Engine:
             return "failed", trunk.reason
         if trunk.status != "done" and not provisional:
             return "failed", trunk.reason or f"it ended at {trunk.cursor} without finishing"
+        if (
+            self.flow.fork
+            and not provisional
+            and (
+                not self.result.get("revision") or self._revision(trunk) != self.result["revision"]
+            )
+        ):
+            return "failed", "the delivered commit changed or is missing"
         gates = self._gates()
         failing = [gate for gate, how in gates.items() if how == "fail"]
         unrun = [gate for gate, how in gates.items() if how == "not run"]
@@ -2366,6 +2378,9 @@ class Engine:
             "final": final,
             "branch": branch,
             "files_changed": self.result.get("files_changed"),
+            "winner": self.result.get("winner"),
+            "revision": self.result.get("revision") if state == "passed" else "",
+            "tested": state == "passed" and bool(self.flow.checks),
             "cost_usd": self._cost(),
             "calls": self.spent["calls"],
             "seconds": round(self._elapsed(), 1),
@@ -2694,6 +2709,12 @@ def report(result: dict[str, Any], out: TextIO) -> None:
         print(f"\n{result['summary']}\n", file=out)
     if result["branch"]:
         print(f"  Branch: {result['branch']}", file=out)
+        if result.get("tested") and result.get("revision"):
+            print(
+                f"  Accept: team accept {shlex.quote(result['run_dir'])} "
+                f"--revision {result['revision']}",
+                file=out,
+            )
     elif result.get("answer"):
         print(f"  Answer: {Path(result['run_dir']) / 'answer.md'}", file=out)
     if result["resumable"]:

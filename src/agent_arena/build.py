@@ -38,6 +38,7 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -262,6 +263,15 @@ def git(repo: Path, *args: str, check: bool = True) -> str:
     if check and done.returncode != 0:
         raise ArenaError(f"git {' '.join(args[:2])} failed: {done.stderr.strip()[:400]}")
     return done.stdout
+
+
+def destination(repo: Path) -> dict[str, str]:
+    """Identify this checkout as well as its branch, even across a rename or replacement."""
+    folder = Path(git(repo, "rev-parse", "--absolute-git-dir").strip()).stat()
+    return {
+        "ref": git(repo, "symbolic-ref", "-q", "HEAD", check=False).strip(),
+        "checkout": f"{folder.st_dev}:{folder.st_ino}",
+    }
 
 
 def changed_paths(worktree: Path) -> list[str]:
@@ -637,6 +647,9 @@ def run_build(
     """
     repo = Path(git(job.repo, "rev-parse", "--show-toplevel").strip())
     base = git(repo, "rev-parse", "HEAD").strip()
+    target = destination(repo)
+    if len({check.name for check in job.checks}) != len(job.checks):
+        raise ArenaError("Each check needs a distinct name.")
     run_dir = new_run_dir(run_root, "build")
     name = job.name or repo.name
     count = max(1, job.builders)
@@ -664,6 +677,7 @@ def run_build(
                 RUN,
                 "run_started",
                 mode="build",
+                destination=target,
                 name=name,
                 repo=str(repo),
                 branch=result.branch,
@@ -1190,9 +1204,17 @@ def report(result: BuildResult, repo: Path, out: TextIO) -> None:
         file=out,
     )
     if result.files_changed:
-        print(f"  Look:   git -C {repo} diff {result.base[:10]}..{result.branch}", file=out)
-        if result.ok:
-            print(f"  Accept: git -C {repo} merge {result.branch}", file=out)
+        print(
+            f"  Look:   git -C {shlex.quote(str(repo))} diff "
+            f"{result.base}..{result.revision or result.branch}",
+            file=out,
+        )
+        if result.ok and any(check.name != "untested" for check in result.checks):
+            print(
+                f"  Accept: team accept {shlex.quote(str(result.run_dir))} "
+                f"--revision {result.revision}",
+                file=out,
+            )
     for number, attempt in enumerate(result.attempts, start=1):
         won = "  <- chosen" if attempt is result else ""
         print(

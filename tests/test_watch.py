@@ -11,8 +11,9 @@ from typing import Any
 
 import pytest
 
-from agent_arena import cli, watch
+from agent_arena import cli, delivery, watch
 from agent_arena.agents import STOPPED, AgentSpec, run_agents
+from agent_arena.build import destination
 from agent_arena.errors import ArenaError
 from agent_arena.events import EventLog, read_events
 from agent_arena.process import ProcessRunner
@@ -242,7 +243,7 @@ def test_diff_shows_what_a_build_changed_and_trusts_nothing_odd(
 
     status, body = call(f"{server}/api/diff?run={name}")
     assert status == 200 and "1 file changed" in body["stat"] and "+two" in body["diff"]
-    assert body["accept"].endswith(f"merge team/{name}") and base[:10] in body["look"]
+    assert not body["accept"] and base in body["look"]  # no completed verification evidence
     status, body = call(f"{server}/api/diff?run=20261201T110000Z-build-bbbbbb")
     assert status == 400 and "only a build" in body["error"]  # not a branch name we made
     status, body = call(f"{server}/api/diff?run=20261201T120000Z-build-cccccc")
@@ -383,20 +384,19 @@ def test_diff_can_show_one_attempt_of_its_own_run_and_says_when_a_result_is_kept
         (repo / "a.txt").write_text(f"one\n{line}\n")
         git(repo, "commit", "-q", "-am", "round 1")
     git(repo, "checkout", "-q", "main")
-    with EventLog(root / name / EVENTS_FILE) as log:
-        where = {"repo": str(repo), "base": base, "branch": f"team/{name}-b1"}
-        log.emit("run", "run_started", mode="build", **where)
-        log.emit("run", "run_finished", ok=True, stopped=False, branch=f"team/{name}-b1")
+    _record_build(root, name, repo, base, label="b1")
 
     status, body = call(f"{server}/api/diff?run={name}")
     assert status == 200 and "+first" in body["diff"] and body["kept"] is False
+    revision = body["revision"]
+    assert body["accept"].endswith(f"--revision {revision}") and "team accept" in body["accept"]
     status, body = call(f"{server}/api/diff?run={name}&branch=team/{name}-b2")
     assert status == 200 and "+second" in body["diff"] and body["branch"].endswith("-b2")
     # Another run's branch, or anything that is not a branch of this run, is refused.
     for odd in (f"team/{other}", "main", f"team/{name}x", "--output=/tmp/x"):
         status, body = call(f"{server}/api/diff?run={name}&branch={odd}")
         assert status == 400 and "does not belong to this run" in body["error"]
-    assert post(f"{server}/api/accept?run={name}", {}, PAGE)[0] == 200
+    assert post(f"{server}/api/accept?run={name}", {"revision": revision}, PAGE)[0] == 200
     assert call(f"{server}/api/diff?run={name}")[1]["kept"] is True
     assert call(f"{server}/api/diff?run={name}&branch=team/{name}-b2")[1]["kept"] is False
 
@@ -561,6 +561,164 @@ def test_the_stage_is_served_as_its_own_files_and_nothing_else(server: str) -> N
     )
 
 
+def _record_build(
+    root: Path, name: str, repo: Path, base: str, *, label: str = "", passed: bool = True
+) -> None:
+    branch = f"team/{name}" + (f"-{label}" if label else "")
+    revision = git(repo, "rev-parse", branch)
+    check = f"{label}.tests" if label else "tests"
+    with EventLog(root / name / EVENTS_FILE) as log:
+        log.emit(
+            "run",
+            "run_started",
+            mode="build",
+            repo=str(repo),
+            base=base,
+            branch=branch,
+            destination=destination(repo),
+            builders=2 if label else 1,
+            checks=["tests"],
+            reviewers=[],
+        )
+        log.emit(
+            "run",
+            "check",
+            name=check,
+            round=1,
+            status="PASS" if passed else "FAIL",
+            revision=revision,
+        )
+        log.emit(
+            "run",
+            "run_finished",
+            ok=passed,
+            stopped=False,
+            branch=branch,
+            revision=revision,
+            rounds=1,
+            state="passed" if passed else "failing",
+        )
+
+
+@pytest.fixture
+def candidate(root: Path) -> delivery.Delivery:
+    repo = root / "working"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    (repo / "file").write_text("untouched")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "base")
+    base = git(repo, "rev-parse", "HEAD")
+    name = "20261201T100000Z-build-aaaaaa"
+    git(repo, "checkout", "-q", "-b", f"team/{name}")
+    (repo / "file").write_text("change")
+    (repo / "new").write_text("new")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "candidate")
+    git(repo, "checkout", "-q", "main")
+    _record_build(root, name, repo, base)
+    return delivery.recorded(root / name)
+
+
+@pytest.mark.parametrize(
+    "drift",
+    [
+        "branch",
+        "detached",
+        "candidate",
+        "deleted",
+        "dirty",
+        "staged",
+        "untracked",
+        "ignored",
+        "checkout",
+    ],
+)
+def test_accept_refuses_drift_without_touching_local_work(
+    root: Path, candidate: delivery.Delivery, drift: str
+) -> None:
+    repo, branch = candidate.repo, candidate.branch
+    if drift == "branch":
+        git(repo, "checkout", "-q", "-b", "other")
+    elif drift == "detached":
+        git(repo, "checkout", "-q", "--detach")
+    elif drift == "candidate":
+        git(repo, "update-ref", f"refs/heads/{branch}", candidate.base)
+    elif drift == "deleted":
+        git(repo, "branch", "-m", branch, "renamed")
+    elif drift == "checkout":
+        repo.rename(root / "original")
+        git(root, "clone", "-q", str(root / "original"), str(repo))
+        git(repo, "branch", branch, candidate.revision)
+    elif drift == "ignored":
+        (repo / ".git/info/exclude").write_text("/new\n")
+        (repo / "new").write_text("private")
+    else:
+        (repo / ("private" if drift == "untracked" else "file")).write_text("private")
+        if drift == "staged":
+            git(repo, "add", "file")
+    status = git(repo, "status", "--porcelain")
+    before = {f.name: f.read_bytes() for f in repo.iterdir() if f.is_file()}
+    with pytest.raises(ArenaError):
+        delivery.accept(root / branch.split("/")[1], candidate.revision)
+    assert git(repo, "rev-parse", "HEAD") == candidate.base
+    assert git(repo, "status", "--porcelain") == status
+    assert {f.name: f.read_bytes() for f in repo.iterdir() if f.is_file()} == before
+
+
+def test_drift_after_first_check_is_refused_under_locks(
+    root: Path, candidate: delivery.Delivery, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    validate = delivery.Delivery.check
+    calls = 0
+
+    def switch(result: delivery.Delivery) -> None:
+        nonlocal calls
+        calls += 1
+        validate(result)
+        if calls == 1:
+            git(result.repo, "checkout", "-q", "-b", "changed")
+
+    monkeypatch.setattr(delivery.Delivery, "check", switch)
+    with pytest.raises(ArenaError, match="branch"):
+        delivery.accept(root / candidate.branch.split("/")[1], candidate.revision)
+    assert calls == 2
+    assert git(candidate.repo, "rev-parse", "HEAD") == candidate.base
+    assert git(candidate.repo, "status", "--porcelain") == ""
+    assert not list((candidate.repo / ".git").rglob("*.lock"))
+
+
+def test_accept_reloads_proof_and_diff_stays_on_the_commit_it_displays(
+    server: str, root: Path, candidate: delivery.Delivery
+) -> None:
+    repo, branch = candidate.repo, candidate.branch
+    name = branch.split("/")[1]
+    diff = f"{server}/api/diff?run={name}"
+    assert call(diff)[1]["accept"]
+    git(repo, "update-ref", f"refs/heads/{branch}", candidate.base)
+    status, shown = call(diff)
+    assert status == 200 and "+change" in shown["diff"] and not shown["accept"]
+    git(repo, "update-ref", f"refs/heads/{branch}", candidate.revision)
+    log = root / name / EVENTS_FILE
+    rows = list(read_events(log))
+    for key in ("check", "destination", "reviewers", "revision", "duplicate"):
+        start, check, end = [row.copy() for row in rows]
+        if key == "check":
+            check["status"] = "FAIL"
+        elif key == "revision":
+            end.pop("revision")
+        elif key == "duplicate":
+            start["checks"] = ["tests", "tests"]
+        else:
+            start.pop(key)
+        log.write_text("".join(json.dumps(row) + "\n" for row in (start, check, end)))
+        assert (
+            post(f"{server}/api/accept?run={name}", {"revision": candidate.revision}, PAGE)[0]
+            == 400
+        )
+        assert git(repo, "rev-parse", "HEAD") == candidate.base
+
+
 def test_accept_moves_a_project_forward_only_when_that_is_all_it_takes(
     server: str, root: Path, tmp_path_factory: pytest.TempPathFactory
 ) -> None:
@@ -576,10 +734,7 @@ def test_accept_moves_a_project_forward_only_when_that_is_all_it_takes(
         (repo / "a.txt").write_text(f"one\n{name}\n")
         git(repo, "commit", "-q", "-am", "round 1")
         git(repo, "checkout", "-q", "main")
-        with EventLog(root / name / EVENTS_FILE) as log:
-            where = {"repo": str(repo), "base": base, "branch": f"team/{name}"}
-            log.emit("run", "run_started", mode="build", **where)
-            log.emit("run", "run_finished", ok=passed, stopped=False, branch=f"team/{name}")
+        _record_build(root, name, repo, base, passed=passed)
         return name
 
     failed = build("20261201T100000Z-build-aaaaaa", passed=False)
@@ -589,12 +744,18 @@ def test_accept_moves_a_project_forward_only_when_that_is_all_it_takes(
     assert post(f"{server}/api/accept?run={first}", {})[0] == 403  # only the page may accept
     status, body = post(f"{server}/api/accept?run={failed}", {}, PAGE)
     assert status == 400 and "did not pass" in body["error"]
-    status, body = post(f"{server}/api/accept?run={first}", {}, PAGE)
+    revision = git(repo, "rev-parse", f"team/{first}")
+    for unpinned in ({}, {"revision": ""}, {"revision": revision[:10]}, {"revision": base}):
+        assert post(f"{server}/api/accept?run={first}", unpinned, PAGE)[0] == 400
+        assert git(repo, "rev-parse", "HEAD") == base
+    status, body = post(f"{server}/api/accept?run={first}", {"revision": revision}, PAGE)
     assert status == 200 and body["accepted"] and body["branch"] == "main"
+    assert body["revision"] == revision
     assert (repo / "a.txt").read_text() == f"one\n{first}\n"  # the project now has the work
     assert git(repo, "rev-parse", "HEAD") == git(repo, "rev-parse", f"team/{first}")
     # The project has moved on, so the other result is no longer just a step forward.
-    status, body = post(f"{server}/api/accept?run={second}", {}, PAGE)
+    pin = {"revision": git(repo, "rev-parse", f"team/{second}")}
+    status, body = post(f"{server}/api/accept?run={second}", pin, PAGE)
     assert status == 400 and "moved on" in body["error"] and "nothing was changed" in body["error"]
     assert (repo / "a.txt").read_text() == f"one\n{first}\n"
     name = "20261129T150000Z-ask-aaaaaa"
@@ -617,12 +778,42 @@ def test_a_workflow_result_is_kept_only_if_it_passed(
         (repo / "a.txt").write_text(f"one\n{name}\n")
         git(repo, "commit", "-q", "-am", "team flow: build, visit 1")
         git(repo, "checkout", "-q", "main")
+        revision = git(repo, "rev-parse", branch)
         with EventLog(root / name / EVENTS_FILE) as log:
+            spec = {"nodes": [{"id": "tests", "kind": "check", "command": "test -s a.txt"}]}
             log.emit(
-                "run", "run_started", mode="flow", repo=str(repo), base=base, branch=f"team/{name}"
+                "run",
+                "run_started",
+                mode="flow",
+                repo=str(repo),
+                base=base,
+                branch=f"team/{name}",
+                destination=destination(repo),
+                spec=spec,
+                lanes=["b1", "b2"],
             )
+            if state == "passed":
+                log.emit("run", "check", name="b2.tests", status="PASS", round=1, revision=revision)
+                log.emit(
+                    "run",
+                    "step_finished",
+                    type="check",
+                    step="tests",
+                    lane="b2",
+                    visit=1,
+                    outcome="pass",
+                    revision=revision,
+                )
             ended = {"ok": state == "passed", "stopped": False, "state": state, "branch": branch}
-            log.emit("run", "run_finished", reason="because", **ended)
+            log.emit(
+                "run",
+                "run_finished",
+                reason="because",
+                winner="b2",
+                revision=revision,
+                gates={"tests": "pass" if state == "passed" else "not run"},
+                **ended,
+            )
         return name
 
     unverified = flow("20261201T100000Z-flow-aaaaaa", "unverified")
@@ -637,7 +828,8 @@ def test_a_workflow_result_is_kept_only_if_it_passed(
     status, body = post(f"{server}/api/accept?run={unverified}", {}, PAGE)
     assert status == 400 and "did not pass" in body["error"]
     assert (repo / "a.txt").read_text() == "one\n"
-    status, body = post(f"{server}/api/accept?run={passed}", {}, PAGE)
+    pin = {"revision": git(repo, "rev-parse", f"team/{passed}-b2")}
+    status, body = post(f"{server}/api/accept?run={passed}", pin, PAGE)
     assert status == 200 and body["result"] == f"team/{passed}-b2"
     assert (repo / "a.txt").read_text() == f"one\n{passed}\n"
     status, body = call(f"{server}/api/diff?run={passed}")  # its change can be looked at

@@ -156,6 +156,13 @@ else:
     second = [e for e in events(result) if e["agent"] == "round-2" and e["kind"] == "agent_started"]
     assert "README invents a result" in second[0]["task"]
     assert sh(repo, "show", f"{result['branch']}:README.md") == "honest"
+    revision = sh(repo, "rev-parse", result["branch"]).strip()
+    assert revision == result["revision"]
+    command = ["accept", result["run_dir"], "--revision", revision]
+    assert cli.main(command) == 0
+    assert json.loads(capsys.readouterr().out)["revision"] == revision
+    assert (repo / "README.md").read_text() == "honest"
+    assert cli.main(command) == 2  # already kept
 
 
 @pytest.mark.parametrize(

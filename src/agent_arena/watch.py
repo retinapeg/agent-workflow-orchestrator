@@ -58,7 +58,18 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from . import catalog, intent, jobs, launch, projects, recipe, registry, sessions, workflows
+from . import (
+    catalog,
+    delivery,
+    intent,
+    jobs,
+    launch,
+    projects,
+    recipe,
+    registry,
+    sessions,
+    workflows,
+)
 from . import context as shared
 from .agents import PROVIDERS
 from .build import EFFORTS, MAX_NOTE_CHARS, parse_agent
@@ -159,7 +170,7 @@ def read_file(run_dir: Path, name: str) -> dict[str, Any]:
     }
 
 
-def changes(run: dict[str, Any], attempt: str = "") -> dict[str, Any]:
+def changes(run: dict[str, Any], attempt: str = "", folder: Path | None = None) -> dict[str, Any]:
     """What a build changed, straight from Git: its branch against the commit it began at.
 
     ``attempt`` names the branch of one of this run's builders, to look at an attempt that was
@@ -174,9 +185,21 @@ def changes(run: dict[str, Any], attempt: str = "") -> dict[str, Any]:
     if not project or not _BRANCH.fullmatch(branch) or not _COMMIT.fullmatch(base):
         raise ArenaError("only a build has changes to show")
     repo = Path(project["path"])
-    span = f"{base}..{branch}"
+    revision = str(run.get("revision") or "") if branch == run["branch"] else ""
+    pinned = bool(delivery.OID.fullmatch(revision))
+    ref = revision if pinned else f"refs/heads/{branch}"
+    span = f"{base}..{ref}"
+    accept_cmd = ""
+    if pinned and folder:
+        try:
+            result = delivery.recorded(folder)
+            if result.branch == branch and result.revision == revision and result.repo == repo:
+                result.check()
+                accept_cmd = f"team accept {shlex.quote(str(folder))} --revision {revision}"
+        except (ArenaError, OSError, KeyError, ValueError, TypeError, AttributeError):
+            pass  # Historical changes remain inspectable even if they cannot be kept.
     # Git's own diff only: a repository's configured diff programs are not run for a look.
-    plain = ("diff", "--no-ext-diff", "--no-textconv")
+    plain = ("--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv")
     stat = projects.git_read(repo, *plain, "--stat", span)
     if stat is None:
         raise ArenaError(
@@ -185,57 +208,21 @@ def changes(run: dict[str, Any], attempt: str = "") -> dict[str, Any]:
     patch = projects.git_read(repo, *plain, span) or ""
     where = shlex.quote(str(repo))
     # Kept already? True once the project's checked-out commit contains this branch's work.
-    inside = projects.git_read(repo, "branch", "--contains", branch, "--format=%(HEAD)")
+    inside = projects.git_read(
+        repo, "--no-replace-objects", "merge-base", "--is-ancestor", ref, "HEAD"
+    )
     return {
         "repo": str(repo),
         "branch": branch,
         "base": base,
-        "kept": any(line.strip() == "*" for line in (inside or "").splitlines()),
+        "kept": inside is not None,
+        "revision": revision if pinned else "",
         "stat": stat,
         "diff": patch[:MAX_DIFF_CHARS],
         "truncated": len(patch) > MAX_DIFF_CHARS,
-        "look": f"git -C {where} diff {base[:10]}..{branch}",
-        "accept": f"git -C {where} merge {branch}",
+        "look": f"git -C {where} diff {span}",
+        "accept": accept_cmd,
     }
-
-
-def accept(run: dict[str, Any]) -> dict[str, Any]:
-    """Move the project forward to a build's result, if that takes nothing but moving forward.
-
-    It is the user's yes to the work, so it is deliberately narrow: only a build that passed,
-    only when the project still sits on the commit the build began from, only a fast-forward.
-    Anything else is left for the user to combine by hand. Nothing is ever pushed.
-    """
-    project, branch, base = run.get("project"), str(run.get("branch") or ""), str(run.get("base"))
-    if not project or not _BRANCH.fullmatch(branch) or not _COMMIT.fullmatch(base):
-        raise ArenaError("only a build has a result to accept")
-    if run.get("state") != "done":
-        raise ArenaError("this build did not pass, so there is nothing to accept from here")
-    repo = Path(project["path"])
-    head = (projects.git_read(repo, "rev-parse", "HEAD") or "").strip()
-    current = (projects.git_read(repo, "rev-parse", "--abbrev-ref", "HEAD") or "").strip()
-    by_hand = f"git -C {shlex.quote(str(repo))} merge {branch}"
-    if not head:
-        raise ArenaError(f"cannot read the project at {repo}; nothing was changed")
-    if head != base:
-        raise ArenaError(
-            "The project has moved on since this build began (new commits, or another branch "
-            f"is checked out), so nothing was changed. To combine them yourself: {by_hand}"
-        )
-    try:
-        done = subprocess.run(
-            ["git", "-C", str(repo), "merge", "--ff-only", branch],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise ArenaError(f"Git could not be run ({exc}); nothing was changed") from exc
-    if done.returncode != 0:
-        why = (done.stderr.strip() or done.stdout.strip()).splitlines()[-1:] or ["no reason given"]
-        raise ArenaError(f"Git would not move the project forward ({why[0]}); nothing was changed")
-    return {"accepted": True, "branch": current, "repo": str(repo), "result": branch}
 
 
 def tell(run_dir: Path, summary: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
@@ -533,9 +520,9 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
                     name = query.get("name", [""])[0]
                     self._json(read_file(resolve_run(root, run_name), name))
                 elif url.path == "/api/diff":
-                    resolve_run(root, run_name)
+                    folder = resolve_run(root, run_name)
                     attempt = query.get("branch", [""])[0]
-                    self._json(changes(history.get(run_name) or {}, attempt))
+                    self._json(changes(history.get(run_name) or {}, attempt, folder))
                 elif url.path == "/api/inbox":
                     self._json({"entries": read_inbox(resolve_run(root, run_name))})
                 elif url.path == "/api/queue":
@@ -640,8 +627,10 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
                     self._json(preflight(self._body()))
                 elif url.path == "/api/accept":
                     name = parse_qs(url.query).get("run", [""])[0]
-                    resolve_run(root, name)
-                    self._json(accept(history.get(name) or {}))
+                    body = self._body()
+                    self._json(
+                        delivery.accept(resolve_run(root, name), str(body.get("revision", "")))
+                    )
                 elif url.path == "/api/queue":
                     queue_action(self._body())
                     self._json(jobs.snapshot(root, history))

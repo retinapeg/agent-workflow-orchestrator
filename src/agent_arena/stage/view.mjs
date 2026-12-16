@@ -173,7 +173,7 @@ function resultHTML(node, context) {
   const kept = context.kept;
   if (node.state === "chosen") {
     const size = context.stat ? context.stat : node.files === null ? "" : plural(node.files, "file") + " changed";
-    const keep = kept ? `<span class="st-btn is-done">${ICON.check} Kept</span>` : '<button class="st-btn is-main" data-act="keep">Keep</button>';
+    const keep = kept ? `<span class="st-btn is-done">${ICON.check} Kept</span>` : context.canAccept ? `<button class="st-btn is-main" data-act="keep" data-run="${esc(context.run)}" data-revision="${esc(context.revision)}">Keep</button>` : "";
     return `<div class="st-card st-result"><h5><span class="st-good" style="display:contents">${ICON.check}</span>${esc(node.title)}</h5><p>${esc(size)}${size ? ". " : ""}${kept ? "It is in your project now." : "Waiting on its own branch; your files are untouched."}</p><div class="st-prow"><button class="st-btn" data-act="change" data-take="${esc(node.take)}">See the change</button>${keep}</div></div>`;
   }
   const look = node.take ? `<div class="st-prow"><button class="st-btn" data-act="change" data-take="${esc(node.take)}">See what it did</button></div>` : "";

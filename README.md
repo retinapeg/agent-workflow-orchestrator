@@ -59,7 +59,7 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. No terminal is 
   workflow. Pending edits in Limits are committed atomically on **Apply**, outside click or
   **Validate** (or blocked visibly without losing edits). In a build, enter one tracked file
   pattern per line to protect the original checks. **Summary** shows gate results, first unmet
-  rejection findings, reviewer independence, copyable `git` diff/merge commands and shared
+  rejection findings, reviewer independence, copyable diff and acceptance commands and shared
   records by step.
 - **Continuous** starts a supervised build with up to 480 minutes and 60 calls. Other
   workflows can opt in under Limits. It ends on success, an unrecovered failure, a stop or
@@ -85,6 +85,7 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. No terminal is 
 | `team ask` | One question to one or several agents, side by side. `--continue RUN` carries a conversation on. |
 | `team swarm` | A lead coordinates a team on a question (`--protocol divide` splits subtasks; `--protocol independent` freezes independent reports before one peer challenge round and reconciles evidence and dissent). `--code` enables sandboxed Python; `--check` gates the answer. |
 | `team build` | Keeps an agent working in a repository, on its own branch, until your checks pass. `--plan`, `--review` and `--builders N` add a planner, reviewers and parallel attempts. |
+| `team accept RUN_DIR --revision FULL_COMMIT` | Verifies a completed build or workflow and fast-forwards the original clean local branch to the tested commit. |
 | `team queue` | Several builds one after another, from a TOML file. |
 | `team flow` | A workflow of your own: steps, loops and gates, from a JSON file. See below. |
 | `team context` | Inspect, search, add, export, import or measure shared project records. |
@@ -102,8 +103,11 @@ Each agent is written `provider:model`:
 | `openai` | OpenAI API, billed per token | `OPENAI_API_KEY` and `pip install -e '.[api]'` |
 | `scripted` | nothing; replays fixed text | nothing (for tests) |
 
-Builds start from committed files on separate local branches. Inspect the branch and
-diff before choosing to keep a result. The application does not push the branch.
+Builds start from committed files on separate local branches. Inspect the diff before
+choosing **Keep** or using the printed `team accept` command. Acceptance requires a
+passing command and every requested review on the same commit. Moving either branch,
+switching checkout, leaving local changes or losing verification evidence blocks it.
+Earlier runs without this evidence remain viewable. The application does not push.
 
 ## Workflows
 

@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from agent_arena import cli, flow
+from agent_arena import cli, delivery, flow
 from agent_arena.errors import ArenaError
 from agent_arena.events import read_events
 from agent_arena.history import History
@@ -558,6 +558,45 @@ def test_plan_build_check_review_deliver_with_a_failing_check_that_loops(
     assert summary["checks"] == {"b1.tests": "PASS"} and summary["project"]["path"] == str(
         repo.resolve()
     )
+
+
+def test_accept_needs_both_the_test_and_the_actual_review_of_the_winner(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+    code, result = go(tmp_path, capsys, build_spec(repo))
+    assert code == 0
+    folder = Path(result["run_dir"])
+    log = folder / "events.jsonl"
+    revision = sh(repo, "rev-parse", result["branch"]).strip()
+    assert revision == result["revision"] == delivery.recorded(folder).revision
+    original = log.read_bytes()
+    for defect in ("missing", "malformed", "failed", "contradictory", "check", "stale", "lane"):
+        rows = events(result)
+        reviewed = next(e for e in rows if e["kind"] == "agent_finished" and e["step"] == "review")
+        if defect == "missing":
+            rows.remove(reviewed)
+        elif defect == "malformed":
+            reviewed["text"] = "looks good"
+        elif defect == "failed":
+            reviewed["ok"] = False
+        elif defect == "contradictory":
+            reviewed["text"] = '{"approved":true,"findings":["wrong result"]}'
+        elif defect == "check":
+            rows.remove(next(e for e in rows if e["kind"] == "check"))
+        elif defect == "stale":
+            gate = next(e for e in rows if e["kind"] == "step_finished" and e["step"] == "review")
+            gate["revision"] = sh(repo, "rev-parse", "HEAD").strip()
+        else:
+            rows[-1]["winner"] = "b2"
+        log.write_text("".join(json.dumps({**e, "seq": i}) + "\n" for i, e in enumerate(rows, 1)))
+        with pytest.raises(ArenaError):
+            delivery.accept(folder, revision)
+        assert not (repo / "answer.txt").exists()
+        log.write_bytes(original)
+    assert delivery.accept(folder, revision)["accepted"]
+    assert sh(repo, "rev-parse", "HEAD").strip() == revision
+    assert (repo / "answer.txt").read_text() == "right"
 
 
 def test_a_workflow_can_begin_with_its_build_step(

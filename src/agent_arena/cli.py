@@ -4,8 +4,9 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
-from . import __version__
+from . import __version__, delivery
 from . import app as app_command
 from . import ask as ask_command
 from . import build as build_command
@@ -39,6 +40,11 @@ def _parser() -> argparse.ArgumentParser:
         "build", help="keep an agent working in a repository until your checks pass"
     )
     build_command.add_build_arguments(build)
+    accept = commands.add_parser(
+        "accept", help="keep a verified commit on its original local branch"
+    )
+    accept.add_argument("folder", type=Path, help="the run directory")
+    accept.add_argument("--revision", required=True, help="the full commit shown by the run")
     queue = commands.add_parser("queue", help="run several builds one after another")
     build_command.add_queue_arguments(queue)
 
@@ -77,6 +83,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return swarm_command.run(args)
         if args.command == "build":
             return build_command.run(args)
+        if args.command == "accept":
+            print(json.dumps(delivery.accept(args.folder, args.revision)))
+            return 0
         if args.command == "queue":
             return build_command.run_queue(args)
         if args.command == "flow":

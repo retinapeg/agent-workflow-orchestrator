@@ -259,6 +259,7 @@ class Summary:
             "project": self.project,
             "branch": str((ended or {}).get("branch") or self.branch),
             "base": self.base,
+            "revision": str((ended or {}).get("revision") or ""),
             "files_changed": (ended or {}).get("files_changed"),
             "models": list(self._models),
             "usage": usage,

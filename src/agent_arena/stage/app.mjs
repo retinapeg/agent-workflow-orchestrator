@@ -918,11 +918,13 @@ function stopTake(anchor, takeId) {
   });
 }
 
-async function keepResult() {
-  if (S.room.kind !== "run") return;
-  const name = S.room.name;
+async function keepResult(name = S.room.name, revision = S.changes.get(name)?.revision) {
+  if (S.room.kind !== "run" || name !== S.room.name || !revision || revision !== S.run.end?.revision) {
+    hint("Open the verified change again before keeping it.", true);
+    return;
+  }
   try {
-    await api(`/api/accept?run=${encodeURIComponent(name)}`, null);
+    await api(`/api/accept?run=${encodeURIComponent(name)}`, { revision });
     hint("Kept. Your project now has this change. Nothing was pushed.");
     await loadChange(name);
     refreshLists();
@@ -1026,7 +1028,8 @@ function paint(options = {}) {
     graph = graphOf(S.run, live, S.said);
     const change = S.changes.get(room.name);
     const takes = graph.columns.flat().filter((node) => node.kind === "group" && node.type === "take").length;
-    context = { draft: false, live, takes, folded: S.folded, density: S.density, kept: Boolean(change && change.kept), stat: change ? statLine(change.stat) : "" };
+    const current = change?.revision && change.revision === S.run.end?.revision;
+    context = { draft: false, live, takes, folded: S.folded, density: S.density, kept: Boolean(current && change.kept), canAccept: Boolean(current && change.accept), run: room.name, revision: change?.revision, stat: change ? statLine(change.stat) : "" };
   }
   S.graph = graph;
   // What frames the stage is settled first, so the picture is fitted to the room it really has.
@@ -1761,14 +1764,16 @@ async function showChange(takeId) {
   const branch = single ? "" : flow ? group.branch : `team/${name}-${takeId}`;
   const title = group ? (single ? "The change" : `${group.title}: the change`) : "The change";
   sheet(title, "Loading…", '<div class="st-empty">Reading the change…</div>');
+  const loading = $("sheet").firstChild;
   const data = await loadChange(name, branch);
-  if (!$("sheet").firstChild) return;
+  if (!loading || $("sheet").firstChild !== loading || S.room.kind !== "run" || S.room.name !== name) return;
   if (data.error) {
     sheet(title, "", `<div class="st-empty">${esc(data.error)}</div>`, { narrow: true });
     return;
   }
   const chosen = group ? group.chosen : true;
-  const keepButton = chosen && S.run.end && S.run.end.ok ? (data.kept ? `<span class="st-btn is-done">${ICON.check} Kept</span>` : '<button class="st-btn is-main" data-do="keep">Keep</button>') : "";
+  const current = chosen && S.run.end?.ok && data.revision && data.revision === S.run.end.revision;
+  const keepButton = current && (data.kept || data.accept) ? (data.kept ? `<span class="st-btn is-done">${ICON.check} Kept</span>` : `<button class="st-btn is-main" data-do="keep" data-run="${esc(name)}" data-revision="${esc(data.revision)}">Keep</button>`) : "";
   sheet(title, `${statLine(data.stat) || "no changes"}${data.truncated ? " · only the first part is shown" : ""}`, diffHTML(data.diff) + terminalDiffHTML(data), { actions: keepButton });
 }
 
@@ -2299,7 +2304,7 @@ const stage = new Stage(root, {
       if (S.folded.has(data.id)) S.folded.delete(data.id);
       else S.folded.add(data.id);
       draw();
-    } else if (name === "keep") keepResult();
+    } else if (name === "keep") keepResult(data.run, data.revision);
     else if (name === "change") showChange(data.take);
     else if (name === "open-earlier") {
       const earlier = findNode(S.graph, "earlier");
@@ -2578,7 +2583,7 @@ root.addEventListener("click", (event) => {
   }
   else if (button.closest(".st-ins") && /^(add|remove)-/.test(action)) stepAction(action, Number(button.dataset.index));
   else if (action === "again") againFrom(S.room.name);
-  else if (action === "keep") keepResult().then(() => closeSheet());
+  else if (action === "keep") keepResult(button.dataset.run, button.dataset.revision).then(() => closeSheet());
   else if (action === "change") showChange(button.dataset.take);
   else if (action === "check-models") showModels(Array.from($("sheet").querySelectorAll("[name=probe]:checked"), (field) => field.value));
   else if (action === "project") projectPopover(button);
