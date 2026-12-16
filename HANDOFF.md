@@ -9,6 +9,12 @@ can have a separate `reply`. Unusable responses never leave the checks to approv
 Review retries respect `limits.retries`. Reviews of separate parts cannot approve a later
 merge. Place final gates after the merge. The tests use local providers only.
 
+**Test integrity.** All writing steps restore tracked tests and explicit `protect` paths
+from the starting commit, including committed edits and deletions. Checks and reviews
+use separate clean checkouts of the same commit. Each command must be self-contained.
+Use `protect` for custom wrappers, fixtures and nonstandard tests. Verify the starting
+commit contains them. These controls assume trusted Git metadata and check commands.
+
 **Review target.** The [agent audit guide](docs/AUDIT.md) pins the published `gemini/stage`
 implementation at `8ceb07cb`. Commit `c60a3737` is the shared baseline. The recovered
 `e5d56dc0` snapshot is a separate historical branch. Keep their results separate.

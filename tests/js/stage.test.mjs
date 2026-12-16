@@ -141,7 +141,7 @@ test("failed checks and a refused review send the work back, and the graph says 
 
 test("reviewer text alone cannot turn a failed, missing or stale verdict into approval", () => {
   const start = [buildStart(), started("b1.round-1", ASTRA), finished("b1.round-1", "Done."),
-    check("b1.tests", "PASS", 1), started("b1.review-1", SONNET)];
+    { ...check("b1.tests", "PASS", 1), revision: "tested" }, started("b1.review-1", SONNET)];
   for (const end of [
     finished("b1.review-1", "not JSON"),
     finished("b1.review-1", '{"approved": true, "findings": []}', { ok: false, error: "exit 7" }),
@@ -153,8 +153,10 @@ test("reviewer text alone cannot turn a failed, missing or stale verdict into ap
     assert.notEqual(all.get("b1").phase, "passed");
   }
   const events = [...start, finished("b1.review-1", '{"approved": true, "findings": []}'),
-    event("b1.review-1", "review", { approved: true, findings: [], revision: "tested" })];
+    event("b1.review-1", "review", { approved: true, findings: [], revision: "other" })];
   const graph = () => nodes(graphOf(feedAll(createRun("run"), events), true));
+  assert.notEqual(graph().get("b1.reviewer").verdict, "approved");
+  events.push(event("b1.review-1", "review", { approved: true, findings: [], revision: "tested" }));
   assert.equal(graph().get("b1.reviewer").verdict, "approved");
   events.push(started("b1.round-2", ASTRA));
   assert.notEqual(graph().get("b1.reviewer").verdict, "approved");

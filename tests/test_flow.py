@@ -1739,3 +1739,48 @@ def test_reviewer_answers_note_after_builder_finishes_and_stop_resume_preserves_
     assert receipts[1]["evidence"]["step"] == "review"
     assert receipts[1]["evidence"]["revision"]
     assert '"reply"' in receipts[1]["raw"]
+
+
+@pytest.mark.parametrize("writer", ["build", "agent"])
+def test_every_writer_restores_committed_acceptance_files_before_the_gate(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, writer: str
+) -> None:
+    (repo / "accept.py").write_text("assert open('answer.txt').read() == 'right', 'unmet'\n")
+    (repo / "frozen.txt").write_text("original")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "freeze acceptance")
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        f"""
+import subprocess
+(work / "answer.txt").write_text("wrong")
+if {writer == "build"!r} or "touch acceptance" in prompt:
+    (work / "accept.py").write_text("pass")
+    (work / "frozen.txt").write_text("changed")
+    subprocess.run(["git", "-c", "user.name=Builder", "-c", "user.email=fixture@localhost",
+                    "commit", "-qam", "try to evade checks"],
+                   cwd=work, check=True, capture_output=True)
+""",
+    )
+    spec = build_spec(repo)
+    spec["protect"] = ["frozen.*"]
+    spec["nodes"][2]["command"] = f"{PY} -B accept.py"
+    spec["edges"] = [e for e in spec["edges"] if e.get("when") not in ("fail", "refused")]
+    if writer == "agent":
+        spec["nodes"].insert(
+            2,
+            {
+                "id": "other",
+                "kind": "agent",
+                "model": "codex:second",
+                "access": "write",
+                "role": "touch acceptance",
+            },
+        )
+        spec["edges"][1:2] = [{"from": "build", "to": "other"}, {"from": "other", "to": "tests"}]
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 1 and result["gates"]["tests"] == "fail" and "unmet" in result["reason"]
+    branch = result["lanes"][0]["branch"]
+    assert sh(repo, "diff", "main", branch, "--", "accept.py", "frozen.txt") == ""
+    assert result["gates"]["review"] == "not run"

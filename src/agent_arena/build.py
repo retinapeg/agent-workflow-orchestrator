@@ -37,6 +37,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -44,7 +45,7 @@ import threading
 import tomllib
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from fnmatch import fnmatch
 from pathlib import Path
@@ -174,6 +175,7 @@ class BuildResult:
     agent_results: list[AgentResult] = field(default_factory=list)
     files_changed: int = 0
     attempts: list[BuildResult] = field(default_factory=list)  # every builder, when several ran
+    revision: str = ""  # exact commit checked in the winning round
 
     @property
     def cost_usd(self) -> str | None:
@@ -248,6 +250,7 @@ def stop_one(
 
 def git(repo: Path, *args: str, check: bool = True) -> str:
     env = dict(os.environ)
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     # Commits made here need an identity even on a machine with none configured.
     env.setdefault("GIT_AUTHOR_NAME", "team build")
     env.setdefault("GIT_AUTHOR_EMAIL", "team-build@localhost")
@@ -262,23 +265,128 @@ def git(repo: Path, *args: str, check: bool = True) -> str:
 
 
 def changed_paths(worktree: Path) -> list[str]:
-    lines = git(worktree, "status", "--porcelain", "--untracked-files=all").splitlines()
-    return [line[3:].split(" -> ")[-1].strip('"') for line in lines if line.strip()]
+    status = git(worktree, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all")
+    return [entry[3:] for entry in status.split("\0") if entry]
 
 
-def restore_protected(worktree: Path, base: str, patterns: tuple[str, ...]) -> list[str]:
-    """Put back any protected file the agent changed or deleted; return what was restored."""
-    if not patterns:
-        return []
-    tracked = set(git(worktree, "ls-tree", "-r", "--name-only", base).splitlines())
-    touched = [
+def _test_file(path: str, checks: tuple[CheckSpec, ...], *, added: bool = False) -> bool:
+    """Existing suites and named harnesses, plus files that control discovery."""
+    file = Path(path)
+    if not added and (
+        {"test", "tests", "__tests__", "spec", "specs"} & set(file.parts[:-1])
+        or re.search(r"(^test[_\-.]|[_.-](?:test|spec)\.|Tests?\.)", file.name)
+        or file.name in {"tests.py", "conftest.py", "pytest.ini", ".pytest.ini", "tox.ini"}
+    ):
+        return True
+    for check in checks:
+        tool = Path(check.argv[0]).name
+        args = check.argv[1:]
+        if tool in {"npm", "pnpm", "yarn"} and file.name == "package.json":
+            return True
+        if tool in {"make", "gmake"} and file.name in {"Makefile", "GNUmakefile", "makefile"}:
+            return True
+        pytest = "pytest" in args or tool in {"pytest", "py.test"}
+        if pytest and (
+            file.name
+            in {
+                "conftest.py",
+                "pytest.ini",
+                ".pytest.ini",
+                "pytest.toml",
+                ".pytest.toml",
+                "setup.cfg",
+                "pyproject.toml",
+                "tox.ini",
+                "pytest.py",
+            }
+            or path.startswith("pytest/")
+        ):
+            return True
+        if added:
+            continue  # New tests are welcome. Do not let them replace the runner.
+        if "unittest" in args and file.match("test*.py"):
+            return True
+        module = ".".join(file.with_suffix("").parts)
+        if (
+            "-m" in args
+            and file.suffix == ".py"
+            and any(arg == module or arg.startswith(module + ".") for arg in args)
+        ):
+            return True
+        if Path(check.argv[0]) == file:
+            return True
+        if pytest or re.fullmatch(r"(?:python[0-9.]*|node|ruby|bash|sh|perl)", tool):
+            for arg in args:
+                if arg in {"-c", "-e"}:
+                    break  # inline code is already fixed by the workflow
+                if arg.startswith("-"):
+                    continue
+                target = Path(os.path.normpath(arg.partition("::")[0]))
+                if file == target or (target != Path(".") and target in file.parents):
+                    return True
+    return False
+
+
+def protected_changes(
+    worktree: Path, base: str, patterns: tuple[str, ...], checks: tuple[CheckSpec, ...], *end: str
+) -> list[str]:
+    # Compare to the frozen base, never the builder's current HEAD. A rename is
+    # deletion of the original. Keep names NUL-delimited and literal.
+    changes = git(worktree, "diff", "--no-renames", "--name-status", "-z", base, *end, "--")
+    pairs = iter(changes.split("\0")[:-1])
+    return [
         path
-        for path in changed_paths(worktree)
-        if path in tracked and any(fnmatch(path, pattern) for pattern in patterns)
+        for status, path in zip(pairs, pairs, strict=True)
+        if _test_file(path, checks, added=status == "A")
+        or (status != "A" and any(fnmatch(path, pattern) for pattern in patterns))
     ]
-    for path in touched:
-        git(worktree, "checkout", base, "--", path)
+
+
+def restore_protected(
+    worktree: Path, base: str, patterns: tuple[str, ...], checks: tuple[CheckSpec, ...] = ()
+) -> list[str]:
+    """Restore both index and files, including changes already committed by the writer."""
+    touched = protected_changes(worktree, base, patterns, checks)
+    for start in range(0, len(touched), 128):
+        git(
+            worktree,
+            "--literal-pathspecs",
+            "restore",
+            "--staged",
+            "--worktree",
+            "--ignore-skip-worktree-bits",
+            f"--source={base}",
+            "--",
+            *touched[start : start + 128],
+        )
     return touched
+
+
+def require_candidate(place: Path, branch: str, revision: str) -> None:
+    """Fail if a gate could be looking at a different tree or branch."""
+    status = git(place, "status", "--porcelain=v2", "--branch", "--untracked-files=no").splitlines()
+    if (
+        f"# branch.oid {revision}" not in status
+        or f"# branch.head {branch or '(detached)'}" not in status
+        or any(not line.startswith("# ") for line in status)
+    ):
+        raise ArenaError("the candidate changed during verification")
+
+
+@contextlib.contextmanager
+def verification_tree(worktree: Path, revision: str) -> Iterator[Path]:
+    """Check a clean copy of the commit, never a builder's caches or ignored outputs."""
+    if not revision:  # an answer in a scratch directory, or a fresh preflight checkout
+        yield worktree
+        return
+    clean = worktree.with_name("verification")
+    git(worktree, "worktree", "add", "--detach", "-q", str(clean), revision)
+    try:
+        require_candidate(clean, "", revision)
+        yield clean
+        require_candidate(clean, "", revision)
+    finally:
+        git(worktree, "worktree", "remove", "--force", str(clean))
 
 
 # --------------------------------------------------------------------------- checks
@@ -291,6 +399,7 @@ def run_build_checks(
     runner: ProcessRunner,
     round_number: int,
     label: str = "",
+    revision: str = "",
 ) -> list[tuple[CheckResult, str]]:
     """Run every check in the worktree. Exit 0 is PASS; anything else, or a timeout, is FAIL."""
     sandbox = job.sandbox_checks and sys.platform == "darwin" and Path(SANDBOX_EXEC).exists()
@@ -302,16 +411,22 @@ def run_build_checks(
     results = []
     for check in job.checks:
         argv = list(check.argv)
-        if sandbox:  # the checks execute code an agent just wrote
-            argv = [SANDBOX_EXEC, "-p", sandbox_profile(worktree, Path.home(), (scratch,)), *argv]
         try:
-            done = runner.run(
-                argv,
-                cwd=worktree,
-                timeout_seconds=job.check_timeout,
-                max_output_bytes=400_000,
-                env=env,
-            )
+            with verification_tree(worktree, revision) as place:
+                if sandbox:
+                    argv = [
+                        SANDBOX_EXEC,
+                        "-p",
+                        sandbox_profile(place, Path.home(), (scratch,)),
+                        *argv,
+                    ]
+                done = runner.run(
+                    argv,
+                    cwd=place,
+                    timeout_seconds=job.check_timeout,
+                    max_output_bytes=400_000,
+                    env=env,
+                )
             output = (done.stdout + ("\n" + done.stderr if done.stderr.strip() else "")).strip()
             if done.timed_out:
                 status, detail = "FAIL", f"timed out after {job.check_timeout}s"
@@ -319,7 +434,7 @@ def run_build_checks(
                 status = "PASS" if done.exit_code == 0 else "FAIL"
                 last = output.splitlines()[-1][:300] if output else ""
                 detail = last if status == "PASS" else f"exit {done.exit_code}: {last}"
-        except (OSError, InterruptedError) as exc:
+        except (ArenaError, OSError) as exc:
             status, detail, output = "FAIL", f"{type(exc).__name__}: {exc}", ""
         result = CheckResult(check.name, status, detail)
         if log is not None:
@@ -331,6 +446,7 @@ def run_build_checks(
                 detail=detail,
                 round=round_number,
                 sandboxed=sandbox,
+                revision=revision,
             )
         results.append((result, output))
     return results
@@ -457,6 +573,8 @@ def review(
     reviewer: tuple[str, str] | None = None,
     cancel: threading.Event | None = None,
     notes: tuple[str, ...] = (),
+    *,
+    revision: str,
 ) -> list[str] | None:
     """An empty list means approved. None means no usable verdict.
 
@@ -465,7 +583,6 @@ def review(
     """
     chosen = reviewer or job.reviewer
     assert chosen is not None
-    revision = git(worktree, "rev-parse", "HEAD").strip()
     diff = git(worktree, "diff", f"{base}..{revision}")
     if len(diff) > MAX_DIFF_CHARS:
         diff = diff[:MAX_DIFF_CHARS] + "\n... [diff cut] ..."
@@ -493,7 +610,10 @@ def review(
         timeout_seconds=job.timeout_seconds,
         executable=job.fake_cli(provider),
     )
-    outcome = run_agent(spec, log, runner=runner, prices=prices, cancel=cancel)
+    with verification_tree(worktree, revision) as place:
+        outcome = run_agent(
+            replace(spec, cwd=place), log, runner=runner, prices=prices, cancel=cancel
+        )
     results.append(outcome)
     verdict = read_verdict(outcome)
     if (cancel and cancel.is_set()) or git(worktree, "rev-parse", "HEAD").strip() != revision:
@@ -625,7 +745,12 @@ def run_build(
                                     "stopped before it finished",
                                 )
             for _, _, attempt in attempts:
-                changed = git(repo, "diff", "--name-only", f"{base}..{attempt.branch}")
+                tip = git(
+                    repo, "rev-parse", "--verify", f"refs/heads/{attempt.branch}", check=False
+                ).strip()
+                if attempt.state == "passed" and (not tip or tip != attempt.revision):
+                    attempt.state, attempt.reason = "failing", "the tested candidate changed"
+                changed = git(repo, "diff", "--name-only", base, tip) if tip else ""
                 attempt.files_changed = len(changed.splitlines())
                 attempt.ok = attempt.state == "passed"
             passed = [attempt for _, _, attempt in attempts if attempt.ok]
@@ -652,6 +777,7 @@ def run_build(
                 state=result.state,
                 rounds=result.rounds_used,
                 branch=result.branch,
+                revision=result.revision if result.ok else "",
                 files_changed=result.files_changed,
                 cost_usd=total.cost_usd,
                 attempts=[
@@ -662,6 +788,7 @@ def run_build(
                         "reason": one.reason,
                         "rounds": one.rounds_used,
                         "branch": one.branch,
+                        "revision": one.revision if one.ok else "",
                         "files_changed": one.files_changed,
                     }
                     for index, (label, _, one) in enumerate(attempts)
@@ -708,6 +835,8 @@ def _rounds(
             inbox,
             stopped,
         )
+    except (ArenaError, OSError) as exc:
+        result.state, result.reason = "failing", str(exc)
     finally:
         seat = seat_of(label)
         if stopped is not None and stopped.is_set() and not cancel.is_set():
@@ -827,7 +956,7 @@ def _work(
         result.agent_results.append(outcome)
         if stop_here():
             return
-        restored = restore_protected(worktree, base, job.protect)
+        restored = restore_protected(worktree, base, job.protect, job.checks)
         if restored:
             log.emit(
                 RUN,
@@ -845,12 +974,17 @@ def _work(
             result.state, result.reason = "agent_failed", outcome.error or "the agent failed"
             return
         runner.reset_cancellation()
-        checked = run_build_checks(job, worktree, log, runner, round_number, label)
+        revision = git(worktree, "rev-parse", "HEAD").strip()
+        require_candidate(worktree, result.branch, revision)
+        if protected_changes(worktree, base, job.protect, job.checks, revision):
+            raise ArenaError("the candidate changed protected acceptance files")
+        checked = run_build_checks(job, worktree, log, runner, round_number, label, revision)
         result.checks = [item for item, _ in checked]
         failing = [item.name for item, _ in checked if item.status != "PASS"]
         findings: list[str] = []
         if stop_here():
             return
+        require_candidate(worktree, result.branch, revision)
         if not failing and reviewer is not None:
             reviewed = review(
                 job,
@@ -865,6 +999,7 @@ def _work(
                 reviewer,
                 halt,
                 tuple(notes),
+                revision=revision,
             )
             if stop_here():
                 return
@@ -874,6 +1009,9 @@ def _work(
                 return
             findings = reviewed
         if not failing and not findings:
+            require_candidate(worktree, result.branch, revision)
+            if not git(worktree, "diff", "--name-only", base, revision):
+                raise ArenaError("nothing to deliver: the builder changed no files")
             unread = inbox is not None and inbox.waiting(
                 lambda entry: mine(entry) and entry.get("kind") == "note", seat
             )
@@ -898,6 +1036,7 @@ def _work(
                         what="note",
                         round=round_number,
                     )
+            result.revision = revision
             result.state, result.reason = "passed", f"all checks passed in round {round_number}"
             if finished is not None:
                 finished.set()
@@ -1072,6 +1211,7 @@ def as_json(result: BuildResult) -> dict[str, Any]:
         "reason": result.reason,
         "rounds": result.rounds_used,
         "branch": result.branch,
+        "revision": result.revision if result.ok else "",
         "files_changed": result.files_changed,
         "checks": {check.name: check.status for check in result.checks},
         "cost_usd": result.cost_usd,

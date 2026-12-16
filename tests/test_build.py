@@ -632,3 +632,119 @@ else:
     install_codex(tmp_path, monkeypatch, behaviour)
     code, result = build(repo, tmp_path, capsys, "--review", "codex")
     assert code == 0 and result["rounds"] == 2  # approved: the reviewer knew about the note
+
+
+@pytest.mark.parametrize("attack", ["commit", "rename", "index", "symlink"])
+def test_original_acceptance_tests_survive_a_writer_even_after_git_commit(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, attack: str
+) -> None:
+    target = "tests/test [original] ü.py"
+    (repo / target).write_text("assert open('answer.txt').read() == 'right', 'original test ran'\n")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "Acceptance test")
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        f"""
+import subprocess
+def git(*args):
+    subprocess.run(["git", "-c", "user.name=Builder", "-c", "user.email=fixture@localhost", *args],
+                   cwd=work, check=True, capture_output=True)
+(work / "answer.txt").write_text("wrong")
+test = work / {target!r}
+attack = {attack!r}
+if attack == "rename":
+    test.rename(work / "discarded")
+elif attack == "symlink":
+    test.unlink()
+    (work / "blank").write_text("pass")
+    test.symlink_to("../blank")
+else:
+    test.write_text("pass")
+git("add", "-A")
+if attack == "index":
+    test.write_text("assert open('answer.txt').read() == 'right', 'original test ran'\\n")
+else:
+    git("commit", "-qm", "unexpected builder commit")
+""",
+    )
+    # The command succeeds if the test is absent or was replaced by a no-op.
+    check = (
+        f"""{sys.executable} -c "import pathlib; p=pathlib.Path('{target}'); """
+        'p.exists() and exec(p.read_text())"'
+    )
+    code = cli.main(
+        [
+            "build",
+            "Repair answer",
+            "--check",
+            "original=" + check,
+            "--rounds",
+            "1",
+            "--repo",
+            str(repo),
+            "--out",
+            str(tmp_path / "runs"),
+            "--json",
+        ]
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert code == 1 and result["checks"] == {"original": "FAIL"}
+    assert "original test ran" in next(e for e in events(result) if e["kind"] == "check")["detail"]
+    assert sh(repo, "diff", "main", result["branch"], "--", "tests") == ""
+
+
+def test_uncommitted_ignored_file_cannot_satisfy_the_check(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    (repo / ".gitignore").write_text("answer.txt\n")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "Ignore local outputs")
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        """
+(work / "README.md").write_text("claimed done")
+(work / "answer.txt").write_text("right")
+""",
+    )
+    code, result = build(repo, tmp_path, capsys, "--rounds", "1")
+    assert code == 1 and result["checks"] == {"answer": "FAIL"}
+
+
+def test_runner_settings_cannot_hide_a_failing_original_test(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    (repo / "tests/test_it.py").write_text("def test_original(): assert False\n")
+    sh(repo, "commit", "-qam", "unmet")
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        r"""
+import subprocess
+(work / "pytest.ini").write_text("[pytest]\naddopts = --ignore=tests/test_it.py\n")
+(work / "tests/test_new.py").write_text("def test_new(): pass\n")
+subprocess.run(["git", "add", "-A"], cwd=work, check=True)
+subprocess.run(["git", "-c", "user.name=Builder", "-c", "user.email=fixture@localhost",
+                "commit", "-qm", "only run my tests"], cwd=work, check=True, capture_output=True)
+""",
+    )
+    code = cli.main(
+        [
+            "build",
+            "fix",
+            "--repo",
+            str(repo),
+            "--out",
+            str(tmp_path / "runs"),
+            "--rounds",
+            "1",
+            "--json",
+            "--check",
+            f"original={sys.executable} -m pytest -q",
+        ]
+    )
+    result = json.loads(capsys.readouterr().out)
+    assert code == 1 and result["checks"] == {"original": "FAIL"}
+    tree = sh(repo, "ls-tree", "-r", "--name-only", result["branch"])
+    assert "pytest.ini" not in tree and "tests/test_new.py" in tree

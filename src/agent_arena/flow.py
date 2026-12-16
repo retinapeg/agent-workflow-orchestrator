@@ -111,9 +111,12 @@ from .build import (
     feedback,
     git,
     probe_sandbox,
+    protected_changes,
+    require_candidate,
     restore_protected,
     run_build_checks,
     stop_one,
+    verification_tree,
 )
 from .coderun import CodeRunner
 from .errors import ArenaError, ProviderError
@@ -615,6 +618,11 @@ class Engine:
             )
             self._note("objective", _first_line(flow.task), flow.task.strip())
         if self.repo is not None:
+            if self.resumed:
+                for lane in (*self.flow.lanes, MERGED):
+                    clean = self._dir(lane).with_name("verification")
+                    if clean.exists():
+                        git(self.repo, "worktree", "remove", "--force", str(clean))
             if not self.resumed and changed_paths(self.repo):
                 self.log.emit(
                     RUN,
@@ -1155,6 +1163,14 @@ class Engine:
             )
         else:
             try:
+                if (
+                    w.branch
+                    and node.kind in GATES
+                    and protected_changes(
+                        self._dir(w.lane), self.base, self.flow.protect, self.flow.checks, bound_rev
+                    )
+                ):
+                    raise ArenaError("the candidate changed protected acceptance files")
                 outcome, detail = getattr(self, f"_do_{node.kind}")(
                     w, node, visit, self.log.tagged(**tags), model, effort
                 )
@@ -1166,6 +1182,11 @@ class Engine:
             outcome, detail = "stopped", self._broke  # it was cut off by the limit, not by a fault
         if node.kind in GATES and outcome == "pass" and self._revision(w) != bound_rev:
             outcome, detail = "error", f"approved an earlier candidate ({bound_rev[:8]})"
+        if node.kind in GATES and outcome == "pass" and w.branch:
+            try:
+                require_candidate(self._dir(w.lane), w.branch, bound_rev)
+            except ArenaError as exc:
+                outcome, detail = "error", str(exc)
         if node.kind in GATES and outcome in ("pass", "fail"):
             several = w.lane not in (TRUNK, MERGED) and len(self.flow.lanes) > 1
             who = f" for {w.name or w.lane}" if several else ""
@@ -1665,17 +1686,6 @@ class Engine:
         )
         if self._stopping(w):
             return "stopped", ""
-        w.warned = ""
-        restored = restore_protected(place, self.base, self.flow.protect)
-        if restored:
-            names = ", ".join(restored[:8])
-            log.emit(
-                RUN, "note", message=f"Protected files were changed and have been put back: {names}"
-            )
-            w.warned = (
-                f"\nYou changed protected files ({names}). They have been restored and must "
-                "stay as they are.\n"
-            )
         if w.files:  # its part said what it would write: say so if it wrote elsewhere
             beyond = [
                 path for path in changed_paths(place) if not handoffs.overlap([path], w.files)
@@ -1707,11 +1717,26 @@ class Engine:
 
     def _commit(self, w: Walker, node: Node, visit: int) -> int:
         place = self._dir(w.lane)
+        w.warned = ""
+        restored = restore_protected(place, self.base, self.flow.protect, self.flow.checks)
+        if restored:
+            names = ", ".join(restored[:8])
+            self.log.tagged(step=node.id, lane=w.lane, visit=visit).emit(
+                RUN, "note", message=f"Protected files were changed and have been put back: {names}"
+            )
+            w.warned = (
+                f"\nYou changed protected files ({names}). They have been restored and must "
+                "stay as they are.\n"
+            )
         changed = changed_paths(place)
         if changed:
             git(place, "add", "-A")
             git(place, "commit", "-q", "-m", f"team flow: {node.id}, visit {visit}")
-        return len(changed)
+        tip = self._revision(w)
+        require_candidate(place, w.branch, tip)
+        if protected_changes(place, self.base, self.flow.protect, self.flow.checks, tip):
+            raise ArenaError("the candidate changed protected acceptance files")
+        return len(changed) or int(tip != self._candidate_revs[w.lane])
 
     def _independent(self, w: Walker, node: Node, model: tuple[str, str], log: EventLog) -> None:
         """Say so when whoever judges the work is from the provider that built some of it.
@@ -1747,7 +1772,13 @@ class Engine:
         )
         self.runners[w.lane].reset_cancellation()
         checked = run_build_checks(
-            job, place, log, self.runners[w.lane], visit, f"{w.lane}." if w.lane else ""
+            job,
+            place,
+            log,
+            self.runners[w.lane],
+            visit,
+            f"{w.lane}." if w.lane else "",
+            self._candidate_revs[w.lane] if w.branch else "",
         )
         if self._stopping(w):
             return "stopped", ""
@@ -1788,35 +1819,39 @@ class Engine:
             else ""
         )
         tries = 1 + self.flow.limits.retries
-        for attempt in range(1, tries + 1):
-            result = self._call(
-                w,
-                AgentSpec(
-                    agent_id=name
-                    if attempt == 1
-                    else f"{name}.again"
-                    if attempt == 2
-                    else f"{name}.try{attempt}",
-                    provider=model[0],
-                    model=model[1],
-                    system=system + (f"\n\n{guidance}" if guidance else "") + note_hint,
-                    task=task,
-                    access=self._access(node, model, access),
-                    cwd=place,
-                    effort=effort,
-                    timeout_seconds=self._timeout(node),
-                    script=self._script(node, visit),
-                ),
-                log,
-                retries=0,
-            )
-            if self._stopping(w):
-                return "stopped", ""
-            verdict = _read_verdict(result, allow_reply=has_new_notes)
-            if verdict is not None or attempt == tries or self._over():
-                break
-            why = result.error or "the reply was not the JSON that was asked for"
-            log.emit(RUN, "note", message=f"{node.id} gave no verdict ({why}); asking once more.")
+        revision = self._candidate_revs[w.lane] if w.branch else ""
+        with verification_tree(place, revision) as clean:
+            for attempt in range(1, tries + 1):
+                result = self._call(
+                    w,
+                    AgentSpec(
+                        agent_id=name
+                        if attempt == 1
+                        else f"{name}.again"
+                        if attempt == 2
+                        else f"{name}.try{attempt}",
+                        provider=model[0],
+                        model=model[1],
+                        system=system + (f"\n\n{guidance}" if guidance else "") + note_hint,
+                        task=task,
+                        access=self._access(node, model, access),
+                        cwd=clean,
+                        effort=effort,
+                        timeout_seconds=self._timeout(node),
+                        script=self._script(node, visit),
+                    ),
+                    log,
+                    retries=0,
+                )
+                if self._stopping(w):
+                    return "stopped", ""
+                verdict = _read_verdict(result, allow_reply=has_new_notes)
+                if verdict is not None or attempt == tries or self._over():
+                    break
+                why = result.error or "the reply was not the JSON that was asked for"
+                log.emit(
+                    RUN, "note", message=f"{node.id} gave no verdict ({why}); asking once more."
+                )
         if verdict is None:
             return "error", "gave no verdict that could be read, so nothing was approved"
         approved, findings = verdict
@@ -1826,8 +1861,8 @@ class Engine:
         w.feedback = f"### {node.id} did not approve\n{listed}"
         return "fail", primary_rejection_finding(findings)[:300]
 
-    def _diff(self, place: Path) -> str:
-        diff = git(place, "diff", f"{self.base}..HEAD")
+    def _diff(self, place: Path, w: Walker) -> str:
+        diff = git(place, "diff", self.base, self._candidate_revs[w.lane])
         return (
             diff if len(diff) <= MAX_DIFF_CHARS else diff[:MAX_DIFF_CHARS] + "\n... [diff cut] ..."
         )
@@ -1849,7 +1884,7 @@ class Engine:
         task = (
             f"## Task that was set\n{self.flow.task.strip()}\n{self._asked_since(w)}\n"
             f"{self._told.get(w.lane, '')}\n"
-            f"## The change\n```diff\n{self._diff(place)}\n```"
+            f"## The change\n```diff\n{self._diff(place, w)}\n```"
         )
         return self._judge(w, node, visit, log, model, effort, REVIEW_SYSTEM, task, place, "read")
 
@@ -1878,7 +1913,7 @@ class Engine:
             self._independent(w, node, model, log)
             task += (
                 "## The work to check\nIt is in the current directory, a Git checkout. The "
-                f"change that was made:\n```diff\n{self._diff(place)}\n```"
+                f"change that was made:\n```diff\n{self._diff(place, w)}\n```"
             )
         else:
             task += f"## The answer to check\n{w.said.strip() or '(nothing was written)'}\n"
@@ -1893,7 +1928,9 @@ class Engine:
         if branch and self.repo is not None:
             changed = git(self.repo, "diff", "--name-only", f"{self.base}..{branch}").splitlines()
             tip = git(self.repo, "rev-parse", branch).strip()
-            if not changed and tip == self.base:
+            if protected_changes(self.repo, self.base, self.flow.protect, self.flow.checks, tip):
+                return "error", "the candidate changed protected acceptance files"
+            if not changed:
                 self.result.update(winner="", branch="", files_changed=0)
                 return (
                     "error",

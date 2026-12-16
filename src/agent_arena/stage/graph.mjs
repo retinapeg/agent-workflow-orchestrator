@@ -130,6 +130,7 @@ export function feed(run, event) {
         status: String(event.status || ""),
         detail: String(event.detail || ""),
         round: event.round ?? null,
+        revision: event.revision || "",
         time: event.time,
       });
     } else if (kind === "note" && event.re) {
@@ -490,10 +491,13 @@ function take(run, index, live, said) {
   // An agent's last words can be partial or contradictory. Only the engine
   // records an approval. Older logs can still explain explicit refusals.
   const verdict = reviewAgent?.finished && (reviewAgent.review || jsonIn(reviewAgent.text));
-  const approved = reviewAgent?.ok && reviewAgent.review?.approved === true &&
-    reviewAgent.review.revision && Array.isArray(reviewAgent.review.findings) && !reviewAgent.review.findings.length;
   const attempt = ((run.end && run.end.attempts) || []).find((one) => one.builder === key);
   const failing = latest.filter((check) => check.status !== "PASS");
+  const approved = reviewAgent?.ok && reviewAgent.review?.approved === true &&
+    reviewAgent.review.revision && Array.isArray(reviewAgent.review.findings) && !reviewAgent.review.findings.length &&
+    latest.length === names.length && !failing.length &&
+    latest.every((check) => check.revision === reviewAgent.review.revision) &&
+    (!run.end || (attempt || run.end).revision === reviewAgent.review.revision);
 
   let phase = "planned";
   let why = "";
