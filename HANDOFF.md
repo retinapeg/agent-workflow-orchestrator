@@ -85,6 +85,13 @@ Offline tests cover revision binding and static test discovery without running
 project interpreters. Engineering reuses approved checks and protected paths per checkout.
 Review custom commands and older path-only settings before approval.
 
+**Refining a proposal.** Send a follow-up to add a requirement or change the limits.
+Use **Edit request** for replacement. Recheck the exact request under **Request to
+approve**. A question about proposed limits stays local. A changed Git HEAD blocks
+launch and prompts a fresh approval. Incomplete charges after a lost dispatch are
+unknown in history and local answers. Routing uses local rules. Check the displayed
+roles, access, limits and test commands when phrasing is ambiguous.
+
 **Historical review.** The [audit](docs/AUDIT.md) covers `8ceb07cb` against baseline
 `c60a3737`. The separate interrupted snapshot `e5d56dc0` is archived.
 

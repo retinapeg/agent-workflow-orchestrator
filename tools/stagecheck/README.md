@@ -8,7 +8,10 @@ for the everyday journey. A fresh Chrome profile drives the real local page with
 and pointer input. It uses two disposable Git projects and stand-in CLIs. The exercise
 checks approval, command discovery, limits, repair, steering, Pause, Resume, diff, local
 acceptance, search, continued questions and Stop. It compares the accepted commit with
-the reviewed one and reruns the original tests. Omit the last argument to skip screenshots.
+the reviewed one and reruns the original tests. It also opens the Advanced inspector
+and model list, edits a draft in multiple turns and moves the second project to a new
+commit. The stale approval must fail with zero further dispatches. Omit the last
+argument to skip screenshots.
 
 Run `.venv/bin/python tools/stagecheck/workflows.py .venv/stage-visuals` for a self-contained
 exercise in a disposable home with stand-in CLIs and a headless Chrome profile. It checks

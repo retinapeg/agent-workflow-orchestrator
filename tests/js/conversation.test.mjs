@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  canApprove, limitSummary, proposalHTML, sidebarHTML, stateLabel,
+  canApprove, limitSummary, proposalHTML, sidebarHTML, startedRun, stateLabel,
 } from "../../src/agent_arena/stage/conversation.mjs";
 import { createRun, feedAll, graphOf } from "../../src/agent_arena/stage/graph.mjs";
 import {
@@ -19,13 +19,21 @@ const plan = (request, draft = {}) => proposalHTML({
   text: "Fix the tests", proposal: {request}, ...draft,
 }, null, { ready: true, input: "" });
 
+test("match a fast launch without opening a historic run that recycled its process id", () => {
+  const reply = { pid:7, mode:"flow", asked_at:"2026-01-10T12:00:00.000Z" };
+  const run = { pid:7, mode:"flow", started:reply.asked_at, state:"done" };
+  const previous = [{...run, started:"2025-01-10T12:00:00Z"}, {...run, mode:"ask"}, {...run, pid:6}];
+  assert.equal(startedRun(previous, reply), undefined);
+  assert.equal(startedRun([...previous, run], reply), run);
+});
+
 test("approval is bound to the checked request and blocked by pending work", () => {
   const text = "Fix this";
   const request = { text, spec: { task: text } };
   const proposal = { revision: "checked", request, ready: true };
   const state = { room: {kind:"draft"}, draft: {text, proposal} };
   assert.ok(canApprove(state, ""));
-  for (const change of [{text:"other"}, {checking:true}, {error:"no"}, {pendingLimits:{dirty:true}},
+  for (const change of [{text:"other"}, {checking:true}, {editing:true}, {error:"no"}, {pendingLimits:{dirty:true}},
     {proposal:{...proposal,ready:false}}, {proposal:{...proposal,revision:""}},
     {proposal:{...proposal,request:{...request,spec:{task:"different"}}}}]) {
     assert.equal(canApprove({...state, draft:{...state.draft,...change}}, ""), false);

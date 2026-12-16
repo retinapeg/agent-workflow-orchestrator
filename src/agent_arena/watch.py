@@ -394,7 +394,7 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
             with start_lock:
                 inflight_keys.discard(key)
                 started_keys.add(key)
-        return reply
+        return {**reply, "asked_at": asked}
 
     tried: dict[tuple[str, str, tuple[str, ...]], list[dict[str, str]]] = {}
 
@@ -699,7 +699,9 @@ def make_server(root: Path, port: int = DEFAULT_PORT) -> ThreadingHTTPServer:
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("run", nargs="?", help="run directory to open; defaults to the latest")
+    parser.add_argument(
+        "run", nargs="?", help="run directory to open (default opens a new conversation)"
+    )
     parser.add_argument("--root", help=f"where runs are kept (default {DEFAULT_RUN_ROOT})")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--no-open", action="store_true", help="do not open the browser")

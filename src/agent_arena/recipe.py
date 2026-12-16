@@ -107,6 +107,21 @@ def _unittest_suite(path: Path, root: Path) -> bool:
     return cases
 
 
+def _test_folders(repo: Path) -> list[Path]:
+    """Keep test_* directories as well as the conventional test and tests roots."""
+    return [
+        folder
+        for folder in repo.glob("test*")
+        if folder.is_dir()
+        and not folder.is_symlink()
+        and (
+            folder.name in ("test", "tests")
+            or any(folder.glob("test_*.py"))
+            or any(folder.glob("*_test.py"))
+        )
+    ]
+
+
 def _python_tests(repo: Path) -> list[str]:
     """How to run a Python project's tests with an interpreter that can actually do it.
 
@@ -120,10 +135,12 @@ def _python_tests(repo: Path) -> list[str]:
         if can_import(python, "pytest"):
             return [f"tests={shlex.quote(python)} -m pytest -q"]
     # No pytest anywhere: the standard library's runner will do if the tests are written for it.
-    roots = [repo / name for name in ("tests", "test") if (repo / name).is_dir()]
+    roots = _test_folders(repo)
     if len(roots) == 1 and not any(repo.glob("test_*.py")) and not any(repo.glob("*_test.py")):
         root = roots[0]
-        if any(not f.name.startswith("test") for f in root.rglob("*_test.py")):
+        if root.name not in ("test", "tests") or any(
+            not f.name.startswith("test") for f in root.rglob("*_test.py")
+        ):
             return []  # unittest's default discovery would silently omit these tests
         files = list(root.rglob("test*.py"))
         if files and all(_unittest_suite(file, root) for file in files):
@@ -134,7 +151,7 @@ def _python_tests(repo: Path) -> list[str]:
 def has_python_tests(repo: Path) -> bool:
     patterns = ("test_*.py", "*_test.py")
     return any(any(repo.glob(pattern)) for pattern in patterns) or any(
-        any((repo / folder).rglob(pattern)) for folder in ("test", "tests") for pattern in patterns
+        any(folder.rglob(pattern)) for folder in _test_folders(repo) for pattern in patterns
     )
 
 

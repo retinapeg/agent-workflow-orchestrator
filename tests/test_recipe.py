@@ -261,6 +261,20 @@ def test_nested_pytest_files_must_not_be_ignored_by_discovery(
     assert recipe.detect_checks(repo) == ["tests=python3 -m pytest -q"]
 
 
+def test_test_prefix_directories_keep_pytest_and_block_incomplete_unittest(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    other = repo / "tests_integration"
+    other.mkdir()
+    (other / "test_contract.py").write_text("def test_contract(): assert True")
+    assert recipe.detect_checks(repo) == []
+    (repo / "tests").rename(repo / "unit")
+    assert recipe.has_python_tests(repo)
+    (repo / "package.json").write_text('{"scripts":{"test":"node --test"}}')
+    monkeypatch.setattr(recipe, "can_import", lambda python, module: True)
+    assert recipe.detect_checks(repo) == ["tests=python3 -m pytest -q"]
+
+
 def test_unittest_fallback_must_not_miss_part_of_a_suite(repo: Path) -> None:
     tests = repo / "tests"
     other = tests / "test_class.py"

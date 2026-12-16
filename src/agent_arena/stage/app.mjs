@@ -4,7 +4,7 @@
 // that is drawn calls a route that exists.
 
 import { contextUsage, createRun, draftRun, feedAll, flatNodes, graphOf, transcript } from "./graph.mjs";
-import { canApprove, limitSummary, projectName, promptHTML, proposalHTML, sidebarHTML, stageLabel, stageMark, stateLabel, welcomeHTML } from "./conversation.mjs";
+import { canApprove, limitSummary, projectName, promptHTML, proposalHTML, sidebarHTML, stageLabel, stageMark, startedRun, stateLabel, welcomeHTML } from "./conversation.mjs";
 import { askHTML, canAccept, canContinue, resultHTML, timelineHTML, usageLabel } from "./timeline.mjs";
 import { queueSheetHTML, summarizeQueue, terminalDiffHTML, usageSheetHTML } from "./panels.mjs";
 import { EFFORTS, effortName, money, person, plural, seconds } from "./people.mjs";
@@ -231,7 +231,12 @@ function blankDraft(from = {}) {
     id: Math.random().toString(36).slice(2, 10),
     text: from.text || "",
     pendingText: "",
-    turns: [],
+    editing: false,
+    rechecked: "",
+    turns: from.text ? [{text: from.text}] : [],
+    repoCleared: false,
+    checkSource: "",
+    automatic: false,
     answer: Boolean(from.answer),
     continues: from.continues || "",
     earlier: from.earlier || [],
@@ -444,6 +449,22 @@ function clearStage() {
   stage.elements.clear();
 }
 
+async function launchError(draft, proposal, error) {
+  if (!/repository moved to a new commit|stale start request/i.test(error.message)) {
+    return hint(error.message, true);
+  }
+  proposal.ready = false;
+  draft.rechecked = "The proposal changed. Review it again before approving.";
+  if (S.draft !== draft || draft.proposal !== proposal) return;
+  const next = await (draft.flow ? checkDraft() : propose());
+  if (!next || S.draft !== draft) return;
+  if (next.repo_head && proposal.repo_head !== next.repo_head) {
+    draft.rechecked = `The project moved from ${proposal.repo_head?.slice(0, 8) || "an uncommitted project"} to ${next.repo_head.slice(0, 8)}. Review the new starting point before approving.`;
+    refreshLists();
+  }
+  if (S.advanced) hint(draft.rechecked, true);
+}
+
 async function start() {
   if (S.room.kind !== "draft") return;
   const draft = S.draft;
@@ -472,10 +493,13 @@ async function start() {
     let found = null;
     while (!found && Date.now() < deadline) {
       await refreshRuns();
-      found = S.runs.find((run) => run.pid === reply.pid && run.state === "running") || S.runs.find((run) => run.pid === reply.pid);
+      found = startedRun(S.runs, reply);
       if (!found) await new Promise((resolve) => setTimeout(resolve, 350));
     }
-    if (found) {
+    if (!found) {
+      proposal.ready = false;
+      draft.error = "Started. Watch history for this conversation before trying again.";
+    } else {
       S.parked.delete(draft.id);
       if (draft === S.draft) {
         S.draft = null;
@@ -487,10 +511,11 @@ async function start() {
     else hint("Started. The conversation will appear in history when the first event is recorded.");
     refreshLists();
   } catch (error) {
-    hint(error.message, true);
+    await launchError(draft, proposal, error);
+  } finally {
+    S.busy = "";
+    draw();
   }
-  S.busy = "";
-  draw();
 }
 
 async function enqueue() {
@@ -517,6 +542,7 @@ async function enqueue() {
   try {
     S.queue = await api("/api/queue", { action: "add", request: requestBody });
     if (draft.repo) keep("repo", draft.repo);
+    S.parked.delete(draft.id);
     if (S.draft === draft) {
       draft.text = "";
       draft.turns = [];
@@ -528,10 +554,11 @@ async function enqueue() {
       }
     }
   } catch (error) {
-    hint(error.message, true);
+    await launchError(draft, proposal, error);
+  } finally {
+    S.busy = "";
+    draw();
   }
-  S.busy = "";
-  draw();
 }
 
 function openRun(name) {
@@ -543,6 +570,7 @@ function openRun(name) {
   S.earlier = [];
   S.stopAsked = false;
   S.pauseAsked = false;
+  changeRequests.delete(name);
   S.changes.delete(name);
   $("input").value = S.pendingRunText.get(name) || "";
   paintSlash();
@@ -661,24 +689,38 @@ async function tell(to, kind, value) {
   }
 }
 
+const changeRequests = new Map();
 async function loadChange(name, branch = "") {
   const key = branch ? `${name} ${branch}` : name;
+  const ticket = Symbol();
+  changeRequests.set(key, ticket);
+  let data;
   try {
-    const data = await api(`/api/diff?run=${encodeURIComponent(name)}${branch ? `&branch=${encodeURIComponent(branch)}` : ""}`);
-    S.changes.set(key, data);
+    data = await api(`/api/diff?run=${encodeURIComponent(name)}${branch ? `&branch=${encodeURIComponent(branch)}` : ""}`);
   } catch (error) {
-    S.changes.set(key, { error: error.message });
+    data = { error: error.message };
   }
+  if (changeRequests.get(key) !== ticket) return null;
+  changeRequests.delete(key);
+  S.changes.set(key, data);
   draw();
-  return S.changes.get(key);
+  return data;
 }
 
+let runsQuery = 0;
+let runsApplied = 0;
 async function refreshRuns() {
+  const query = ++runsQuery;
   try {
     const [data, queue] = await Promise.all([api("/api/runs"), api("/api/queue")]);
+    if (query < runsApplied) return;
+    runsApplied = query;
     const old = S.room.kind === "run" ? summaryOf(S.room.name) : null;
     S.runs = data.runs || [];
-    if (old && S.room.name === old.name && old.state !== "running" && summaryOf(old.name)?.state === "running" && S.run?.end) {
+    const current = old && summaryOf(old.name);
+    // A quick resume can also finish between polls in another window.
+    if (current && old.state !== "running" && S.run?.end &&
+        (current.state === "running" || current.modified !== old.modified || current.pid !== old.pid)) {
       openRun(old.name);
     }
     S.queue = queue || { held: false, worker: false, items: [] };
@@ -1316,6 +1358,7 @@ function updateHTML(el, html) {
 
 function setView(advanced) {
   if (S.advanced === advanced) return;
+  hint("");
   S.advanced = advanced;
   S.selected = "";
   S.drawer = false;
@@ -1332,10 +1375,10 @@ function earlierHTML(earlier, run) {
   return link + earlier.map((r) => promptHTML(r.meta.question) + askHTML(r)).join("");
 }
 
-function messagesHTML(turns) {
+function messagesHTML(turns, all = false) {
   return turns.map((turn, i) => {
-    const old = i < turns.length - 1 || !S.intentCard;
-    const answer = old && turn.answer ? stageLabel(turn.evidence ? "From the run log" : "Stage") + `<p class="chat-evidence">${esc(turn.answer)}</p>` : "";
+    const old = all || i < turns.length - 1 || !S.intentCard;
+    const answer = old && turn.answer ? stageLabel(turn.source === "proposal" ? "Current proposal" : turn.evidence ? "From the run log" : "Stage") + `<p class="chat-evidence">${esc(turn.answer)}</p>` : "";
     return promptHTML(turn.text) + answer;
   }).join("");
 }
@@ -1352,13 +1395,16 @@ function paintConversation(graph) {
     const project = projectOf(draft.repo);
     if (blank) html = welcomeHTML(draft, project);
     else {
-      html = earlierHTML(draft.earlier) + messagesHTML(draft.turns);
-      if (draft.text && !draft.turns.some((t) => t.text === draft.text)) html += promptHTML(draft.text);
-      if ((draft.text || draft.flow) && !S.resolving) {
+      const local = S.intentCard?.kind === "conversation" &&
+        draft.turns.at(-1)?.text === S.intentCard.question;
+      html = earlierHTML(draft.earlier) + messagesHTML(local ? draft.turns.slice(0, -1) : draft.turns, local);
+      if (draft.text && !draft.turns.length) html += promptHTML(draft.text);
+      if (draft.text || draft.flow) {
         const ready = canApprove(S, input);
         html += proposalHTML(draft, project, { ready, input, busy: S.busy, resolving: S.resolving });
         status = ready ? "Proposal ready for approval." : draft.error || draft.proposal?.problems?.[0] || "";
       }
+      if (local) html += promptHTML(S.intentCard.question);
     }
   } else {
     const run = S.run;
@@ -1776,7 +1822,11 @@ function paintPrompt(graph, mode) {
     input.placeholder = draft.text ? "Refine the request or adjust the plan…" :
       "Ask a question or describe a code change…";
     target = `<button type="button" class="chat-repo" data-do="project" title="${esc(repo || "Select a Git folder")}">${ICON.folder}<span>${esc(repo ? name : "No project")}</span>${ICON.chevron}</button>`;
-    caption = draft.answer ? "Read only" : draft.flow ? draft.flow.spec.name || "Workflow" : "";
+    if (draft.editing) {
+      target += '<button type="button" class="chat-link" data-do="cancel-edit">Cancel edit</button>';
+      input.placeholder = "Replace your request…";
+      help = "Enter to replace the request · Esc to cancel";
+    } else caption = draft.answer ? "Read only" : draft.flow ? draft.flow.spec.name || "Workflow" : "";
   } else if (mode === "live") {
     const canSteer = sayTarget(graph) && !S.stopAsked;
     input.disabled = !canSteer;
@@ -1821,7 +1871,8 @@ function paintIntentCard() {
     const links = (card.links || []).map((l, idx) => `<button class="st-btn${idx === 0 ? " is-main" : ""}" type="button" data-do="evidence-link" data-index="${idx}">${esc(l.label)}</button>`).join("");
     const askModel = S.room.kind === "run" && canContinue(S.run) && !isLive()
       ? `<button class="st-btn" type="button" data-do="continue-ask" data-text="${esc(card.question)}">Preview model follow-up</button>` : "";
-    html = `<div class="st-icard-h">${ICON.doc}<span>Evidence · ${esc(card.question)}</span>${dismiss}</div>
+    const heading = card.source === "proposal" ? "Current proposal" : "Evidence from the run log";
+    html = `<div class="st-icard-h">${ICON.doc}<span>${S.advanced ? esc(card.question) : heading}</span>${dismiss}</div>
       <div class="st-icard-b">${esc(card.answer)}</div>
       ${links || askModel ? `<div class="st-prow">${links}${askModel}</div>` : ""}`;
   } else if (card?.kind === "diagnostics") {
@@ -1838,19 +1889,21 @@ function paintIntentCard() {
     const d = card.diff;
     const changes = [...d.added_steps, ...d.removed_steps, ...d.changed_steps, ...d.added_edges, ...d.removed_edges, ...d.changed_limits];
     const checks = (d.affected_checks || []).map((c) => `<li>${esc(c)}</li>`).join("");
-    html = `<div class="st-icard-h">${ICON.branch}<span>Graph modified · objective ${d.objective_preserved ? "preserved" : "updated"}</span>${dismiss}</div>
+    html = `<div class="st-icard-h">${ICON.branch}<span>${S.advanced ? "Graph modified" : "Plan updated"} · request ${d.objective_preserved ? "preserved" : "updated"}</span>${dismiss}</div>
       ${changes.length ? `<div class="st-icard-b">${esc(changes.join("  ·  "))}</div>` : ""}
       ${checks ? `<ul class="st-icard-list">${checks}</ul>` : ""}
-      <div class="st-prow"><button class="st-btn" type="button" data-do="undo-flow">Undo graph change</button></div>`;
+      <div class="st-prow"><button class="st-btn" type="button" data-do="undo-flow">${S.advanced ? "Undo graph change" : "Undo change"}</button></div>`;
   } else if (card?.kind === "clarify" || card?.kind === "engineering") {
     tone = "is-warm";
     const prereqs = (card.prerequisites || []).map((p) => `<li>${esc(p)}</li>`).join("");
     const projBtns = (card.projects || []).map((p) => `<button class="st-btn" type="button" data-do="pick-intent-repo" data-path="${esc(p.path)}">${ICON.folder}${esc(p.name)}</button>`).join("");
     const browse = card.kind === "engineering" ? '<button class="st-btn" type="button" data-do="project">Choose folder…</button>' : "";
+    const revise = card.kind === "clarify" && draft && !$("input").value && card.pendingText ?
+      '<button class="st-btn" type="button" data-do="revise">Revise message</button>' : "";
     const choices = (card.choices || []).map((c, idx) => `<button class="st-btn${idx === 0 ? " is-main" : ""}" type="button" data-do="clarify-choice" data-index="${idx}">${esc(c.label)}</button>`).join("");
     html = `<div class="st-icard-h">${ICON.warn}<span>${esc(card.question || "Missing prerequisites")}</span>${dismiss}</div>
       ${prereqs ? `<ul class="st-icard-list">${prereqs}</ul>` : ""}
-      ${projBtns || browse || choices ? `<div class="st-prow">${projBtns}${browse}${choices}</div>` : ""}`;
+      ${projBtns || browse || choices || revise ? `<div class="st-prow">${projBtns}${browse}${choices}${revise}</div>` : ""}`;
   } else if (card?.kind === "create") {
     html = `<div class="st-icard-h">${ICON.branch}<span>${esc(card.summary)}</span>${dismiss}</div>
       ${card.needsTask ? '<div class="st-icard-b">Enter the question or objective below, then press Start.</div>' : ""}`;
@@ -2164,7 +2217,7 @@ async function showChange(takeId) {
   sheet(title, "Loading…", '<div class="st-empty">Reading the change…</div>');
   const loading = $("sheet").firstChild;
   const data = await loadChange(name, branch);
-  if (!loading || $("sheet").firstChild !== loading || S.room.kind !== "run" || S.room.name !== name) return;
+  if (!data || !loading || $("sheet").firstChild !== loading || S.room.kind !== "run" || S.room.name !== name) return;
   if (data.error) {
     sheet(title, "", `<div class="st-empty">${esc(data.error)}</div>`, { narrow: true });
     return;
@@ -2421,6 +2474,8 @@ function setProject(path, confirmed = false) {
   S.drawer = false;
   draft.repo = path;
   draft.repoExplicit = Boolean(path);
+  draft.repoCleared = !path;
+  draft.rechecked = "";
   keep("repo", path);
   stage.moved = false;
   S.follow = true;
@@ -2435,12 +2490,21 @@ function setProject(path, confirmed = false) {
       draft.flow.history = [];
     }
   }
-  if (pending || (changed && draft.automatic && draft.text && !confirmed)) {
-    const previous = draft.text;
-    if (draft.automatic && !draft.flow?.history?.length) draft.flow = null;
-    draft.proposal = null;
-    submit(pending || previous, true);
-  } else if (draft.flow) checkDraft();
+  if (pending && draft.text && pending !== draft.text) {
+    // Do not silently apply an in-flight follow-up to another checkout.
+    $("input").value = pending;
+    hint("Project changed. Check this message before sending it again.");
+  }
+  if (changed && draft.automatic === "engineering" && draft.text && !confirmed) {
+    if (draft.flow) {
+      const { nodes, limits } = draft.flow.spec;
+      const model = (kind) => nodes.find((n) => n.kind === kind)?.model || "";
+      draft.roleSelections = { agent: model("build"), plan: model("plan"), review: model("review"), limits };
+      draft.flow = null;
+    }
+    submit(draft.text, true);
+  } else if (pending && !draft.text && !draft.flow) submit(pending, true);
+  else if (draft.flow) checkDraft();
   else propose();
   $("input").focus();
 }
@@ -2650,8 +2714,12 @@ async function submit(override = "", rediscover = false) {
         text: rediscover ? "" : draftSnap.text,
         repo: draftSnap.repo,
         repo_explicit: Boolean(draftSnap.repoExplicit),
+        repo_cleared: draftSnap.repoCleared,
+        rediscover: rediscover && draftSnap.automatic === "engineering" ? "engineering" : "",
+        replace: draftSnap.editing,
+        answer_models: draftSnap.answer ? draftSnap.models : undefined,
         checks: draftSnap.checks,
-        ...draftSnap.roleSelections,
+        ...(!rediscover && draftSnap.automatic ? {} : draftSnap.roleSelections),
         effort: draftSnap.effort,
         efforts: draftSnap.efforts,
         flow: draftSnap.flow ? {
@@ -2672,10 +2740,10 @@ async function submit(override = "", rediscover = false) {
     if (decision.offer_continuation && canContinue(S.run)) return reply(text, decision.models);
     const local = ["conversation", "clarify", "diagnostics"].includes(decision.intent);
     const turns = draftSnap ? draftSnap.turns : S.questions.get(currentRoom.name) || [];
-    if ((local || draftSnap) && (!rediscover || turns.at(-1)?.text !== text)) {
+    if ((local || draftSnap) && (!rediscover || local)) {
       const evidence = decision.intent === "conversation";
       const answer = evidence ? decision.answer : local ? decision.question || decision.findings?.join("\n") : "";
-      turns.push({ text, answer, evidence });
+      turns.push({ text, answer: decision.display || answer, evidence, source: decision.source });
     }
     if (!draftSnap && local) S.questions.set(currentRoom.name, turns);
 
@@ -2698,6 +2766,8 @@ async function submit(override = "", rediscover = false) {
       S.draft.turns.push({ text });
     }
     const draft = S.draft;
+    if (!rediscover) draft.editing = false;
+    draft.rechecked = "";
 
     if (decision.intent === "create") {
       const prevHistory = draft.flow?.history || [];
@@ -2723,7 +2793,7 @@ async function submit(override = "", rediscover = false) {
       draft.text = text;
       draft.repo = decision.repo || "";
       draft.repoExplicit = Boolean(decision.repo);
-      draft.automatic = true;
+      draft.automatic = "engineering";
       draft.checkSource = decision.checks?.source || "";
       S.intentCard = (!decision.repo || decision.prerequisites?.length && decision.checks?.lines?.length)
         ? { kind: "engineering", question: decision.question, prerequisites: decision.prerequisites, projects: decision.projects }
@@ -2737,12 +2807,17 @@ async function submit(override = "", rediscover = false) {
       // A read-only request supersedes any editable proposal, including
       // its pending model, commands and launch revision.
       const continued = draft.continues && draft.repo === decision.cwd;
-      const models = decision.models || (continued || draft.answer && !draft.automatic ? draft.models : undefined);
+      const models = decision.models || (continued || draft.answer ? draft.models : undefined);
+      const effort = draft.answer && (!decision.models || decision.models.every((model) =>
+        draft.models?.includes(model))) ? draft.effort : "";
       const earlier = continued ? draft.earlier : [];
       const repo = decision.cwd || "";
-      Object.assign(draft, blankDraft({ repo, models, answer: true,
+      Object.assign(draft, blankDraft({ repo, models, effort, answer: true,
         continues: continued ? draft.continues : "", earlier,
-        team: models?.length > 1 ? "pair" : "solo" }), { turns: draft.turns, automatic: true });
+        team: models?.length > 1 ? "pair" : "solo" }), {
+          turns: draft.turns, automatic: true, repoCleared: draft.repoCleared && !repo,
+          editing: draft.editing,
+        });
       S.selected = "";
       clearStage();
     }
@@ -2752,7 +2827,7 @@ async function submit(override = "", rediscover = false) {
       hint("This question will be sent without project access.");
     }
     S.intentCard = null;
-    draft.text = text;
+    draft.text = decision.text || text;
     await (draft.flow ? checkDraft() : propose());
   } catch (error) {
     if (ticket !== intentTicket) return;
@@ -2986,8 +3061,11 @@ root.addEventListener("click", (event) => {
   if (action === "select-project") return setProject(button.dataset.path);
   if (action === "add-project") return projectPopover(button, true);
   if (action === "edit-checks") return editChecks(button);
-  if (action === "edit-request") {
-    $("input").value = S.draft.text;
+  if (action === "cancel-edit") return cancelEdit();
+  if (action === "edit-request" || action === "revise") {
+    if (S.room.kind !== "draft" || S.busy || S.resolving || $("input").value) return;
+    if (action === "edit-request") S.draft.editing = true;
+    $("input").value = action === "edit-request" ? S.draft.text : S.intentCard.pendingText;
     $("input").focus();
     $("input").select();
     return draw();
@@ -2995,9 +3073,11 @@ root.addEventListener("click", (event) => {
   if (action === "move-flow" || action === "reset-project") {
     closeSheet();
     if (action === "reset-project") {
-      const text = S.draft.text;
+      const { text, automatic } = S.draft;
       const unsent = $("input").value;
       openDraft({repo: button.dataset.path});
+      S.draft.repoCleared = !button.dataset.path;
+      S.draft.automatic = automatic;
       $("input").value = unsent;
       keep("repo", S.draft.repo);
       if (text) submit(text, true);
@@ -3213,7 +3293,17 @@ $("say").addEventListener("submit", (event) => {
   event.preventDefault();
   submit();
 });
+function cancelEdit() {
+  if (S.room.kind !== "draft" || S.resolving || !S.draft?.editing) return;
+  S.draft.editing = false;
+  $("input").value = "";
+  $("input").focus();
+  paintSlash();
+  draw();
+}
+
 $("input").addEventListener("input", () => {
+  hint("");
   paintSlash();
   draw();
 });
@@ -3270,7 +3360,8 @@ document.addEventListener("keydown", (event) => {
   } else if (S.expanded) {
     S.expanded = false;
     draw();
-  } else if (S.selected) {
+  } else if (S.room.kind === "draft" && S.draft?.editing) cancelEdit();
+  else if (S.selected) {
     S.selected = "";
     draw();
   }

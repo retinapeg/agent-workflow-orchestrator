@@ -40,11 +40,14 @@ _NUMBER = r"(?:-?\d+(?:\.\d+)?|" + "|".join(_NUMBERS) + ")"
 _PROVIDER = r"(?:claude|codex|gemini|anthropic|openai)(?::[\w.+-]*[\w-])?"
 _PROVIDERS = rf"{_PROVIDER}\b(?:\s*(?:,\s*(?:or|and)?|\bor\b|\band\b)\s*{_PROVIDER}\b)*"
 _EXCLUDED = re.compile(
-    rf"\b(?:(?:do not|don't|never|must not)\s+(?:use|ask|call)|without|no|avoid|exclude)\s+"
+    rf"\b(?:(?:do not|don't|never|must not)\s+(?:use|ask|call|choose)|"
+    rf"(?:without|avoid)(?:\s+(?:using|asking|calling|choosing))?|no|exclude)\s+"
     rf"({_PROVIDERS})"
 )
 _NO_CALLS = re.compile(
-    r"\b(?:(?:do not|don't|never)\s+(?:call|ask|use)|without(?: using)?|no|zero|0)\s+"
+    r"\b(?:do not|don't|never|must not)\s+spend (?:any )?(?:money|credits?)\b|"
+    r"\b(?:(?:do not|don't|never|must not)\s+(?:call|ask|use|make|run|send)|"
+    r"(?:without|avoid)(?: (?:using|making|running|calling))?|no|zero|0)\s+"
     r"(?:(?:any|a|an|live|paid|external|api|model|agent|provider)\s+)*"
     r"(?:models?|providers?|calls?)\b(?!\s+retr(?:y|ies)\b)"
 )
@@ -181,6 +184,35 @@ class Controls:
                 node["model"] = other
 
 
+def answer_model_edit(text: str, models: list[str]) -> list[str] | None:
+    """Only changing the answerer should not create a new workflow."""
+    match = re.fullmatch(
+        r"(?:please )?(?:(?:ask|use|have) |(?:switch|change)(?: (?:the )?model)? to )?"
+        rf"(?:only )?({_PROVIDER})"
+        r"(?: only| instead)?[.!]?",
+        text.strip().lower().replace("claude code", "claude"),
+    )
+    if not match:
+        return None
+    return answer_controls("Use " + match[1], models).restricted
+
+
+def limit_edit(text: str) -> bool:
+    """Recognise a bare limit adjustment without mistaking a new task for a control."""
+    return bool(
+        re.fullmatch(
+            rf"(?:(?:actually|please|just|only|make (?:it|that)|up to|at most)[, ]+)*"
+            rf"(?:{_NUMBER}[\s-]*(?:{'|'.join(_UNITS.values())})|(?:\$|usd)\s*[\d.]+)"
+            r"(?:\s+(?:total|maximum|max|please))?[.!]?",
+            text,
+            re.I,
+        )
+        or re.match(
+            r"^(?:change|set|adjust|reduce|increase)\s+(?:the\s+)?(?:dollar )?budget\b", text, re.I
+        )
+    )
+
+
 def parse(text: str, models: list[str]) -> Controls:
     """Parse explicit units and role assignments, keeping provider retries separate from repairs."""
     low = text.lower().replace("’", "'").replace("claude code", "claude")
@@ -260,7 +292,9 @@ def parse(text: str, models: list[str]) -> Controls:
         )
         if role == "build":
             chosen += re.findall(
-                rf"\b(?:use|using)\s+(?:only\s+)?({_PROVIDER})(?:\s+only)?(?=\s*[,;.!?]|\s*$)", low
+                rf"\b(?:use|using|have)\s+(?:only\s+)?({_PROVIDER})(?:\s+only)?"
+                r"(?=\s*[,;.!?]|\s*$|\s+(?:to\s+)?(?:add|change|edit|update|refactor|write|modify)\b)",
+                low,
             )
         if not chosen:
             continue
@@ -317,7 +351,8 @@ def answer_controls(text: str, models: list[str]) -> Controls:
     if not re.search(
         rf"\b{_PROVIDER}\b|\b(?:budget|spend|limit|cap|at most|up to|maximum|no more than|"
         rf"under|within|do not exceed|retries|max|usd)\b|for\s*\$|\$\s*0(?:\.0+)?(?![\d.])|"
-        rf"\b{_NUMBER}[\s-]*(?:{_UNITS['calls']}|minutes?|hours?)\b",
+        rf"\b{_NUMBER}[\s-]*(?:{_UNITS['calls']}|minutes?|hours?)\b|"
+        rf"\b(?:{_UNITS['calls']}|minutes?|hours?)\s*(?:to|of|at|=|:|is)\s*{_NUMBER}\b",
         low,
     ):
         return Controls()

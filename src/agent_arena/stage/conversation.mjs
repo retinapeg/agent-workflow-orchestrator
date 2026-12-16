@@ -6,9 +6,15 @@ import { ICON, esc } from "./view.mjs";
 export const stageMark = `<svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
   <path d="M5 9l11 11L5 31"/><path d="M17 9l11 11-11 11" opacity=".56"/><path d="M27 31h8"/></svg>`;
 
+export function startedRun(runs, reply) {
+  // A short task can finish before the first poll. A process id can also be recycled.
+  return runs.find((run) => run.pid === reply.pid && run.mode === reply.mode &&
+    Date.parse(run.started) >= Date.parse(reply.asked_at));
+}
+
 export function canApprove(state, pendingText) {
   const { room, draft, busy, resolving, intentCard } = state;
-  if (room.kind !== "draft" || busy || resolving || pendingText.trim()) return false;
+  if (room.kind !== "draft" || busy || resolving || draft?.editing || pendingText.trim()) return false;
   if (["clarify", "diagnostics"].includes(intentCard?.kind)) return false;
   const proposal = draft?.proposal;
   const request = proposal?.request;
@@ -69,8 +75,10 @@ export function sidebarHTML({ projects, runs, room, draft, selectedRepo, parked 
     const label = item?.text || item?.pendingText || item?.flow?.spec.name || item?.turns?.at(-1)?.text;
     if (!label) return "";
     const active = room.kind === "draft" && item === draft;
+    const where = item.repo ? projectName(projects.find((p) => p.path === item.repo), item.repo) : "No project";
     return `<button class="chat-nav chat-draft${active ? " is-here" : ""}" data-do="open-draft" data-id="${esc(item.id)}"
-      title="${esc(label)} · Unsaved draft in this window">${ICON.compose}<span>${esc(label)}</span><small>Draft</small></button>`;
+      title="${esc(label)} · ${esc(item.repo || where)} · Unsaved draft in this window"${active ? ' aria-current="page"' : ""}>${ICON.compose}
+      <span>${esc(label)}<small>Draft · ${esc(where)}</small></span></button>`;
   }).join("");
   return `<section><h2>Projects${projectRows.length ? `<button class="st-ib" data-do="add-project" aria-label="Add project" title="Add project">${ICON.plus}</button>` : ""}</h2>
       ${projectRows.join("") || `<button class="chat-nav chat-add" data-do="add-project">${ICON.folder}Add a project</button>`}</section>
@@ -171,7 +179,8 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
     spec.overnight ? "Overnight supervision" : ""].filter(Boolean).join(" · ") : "";
   const checking = draft.checking || resolving;
   const pending = input && !checking ? "Send or clear your edits to approve this plan." : "";
-  const message = checking ? "Checking the proposal…" : issue || pending;
+  const message = checking ? "Checking the proposal…" : issue ||
+    (draft.editing ? "Send the replacement request or cancel the edit." : pending);
   const commandEditor = builds && draft.repo || commands.some(([, cmd]) => cmd) || !builds && needCommand;
   const source = draft.checkSource || proposal?.checks?.source;
   const checks = commands.filter(([,cmd]) => cmd).map(([id, cmd]) =>
@@ -186,7 +195,7 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
     ${note ? `<p>${esc(note)}</p>` : ""}
     ${python ? '<p class="chat-warning">Workers may run Python.</p>' : ""}
     ${spec?.sandbox_checks === false && commands.length ? '<p class="chat-warning">These commands will run outside the sandbox.</p>' : ""}
-    ${draft.turns?.length > 1 ? `<details><summary>Request to approve</summary><pre>${esc(draft.text)}</pre></details>` : ""}
+    ${draft.turns?.length > 1 || (draft.turns?.length && draft.turns[0].text !== draft.text) ? `<details class="chat-request"><summary>Request to approve</summary><pre>${esc(draft.text)}</pre></details>` : ""}
     ${draft.repo ? `<button class="chat-repo" data-do="project" title="${esc(draft.repo)}">${ICON.folder}<span>${esc(projectInfo)}</span>${ICON.chevron}</button>` : ""}
     ${project?.changes && builds ? `<p class="chat-warning">${plural(project.changes,"uncommitted change")} excluded. Acceptance requires a clean checkout.</p>` : ""}
     ${rows.length ? `<dl class="chat-roles">${rows.map(([role, who]) => `<div><dt>${esc(role)}</dt><dd>${who}</dd></div>`).join("")}</dl>` : ""}
@@ -197,10 +206,11 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
     ${extra ? `<p class="chat-meta">${esc(extra)}</p>` : ""}
     ${!limits && request ? '<p class="chat-meta">No dollar limit</p>' : ""}
     ${limits?.usd != null && limits.usd !== "" ? '<p class="chat-meta">Based on API prices. A call in progress can exceed the limit.</p>' : ""}
+    ${draft.rechecked ? `<p class="chat-warning">${esc(draft.rechecked)}</p>` : ""}
     ${message ? `<p class="${issue && !checking ? "chat-warning" : "chat-meta"}" role="status">${esc(message)}</p>` : ""}
     <div class="chat-actions">
       ${!draft.repo && builds ? `<button class="st-btn is-main" data-do="project">${ICON.folder} Choose project</button>` : ""}
-      ${draft.text ? `<button class="st-btn" data-do="edit-request"${busy || input || resolving ? " disabled" : ""}>Edit request</button>` : ""}
+      ${draft.text && !draft.editing ? `<button class="st-btn" data-do="edit-request"${busy || input || resolving ? " disabled" : ""}>Edit request</button>` : ""}
       <button class="st-btn is-main" data-do="start" data-revision="${esc(proposal?.revision)}"${ready ? "" : " disabled"}>${busy === "start" ? "Starting…" : ask ? "Approve & send" : "Approve & run"}${ICON.arrow}</button>
     </div>
   </article>`;

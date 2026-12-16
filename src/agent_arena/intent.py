@@ -588,11 +588,15 @@ _CODE_TARGET_RE = re.compile(
 # change code should propose a writer. Graph commands and saved roles are handled
 # separately, before this default is consulted.
 _REQUEST_PREFIX = re.compile(
-    r"^(?:(?:please|only|just|(?:can|could|would|will) you|i(?:'d like| want| need) you to)\s+)+"
+    r"^(?:(?:please|actually,?|also|only|just|(?:can|could|would|will) you|"
+    r"i(?:'d like| want| need) you to)\s+)+"
 )
 _NO_WRITES = re.compile(
-    r"\b(?:read[- ]only(?=$|[.,!?:;]|\s+(?:please|review|inspection|analysis|question|audit))"
+    r"\b(?:read[- ]only(?=$|[.,!?:;]|\s+"
+    r"(?:please|instead|review|inspection|analysis|question|audit))"
     r"|no (?:code |file )?(?:changes|edits|modifications|writes)"
+    r"|(?:do not|don't|never) (?:change|modify|edit|write|touch|update)"
+    r"(?=$|[.,;:!?]| (?:yet|at all)\b)"
     r"|(?:do not|don't) want (?:you )?to (?:modify|change|fix|edit|update|write)"
     r"|(?:do not|don't|never|without)\s+(?:"
     r"mak(?:e|ing)\s+(?:any )?(?:code |file )?(?:changes?|edits?)"
@@ -617,13 +621,40 @@ _VAGUE_TARGET = re.compile(
 )
 
 
+def _chat_goal(text: str) -> str:
+    """Recognise task clauses even when a provider or limit is named first."""
+    words = " ".join(text.lower().replace("’", "'").split())
+    for clause in re.split(r"(?:[;,.!]\s+| (?:then|and) )", words):
+        request = _REQUEST_PREFIX.sub("", clause)
+        request = re.sub(
+            r"^(?:ask|use|have) (?:only )?(?:claude(?: code)?|codex)(?::\S+)? (?:to )?",
+            "",
+            request,
+        )
+        if _PURE_QUESTION_RE.match(request) and not request.startswith("do not "):
+            return request
+        if _MODIFY_VERB_RE.match(request) or controls.limit_edit(request):
+            continue
+        if (
+            _QUESTION.match(request)
+            and request != "review"
+            or (_CHANGE.match(request) and " " in request)
+        ):
+            return request
+    return ""
+
+
 def _chat_action(text: str, repo: str) -> str:
     """Distinguish questions from requests for changes and preserve ambiguous draft edits."""
     words = " ".join(text.lower().replace("’", "'").split())
-    request = _REQUEST_PREFIX.sub("", words)
+    lead = _REQUEST_PREFIX.sub("", words)
+    if _PURE_QUESTION_RE.match(lead) and not lead.startswith("do not "):
+        return "answer"
+    request = _chat_goal(text) or lead
     if (
         _NO_WRITES.search(words)
         or _QUESTION.match(request)
+        or (_PURE_QUESTION_RE.match(request) and not request.startswith("do not "))
         or re.match(
             r"^(?:add \d+ (?:and|to) \d+|(?:create|make) (?:an? )?(?:list|summary|plan|outline))\b",
             request,
@@ -632,8 +663,6 @@ def _chat_action(text: str, repo: str) -> str:
         return "answer"
     if _CHANGE.match(request):
         return "change"
-    if _PURE_QUESTION_RE.match(words) and not words.startswith("do not "):
-        return "answer"
     if re.match(r"^(?:don't|do not|never)\s+(?:modify|change|fix|edit|update|write)\b", request):
         return "answer"
     if _ENGINEERING_RE.search(words) or (
@@ -645,9 +674,17 @@ def _chat_action(text: str, repo: str) -> str:
 
 def _chat_answer(text: str, draft: dict[str, Any], models: list[str]) -> dict[str, Any]:
     repo = str(draft.get("repo") or "").strip()
+    previous = _as_dict(_as_dict(draft.get("flow")).get("spec"))
+    if _as_dict(previous.get("limits")).get("usd") not in (None, ""):
+        raise controls.Clarify(
+            "Direct questions have no dollar limit. Start a separate conversation to ask one?"
+        )
     if not models:
         raise controls.Clarify("No model is ready for this question. Check the models in Advanced.")
-    options = controls.answer_controls(text, models)
+    prior_models = None
+    if previous:
+        prior_models = controls.parse(str(previous.get("task") or ""), models).restricted
+    options = controls.answer_controls(text, prior_models or models)
     result: dict[str, Any] = {
         "intent": "task",
         "mutate_draft": True,
@@ -656,8 +693,9 @@ def _chat_answer(text: str, draft: dict[str, Any], models: list[str]) -> dict[st
         "cwd": repo,
         "repo": repo,
     }
-    if options.restricted:
-        result["models"] = options.restricted[:1]
+    candidates = options.restricted or prior_models
+    if candidates:
+        result["models"] = candidates[:1]
     if (
         repo
         and not draft.get("repo_explicit")
@@ -730,8 +768,16 @@ def _answer_from_run(root: Path, run_summary: dict[str, Any], question: str) -> 
     step_finishes = [e for e in log_events if e.get("kind") == "step_finished"]
     failed_steps = [s for s in step_finishes if s.get("outcome") in ("fail", "error")]
     finished: dict[str, Any] = next(
-        (e for e in reversed(log_events) if e.get("kind") == "run_finished"), {}
+        (
+            e
+            for e in reversed(log_events)
+            if e.get("agent") == "run"
+            and e.get("kind") in {"run_started", "run_resumed", "run_finished"}
+        ),
+        {},
     )
+    if finished.get("kind") != "run_finished":
+        finished = {}
 
     state = str(run_summary.get("outcome") or run_summary.get("state") or "unknown")
     reason = str(finished.get("reason") or run_summary.get("reason") or "").strip()
@@ -1220,7 +1266,9 @@ def draft_to_flow_spec(draft: dict[str, Any], models: list[str]) -> dict[str, An
             {"id": "deliver", "kind": "deliver"},
         ],
         "edges": [{"from": "answer", "to": "deliver"}],
-        "limits": {"minutes": 30, "calls": 12},
+        "limits": {"minutes": 30, "calls": 1, "retries": 0}
+        if mode == "ask"
+        else {"minutes": 30, "calls": 12},
     }
 
 
@@ -1577,14 +1625,17 @@ def _engineering_proposal(
     known_projects = (
         [] if top else [p for p in projects.listing(root, History(root).runs()) if p.get("git")]
     )
-    if not chosen_repo:
-        matches = [
-            p["path"]
+    if not chosen_repo and not settings.get("repo_cleared"):
+        # An earlier read-only question may have started in a subdirectory.
+        # Builds always start at the Git root and need that checkout's protections.
+        matches = {
+            projects.repository_root(Path(p["path"]))
             for p in known_projects
             if len(p["name"]) > 2 and re.search(rf"\b{re.escape(p['name'].lower())}\b", low)
-        ]
+        }
+        matches.discard(None)
         if len(matches) == 1:
-            top = Path(matches[0])
+            top = matches.pop()
     resolved_repo = str(top) if top else ""
 
     checks: list[str] = []
@@ -1971,6 +2022,60 @@ def resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         return {"intent": "clarify", "mutate_draft": False, "question": str(exc), "choices": []}
 
 
+_PROPOSAL_QUESTION = re.compile(
+    r"(?:"
+    r"(?:what|how much) (?:would|will|does|could) (?:this|it|that|this (?:plan|task|proposal)) cost"
+    r"|how many (?:model )?calls (?:will|can|would|does) (?:it|this|you|we) (?:make|take|use|need)"
+    r"|(?:what(?:'s| is| are)|show(?: me)?) (?:the |my |our |current )*"
+    r"(?:(?:call|time|dollar|spending|cost|proposed) )?(?:limits?|budget|cost|usage)"
+    r")(?: for (?:this|the) (?:plan|proposal|run))?[?!.]*",
+    re.I,
+)
+
+
+def _proposal_reply(draft: dict[str, Any], text: str) -> dict[str, Any] | None:
+    """Limit questions describe only the pending checked plan. They never change it."""
+    if not _PROPOSAL_QUESTION.fullmatch(" ".join(text.replace("’", "'").split())):
+        return None
+    plan = _as_dict(draft.get("proposal"))
+    spec = _as_dict(_as_dict(draft.get("flow")).get("spec"))
+    if not (draft.get("text") or spec.get("task")):
+        return None
+    limits = _as_dict(spec.get("limits"))
+    bounds = []
+    calls = limits.get("calls") or plan.get("calls")
+    if calls:
+        bounds.append(f"up to {calls} call{'s' if str(calls) != '1' else ''}")
+    if limits.get("minutes"):
+        bounds.append(f"{limits['minutes']} min")
+    if not bounds:
+        return None
+    usd = limits.get("usd")
+    ceiling = (
+        f"The spending limit is ${usd} at API prices. An in-progress call can exceed it."
+        if usd not in (None, "")
+        else "No dollar limit."
+    )
+    return {
+        "intent": "conversation",
+        "source": "proposal",
+        "mutate_draft": False,
+        "question": text,
+        "answer": "The proposal allows "
+        + " and ".join(bounds)
+        + ". "
+        + ceiling
+        + " Actual cost is unknown. Previewing this plan uses no model calls.",
+        "links": [],
+    }
+
+
+def _refined_task(previous: str, text: str, append: bool) -> str:
+    if append and previous and not text.startswith(previous):
+        return previous + "\n\n" + text
+    return text
+
+
 def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     text = str(body.get("text") or "").strip()
     if not text:
@@ -2021,6 +2126,8 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
                 chat
                 and target["name"] == selected_run
                 and target["mode"] == "ask"
+                and target["state"] == "done"
+                and target.get("ok")
                 and target.get("finished")
                 and not evidence
             ):
@@ -2032,6 +2139,16 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
 
     # 2. Explicit evidence / failure / history question from any room (leaves draft untouched!).
     repo = str(draft.get("repo") or "").strip()
+    if chat and not selected_run:
+        # A combined objective can start with a question and end with an edit.
+        # Selecting its project should refresh checks, not reinterpret the first turn.
+        if draft.get("rediscover") == "engineering":
+            if _NO_WRITES.search(text.lower().replace("’", "'")):
+                raise controls.Clarify("The request excludes edits. Ask a read-only question?")
+            return _engineering_proposal(root, text, repo, models, settings=draft)
+        local = _proposal_reply(draft, text)
+        if local:
+            return local
     if chat and repo and not selected_run:
         # A question about the current project's tests need not refer to a previous run.
         if re.search(
@@ -2077,6 +2194,22 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     draft_spec = _as_dict(draft_flow.get("spec"))
     existing_task = str(draft.get("text") or draft_spec.get("task") or "").strip()
     action = _chat_action(text, repo) if chat else ""
+    refine = chat and not draft.get("replace")
+    if (
+        refine
+        and existing_task
+        and draft_spec
+        and workflows.needs_repo(draft_spec)
+        and re.match(
+            r"^(?:please )?(?:don't|do not|never) "
+            r"(?:modify|change|touch|edit|rename|remove|update)\b",
+            text.lower().replace("’", "'"),
+        )
+        and not _NO_WRITES.search(text.lower().replace("’", "'"))
+        and not _chat_goal(text)
+    ):
+        # "Don't change the API" adds a constraint, unlike "Don't change anything".
+        action = "constraint"
     if (
         action == "answer"
         and draft_flow.get("mode") == "engineering"
@@ -2095,23 +2228,33 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             re.IGNORECASE,
         )
     )
+    pending = _as_dict(_as_dict(draft.get("proposal")).get("request"))
+    if refine and pending.get("mode") == "ask" and existing_task:
+        names = controls.answer_model_edit(text, models)
+        if names:
+            answer = _chat_answer(existing_task, draft, names)
+            answer["models"] = names
+            return answer
     control_edit = re.match(
         r"^(?:please\s+)?(?:use|have|require|cap|limit|set|allow|budget|do not|don't|keep|"
         r"skip|omit|never|at most|up to|no|without|zero)\b",
         text,
         re.I,
     )
-    if (
-        control_edit
-        and existing_task
-        and (draft_spec or draft.get("proposal"))
-        and not (_ENGINEERING_RE.search(text) and _CODE_TARGET_RE.search(text))
-        and controls.parse(text, models).explicit
-    ) or (
-        _MODIFY_VERB_RE.search(text)
-        and (explicit_graph_edit or (existing_task and not _ENGINEERING_RE.search(text)))
+    graph_only = not chat or (refine and not _chat_goal(text))
+    if graph_only and (
+        (
+            (control_edit or (refine and controls.limit_edit(text)))
+            and existing_task
+            and (draft_spec or draft.get("proposal"))
+            and not (_ENGINEERING_RE.search(text) and _CODE_TARGET_RE.search(text))
+            and controls.parse(text, models).explicit
+        )
+        or (
+            _MODIFY_VERB_RE.search(text)
+            and (explicit_graph_edit or (existing_task and not _ENGINEERING_RE.search(text)))
+        )
     ):
-        pending = _as_dict(_as_dict(draft.get("proposal")).get("request"))
         if (
             chat
             and pending.get("mode") == "ask"
@@ -2167,8 +2310,21 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     flow_box: dict[str, Any] | None = raw_flow if isinstance(raw_flow, dict) else None
     if chat and flow_box is None:
         if action == "change":
+            if refine and pending.get("mode") == "ask" and existing_task:
+                if pending.get("continue") or _NO_WRITES.search(
+                    existing_task.lower().replace("’", "'")
+                ):
+                    raise controls.Clarify(
+                        "This question is read-only. Start a separate conversation for changes?"
+                    )
+                prior = controls.answer_controls(existing_task, models)
+                allowed = prior.restricted or models
+                selected = _as_list(draft.get("answer_models"))
+                models = [m for m in allowed if not selected or m in selected]
+                text = _refined_task(existing_task, text, True)
             return _engineering_proposal(root, text, repo, models, settings=draft)
-        return _chat_answer(text, draft, models)
+        question = _refined_task(existing_task, text, refine and pending.get("mode") == "ask")
+        return _chat_answer(question, draft, models)
     if not flow_box and (
         _ENGINEERING_RE.search(text)
         or (repo and not _PURE_QUESTION_RE.search(text) and controls.parse(text, models).explicit)
@@ -2184,35 +2340,50 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             flow_box.get("mode") in ("engineering", "parallel", "swarm", "continuous")
             and not flow_box.get("saved")
         )
+        objective = _refined_task(
+            existing_task, text, refine and action != "answer" and not flow_box.get("saved")
+        )
         conflicts, ambiguous = analyze_workflow_roles(
-            active_spec, text, source_name=source, builtin=builtin
+            active_spec, objective, source_name=source, builtin=builtin
         )
         if conflicts:
             return {
                 "intent": "conflict",
                 "mutate_draft": True,
-                "text": text,
+                "text": objective,
                 "conflicts": conflicts,
                 "ambiguous": ambiguous,
             }
-        if action == "answer" and workflows.needs_repo(active_spec):
+        if (
+            action == "change"
+            and existing_task
+            and not workflows.needs_repo(active_spec)
+            and repo
+            and not any(n.get("access") == "write" for n in active_spec.get("nodes", []))
+        ):
+            raise controls.Clarify(
+                "This workflow is read-only. Start a new conversation to change the code?"
+            )
+        if action == "answer" and (
+            workflows.needs_repo(active_spec)
+            or any(n.get("access") == "write" for n in active_spec.get("nodes", []))
+        ):
             if flow_box.get("mode") == "engineering" and not flow_box.get("saved"):
                 return _chat_answer(text, draft, models)
-            if _NO_WRITES.search(text.lower().replace("’", "'")):
-                raise controls.Clarify(
-                    "This workflow changes code. Start a new conversation to ask read-only?"
-                )
-        if workflows.needs_repo(active_spec) and not ambiguous:
+            raise controls.Clarify(
+                "This workflow changes code. Start a new conversation to ask read-only?"
+            )
+        if (chat or workflows.needs_repo(active_spec)) and not ambiguous:
             options = controls.parse(text, models)
             if options.explicit:
-                edited = _modify_workflow({**active_spec, "task": text}, text, models)
+                edited = _modify_workflow({**active_spec, "task": objective}, text, models, options)
                 edited["before_spec"] = active_spec
                 edited["diff"] = compute_graph_diff(active_spec, edited["spec"])
                 return edited
         return {
             "intent": "task",
             "mutate_draft": True,
-            "text": text,
+            "text": objective,
             "repo": repo,
             "ambiguous": ambiguous,
         }

@@ -130,6 +130,11 @@ def _http_post(url: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         "Why does the parser reject dates?",
         "Review this project without making changes.",
         "How would I fix app.py?",
+        "How can I fix a bug and add tests?",
+        "Use Claude only. How can I fix a bug and add tests?",
+        "Ask Claude how I can fix this and add tests.",
+        "How do I install the project and update config.py?",
+        "What happens if I rename this file and change the imports?",
         "Please do not edit files. Explain what this class does.",
         "Show me how to implement a parser, read-only.",
         "Don't fix app.py. What is wrong with it?",
@@ -157,6 +162,7 @@ def test_conversational_project_questions_never_propose_a_writer(
     [
         "Add a dark mode toggle.",
         "Can you add a button to the homepage?",
+        "Can you also update README.md?",
         "Please update the download flow.",
         "Change number() to return 42.",
         "Remove the redundant menu item.",
@@ -211,7 +217,17 @@ def test_conversation_respects_intent_boundaries_and_existing_workflows(
     assert (limits["calls"], limits["minutes"], limits["retries"]) == (3, 7, 0)
     draft["flow"] = {"spec": plan["spec"], "mode": "engineering"}
     assert decide("Do not remove the review.")["spec"] == plan["spec"]
-    for question in ("Don't edit anything, just explain app.py.", "How does app.py work?"):
+    for question in (
+        "Don't edit anything, just explain app.py.",
+        "How does app.py work?",
+        "Don’t edit. Just explain.",
+        "Do not edit main.py. Just explain how it works.",
+        "Make it read-only instead.",
+        "Use Claude to explain this, do not edit.",
+        "Actually, just explain this.",
+        "Use Claude to explain this.",
+        "Don't make changes.",
+    ):
         direct = decide(question)
         assert direct["intent"] == "task" and direct["answer"] is True and "spec" not in direct
     draft["flow"] = {
@@ -235,6 +251,255 @@ def test_conversation_respects_intent_boundaries_and_existing_workflows(
     assert advanced["intent"] == "task" and "answer" not in advanced
 
 
+def test_chat_refinements_keep_objective_checks_roles_and_caps(
+    tmp_path: Path, sample_repo: Path
+) -> None:
+    original = "Add a button. Use Claude only. No retries. Limit to 3 calls and $1."
+    draft: dict[str, Any] = {"repo": str(sample_repo)}
+
+    def chat(text: str, **options: Any) -> dict[str, Any]:
+        return intent.resolve(
+            tmp_path,
+            {
+                "text": text,
+                "conversational": True,
+                "models": CHAT_MODELS,
+                "draft": {**draft, **options},
+            },
+        )
+
+    spec = chat(original)["spec"]
+    draft.update(text=original, flow={"spec": spec, "mode": "engineering"})
+    frozen = json.dumps(draft, sort_keys=True)
+    for text in (
+        "Also update README.md.",
+        "Make it green.",
+        "Do not change the API.",
+        "Don't touch main.py.",
+    ):
+        edit = chat(text)
+        assert edit["intent"] == "task" and not edit.get("answer")
+        assert edit["text"] == original + "\n\n" + text
+    assert chat("Add a link.", replace=True)["text"] == "Add a link."
+    assert chat(original + " And a label.")["spec"]["task"] == original + " And a label."
+    for instruction in (
+        "Actually just one call.",
+        "Make it 1 call.",
+        "One call.",
+        "Set the call limit to 1.",
+    ):
+        decision = chat(instruction)
+        assert decision["intent"] == "modify", decision
+        updated = decision["spec"]
+        assert updated["task"] == original and updated["nodes"] == spec["nodes"]
+        assert updated["limits"] == {**spec["limits"], "calls": 1}
+    more = chat("Also fix the icon. Limit to two calls.")["spec"]
+    assert more["task"] == original + "\n\nAlso fix the icon. Limit to two calls."
+    assert more["nodes"] == spec["nodes"] and more["limits"]["calls"] == 2
+    for prefix in ("Use Claude only.", "At most two calls.", "No retries.", "Use Claude to"):
+        task = prefix + " Add an Export button."
+        for replace in (True, False):
+            changed = chat(task, replace=replace)
+            assert changed["spec"]["task"] == (task if replace else original + "\n\n" + task)
+            assert changed["spec"]["limits"]["usd"] == spec["limits"]["usd"]
+    # An unrelated question cannot silently drop a dollar cap or enable edits.
+    for q in ("Explain the code.", "Do not edit anything. Just explain app.py."):
+        assert chat(q)["intent"] == "clarify"
+    assert json.dumps(draft, sort_keys=True) == frozen
+    legacy = intent.resolve(
+        tmp_path, {"text": "Add a link.", "models": CHAT_MODELS, "draft": draft}
+    )
+    assert legacy["text"] == "Add a link."
+
+
+def test_chat_read_only_transition_respects_excluded_providers(
+    tmp_path: Path, sample_repo: Path
+) -> None:
+    body = {"models": CHAT_MODELS, "conversational": True}
+    original = "Add a button. Never use Codex."
+    draft: dict[str, Any] = {"repo": str(sample_repo)}
+    plan = intent.resolve(tmp_path, {**body, "text": original, "draft": draft})
+    draft.update(text=original, flow={"mode": "engineering", "spec": plan["spec"]})
+    answer = intent.resolve(tmp_path, {**body, "text": "Don't edit. Just explain.", "draft": draft})
+    assert answer["answer"] and answer["models"] == [CHAT_MODELS[1]]
+    conflict = intent.resolve(tmp_path, {**body, "text": "Ask Codex to explain.", "draft": draft})
+    assert conflict["intent"] == "clarify" and not conflict["mutate_draft"]
+
+
+def test_provider_first_tasks_and_read_only_draft_limits(tmp_path: Path, sample_repo: Path) -> None:
+    repo = str(sample_repo)
+    draft: dict[str, Any] = {"repo": repo}
+
+    def chat(text: str) -> dict[str, Any]:
+        return intent.resolve(
+            tmp_path, {"text": text, "conversational": True, "models": CHAT_MODELS, "draft": draft}
+        )
+
+    for text in (
+        "Use Claude to add a button.",
+        "Use Claude only. Add a button.",
+        "No retries. Update README.md.",
+    ):
+        assert chat(text)["intent"] == "engineering"
+    question = "Explain app.py. No retries. At most one call."
+    proposal = recipe.propose(
+        tmp_path, {"text": question, "models": CHAT_MODELS, "answer": True, "cwd": repo}
+    )
+    draft.update(text=question, proposal=proposal)
+    addition = "Can you also update README.md?"
+    protected = "Explain main.py. Use Claude only. No retries. At most one call."
+    restricted = recipe.propose(
+        tmp_path, {"text": protected, "answer": True, "models": CHAT_MODELS, "cwd": repo}
+    )
+    draft.update(text=protected, proposal=restricted)
+    combined = chat(addition)["spec"]
+    assert combined["task"] == protected + "\n\n" + addition
+    assert {n["model"] for n in combined["nodes"] if n.get("model")} == {CHAT_MODELS[1]}
+    assert combined["limits"]["calls"] == 1 and combined["limits"]["retries"] == 0
+    rebound = intent.resolve(
+        tmp_path,
+        {
+            "models": CHAT_MODELS,
+            "conversational": True,
+            "text": combined["task"],
+            "draft": {
+                "rediscover": "engineering",
+                "repo": repo,
+                "agent": CHAT_MODELS[1],
+                "review": "",
+                "limits": combined["limits"],
+            },
+        },
+    )
+    assert rebound["intent"] == "engineering"
+    assert rebound["spec"] == combined
+    for mode in ("custom", "parallel"):
+        keep = intent.resolve(
+            tmp_path,
+            {
+                "models": CHAT_MODELS,
+                "conversational": True,
+                "text": "Only show how to update the parser.",
+                "draft": {"repo": repo, "flow": {"mode": mode, "spec": combined}},
+            },
+        )
+        assert keep["intent"] == "clarify" and not keep["mutate_draft"]
+    draft["text"] = "Explain main.py. Do not change anything."
+    assert chat(addition)["intent"] == "clarify"
+    draft.update(text=question, proposal=proposal)
+    for text in (
+        "Use Claude only.",
+        "Ask Claude instead.",
+        "Use Claude.",
+        "Change to Claude.",
+        "Switch to Claude.",
+        "Switch the model to Claude.",
+    ):
+        choice = chat(text)
+        assert choice["answer"] and choice["models"] == [CHAT_MODELS[1]]
+        assert choice["text"] == question
+    draft["answer_models"] = [CHAT_MODELS[1]]
+    controlled = chat("Also fix app.py.")["spec"]
+    assert {n["model"] for n in controlled["nodes"] if n.get("model")} == {CHAT_MODELS[1]}
+    draft.pop("answer_models")
+    limited = chat("Limit this to 5 minutes.")["spec"]
+    assert limited["limits"]["calls"] == 1 and limited["limits"]["retries"] == 0
+    draft.update(flow={"mode": "custom", "spec": limited})
+    draft.pop("proposal")
+    assert chat("Fix main.py.")["intent"] == "clarify"
+    for text in ("Explain the app. No model calls.", "Explain config.py, budget $0."):
+        stop = chat(text)
+        assert stop["intent"] == "clarify" and not stop["mutate_draft"]
+    edited = chat("Summarize main.py without using Codex.")
+    assert edited["intent"] == "modify"
+    assert edited["spec"]["nodes"][0]["model"] == CHAT_MODELS[1]
+    assert edited["spec"]["limits"] == limited["limits"]
+
+
+def test_chat_proposal_questions_are_local_and_never_change_limits(
+    tmp_path: Path, sample_repo: Path
+) -> None:
+    repo = str(sample_repo)
+    task = "Fix the parser. Limit to 5 calls, 15 minutes and $1.25."
+    body = {"conversational": True, "models": CHAT_MODELS}
+    plan = intent.resolve(tmp_path, {**body, "text": task, "draft": {"repo": repo}})
+    draft: dict[str, Any] = {
+        "repo": repo,
+        "text": task,
+        "flow": {"mode": "engineering", "spec": plan["spec"]},
+    }
+
+    def chat(question: str, **options: Any) -> dict[str, Any]:
+        return intent.resolve(tmp_path, {**body, "text": question, "draft": {**draft, **options}})
+
+    for question in (
+        "How much will this cost?",
+        "What will it cost?",
+        "How many calls will this make?",
+        "What are the limits?",
+        "What is the budget?",
+        "What is the cost?",
+    ):
+        result = chat(question)
+        assert result["intent"] == "conversation" and result["mutate_draft"] is False
+        assert result["source"] == "proposal" and result["links"] == []
+        assert all(piece in result["answer"] for piece in ("5 calls", "15 min", "$1.25", "unknown"))
+    assert chat("How much did it cost?").get("source") != "proposal"
+    assert chat("What did the budget parser change?").get("source") != "proposal"
+    assert chat("Change the budget to $2.")["spec"]["limits"]["usd"] == "2"
+    question = "Ask Claude to explain app.py."
+    plan = recipe.propose(
+        tmp_path, {"text": question, "answer": True, "cwd": repo, "models": CHAT_MODELS}
+    )
+    draft = {"repo": repo, "repo_explicit": True, "text": question, "proposal": plan}
+    answer = chat("How many calls will this make?")["answer"]
+    assert "1 call" in answer and "No dollar limit" in answer
+    more = chat("Also explain config.py.")
+    assert more["text"] == question + "\n\nAlso explain config.py." and more["models"] == [
+        CHAT_MODELS[1]
+    ]
+    assert chat("What does main.py do?", replace=True)["text"] == "What does main.py do?"
+    assert chat("Fix config.py.")["intent"] == "engineering"
+
+
+def test_project_inferred_from_a_previous_ask_uses_checkout_settings(
+    tmp_path: Path, sample_repo: Path
+) -> None:
+    root = tmp_path / "runs"
+    subdir = sample_repo / "widget"
+    subdir.mkdir()
+    (subdir / "go.mod").touch()
+    settings = {"checks": ["unit=make test"], "protect": ["data/*.csv"]}
+    projects.remember(root, str(sample_repo), settings)
+    with EventLog(root / "previous" / EVENTS_FILE) as log:
+        log.emit("run", "run_started", mode="ask", question="Explain the widget.", cwd=str(subdir))
+        log.emit("run", "run_finished", ok=True)
+    result = intent.resolve(
+        root,
+        {
+            "text": "Fix a bug in widget.",
+            "models": CHAT_MODELS,
+            "conversational": True,
+        },
+    )
+    assert result["repo"] == str(sample_repo)
+    assert result["checks"]["lines"] == settings["checks"]
+    assert result["spec"]["protect"] == settings["protect"]
+    assert History(root).runs()[0]["project"]["path"] == str(subdir)
+
+
+def test_chat_explicit_no_project_disables_name_matching(tmp_path: Path, sample_repo: Path) -> None:
+    projects.add(tmp_path, str(sample_repo))
+    body = {
+        "text": f"Fix the parser in {sample_repo.name}.",
+        "models": CHAT_MODELS,
+        "conversational": True,
+    }
+    assert intent.resolve(tmp_path, body)["repo"] == str(sample_repo)
+    cleared = intent.resolve(tmp_path, {**body, "draft": {"repo": "", "repo_cleared": True}})
+    assert not cleared["repo"] and not cleared["checks"]["lines"]
+
+
 def test_questions_keep_named_models_and_refuse_unsupported_spending_controls(
     tmp_path: Path, sample_repo: Path
 ) -> None:
@@ -253,9 +518,36 @@ def test_questions_keep_named_models_and_refuse_unsupported_spending_controls(
         recipe.propose(tmp_path, {**request, **no_models})
     plan = recipe.propose(tmp_path, request)
     assert plan["request"]["agents"] == CHAT_MODELS[1]
-    for avoid in ("Don't ask Codex.", "Do not call Codex.", "Don't use Codex."):
+    for avoid in (
+        "Don't ask Codex.",
+        "Do not call Codex.",
+        "Don't use Codex.",
+        "Without using Codex.",
+        "Avoid using Codex.",
+        "Avoid calling Codex.",
+        "Without asking Codex.",
+        "Never use Codex.",
+    ):
         answer = {**request, "text": f"{avoid} Explain app.py."}
         assert recipe.propose(tmp_path, answer)["request"]["agents"] == CHAT_MODELS[1]
+        engineering = intent.resolve(tmp_path, {**body, "text": f"Fix app.py. {avoid}"})
+        assert engineering["intent"] == "engineering"
+        assert {n["model"] for n in engineering["spec"]["nodes"] if n.get("model")} == {
+            CHAT_MODELS[1]
+        }
+    for restriction in (
+        "Please don’t make any live provider calls.",
+        "Calls: 0.",
+        "Avoid making API calls.",
+        "Provider calls = zero.",
+        "Don't run any models.",
+        "Do not spend any money.",
+    ):
+        for task in ("Explain app.py.", "Fix app.py."):
+            result = intent.resolve(tmp_path, {**body, "text": f"{task} {restriction}"})
+            assert result["intent"] == "clarify" and not result["mutate_draft"]
+        with pytest.raises(ArenaError):
+            recipe.propose(tmp_path, {**request, "text": f"Explain app.py. {restriction}"})
     for words in (
         "Explain app.py. No model calls.",
         "Explain app.py. Spend at most $0.40.",
@@ -277,6 +569,55 @@ def test_questions_keep_named_models_and_refuse_unsupported_spending_controls(
         recipe.propose(tmp_path, {**request, "team": "pair", "text": "Explain. At most one call."})
     math = intent.resolve(tmp_path, {**body, "text": "What is $5 plus $7?"})
     assert math["intent"] == "task" and math["answer"] is True
+
+
+def test_usage_after_lost_dispatch_and_resume_is_not_the_old_charge(tmp_path: Path) -> None:
+    root = tmp_path / "runs"
+    history = History(root)
+
+    def question() -> dict[str, Any]:
+        return intent.resolve(
+            root,
+            {
+                "text": "How much did that cost?",
+                "models": CHAT_MODELS,
+                "conversational": True,
+                "room": {"kind": "run", "name": "flow"},
+            },
+        )
+
+    with EventLog(root / "flow" / EVENTS_FILE) as log:
+        log.emit("run", "run_started", mode="flow", task="Make a change.")
+        log.emit("first", "agent_finished", ok=True, cost_usd="0", calls=[{}])
+        log.emit(
+            "run",
+            "run_finished",
+            ok=False,
+            stopped=True,
+            reason="first stop",
+            calls=1,
+            cost_usd="0",
+        )
+        log.emit("run", "run_resumed")
+        log.emit("second", "agent_started", provider="codex", model="fixture", dispatch=2)
+        log.emit("run", "run_resumed")
+        paused = question()
+        assert "first stop" not in paused["answer"] and "$0" not in paused["answer"]
+        log.emit(
+            "run",
+            "run_finished",
+            ok=False,
+            state="out of budget",
+            stopped=True,
+            calls=2,
+            cost_usd=None,
+        )
+    latest = question()
+    assert "2 model call(s)" in latest["answer"] and "cost unknown" in latest["answer"]
+    assert "$0" not in latest["answer"] and "first stop" not in latest["answer"]
+    run = history.runs()[0]
+    assert run["cost_unknown"] and run["cost_usd"] is None and run["calls"] == 2
+    assert sum(row["calls"] for row in run["usage"]) == 1  # missing usage is never invented
 
 
 def test_chat_scope_for_evidence_questions_and_explicit_changes(

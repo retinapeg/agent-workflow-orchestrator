@@ -41,7 +41,8 @@ def _money(value: object) -> Decimal | None:
     if value in (None, ""):
         return None
     try:
-        return Decimal(str(value))
+        amount = Decimal(str(value))
+        return amount if amount.is_finite() and amount >= 0 else None
     except InvalidOperation:
         return None
 
@@ -95,6 +96,7 @@ class Summary:
         self.checks: dict[str, str] = {}
         self.preview = ""
         self.calls = 0
+        self._pending: set[tuple[str, int]] = set()
         self.input_tokens = 0
         self.output_tokens = 0
         self.agent_seconds = 0.0
@@ -128,12 +130,16 @@ class Summary:
             elif kind == "run_finished":
                 self.ended = event
             return
-        agent = self._agent(str(event.get("agent")))
+        name = str(event.get("agent"))
+        agent = self._agent(name)
+        slot = (name, _count(event.get("dispatch")))
         if kind == "agent_started":
+            self._pending.add(slot)
             self._asked_for(event)
             if not self.title:  # `team ask` does not repeat the question at run level
                 self.title = _title(event.get("task"))
         elif kind == "agent_finished":
+            self._pending.discard(slot)
             self._finished(agent, event)
 
     def _started(self, event: dict[str, Any]) -> None:
@@ -225,6 +231,24 @@ class Summary:
         seconds = max(0.0, (finish - begun).total_seconds()) if begun and finish else None
         used = [agent for agent in self._agents.values() if agent.used]
         priced = [agent for agent in used if agent.priced]
+        calls = self.calls
+        cost = sum((agent.cost for agent in priced), Decimal(0)) if priced else None
+        unknown = len(used) - len(priced)
+        if self._pending or (
+            state in {"stopped", "interrupted", "failed"} and not calls and self._agents
+        ):
+            cost = None
+            unknown = max(unknown, 1)
+        if self.mode == "flow" and ended:
+            # The workflow accounts before dispatch. A lost worker may never emit its
+            # usage. Keep the model breakdown strictly limited to reported calls.
+            if "calls" in ended:
+                calls = _count(ended["calls"])
+            if "cost_usd" in ended:
+                cost = _money(ended["cost_usd"])
+                unknown = max(1, unknown) if calls and cost is None else 0
+            elif calls > self.calls:
+                cost, unknown = None, max(1, unknown)
         usage = [
             {
                 "provider": provider,
@@ -256,12 +280,12 @@ class Summary:
             "seconds": None if seconds is None else round(seconds, 1),
             "agent_seconds": round(self.agent_seconds, 1),
             "agents": sum(1 for agent in self._agents.values() if agent.role != "plan"),
-            "calls": self.calls,
+            "calls": calls,
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
-            "cost_usd": str(sum((agent.cost for agent in priced), Decimal(0))) if priced else None,
+            "cost_usd": str(cost) if cost is not None else None,
             "cost_estimated": any(agent.estimated for agent in priced),
-            "cost_unknown": len(used) - len(priced),
+            "cost_unknown": unknown,
             "final": (ended or {}).get("final"),
             "checks": dict(self.checks),
             "preview": self.preview,

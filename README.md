@@ -47,6 +47,10 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   and limits. Inspect the project, commands and ceiling before **Approve & run**. Supply a
   missing test command or edit a discovered one in the proposal. A dollar limit uses API
   list prices and the last call can exceed it.
+- **Refine the plan.** Send a follow-up to add requirements. Use **Edit request** to
+  replace the request and **Cancel edit** to leave it as it was. Check the full text
+  under **Request to approve**. Ask “What are the limits?” for a local answer. If the
+  project moves to a new commit, review the refreshed plan before approving again.
 - **Follow the work.** The timeline shows agent activity, test failures, repairs and
   reviews. Steering notes reach the next eligible agent step. **Pause** finishes active
   workflow steps and saves a checkpoint. **Stop** cancels active work. **Resume** is
