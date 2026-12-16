@@ -36,6 +36,7 @@ from .errors import ArenaError
 from .events import EventLog
 from .pricing import PriceTable, price_calls
 from .process import ProcessRunner, sanitized_environment
+from .replies import unique_fields
 from .streams import parse_claude_stream, parse_codex_stream
 
 PROVIDERS = ("claude", "codex", "anthropic", "openai", "scripted")
@@ -102,6 +103,7 @@ class AgentSpec:
     # MCP. ``context_tags`` says where what it adds came from: the run and the step.
     context_store: Path | None = None
     context_tags: tuple[tuple[str, str], ...] = ()
+    verdict: bool = False  # a gate needs one final answer
 
     def __post_init__(self) -> None:
         if self.provider not in PROVIDERS:
@@ -326,11 +328,11 @@ class _LineFeed:
             if not line:
                 continue
             try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
+                event = json.loads(line, object_pairs_hook=unique_fields)
+            except (ValueError, RecursionError):
                 self.malformed = True
                 continue
-            if isinstance(event, dict):
+            if isinstance(event, dict) and isinstance(event.get("type"), str):
                 self._handle(event)
             else:
                 self.malformed = True
@@ -452,6 +454,14 @@ def _run_claude(
     spec: AgentSpec, log: EventLog, runner: ProcessRunner, _: Any, __: threading.Event
 ) -> _Outcome:
     state: dict[str, Any] = {"streamed": False, "final": None, "failed": None, "session": None}
+    verdicts: set[str] = set()
+    deltas: list[str] = []
+
+    def finish_block() -> None:
+        text = "".join(deltas)
+        deltas.clear()
+        if '"approved"' in text:
+            verdicts.add(text.strip())
 
     def handle(event: dict[str, Any]) -> None:
         if event.get("parent_tool_use_id"):
@@ -463,6 +473,8 @@ def _run_claude(
             inner = _dict(event.get("event"))
             delta = _dict(inner.get("delta"))
             block = _dict(inner.get("content_block"))
+            if spec.verdict and inner.get("type") in ("content_block_stop", "message_stop"):
+                finish_block()
             if inner.get("type") == "content_block_start" and block.get("type") == "thinking":
                 # Thinking text is not shown, but a long silence should not look like a hang.
                 log.emit(spec.agent_id, "tool", name="thinking", detail="")
@@ -470,8 +482,11 @@ def _run_claude(
                 text = delta.get("text")
                 if isinstance(text, str) and text:
                     state["streamed"] = True
+                    if spec.verdict:
+                        deltas.append(text)
                     log.emit(spec.agent_id, "text", text=text)
         elif kind == "assistant":
+            finish_block()
             content = _dict(event.get("message")).get("content")
             for block in content if isinstance(content, list) else []:
                 if not isinstance(block, dict):
@@ -483,22 +498,26 @@ def _run_claude(
                         name=str(block.get("name") or "tool"),
                         detail=_tool_detail(block.get("input")),
                     )
-                elif block.get("type") == "text" and not state["streamed"]:
-                    # The deltas for this message never arrived; show the whole block instead.
+                elif block.get("type") == "text":
                     text = block.get("text")
-                    if isinstance(text, str) and text:
+                    if spec.verdict and isinstance(text, str) and '"approved"' in text:
+                        verdicts.add(text.strip())
+                    if not state["streamed"] and isinstance(text, str) and text:
                         log.emit(spec.agent_id, "text", text=text)
             state["streamed"] = False
         elif kind == "error":
             state["failed"] = str(event.get("error") or "error")
         elif kind == "result":
-            if state["final"] is not None:
+            if state.get("completed"):
                 state["failed"] = "multiple results"
+            state["completed"] = True
             if isinstance(event.get("result"), str):
                 state["final"] = event["result"]
-            if event.get("is_error", False) is not False or event.get("subtype") not in (
-                None,
-                "success",
+            if (
+                event.get("is_error", False) is not False
+                or event.get("subtype") not in (None, "success")
+                or event.get("error")
+                or event.get("errors")
             ):
                 diagnostics = " ".join(
                     str(event.get(k) or "") for k in ("subtype", "error", "result", "errors")
@@ -521,16 +540,19 @@ def _run_claude(
         on_output=feed,
     )
     feed.finish()
+    finish_block()
     parsed = parse_claude_stream(result.stdout)
     summary = parsed["summary"]
     cost = summary.get("cli_reported_cost")
     outcome = _Outcome(
-        text=state["final"] or summary.get("final_text") or "",
+        text=state["final"] or ("" if spec.verdict else summary.get("final_text") or ""),
         calls=parsed["calls"],
         cli_cost=cost if isinstance(cost, str) else None,
         session=state["session"] or spec.session or session,
     )
     outcome.error = _process_failure(result, "Claude Code")
+    if verdicts and verdicts != {outcome.text.strip()}:
+        outcome.error = "Claude Code returned contradictory reviewer answers"
     if state["failed"] and (outcome.error is None or quota_refusal(state["failed"])):
         outcome.error = f"Claude Code reported {state['failed']}"
     if outcome.error is None and not parsed["terminal_event"]:
@@ -609,6 +631,12 @@ def _run_codex(
             state["failed"] = "unexpected event after turn completion"
         if kind == "turn.completed":
             state["completed"] = True
+            if (
+                event.get("error")
+                or event.get("errors")
+                or event.get("is_error", False) is not False
+            ):
+                state["failed"] = "error in completed turn"
         if kind == "thread.started" and (spec.remember or spec.session):
             state["session"] = event.get("thread_id") or None
         if state["model"] is None:  # use the model's real name if Codex ever states it
@@ -617,7 +645,16 @@ def _run_codex(
         item_type = item.get("type")
         if kind == "item.completed" and item_type == "agent_message":
             text = item.get("text")
-            if isinstance(text, str) and text:
+            if not isinstance(text, str) or not text.strip():
+                state["failed"] = "invalid completed message"
+            elif spec.verdict and item.get("phase") == "commentary":
+                if '"approved"' in text:
+                    state["failed"] = "verdict in a progress message"
+            elif spec.verdict and item.get("phase") not in (None, "final_answer"):
+                state["failed"] = "unknown reviewer message phase"
+            elif spec.verdict and state["final"] is not None:
+                state["failed"] = "multiple reviewer answers"
+            else:
                 state["final"] = text
                 log.emit(spec.agent_id, "text", text=text + "\n")
         elif kind == "item.started" and item_type == "command_execution":
@@ -655,7 +692,7 @@ def _run_codex(
         for call in parsed["calls"]:
             call["model"], call["model_source"] = state["model"], "reported"
     outcome = _Outcome(
-        text=state["final"] or parsed["summary"].get("final_text") or "",
+        text=state["final"] or ("" if spec.verdict else parsed["summary"].get("final_text") or ""),
         calls=parsed["calls"],
         session=state["session"] or spec.session,
     )

@@ -302,7 +302,8 @@ def _test_file(path: str, checks: tuple[CheckSpec, ...], *, added: bool = False)
             return True
         if tool in {"make", "gmake"} and file.name in {"Makefile", "GNUmakefile", "makefile"}:
             return True
-        pytest = "pytest" in args or tool in {"pytest", "py.test"}
+        pytest = "pytest" in args or "-mpytest" in args or tool in {"pytest", "py.test"}
+        unittest = "unittest" in args or "-munittest" in args
         if pytest and (
             file.name
             in {
@@ -315,13 +316,16 @@ def _test_file(path: str, checks: tuple[CheckSpec, ...], *, added: bool = False)
                 "pyproject.toml",
                 "tox.ini",
                 "pytest.py",
+                "pytest.pyc",
             }
-            or path.startswith("pytest/")
+            or path.startswith(("pytest/", "_pytest/"))
         ):
+            return True
+        if unittest and (path in {"unittest.py", "unittest.pyc"} or path.startswith("unittest/")):
             return True
         if added:
             continue  # New tests are welcome. Do not let them replace the runner.
-        if "unittest" in args and file.match("test*.py"):
+        if unittest and file.match("test*.py"):
             return True
         module = ".".join(file.with_suffix("").parts)
         if (
@@ -616,6 +620,7 @@ def review(
         )
     spec = AgentSpec(
         agent_id=f"{label}review-{round_number}",
+        verdict=True,
         provider=provider,
         model=model,
         system=REVIEW_SYSTEM,
@@ -631,14 +636,25 @@ def review(
     )
     with verification_tree(worktree, revision) as place:
         outcome = run_agent(
-            replace(spec, cwd=place), log, runner=runner, prices=prices, cancel=cancel
+            replace(spec, cwd=place),
+            log.tagged(revision=revision, visit=round_number),
+            runner=runner,
+            prices=prices,
+            cancel=cancel,
         )
     results.append(outcome)
     verdict = read_verdict(outcome)
     if (cancel and cancel.is_set()) or git(worktree, "rev-parse", "HEAD").strip() != revision:
         verdict = None
     approved, findings = verdict or (False, ["Review failed, was stale or had no valid verdict."])
-    log.emit(spec.agent_id, "review", revision=revision, approved=approved, findings=findings)
+    log.emit(
+        spec.agent_id,
+        "review",
+        revision=revision,
+        approved=approved,
+        findings=findings,
+        model=f"{provider}:{model}",
+    )
     return findings if verdict is not None else None
 
 
@@ -698,6 +714,7 @@ def run_build(
                 builders=count,
                 task=job.task,
                 checks=[check.name for check in job.checks],
+                commands={check.name: shlex.join(check.argv) for check in job.checks},
                 team=[":".join(job.builder(index)) for index in range(count)],
                 planner=":".join(job.planner) if job.planner else None,
                 reviewers=[

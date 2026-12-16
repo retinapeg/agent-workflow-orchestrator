@@ -1060,27 +1060,8 @@ class Engine:
 
     def _settle(self, key: str, result: AgentResult | None) -> None:
         """Record a completed call and its charge in the same checkpoint."""
-        claim = self._claims[key]
-        lane = claim["lane"]
-        if result is not None and result.error != STOPPED and not quota_refusal(result.error):
-            record = {**claim, "result": asdict(result)}
-            if claim["before"]:
-                place = self._dir(lane)
-                w = self.walkers[lane]
-                if (
-                    Path(git(place, "rev-parse", "--show-toplevel").strip()) != place.resolve()
-                    or git(place, "symbolic-ref", "HEAD").strip() != f"refs/heads/{w.branch}"
-                    or self.repo is None
-                    or git(place, "rev-parse", "--path-format=absolute", "--git-common-dir")
-                    != git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-                ):
-                    raise ArenaError("The writer's checkout changed before settlement.")
-                git(place, "add", "-A")
-                record["head"] = git(place, "rev-parse", "HEAD").strip()
-                record["tree"] = git(place, "write-tree").strip()
-            self._replies[key] = record
-            self._last_output[lane] = result.text
-        del self._claims[key]
+        claim = self._claims.pop(key)
+        # Even a writer whose files cannot be kept can have billed the call.
         self.spent["pending"] -= 1
         cost: Decimal | None = None
         if (
@@ -1125,6 +1106,27 @@ class Engine:
             self.spent["quota_pause"] = pause
             self._broke = self._broke or pause
             self.log.emit(RUN, "note", message=pause, warning="quota")
+
+        lane = claim["lane"]
+        if result is not None and result.error != STOPPED and not quota_refusal(result.error):
+            record = {**claim, "result": asdict(result)}
+            if claim["before"]:
+                place = self._dir(lane)
+                w = self.walkers[lane]
+                if (
+                    Path(git(place, "rev-parse", "--show-toplevel").strip()) != place.resolve()
+                    or git(place, "symbolic-ref", "-q", "HEAD", check=False).strip()
+                    != f"refs/heads/{w.branch}"
+                    or self.repo is None
+                    or git(place, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                    != git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                ):
+                    raise ArenaError("The writer's checkout changed before settlement.")
+                git(place, "add", "-A")
+                record["head"] = git(place, "rev-parse", "HEAD").strip()
+                record["tree"] = git(place, "write-tree").strip()
+            self._replies[key] = record
+            self._last_output[lane] = result.text
 
     # ------------------------------------------------------------------ places
 
@@ -2122,12 +2124,14 @@ class Engine:
         )
         tries = 1 + self.flow.limits.retries
         revision = self._candidate_revs[w.lane] if w.branch else ""
+        log = log.tagged(revision=revision, allow_reply=has_new_notes)
         with verification_tree(place, revision) as clean:
             for attempt in range(1, tries + 1):
                 result = self._call(
                     w,
                     AgentSpec(
                         agent_id=_attempt_id(name, attempt),
+                        verdict=True,
                         provider=model[0],
                         model=model[1],
                         system=system + (f"\n\n{guidance}" if guidance else "") + note_hint,
@@ -2614,7 +2618,7 @@ class Engine:
 
     def _cost(self) -> str | None:
         """What it cost, where every call that ran had a known cost; otherwise not known."""
-        if not self.spent["calls"] or self.spent["unpriced"]:
+        if not self.spent["calls"] or self.spent["unpriced"] or self.spent["pending"]:
             return None
         return str(self.spent["usd"])
 

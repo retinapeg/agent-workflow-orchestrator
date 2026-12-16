@@ -73,8 +73,10 @@ def recorded(folder: Path) -> Delivery:
     start: dict[str, Any] = {}
     last: dict[str, Any] = {}
     checks = {}
+    assignments = {}
     steps = {}
     reviews = {}
+    dispatched = {}
     answers = {}
     missing = ArenaError("Missing or inconsistent verification evidence. Run the gates again.")
     for seq, event in enumerate(read_events(log), 1):
@@ -89,11 +91,16 @@ def recorded(folder: Path) -> Delivery:
                 start = event
             elif kind == "check":
                 checks[event.get("name")] = event
+            elif kind == "step_started":
+                assignments[event.get("lane"), event.get("step")] = event
             elif kind == "step_finished":
                 steps[event.get("lane"), event.get("step")] = event
-        elif kind == "agent_finished":
+        elif kind in ("agent_started", "agent_finished"):
             key = (event.get("lane"), event.get("step")) if "step" in event else event["agent"]
-            answers[key] = event
+            if kind == "agent_started":
+                dispatched[key] = event, assignments.get(key)
+            else:
+                answers[key] = event
         elif kind == "review":
             reviews[event.get("agent")] = event
     if (
@@ -118,21 +125,48 @@ def recorded(folder: Path) -> Delivery:
     ):
         raise missing
 
-    def checked(name: str, visit: int, command: str | None = None) -> bool:
+    def checked(name: str, visit: int, command: str) -> bool:
         evidence = checks.get(name, {})
         return (
             evidence.get("status") == "PASS"
             and evidence.get("revision") == revision
             and evidence.get("round") == visit
-            and (command is None or evidence.get("command") == command)
+            and bool(command)
+            and evidence.get("command") == command
         )
 
-    def approved(key: str | tuple[str, str], visit: int) -> bool:
+    def approved(key: str | tuple[str, str], visit: int, verdict: dict[str, Any]) -> bool:
+        sent, assignment = dispatched.get(key, (None, None))
         response = answers.get(key)
-        if not response or response.get("ok") is not True or response.get("visit", visit) != visit:
+        if (
+            not sent
+            or not response
+            or response.get("ok") is not True
+            or not sent["seq"] < response["seq"] < verdict["seq"]
+            or sent["agent"] != response["agent"]
+            or sent.get("dispatch") != response.get("dispatch")
+            or any(
+                e.get("visit") != visit or e.get("revision") != revision for e in (sent, response)
+            )
+        ):
+            return False
+        if isinstance(key, tuple):
+            if (
+                not assignment
+                or assignment["seq"] >= sent["seq"]
+                or assignment.get("visit") != visit
+                or assignment.get("revision") != revision
+                or type(sent.get("dispatch")) is not int
+                or sent["dispatch"] < 1
+            ):
+                return False
+            expected_model = assignment.get("model")
+        else:
+            expected_model = verdict.get("model")
+        if expected_model != f"{sent['provider']}:{sent['model']}":
             return False
         reply = AgentResult(response["agent"], True, response["text"], response["error"])
-        return read_verdict(reply, allow_reply=isinstance(key, tuple)) == (True, [])
+        return read_verdict(reply, allow_reply=sent.get("allow_reply") is True) == (True, [])
 
     first_branch = f"team/{folder.name}"
     if start.get("mode") == "flow":
@@ -165,7 +199,7 @@ def recorded(folder: Path) -> Delivery:
             if node.get("command"):
                 if not checked(f"{lane}.{name}", gate["visit"], node["command"]):
                     raise missing
-            elif not approved((lane, name), gate["visit"]):
+            elif not approved((lane, name), gate["visit"], gate):
                 raise missing
             if (
                 node.get("independent")
@@ -186,7 +220,11 @@ def recorded(folder: Path) -> Delivery:
             or not start.get("checks")
             or len(set(start["checks"])) != len(start["checks"])
             or start["checks"] == ["untested"]
-            or not all(checked(prefix + name, count) for name in start["checks"])
+            or not isinstance(start.get("commands"), dict)
+            or not all(
+                checked(prefix + name, count, start["commands"].get(name, ""))
+                for name in start["checks"]
+            )
         ):
             raise missing
         reviewer = f"{prefix}review-{count}"
@@ -195,7 +233,7 @@ def recorded(folder: Path) -> Delivery:
             review.get("approved") is not True
             or review.get("findings") != []
             or review.get("revision") != revision
-            or not approved(reviewer, count)
+            or not approved(reviewer, count, review)
         ):
             raise missing
     else:

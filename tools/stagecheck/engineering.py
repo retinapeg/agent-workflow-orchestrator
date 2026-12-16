@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
@@ -26,8 +27,16 @@ from agent_arena.runs import request_stop
 REQUEST = (
     "Fix leap year detection in calendar_math.py. "
     "Use Codex for implementation and Claude for independent review. "
-    "Limit to 5 minutes and 3 calls. Allow one repair and zero retries."
+    "Limit to 5 minutes, 3 calls and $0.30. Allow one repair and zero retries."
 )
+PRICING = """\
+version = "offline-fixture"
+[models.fixture]
+source = "synthetic"
+retrieved = "2026-12-16"
+input_per_mtok = 50
+output_per_mtok = 100
+"""
 TESTS = """\
 import unittest
 from calendar_math import leap
@@ -49,8 +58,12 @@ class CalendarTests(unittest.TestCase):
 # These are separate processes. The reviewer checks against a standard library oracle.
 PROVIDERS = r"""
 import calendar, json, runpy, sys
+from decimal import Decimal
 from pathlib import Path
 
+if "--help" in sys.argv:
+    print("--model <model> e.g. 'fixture'")
+    raise SystemExit
 prompt = sys.stdin.read()
 if Path(sys.argv[0]).name == "codex":
     assert "workspace-write" in sys.argv
@@ -63,15 +76,18 @@ if Path(sys.argv[0]).name == "codex":
     (work / "calendar_math.py").write_text(f"def leap(year):\n    return {rule}\n")
     text = "Handled Gregorian centuries." if feedback else "Handled multiples of four."
     print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":text}}))
-    print(json.dumps({"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":3}}))
+    usage = {"input_tokens":1000, "output_tokens":500, "cached_input_tokens":0,
+             "cache_write_input_tokens":0, "reasoning_output_tokens":0}
+    print(json.dumps({"type":"turn.completed","model":"fixture","usage":usage}))
 else:
     assert Path(sys.argv[0]).name == "claude"
+    assert Decimal(sys.argv[sys.argv.index("--max-budget-usd")+1]) == Decimal("0.10")
     assert "## The change" in prompt and "calendar_math.py" in prompt
     leap = runpy.run_path("calendar_math.py")["leap"]
     bad = [str(y) for y in range(1600,2400) if leap(y) != calendar.isleap(y)]
     verdict = json.dumps({"approved": not bad, "findings": bad})
     print(json.dumps({"type":"system","subtype":"init","model":"claude-fixture"}))
-    print(json.dumps({"type":"result","result":verdict,"is_error":False,"total_cost_usd":0}))
+    print(json.dumps({"type":"result","result":verdict,"is_error":False,"total_cost_usd":0.10}))
 """
 # Hold Git inside the *disposable* project after the second commit has landed. No
 # instrumentation or special provider branch in the application under test.
@@ -145,6 +161,9 @@ def interrupt(folder: Path, owner: int, hook: Path) -> str:
 
 def exercise(home: Path) -> dict[str, Any]:
     env = environment(home, PROVIDERS)
+    table = home / "pricing.toml"
+    table.write_text(PRICING)
+    env["AGENT_PRICING_FILE"] = str(table)
     repo, runs = home / "project", home / "runs"
     tests = repo / "tests" / "test_calendar.py"
     tests.parent.mkdir()
@@ -187,6 +206,7 @@ def exercise(home: Path) -> dict[str, Any]:
             )
             limits = spec["limits"]
             assert [limits[k] for k in ("minutes", "calls", "cycles", "retries")] == [5, 3, 1, 0]
+            assert Decimal(limits["usd"]) == Decimal("0.30")
             assert not list(runs.glob("*/events.jsonl"))
             launch = api(
                 url,
@@ -204,6 +224,7 @@ def exercise(home: Path) -> dict[str, Any]:
             repaired = interrupt(folder, launch["pid"], hook)
             before = checkpoint(folder)["spent"]
             assert before["calls"] == 2 and before["cycles"] == 1
+            assert Decimal(before["usd"]) == Decimal("0.20")
             assert git(repo, "rev-parse", "HEAD") == base
         # A new application instance has only the durable record.
         with app_server(home, env) as url:
@@ -239,7 +260,8 @@ def exercise(home: Path) -> dict[str, Any]:
             end = events[-1]
             assert end["ok"] and end["independent"] == {"b1.review": True}, end
             assert state["spec"] == spec and state["spent"]["seconds"] >= before["seconds"]
-            assert state["spent"]["unpriced"] == 2 and state["spent"]["pending"] == 0
+            assert state["spent"]["unpriced"] == state["spent"]["pending"] == 0
+            assert Decimal(state["spent"]["usd"]) == Decimal(end["cost_usd"]) == Decimal("0.30")
             assert end["calls"] == 3 and state["spent"]["cycles"] == 1
             assert reviewed["outcome"] == "pass"
             assert repaired == reviewed["revision"] == passed["revision"] == end["revision"]
@@ -279,6 +301,8 @@ def exercise(home: Path) -> dict[str, Any]:
             "interruption": "SIGKILL after the repair commit, before Git returned",
             "calls_before": before["calls"],
             "calls_after": end["calls"],
+            "simulated_usd_before": before["usd"],
+            "simulated_usd_after": end["cost_usd"],
             "cycles": state["spent"]["cycles"],
             "seconds": end["seconds"],
             "review_comparisons": 800,

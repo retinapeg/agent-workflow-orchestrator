@@ -109,6 +109,11 @@ passing command and every requested review on the same commit. Moving either bra
 switching checkout, leaving local changes or losing verification evidence blocks it.
 Earlier runs without this evidence remain viewable. The application does not push.
 
+Run `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/engineering.py` to exercise
+the Stage APIs offline. The [reproduction guide](HANDOFF.md) covers the forced worker
+interruption and how to retain the disposable project. On your own project, commit
+the original tests before launch. Add custom harnesses and fixtures to `protect`.
+
 ## Workflows
 
 For example, try “Fix app.py. Use Claude for implementation and Codex for independent

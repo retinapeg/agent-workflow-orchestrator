@@ -6,8 +6,9 @@
 successful, complete provider response containing one JSON verdict. An approval has
 `"approved": true` and `"findings": []`. Blocking findings require rejection. A live note
 can have a separate `reply`. Unusable responses never leave the checks to approve alone.
-Review retries respect `limits.retries`. Reviews of separate parts cannot approve a later
-merge. Place final gates after the merge. The tests use local providers only.
+Review retries respect `limits.retries`. Conflicting streamed verdicts block approval.
+Place final gates after a merge since reviews of separate parts cannot approve a later
+commit. The tests use local providers only.
 
 **Test integrity.** All writing steps restore tracked tests and explicit `protect` paths
 from the starting commit, including committed edits and deletions. Checks and reviews
@@ -17,8 +18,8 @@ commit contains them. These controls assume trusted Git metadata and check comma
 
 **Acceptance.** Stage and `team accept RUN_DIR --revision FULL_COMMIT` check the
 original checkout, destination branch, clean base, chosen branch and full commit.
-They reread command results and required reviewer responses from the run log, then
-lock the Git refs before updating files. Older runs without this evidence and runs
+They match the command, reviewer identity, dispatch and reply to that commit in the
+run log, then lock both Git refs before updating files. Older runs without this evidence and runs
 with review alone have no automatic acceptance. Treat the run folder and local Git
 configuration as trusted. Avoid other writers while applying a result.
 
@@ -36,8 +37,9 @@ change lack the integrity record and cannot be resumed. Preserve their branches.
 Stage receives a plain-language request, discovers four frozen tests and calls local
 Codex and Claude CLI stand-ins. The first fix fails on 1900. The worker is killed
 after the repair commit and a fresh Stage server resumes it. The reviewer compares
-800 years with Python's calendar. The exercise refuses the failed SHA, accepts the
-verified one and reruns all four tests in the destination. It uses no live allowance.
+800 years with Python's calendar and receives the remaining $0.10 of a simulated
+$0.30 ceiling. The exercise refuses the failed SHA, accepts the verified one and
+reruns all four tests in the destination. It uses no live allowance.
 
 **Review target.** The [agent audit guide](docs/AUDIT.md) pins the published `gemini/stage`
 implementation at `8ceb07cb`. Commit `c60a3737` is the shared baseline. The recovered

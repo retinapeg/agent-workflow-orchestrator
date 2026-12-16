@@ -8,7 +8,7 @@ from collections.abc import Sequence
 
 from .agents import AgentResult
 from .errors import ProviderError
-from .replies import extract_json_object
+from .replies import extract_json_object, unique_fields
 from .swarm import extract_final
 
 _POSITIVE_FINDING_RE = re.compile(
@@ -46,13 +46,6 @@ def primary_rejection_finding(findings: Sequence[str]) -> str:
     return cleaned[0]
 
 
-def _unique_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate verdict field")
-    return fields
-
-
 def read_verdict(
     result: AgentResult, *, allow_reply: bool = False
 ) -> tuple[bool, list[str]] | None:
@@ -61,10 +54,10 @@ def read_verdict(
     Findings are blocking by contract. Never try to infer approval from prose, a
     substring of a longer message, or the last occurrence of a duplicate key.
     """
-    if not result.ok or result.error is not None:
+    if result.ok is not True or result.error is not None or not isinstance(result.text, str):
         return None
     try:
-        data = json.loads(result.text, object_pairs_hook=_unique_keys)
+        data = json.loads(result.text, object_pairs_hook=unique_fields)
     except (ValueError, TypeError, RecursionError):
         return None
     if not isinstance(data, dict) or not isinstance(data.get("approved"), bool):

@@ -110,6 +110,27 @@ def test_the_last_slot_can_be_a_settled_retry(
     assert asked == ["answer-1", "gate-1", "gate-1.again"]
 
 
+def test_invalid_writer_checkout_does_not_lose_the_provider_charge(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, "raise AssertionError('unreachable')")
+    real = flow.run_agent
+
+    def detach(spec: AgentSpec, *args: Any, **kwargs: Any) -> AgentResult:
+        if spec.provider != "codex":
+            return real(spec, *args, **kwargs)
+        assert spec.cwd is not None and spec.cwd != repo
+        sh(spec.cwd, "checkout", "-q", "--detach")
+        return AgentResult(spec.agent_id, True, "done", None, cost_usd="0.25", cost_source="cli")
+
+    monkeypatch.setattr(flow, "run_agent", detach)
+    code, result = go(tmp_path, capsys, build_spec(repo))
+    assert code == 1 and not result["ok"]
+    assert result["calls"] == 2 and result["cost_usd"] == "0.25"
+    assert saved(result)["spent"]["pending"] == 0 and not saved(result)["claims"]
+    assert sh(repo, "symbolic-ref", "HEAD").strip() == "refs/heads/main"
+
+
 @pytest.mark.parametrize("cut", [1, 10])
 def test_nested_plan_keeps_its_slot_and_result_after_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, cut: int

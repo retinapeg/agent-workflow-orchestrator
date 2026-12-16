@@ -315,8 +315,17 @@ def test_codex_reported_failure(tmp_path: Path, log: EventLog) -> None:
         ("codex", []),
         ("codex", [{"type": "turn.completed"}, {"type": "turn.failed"}]),
         ("codex", [{"type": "turn.completed"}, {"type": "error", "message": "failed"}]),
+        ("codex", [{"type": "turn.completed", "error": {"message": "failed"}}]),
+        (
+            "codex",
+            [
+                {"type": "item.completed", "item": {"type": "agent_message", "text": None}},
+                {"type": "turn.completed"},
+            ],
+        ),
         ("claude", [{"type": "result", "is_error": True}]),
         ("claude", [{"type": "result", "subtype": "error_max_turns"}]),
+        ("claude", [{"type": "result", "errors": ["approval withheld"]}]),
     ],
 )
 def test_incomplete_or_failed_stream_cannot_approve(
@@ -336,6 +345,77 @@ def test_incomplete_or_failed_stream_cannot_approve(
     cli.chmod(0o700)
     result = run_agent(AgentSpec("review", provider, "m", "q", executable=str(cli)), log)
     assert result.text == approval and not result.ok and read_verdict(result) is None
+
+
+def test_duplicate_event_fields_cannot_hide_cli_failure(tmp_path: Path, log: EventLog) -> None:
+    reply = json.dumps('{"approved":true,"findings":[]}')
+    line = '{"type":"result","is_error":true,"is_error":false,"result":' + reply + "}"
+    cli = tmp_path / "claude"
+    cli.write_text(f"#!{sys.executable}\nprint({line!r})\n")
+    cli.chmod(0o700)
+    assert not run_agent(AgentSpec("review", "claude", "m", "q", executable=str(cli)), log).ok
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_a_later_cli_message_cannot_erase_an_explicit_rejection(
+    tmp_path: Path, log: EventLog, provider: str
+) -> None:
+    rejected = '{"approved":false,"findings":["wrong"]}'
+    approved = '{"approved":true,"findings":[]}'
+    if provider == "claude":
+        stream = [
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": rejected}]}},
+            {"type": "result", "result": approved, "is_error": False},
+        ]
+    else:
+        stream = [
+            {"type": "item.completed", "item": {"type": "agent_message", "text": rejected}},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": approved}},
+            {"type": "turn.completed"},
+        ]
+    cli = fake_cli(tmp_path, provider, stream)
+    spec = AgentSpec("review", provider, "m", "q", verdict=True, executable=cli)
+    assert not run_agent(spec, log).ok
+
+
+@pytest.mark.parametrize("phase", ["commentary", "progress"])
+def test_a_status_message_alone_is_not_a_codex_verdict(
+    tmp_path: Path, log: EventLog, phase: str
+) -> None:
+    progress = {
+        "type": "agent_message",
+        "phase": phase,
+        "text": '{"approved":true,"findings":[]}',
+    }
+    cli = fake_cli(
+        tmp_path,
+        "codex",
+        [{"type": "item.completed", "item": progress}, {"type": "turn.completed"}],
+    )
+    assert not run_agent(
+        AgentSpec("review", "codex", "m", "q", verdict=True, executable=cli), log
+    ).ok
+
+
+@pytest.mark.parametrize("agrees", [True, False])
+def test_streamed_reviewer_fields_must_agree_with_the_final_message(
+    tmp_path: Path,
+    log: EventLog,
+    agrees: bool,
+) -> None:
+    final = '{"approved":true,"findings":[]}'
+    text = final if agrees else '{"approved":false,"findings":["wrong"]}'
+    cli = fake_cli(
+        tmp_path,
+        "claude",
+        [
+            _delta(text[:6]),
+            _delta(text[6:]),
+            {"type": "result", "result": final, "is_error": False},
+        ],
+    )
+    spec = AgentSpec("review", "claude", "m", "q", verdict=True, executable=cli)
+    assert run_agent(spec, log).ok is agrees
 
 
 def test_codex_argv_sandbox_follows_access(tmp_path: Path) -> None:

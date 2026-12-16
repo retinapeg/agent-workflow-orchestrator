@@ -578,12 +578,14 @@ def _record_build(
             destination=destination(repo),
             builders=2 if label else 1,
             checks=["tests"],
+            commands={"tests": "test -s a.txt"},
             reviewers=[],
         )
         log.emit(
             "run",
             "check",
             name=check,
+            command="test -s a.txt",
             round=1,
             status="PASS" if passed else "FAIL",
             revision=revision,

@@ -578,6 +578,10 @@ def test_accept_needs_both_the_test_and_the_actual_review_of_the_winner(
         "contradictory",
         "check",
         "command",
+        "foreign reply",
+        "missing start",
+        "missing dispatch",
+        "different reviewer",
         "stale",
         "lane",
     ):
@@ -595,6 +599,20 @@ def test_accept_needs_both_the_test_and_the_actual_review_of_the_winner(
             rows.remove(next(e for e in rows if e["kind"] == "check"))
         elif defect == "command":
             next(e for e in rows if e["kind"] == "check")["command"] = "true"
+        elif defect == "foreign reply":
+            reviewed["revision"] = sh(repo, "rev-parse", "HEAD").strip()
+        elif defect == "missing start":
+            rows.remove(
+                next(e for e in rows if e["kind"] == "agent_started" and e["step"] == "review")
+            )
+        elif defect == "missing dispatch":
+            for e in rows:
+                if e.get("step") == "review":
+                    e.pop("dispatch", None)
+        elif defect == "different reviewer":
+            next(e for e in rows if e["kind"] == "agent_started" and e["step"] == "review")[
+                "provider"
+            ] = "claude"
         elif defect == "stale":
             gate = next(e for e in rows if e["kind"] == "step_finished" and e["step"] == "review")
             gate["revision"] = sh(repo, "rev-parse", "HEAD").strip()

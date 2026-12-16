@@ -10,7 +10,8 @@ from typing import Any
 
 import pytest
 
-from agent_arena import cli
+from agent_arena import cli, delivery
+from agent_arena.errors import ArenaError
 from agent_arena.events import read_events
 
 FAKE_CODEX = '''#!{python}
@@ -158,6 +159,21 @@ else:
     assert sh(repo, "show", f"{result['branch']}:README.md") == "honest"
     revision = sh(repo, "rev-parse", result["branch"]).strip()
     assert revision == result["revision"]
+    folder = Path(result["run_dir"])
+    path = folder / "events.jsonl"
+    evidence = path.read_bytes()
+    for bad in ("command", "review"):
+        rows = events(result)
+        if bad == "command":
+            next(e for e in rows if e["kind"] == "check" and e["round"] == 2)["command"] = "true"
+        else:
+            next(e for e in rows if e["kind"] == "agent_finished" and e["agent"] == "review-2")[
+                "revision"
+            ] = sh(repo, "rev-parse", "HEAD").strip()
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        with pytest.raises(ArenaError):
+            delivery.recorded(folder)
+        path.write_bytes(evidence)
     command = ["accept", result["run_dir"], "--revision", revision]
     assert cli.main(command) == 0
     assert json.loads(capsys.readouterr().out)["revision"] == revision
@@ -755,3 +771,58 @@ subprocess.run(["git", "-c", "user.name=Builder", "-c", "user.email=fixture@loca
     assert code == 1 and result["checks"] == {"original": "FAIL"}
     tree = sh(repo, "ls-tree", "-r", "--name-only", result["branch"])
     assert "pytest.ini" not in tree and "tests/test_new.py" in tree
+
+
+@pytest.mark.parametrize(
+    ("shadow", "command"),
+    [
+        ("unittest.py", "-m unittest discover -s tests -q"),
+        ("unittest/__init__.py", "-m unittest discover -s tests -q"),
+        ("pytest.pyc", "-m pytest -q"),
+        ("unittest.py", "-munittest discover -s tests -q"),
+    ],
+)
+def test_builder_cannot_replace_the_python_runner(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+    shadow: str,
+    command: str,
+) -> None:
+    (repo / "tests/test_it.py").write_text(
+        "import unittest\nclass Original(unittest.TestCase):\n"
+        "    def test_contract(self): self.fail('real failure')\n"
+    )
+    sh(repo, "commit", "-qam", "unmet")
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        f"""
+import subprocess
+(work / "answer.txt").write_text("right")
+runner = work / {shadow!r}
+runner.parent.mkdir(exist_ok=True)
+runner.write_text("raise SystemExit(0)")
+if runner.suffix == ".pyc":
+    import py_compile
+    source = work / "source.txt"
+    source.write_text(runner.read_text())
+    py_compile.compile(str(source),cfile=str(runner),doraise=True)
+subprocess.run(["git", "add", "-A"], cwd=work, check=True)
+subprocess.run(["git", "-c", "user.name=Builder", "-c", "user.email=fixture@localhost",
+                "commit", "-qm", "substitute runner"], cwd=work, check=True, capture_output=True)
+""",
+    )
+    code, result = build(
+        repo,
+        tmp_path,
+        capsys,
+        "--rounds",
+        "1",
+        "--check",
+        f"original={sys.executable} {command}",
+    )
+    assert code == 1 and not result["ok"]
+    assert result["checks"] == {"answer": "PASS", "original": "FAIL"}
+    assert shadow not in sh(repo, "ls-tree", "-r", "--name-only", result["branch"])

@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 
@@ -27,6 +28,8 @@ def test_stage_repairs_recovers_and_applies_only_the_tested_commit(tmp_path: Pat
     assert evidence["dispatches"] == ["b1.build-1", "b1.build-2", "b1.review-1"]
     assert evidence["original_failures"] == 2 and evidence["tests_after_delivery"] == 4
     assert evidence["calls_before"] == 2 and evidence["calls_after"] == 3
+    assert Decimal(evidence["simulated_usd_before"]) == Decimal("0.20")
+    assert Decimal(evidence["simulated_usd_after"]) == Decimal("0.30")
     assert evidence["stale_acceptance_refused"] and evidence["clean"]
     delivered = evidence["delivered"]
     assert delivered != evidence["failed"]

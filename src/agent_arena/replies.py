@@ -1,7 +1,7 @@
 """Reading what a model wrote back, when it was asked for JSON.
 
 Models wrap JSON in prose and code fences however plainly they are asked not to. This finds the
-one object in a reply: a plan's sub-tasks, a reviewer's verdict.
+one object in an informal reply. Approval verdicts use strict JSON in verdicts.py.
 """
 
 from __future__ import annotations
@@ -13,6 +13,14 @@ from typing import Any
 from .errors import ProviderError
 
 JSON_FENCE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.DOTALL)
+
+
+def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Do not let a later field silently replace an error or rejection."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
 
 
 def extract_json_object(text: str) -> dict[str, Any]:
