@@ -6,7 +6,8 @@
 successful, complete provider response containing one JSON verdict. An approval has
 `"approved": true` and `"findings": []`. Blocking findings require rejection. A live note
 can have a separate `reply`. Unusable responses never leave the checks to approve alone.
-Review retries respect `limits.retries`. Conflicting streamed verdicts block approval.
+Review retries respect `limits.retries`. Conflicting streamed verdicts, API errors and
+missing final API answers block approval.
 Place final gates after a merge since reviews of separate parts cannot approve a later
 commit. The tests use local providers only.
 
@@ -19,8 +20,9 @@ commit contains them. These controls assume trusted Git metadata and check comma
 **Acceptance.** Stage and `team accept RUN_DIR --revision FULL_COMMIT` check the
 original checkout, destination branch, clean base, chosen branch and full commit.
 They match the command, reviewer identity, dispatch and reply to that commit in the
-run log, then lock both Git refs before updating files. Older runs without this evidence and runs
-with review alone have no automatic acceptance. Treat the run folder and local Git
+run log, then lock both Git refs before updating files. Older runs without this evidence,
+review alone and a lone `true` cannot enable Keep. New proposals ignore the previous
+review-only marker when discovering tests. Treat the run folder and local Git
 configuration as trusted. Avoid other writers while applying a result.
 
 **Engineering recovery.** `team flow --resume RUN_DIR` checks the checkpoint, destination

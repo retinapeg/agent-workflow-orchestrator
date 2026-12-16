@@ -795,25 +795,17 @@ def test_a_workflow_result_is_kept_only_if_it_passed(
                 lanes=["b1", "b2"],
             )
             if state == "passed":
-                log.emit(
+                step = log.tagged(lane="b2", step="tests", visit=1, revision=revision)
+                step.emit("run", "step_started", type="check")
+                step.emit(
                     "run",
                     "check",
                     name="b2.tests",
                     status="PASS",
                     round=1,
-                    revision=revision,
                     command="test -s a.txt",
                 )
-                log.emit(
-                    "run",
-                    "step_finished",
-                    type="check",
-                    step="tests",
-                    lane="b2",
-                    visit=1,
-                    outcome="pass",
-                    revision=revision,
-                )
+                step.emit("run", "step_finished", type="check", outcome="pass")
             ended = {"ok": state == "passed", "stopped": False, "state": state, "branch": branch}
             log.emit(
                 "run",

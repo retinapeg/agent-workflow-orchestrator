@@ -577,6 +577,9 @@ def test_accept_needs_both_the_test_and_the_actual_review_of_the_winner(
         "failed",
         "contradictory",
         "check",
+        "missing check start",
+        "wrong check lane",
+        "wrong check visit",
         "command",
         "foreign reply",
         "missing start",
@@ -597,6 +600,14 @@ def test_accept_needs_both_the_test_and_the_actual_review_of_the_winner(
             reviewed["text"] = '{"approved":true,"findings":["wrong result"]}'
         elif defect == "check":
             rows.remove(next(e for e in rows if e["kind"] == "check"))
+        elif defect == "missing check start":
+            rows.remove(
+                next(e for e in rows if e["kind"] == "step_started" and e["step"] == "tests")
+            )
+        elif defect == "wrong check lane":
+            next(e for e in rows if e["kind"] == "check")["lane"] = "b2"
+        elif defect == "wrong check visit":
+            next(e for e in rows if e["kind"] == "check")["visit"] += 1
         elif defect == "command":
             next(e for e in rows if e["kind"] == "check")["command"] = "true"
         elif defect == "foreign reply":
@@ -626,6 +637,19 @@ def test_accept_needs_both_the_test_and_the_actual_review_of_the_winner(
     assert delivery.accept(folder, revision)["accepted"]
     assert sh(repo, "rev-parse", "HEAD").strip() == revision
     assert (repo / "answer.txt").read_text() == "right"
+
+
+def test_a_workflow_cannot_use_true_as_its_only_test(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+    spec = build_spec(repo)
+    next(n for n in spec["nodes"] if n["kind"] == "check")["command"] = "true"
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 0 and not result["tested"]
+    with pytest.raises(ArenaError):
+        delivery.accept(Path(result["run_dir"]), result["revision"])
+    assert not (repo / "answer.txt").exists()
 
 
 def test_a_workflow_can_begin_with_its_build_step(

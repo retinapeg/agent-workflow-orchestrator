@@ -1010,9 +1010,9 @@ function draftNotes(draft) {
   if (checks.lines.length) {
     // Nothing to say: the tests card shows them.
   } else if (checks.untested) {
-    notes.push({ id: "note.checks", kind: "note", icon: "warn", warm: true, title: "Nothing is tested", text: "The review alone decides whether the work is accepted.", actions: [{ act: "checks", label: "Give a test command" }] });
+    notes.push({ id: "note.checks", kind: "note", icon: "warn", warm: true, title: "Nothing is tested", text: "You can inspect the reviewed branch. Keep requires a passing test command.", actions: [{ act: "checks", label: "Give a test command" }] });
   } else {
-    notes.push({ id: "note.checks", kind: "note", icon: "warn", warm: true, title: "No test command found", text: "Tests decide when the work is done. Give the command, or let the review decide.", actions: [{ act: "checks", label: "Give a command", main: true }, { act: "untested", label: "Review only" }] });
+    notes.push({ id: "note.checks", kind: "note", icon: "warn", warm: true, title: "No test command found", text: "Give a command to enable Keep. Review only leaves a branch for inspection.", actions: [{ act: "checks", label: "Give a command", main: true }, { act: "untested", label: "Review only" }] });
   }
   return notes;
 }
@@ -1833,7 +1833,7 @@ async function showAnswer(node) {
 const NOT_ON_STAGE = [
   ["Interrupting an agent in the middle of a round", "What you tell a builder or workflow is received before the next agent step, not mid-call. Stopping a take or run is immediate."],
   ["Speaking to a standalone swarm or side-by-side answers", "Direct ask and standalone swarm calls have no multi-step inbox. Builds and workflows receive notes and show who answered."],
-  ["Resuming a Direct run", "Only workflows keep checkpoints. Stop a workflow and use Resume to carry it on. A step interrupted in the middle runs again from the last commit."],
+  ["Resuming a Direct run", "Only workflows keep checkpoints. Resume reuses completed calls and checks. An unfinished command may run again. Older checkpoints without integrity evidence cannot resume."],
   ["Changing the graph structure after Start", "During a run you can send notes, stop a take and adjust editable step settings. Add or connect steps before starting."],
   ["Sleep and reboot survival for unattended runs", "Queued and overnight runs continue when the window closes and keep an idle-sleep assertion while active, but forced sleep suspends work and reboot requires Resume."],
   ["Carrying a coding session directly into a new task", "Replying to a finished question continues that session. Explaining a finished build uses local evidence; new coding work starts a fresh isolated branch."],

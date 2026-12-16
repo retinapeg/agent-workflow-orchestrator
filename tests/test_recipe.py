@@ -120,6 +120,15 @@ def test_checks_come_from_the_user_then_the_last_build_then_the_files(
         propose(tmp_path, text="x", repo=str(repo), checks="just run the tests")
 
 
+def test_review_only_marker_cannot_replace_the_next_builds_tests(
+    tmp_path: Path, repo: Path
+) -> None:
+    recipe.projects.remember(tmp_path / "runs", str(repo), {"checks": [recipe.UNTESTED]})
+    plan = propose(tmp_path, text="Fix the calculator. Require independent review.", repo=str(repo))
+    (check,) = (n for n in plan["request"]["spec"]["nodes"] if n["kind"] == "check")
+    assert check["command"] == "python3 -m unittest discover -s tests -q"
+
+
 def test_a_project_with_no_runnable_tests_needs_a_command_or_a_reviewer(
     tmp_path: Path, repo: Path
 ) -> None:

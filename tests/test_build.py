@@ -104,6 +104,19 @@ def test_failing_check_goes_back_to_the_agent_until_it_passes(
     assert checks == [(1, "FAIL"), (2, "PASS")]
 
 
+def test_an_unconditional_command_is_not_a_test_for_acceptance(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, ALWAYS_WRONG)
+    args = ["build", "Write an answer", "--repo", str(repo), "--check", "tests=/usr/bin/true"]
+    assert cli.main([*args, "--out", str(tmp_path / "runs"), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert not result["tested"]
+    with pytest.raises(ArenaError):
+        delivery.accept(Path(result["run_dir"]), result["revision"])
+    assert not (repo / "answer.txt").exists()
+
+
 def test_gives_up_after_the_round_limit_and_keeps_the_branch(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:

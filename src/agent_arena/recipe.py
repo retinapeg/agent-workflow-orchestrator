@@ -178,14 +178,19 @@ def _names(models: list[str]) -> str:
 # --------------------------------------------------------------------------- with a repository
 
 
+def _test_lines(value: object) -> list[str]:
+    """A previous review-only run did not supply a test for the next build."""
+    return [line for line in _lines(value) if line != UNTESTED]
+
+
 def _checks_for(root: Path, repo: Path, body: dict[str, Any]) -> tuple[list[str], str]:
     """The checks to use and where they came from: the user, the last build here, the files."""
-    given = _lines(body.get("checks"))
+    given = _test_lines(body.get("checks"))
     if given:
         return given, "your command"
     for project in projects.load(root):
-        if project["path"] == str(repo) and project.get("checks"):
-            return _lines(project["checks"]), "as in the last build here"
+        if project["path"] == str(repo) and (saved := _test_lines(project.get("checks"))):
+            return saved, "as in the last build here"
     found = detect_checks(repo)
     return found, "found in the project" if found else "none"
 
@@ -201,7 +206,7 @@ def prepare_workflow(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     if entry["builtin"]:
         checks = []
         if any(n.get("command") == "$checks" for n in spec["nodes"]):
-            checks = _lines(body.get("checks"))
+            checks = _test_lines(body.get("checks"))
             if not checks and repo:
                 checks, _ = _checks_for(root, Path(repo).expanduser().resolve(), body)
             if not checks:

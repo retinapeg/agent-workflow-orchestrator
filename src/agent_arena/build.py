@@ -45,7 +45,7 @@ import sys
 import tempfile
 import threading
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
@@ -178,6 +178,7 @@ class BuildResult:
     files_changed: int = 0
     attempts: list[BuildResult] = field(default_factory=list)  # every builder, when several ran
     revision: str = ""  # exact commit checked in the winning round
+    tested: bool = False
 
     @property
     def cost_usd(self) -> str | None:
@@ -411,6 +412,11 @@ def verification_tree(worktree: Path, revision: str) -> Iterator[Path]:
 
 
 # --------------------------------------------------------------------------- checks
+
+
+def is_test(name: str, argv: Sequence[str]) -> bool:
+    """The review-only marker and an unconditional success cannot establish a test."""
+    return name != "untested" and bool(argv) and Path(argv[0]).name != "true"
 
 
 def run_build_checks(
@@ -796,6 +802,7 @@ def run_build(
                 changed = git(repo, "diff", "--name-only", base, tip) if tip else ""
                 attempt.files_changed = len(changed.splitlines())
                 attempt.ok = attempt.state == "passed"
+                attempt.tested = attempt.ok and any(is_test(c.name, c.argv) for c in job.checks)
             passed = [attempt for _, _, attempt in attempts if attempt.ok]
             if passed:
                 result = min(passed, key=lambda attempt: attempt.rounds_used)
@@ -820,6 +827,7 @@ def run_build(
                 state=result.state,
                 rounds=result.rounds_used,
                 branch=result.branch,
+                tested=result.tested,
                 revision=result.revision if result.ok else "",
                 files_changed=result.files_changed,
                 cost_usd=total.cost_usd,
@@ -1239,7 +1247,7 @@ def report(result: BuildResult, repo: Path, out: TextIO) -> None:
             f"{result.base}..{result.revision or result.branch}",
             file=out,
         )
-        if result.ok and any(check.name != "untested" for check in result.checks):
+        if result.tested:
             print(
                 f"  Accept: team accept {shlex.quote(str(result.run_dir))} "
                 f"--revision {result.revision}",
@@ -1263,6 +1271,7 @@ def as_json(result: BuildResult) -> dict[str, Any]:
         "reason": result.reason,
         "rounds": result.rounds_used,
         "branch": result.branch,
+        "tested": result.tested,
         "revision": result.revision if result.ok else "",
         "files_changed": result.files_changed,
         "checks": {check.name: check.status for check in result.checks},

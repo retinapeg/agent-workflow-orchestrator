@@ -471,6 +471,8 @@ def _run_claude(
             state["session"] = event.get("session_id") or None
         if kind == "stream_event":
             inner = _dict(event.get("event"))
+            if inner.get("type") == "error":
+                state["failed"] = str(inner.get("error") or "stream error")
             delta = _dict(inner.get("delta"))
             block = _dict(inner.get("content_block"))
             if spec.verdict and inner.get("type") in ("content_block_stop", "message_stop"):
@@ -487,6 +489,8 @@ def _run_claude(
                     log.emit(spec.agent_id, "text", text=text)
         elif kind == "assistant":
             finish_block()
+            if event.get("error"):
+                state["failed"] = str(event["error"])
             content = _dict(event.get("message")).get("content")
             for block in content if isinstance(content, list) else []:
                 if not isinstance(block, dict):
@@ -763,6 +767,14 @@ def _run_anthropic(
         outcome.error = f"answer cut off at max_output_tokens={spec.max_output_tokens}"
     elif reason not in {"end_turn", "stop_sequence"}:
         outcome.error = f"Anthropic stop reason was {reason!r}"
+    elif spec.verdict:
+        texts = [
+            getattr(block, "text", None)
+            for block in getattr(final, "content", []) or []
+            if getattr(block, "type", None) == "text"
+        ]
+        if getattr(final, "error", None) or texts != [outcome.text]:
+            outcome.error = "Anthropic did not confirm the streamed reviewer answer"
     return outcome
 
 
@@ -790,11 +802,21 @@ def _run_openai(
     if spec.effort:
         payload["reasoning"] = {"effort": spec.effort}
     parts: list[str] = []
+    failed = False
     with client.responses.stream(**payload) as stream:
         for event in stream:
             if stop.is_set():
                 return _Outcome(text="".join(parts))
-            if getattr(event, "type", None) == "response.output_text.delta":
+            kind = getattr(event, "type", None)
+            if kind in {
+                "error",
+                "response.failed",
+                "response.incomplete",
+                "response.refusal.delta",
+                "response.refusal.done",
+            }:
+                failed = True
+            if kind == "response.output_text.delta":
                 chunk = getattr(event, "delta", "")
                 if isinstance(chunk, str) and chunk:
                     parts.append(chunk)
@@ -828,6 +850,13 @@ def _run_openai(
     status = getattr(final, "status", None)
     if status != "completed":
         outcome.error = f"OpenAI response status was {status!r}"
+    elif spec.verdict and (
+        failed
+        or getattr(final, "error", None)
+        or getattr(final, "incomplete_details", None)
+        or getattr(final, "output_text", None) != outcome.text
+    ):
+        outcome.error = "OpenAI did not confirm the streamed reviewer answer"
     return outcome
 
 

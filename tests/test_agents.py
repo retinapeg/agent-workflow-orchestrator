@@ -356,6 +356,22 @@ def test_duplicate_event_fields_cannot_hide_cli_failure(tmp_path: Path, log: Eve
     assert not run_agent(AgentSpec("review", "claude", "m", "q", executable=str(cli)), log).ok
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"type": "stream_event", "event": {"type": "error", "error": {"type": "api_error"}}},
+        {"type": "assistant", "error": "authentication_failed"},
+    ],
+)
+def test_an_error_before_the_claude_result_blocks_review(
+    tmp_path: Path, log: EventLog, failure: dict[str, Any]
+) -> None:
+    result = {"type": "result", "result": '{"approved":true,"findings":[]}', "is_error": False}
+    cli = fake_cli(tmp_path, "claude", [failure, result])
+    spec = AgentSpec("review", "claude", "m", "q", verdict=True, executable=cli)
+    assert not run_agent(spec, log).ok
+
+
 @pytest.mark.parametrize("provider", ["claude", "codex"])
 def test_a_later_cli_message_cannot_erase_an_explicit_rejection(
     tmp_path: Path, log: EventLog, provider: str
@@ -533,6 +549,45 @@ def test_openai_incomplete_response_is_a_failure(log: EventLog) -> None:
     client = SimpleNamespace(responses=_Endpoint(_Stream(chunks=[], final=final)))
     result = run_agent(AgentSpec("o1", "openai", "m", "q"), log, client=client)
     assert not result.ok and result.error == "OpenAI response status was 'incomplete'"
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+@pytest.mark.parametrize("case", ["complete", "missing", "contradictory", "error"])
+def test_api_review_must_match_the_final_message(provider: str, case: str, log: EventLog) -> None:
+    yes = '{"approved":true,"findings":[]}'
+    text = '{"approved":false,"findings":["wrong"]}' if case == "contradictory" else yes
+    final = SimpleNamespace(status="completed", stop_reason="end_turn")
+    if case != "missing":
+        final.output_text = text
+        final.content = [SimpleNamespace(type="text", text=text)]
+    if case == "error":
+        final.error = "upstream error"
+    client = SimpleNamespace(
+        messages=_Endpoint(_Stream(chunks=[yes], final=final)),
+        responses=_Endpoint(
+            _Stream(
+                chunks=[SimpleNamespace(type="response.output_text.delta", delta=yes)], final=final
+            )
+        ),
+    )
+    spec = AgentSpec("review", provider, "m", "q", verdict=True)
+    reply = run_agent(spec, log, client=client)
+    assert reply.text == yes
+    assert reply.ok == (case == "complete")
+
+
+@pytest.mark.parametrize("event", ["response.failed", "response.refusal.delta", "error"])
+def test_api_review_does_not_ignore_an_explicit_failure(event: str, log: EventLog) -> None:
+    yes = '{"approved":true,"findings":[]}'
+    chunks = [
+        SimpleNamespace(type="response.output_text.delta", delta=yes),
+        SimpleNamespace(type=event),
+    ]
+    final = SimpleNamespace(status="completed", output_text=yes)
+    client = SimpleNamespace(responses=_Endpoint(_Stream(chunks=chunks, final=final)))
+    assert not run_agent(
+        AgentSpec("review", "openai", "m", "q", verdict=True), log, client=client
+    ).ok
 
 
 def test_api_exception_is_a_failed_agent_not_a_crash(log: EventLog) -> None:

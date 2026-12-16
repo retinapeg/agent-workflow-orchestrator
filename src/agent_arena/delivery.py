@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .agents import AgentResult
-from .build import destination, git
+from .build import destination, git, is_test
 from .errors import ArenaError
 from .events import RUN, being_written, read_events
 from .runs import EVENTS_FILE
@@ -185,7 +186,7 @@ def recorded(folder: Path) -> Delivery:
             or last.get("gates") != dict.fromkeys(gates, "pass")
         ):
             raise missing
-        if not any(n.get("command") for n in gates.values()):
+        if not any(is_test(name, shlex.split(n.get("command", ""))) for name, n in gates.items()):
             raise ArenaError("No command tested this commit.")
         for name, node in gates.items():
             gate = steps.get((lane, name), {})
@@ -197,7 +198,19 @@ def recorded(folder: Path) -> Delivery:
             ):
                 raise missing
             if node.get("command"):
-                if not checked(f"{lane}.{name}", gate["visit"], node["command"]):
+                key = f"{lane}.{name}"
+                begin = assignments.get((lane, name), {})
+                evidence = checks.get(key, {})
+                if (
+                    not checked(key, gate["visit"], node["command"])
+                    or begin.get("type") != node["kind"]
+                    or begin.get("revision") != revision
+                    or begin.get("visit") != gate["visit"]
+                    or not begin["seq"] < evidence["seq"] < gate["seq"]
+                    or evidence.get("lane") != lane
+                    or evidence.get("step") != name
+                    or evidence.get("visit") != gate["visit"]
+                ):
                     raise missing
             elif not approved((lane, name), gate["visit"], gate):
                 raise missing
@@ -219,8 +232,11 @@ def recorded(folder: Path) -> Delivery:
             or not isinstance(start.get("reviewers"), list)
             or not start.get("checks")
             or len(set(start["checks"])) != len(start["checks"])
-            or start["checks"] == ["untested"]
             or not isinstance(start.get("commands"), dict)
+            or not any(
+                is_test(name, shlex.split(start["commands"].get(name, "")))
+                for name in start["checks"]
+            )
             or not all(
                 checked(prefix + name, count, start["commands"].get(name, ""))
                 for name in start["checks"]
@@ -232,6 +248,7 @@ def recorded(folder: Path) -> Delivery:
         if (start["reviewers"] or review) and (
             review.get("approved") is not True
             or review.get("findings") != []
+            or review.get("model") not in start["reviewers"]
             or review.get("revision") != revision
             or not approved(reviewer, count, review)
         ):
