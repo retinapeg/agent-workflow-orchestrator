@@ -39,16 +39,23 @@ else:
 
 
 def git(repo: Path, *args: str) -> str:
-    return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+    # Ignore Git hook environments pointing at the caller's index or project.
+    env = {
+        "HOME": str(repo.parent),
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        "GIT_CEILING_DIRECTORIES": str(repo.parent),
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True, env=env).strip()
 
 
-def fixture(folder: Path) -> dict[str, str]:
+def environment(folder: Path, provider: str) -> dict[str, str]:
     tools, repo = folder / "bin", folder / "project"
     for path in (tools, repo):
         path.mkdir()
     for name in ("claude", "codex"):
         binary = tools / name
-        binary.write_text(f"#!{sys.executable}\n{FAKE}")
+        binary.write_text(f"#!{sys.executable}\n{provider}")
         binary.chmod(0o700)
     (folder / "models_cache.json").write_text(
         json.dumps(
@@ -64,11 +71,6 @@ def fixture(folder: Path) -> dict[str, str]:
             }
         )
     )
-    (repo / "base.py").write_text("def number(): return 41\n")
-    (repo / "test.py").write_text("from base import number\nassert number()==42\n")
-    git(repo, "init", "-q", "-b", "main")
-    git(repo, "add", "base.py", "test.py")
-    git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "fixture")
     env = {
         "HOME": str(folder),
         "PATH": f"{tools}:/usr/bin:/bin:/usr/sbin:/sbin",
@@ -78,11 +80,24 @@ def fixture(folder: Path) -> dict[str, str]:
         "GIT_AUTHOR_EMAIL": "test@localhost",
         "GIT_COMMITTER_NAME": "Test",
         "GIT_COMMITTER_EMAIL": "test@localhost",
+        "GIT_CEILING_DIRECTORIES": str(folder),
+        "GIT_CONFIG_NOSYSTEM": "1",
         "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
     }
     assert all(
         shutil.which(name, path=env["PATH"]) == str(tools / name) for name in ("claude", "codex")
     )
+    return env
+
+
+def fixture(folder: Path) -> dict[str, str]:
+    env = environment(folder, FAKE)
+    repo = folder / "project"
+    (repo / "base.py").write_text("def number(): return 41\n")
+    (repo / "test.py").write_text("from base import number\nassert number()==42\n")
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", "base.py", "test.py")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "fixture")
     return env
 
 

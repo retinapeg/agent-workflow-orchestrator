@@ -1918,7 +1918,6 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     draft_flow = _as_dict(draft.get("flow"))
     draft_spec = _as_dict(draft_flow.get("spec"))
     existing_task = str(draft.get("text") or draft_spec.get("task") or "").strip()
-    has_existing_graph = bool(draft_spec.get("nodes") or existing_task)
     explicit_graph_edit = bool(
         re.search(
             r"\b("
@@ -1936,7 +1935,12 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         text,
         re.I,
     )
-    if (control_edit and has_existing_graph and (draft_spec or draft.get("proposal"))) or (
+    if (
+        control_edit
+        and existing_task
+        and (draft_spec or draft.get("proposal"))
+        and controls.parse(text, models).explicit
+    ) or (
         _MODIFY_VERB_RE.search(text)
         and (explicit_graph_edit or (existing_task and not _ENGINEERING_RE.search(text)))
     ):

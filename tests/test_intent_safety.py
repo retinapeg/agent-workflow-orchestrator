@@ -643,6 +643,58 @@ def test_all_engineering_entry_points_keep_explicit_assignments_and_limits(
         assert [n["model"] for n in only["spec"]["nodes"] if "model" in n] == ["claude:fixture"]
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Use the teams to check an arithmetic result.",
+        "Set out the proof of the claim.",
+        "Have the workers examine the data.",
+    ],
+)
+def test_open_workflow_receives_an_objective_that_starts_with_a_control_verb(
+    tmp_path: Path, text: str
+) -> None:
+    spec = {
+        "nodes": [{"id": "team", "kind": "swarm", "model": "scripted", "workers": ["scripted"]}],
+        "edges": [],
+    }
+    result = intent.resolve(
+        tmp_path,
+        {"text": text, "draft": {"flow": {"mode": "swarm", "spec": spec}}, "models": ["scripted"]},
+    )
+    assert result["intent"] == "task" and result["text"] == text
+
+
+def test_provider_first_task_sets_the_goal_in_an_empty_engineering_template(
+    tmp_path: Path, sample_repo: Path
+) -> None:
+    models = ["codex:fixture", "claude:fixture"]
+    task = "Use Claude to implement the missing function in app.py. Limit to 3 calls."
+    spec = {
+        "repo": str(sample_repo),
+        "nodes": [
+            {"id": "build", "kind": "build", "model": "codex:fixture"},
+            {"id": "tests", "kind": "check", "command": "python3 -m unittest"},
+            {"id": "deliver", "kind": "deliver"},
+        ],
+        "edges": [
+            {"from": "build", "to": "tests"},
+            {"from": "tests", "to": "deliver", "when": "pass"},
+        ],
+    }
+    result = intent.resolve(
+        tmp_path,
+        {
+            "text": task,
+            "models": models,
+            "draft": {"repo": str(sample_repo), "flow": {"mode": "engineering", "spec": spec}},
+        },
+    )
+    assert result["spec"]["task"] == task
+    assert result["spec"]["nodes"][0]["model"] == "claude:fixture"
+    assert result["spec"]["limits"]["calls"] == 3
+
+
 def test_edits_preserve_the_objective_checks_and_disabled_repairs(
     tmp_path: Path, sample_repo: Path
 ) -> None:

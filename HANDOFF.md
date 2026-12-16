@@ -30,6 +30,15 @@ Manual recovery after an unsupervised crash charges the unobserved interval. Use
 `--limit minutes=N` to extend the total if needed. Checkpoints from before this
 change lack the integrity record and cannot be resumed. Preserve their branches.
 
+**Reproduce the offline engineering run.** From this checkout run
+`env -u TEAM_LIVE .venv/bin/python tools/stagecheck/engineering.py`. Add
+`--keep .venv/leap-demo` with a new directory name to retain the repository and log.
+Stage receives a plain-language request, discovers four frozen tests and calls local
+Codex and Claude CLI stand-ins. The first fix fails on 1900. The worker is killed
+after the repair commit and a fresh Stage server resumes it. The reviewer compares
+800 years with Python's calendar. The exercise refuses the failed SHA, accepts the
+verified one and reruns all four tests in the destination. It uses no live allowance.
+
 **Review target.** The [agent audit guide](docs/AUDIT.md) pins the published `gemini/stage`
 implementation at `8ceb07cb`. Commit `c60a3737` is the shared baseline. The recovered
 `e5d56dc0` snapshot is a separate historical branch. Keep their results separate.
