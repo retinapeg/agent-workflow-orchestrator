@@ -3,11 +3,13 @@
 """Assemble the preview page from the frame, the story and the concept modules, and check each module.
 
     python3 kit/build.py thread     ->  dist/thread.html   the frame with that one module, for whoever builds it
+    python3 kit/build.py stage      ->  dist/stage.html    the chosen Stage direction alone
+    python3 kit/build.py bench      ->  dist/bench.html    the Workbench direction alone
     python3 kit/build.py all        ->  dist/index.html    every module, wrapped the way the publisher wraps it
                                         dist/page.html     the same without the wrapper: the file that is published
 
-Run it from design/directions/src. dist/ is ignored by git; the built pages kept in the repository are
-the copies one folder up (index.html, thread.html, stage.html, workbench.html).
+Run it from design/directions/src. dist/ is ignored by git so generated HTML previews are not duplicated
+in version control; rebuild them on demand from the editable module sources here.
 
 A module is one file, <id>/module.html, holding <style> and <script> only. The checks below keep three
 modules from treading on each other once they share a page. A failed check is printed and the page is

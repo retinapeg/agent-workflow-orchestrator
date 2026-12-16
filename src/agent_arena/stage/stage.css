@@ -1,9 +1,9 @@
 /* The stage: the application's one screen.
 
-   The look comes from the design Leo chose (design/directions/stage.html). Everything here is
-   drawn from a real run's event log or from a proposal the server made; nothing is a picture
-   of a feature. Class names start with st-. Colours are tokens, set once for light and once
-   for dark; the window follows the system. */
+   The look comes from the design Leo chose (design/directions/src/stage/module.html, rebuilt
+   with python3 kit/build.py stage). Everything here is drawn from a real run's event log or
+   from a proposal the server made; nothing is a picture of a feature. Class names start with
+   st-. Colours are tokens, set once for light and once for dark; the window follows the system. */
 
 :root {
   color-scheme: light dark;
