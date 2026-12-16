@@ -19,7 +19,7 @@ assert.ok(models.models.some((item) => item.id === "codex:fixture"));
 if (shots) mkdirSync(shots, { recursive: true });
 const page = await launch({profile: join(folder, "chrome"), port: Number(port), width: 860, height: 851});
 const q = JSON.stringify;
-const item = (selector) => "document.querySelector(" + q(selector) + ")";
+const item = (selector) => "Array.from(document.querySelectorAll(" + q(selector) + ")).find(el => el.getClientRects().length)";
 async function until(test, title, timeout = 12000) {
   const end = Date.now() + timeout;
   do {
@@ -70,6 +70,8 @@ try {
   const version = await get("version");
   assert.ok((await page.eval(item("[data-el=version]") + ".textContent")).includes(version.commit));
   await shot("home");
+  assert.equal(await page.eval("document.querySelector('[data-el=surface]').hidden"), true);
+  await action("view");
   await mode("custom");
   for (const kind of ["agent", "verify", "deliver"]) {
     await action("add-step");

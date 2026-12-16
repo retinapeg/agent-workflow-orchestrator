@@ -38,18 +38,26 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
 `.venv/bin/team watch --port 8790` from the checkout. Match the Stage header to
 `git rev-parse --short=8 HEAD` after restarting.
 
-- Its screen is **the stage**: the agents of one piece of work as live tiles, grouped into takes
-  and teams. A strip on the left holds what is running or pinned, **History** holds everything
-  else, and a bar at the bottom is where you say what you want.
-- The window is a small native program (`macapp.swift`) that starts a local server
-  (`team app --serve`, `127.0.0.1` only) and shows its page. The server holds nothing that
-  matters: everything it shows is read from the run directories.
-- Submitting a request resolves intent locally with zero model calls: **Conversation** answers
-  from the selected run's recorded evidence without creating a build draft; **Create** and
-  **Modify** propose or update multi-step gated graphs with undo; **Engineering** discovers the
-  project and test command without racing submission (one implementer by default, cross-provider
-  review when requested, and native folder selection inside the macOS app); and **Diagnostics**
-  flags conflicting saved step instructions and offers a bounded disposable smoke test.
+- **Stage opens in conversation.** Choose a project in the left sidebar or enter a local
+  Git folder. The native app also has a folder picker. Use the bottom prompt for a question
+  or a change. Enter submits, Shift+Enter adds a line and the expand button gives more room.
+  Search history to reopen runs. Unsent drafts stay in this window only.
+- **Review before starting.** Sending a request checks it locally. A project question gets
+  a read-only proposal. A coding task proposes an isolated build with checks, agent roles
+  and limits. Inspect the project, commands and ceiling before **Approve & run**. Supply a
+  missing test command or edit a discovered one in the proposal. A dollar limit uses API
+  list prices and the last call can exceed it.
+- **Follow the work.** The timeline shows agent activity, test failures, repairs and
+  reviews. Steering notes reach the next eligible agent step. **Pause** finishes active
+  workflow steps and saves a checkpoint. **Stop** cancels active work. **Resume** is
+  available on eligible workflow checkpoints. A paused queued run also holds the queue.
+- **Review the result.** Open **View changes** and **Summary**. **Accept changes**
+  applies the verified commit to the clean original local branch. Ask about a completed
+  check to inspect recorded evidence without calling a model. A question with a saved
+  session can continue after another approval.
+- **Advanced** shows the same draft or run on the node graph. Switch back with
+  **Conversation**. The native window (`macapp.swift`) and browser use the same local
+  server. The record of executed work lives in run directories.
 - Engineering, Parallel, Swarm, Continuous and Custom open editable workflows. Select a step to
   edit its reusable `role`, task `instructions` and connections, or drag steps and draw edges on
   the canvas (`Cmd+Z` / **Undo** restores edits, including removed steps and all disconnected
@@ -105,7 +113,7 @@ Each agent is written `provider:model`:
 | `scripted` | nothing; replays fixed text | nothing (for tests) |
 
 Builds start from committed files on separate local branches. Inspect the diff before
-choosing **Keep** or using the printed `team accept` command. Acceptance requires a
+choosing **Accept changes** or using the printed `team accept` command. Acceptance requires a
 passing command and every requested review on the same commit. Moving either branch,
 switching checkout, leaving local changes or losing verification evidence blocks it.
 Earlier runs without this evidence remain viewable. The application does not push.

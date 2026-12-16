@@ -12,6 +12,16 @@ exact commit to stable `main`. These are the only permanent GitHub branches. Use
 local worktrees for isolation. Obtain explicit permission for any permanent feature branch
 and follow [AGENTS.md](AGENTS.md) for publication and offline verification.
 
+**Daily use on testing.** Stage opens to a conversation with projects and run history
+on the left. Advanced shares its prompt, proposal, execution and approval checks. Drafts
+and unsent text are temporary. Completed work and continued questions use existing logs.
+Run `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/conversation.py` to reproduce
+the headless Chrome journey with local stand-ins. The browser exercised a failed test,
+steering, Pause, Resume, independent review and acceptance. The destination matched the
+reviewed commit and passed four tests. An offscreen WebKit check reached the same
+approval screen without launching work. Recheck the installed window and native picker
+before release. No live providers or release branches were used for this change.
+
 **Consolidation.** The integration base is `7d67be53`. The interrupted Stage work was
 superseded. The former control ledger, mobile interface, ring experiments and autonomous
 engineering runtime are historical. Their data formats and scheduling differ from Stage.

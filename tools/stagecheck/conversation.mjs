@@ -1,0 +1,296 @@
+// Use real pointer and keyboard input, including hit testing. A hidden control,
+// obstructed approval or clipped action must fail this exercise.
+import { strict as assert } from "node:assert";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { launch, sleep } from "./cdp.mjs";
+
+const [url, folder, port, shots, request] = process.argv.slice(2);
+assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/$/);
+const get = async (path) => (await fetch(url + "api/" + path)).json();
+const before = await get("runs");
+assert.equal(before.root, join(folder, "runs"));
+assert.deepEqual(before.runs, []);
+const models = (await get("models")).registry;
+for (const tool of models.providers.filter((item) => item.used)) {
+  assert.equal(tool.path, join(folder, "bin", tool.id));
+}
+assert.ok(models.models.some((item) => item.id === "codex:fixture"));
+const calls = () => existsSync(join(folder, "dispatches")) ?
+  readFileSync(join(folder, "dispatches"), "utf8").trim().split("\n").length : 0;
+if (shots) mkdirSync(shots, { recursive: true });
+const page = await launch({profile: join(folder, "chrome"), port: Number(port)});
+const q = JSON.stringify;
+const prompt = "[data-el=input]";
+const action = (name) => `[data-do="${name}"]:enabled`;
+const item = (selector) => `[...document.querySelectorAll(${q(selector)})].find(el=>el.getClientRects().length)`;
+const shown = (s) => page.eval(`Boolean(${item(s)})`);
+const text = (s) => page.eval(`${item(s)}?.innerText || ""`);
+const has = (s, value) => until(async () => (await text(s)).includes(value), s + " containing " + value);
+const visible = (s) => until(() => shown(s), s);
+const run = () => page.eval("decodeURIComponent(location.hash.slice(1))");
+const main = ".chat-thread";
+async function until(test, title, timeout = 16000) {
+  const end = Date.now() + timeout;
+  do {
+    if (await test()) return;
+    await sleep(100);
+  } while (Date.now() < end);
+  throw new Error("Timed out waiting for " + title);
+}
+async function resize(width, height, scheme = "dark") {
+  await page.send("Emulation.setDeviceMetricsOverride", {width,height,deviceScaleFactor:1,mobile:false});
+  await page.send("Emulation.setEmulatedMedia", {features:[{name:"prefers-color-scheme",value:scheme}]});
+  await sleep(200);
+}
+async function shot(name) {
+  console.log("Checking " + name);
+  await sleep(230);
+  if (shots) await page.shot(join(shots, name + ".png"));
+}
+async function click(s) {
+  await visible(s);
+  await page.eval(item(s) + ".scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'})");
+  await sleep(120);
+  const at = await page.eval(`(()=>{
+    const el=${item(s)}, r=el.getBoundingClientRect(), x=r.x+r.width/2, y=r.y+r.height/2;
+    const top=document.elementFromPoint(x,y);
+    return el.contains(top) ? {x,y} : {blocked:top?.outerHTML.slice(0,140) || "outside", x,y};
+  })()`);
+  assert.ok(!at.blocked, `${s} blocked ${q(at)}`);
+  await page.send("Input.dispatchMouseEvent", {type:"mouseMoved",...at});
+  for (const type of ["mousePressed","mouseReleased"]) {
+    await page.send("Input.dispatchMouseEvent", {type, ...at, button:"left", clickCount:1});
+  }
+  await sleep(160);
+}
+const press = (name) => click(action(name));
+const insert = (text) => page.send("Input.insertText", {text});
+async function key(key, modifiers = 0) {
+  const code = {Enter:13, Escape:27, Backspace:8, a:65}[key];
+  const info = {key, code: key === "a" ? "KeyA" : key, windowsVirtualKeyCode:code, modifiers};
+  await page.send("Input.dispatchKeyEvent", {type:"keyDown", ...info,
+    ...(key === "Enter" ? {text:"\r", unmodifiedText:"\r"} : {}),
+    ...(key === "a" ? {commands:["selectAll"]} : {})});
+  await page.send("Input.dispatchKeyEvent", {type:"keyUp", ...info});
+  await sleep(150);
+}
+async function replace(s, value) {
+  await click(s);
+  await key("a", 4);
+  if (value) await insert(value);
+  else await key("Backspace");
+  assert.equal(await page.eval(item(s) + ".value"), value);
+}
+async function submit(value) {
+  await click(prompt);
+  await insert(value);
+  await key("Enter");
+}
+async function folderNamed(name) {
+  await press("add-project");
+  await click("[aria-label='Project folder']");
+  await insert(join(folder, name));
+  await key("Enter");
+  await until(async () => await shown(action("reset-project")) || await shown(`.chat-project[data-path$="/${name}"].is-here`), "selected " + name);
+}
+
+try {
+  await page.goto(url);
+  await resize(1280, 820, "light");
+  await visible(".chat-welcome");
+  assert.ok(!await shown(".st-surface"));
+  await shot("welcome-light");
+  await resize(860,851);
+  await press("expand");
+  await click(prompt);
+  await insert("Line one.");
+  await key("Enter", 8);
+  await insert("Line two.");
+  assert.equal(await page.eval(item(prompt) + ".value"), "Line one.\nLine two.");
+  await shot("expanded");
+  await key("Escape");
+  await replace(prompt, request);
+  await key("Enter");
+  await visible(".chat-plan");
+  assert.ok(!await shown(action("start")));
+  await shot("needs-project");
+  await folderNamed("other");
+  await has(main, "Add a test command");
+  assert.ok(!await shown(action("start")));
+  await press("edit-checks");
+  await replace("[name=command]", "echo not-for-the-calendar-project");
+  await press("apply");
+  await visible(action("start"));
+  await shot("manual-check");
+  await folderNamed("project");
+  if (await shown(action("reset-project"))) await press("reset-project");
+  await visible(action("start"));
+  const plan = await text(".chat-plan");
+  for (const part of ["Implement","Review","3 calls","5 min","$0.30","unittest"]) {
+    assert.ok(plan.includes(part), part + " missing in " + plan);
+  }
+  assert.ok(!plan.includes("not-for-the-calendar-project"));
+  await shot("proposal");
+  // A pasted qualifier cannot launch an older revision as a slash command.
+  await submit("/start only after another review");
+  assert.equal(await page.eval(item(prompt) + ".value"), "/start only after another review");
+  assert.equal(calls(), 0);
+  await replace(prompt, "");
+  await resize(860,560);
+  await shot("proposal-small");
+  await press("view");
+  await visible(".st-surface");
+  await visible(action("load-flow"));
+  await press("limits");
+  const usd = ".st-pop [name=usd]";
+  await click(usd);
+  await key("a", 4);
+  await page.send("Input.dispatchKeyEvent", {type:"keyDown", key:"-", code:"Minus", text:"-", windowsVirtualKeyCode:189});
+  await page.send("Input.dispatchKeyEvent", {type:"keyUp", key:"-", code:"Minus", windowsVirtualKeyCode:189});
+  assert.equal(await page.eval(item(usd) + ".validity.badInput"), true);
+  await key("Escape");
+  assert.ok(await shown(usd));
+  await press("validate");
+  assert.ok(!await shown(action("start")));
+  await replace(usd, "0.30");
+  await replace(".st-pop [name=calls]", "0");
+  assert.ok(!await shown(action("start")));
+  await press("validate");
+  assert.ok(await shown(".st-pop [name=calls]"));
+  await replace(".st-pop [name=calls]", "3");
+  await press("apply");
+  await visible(action("start"));
+  await shot("advanced-small");
+  await click('[data-do=mode][data-mode=direct]');
+  await has(".st-sheet", "no dollar limit");
+  await key("Escape");
+  await press("view");
+  await has(".chat-plan", "$0.30");
+  await resize(1280,820,"light");
+  await shot("proposal-light");
+  assert.equal(calls(), 0);
+  assert.deepEqual((await get("runs")).runs, []);
+  await press("start");
+  await until(() => existsSync(join(folder, "repair")), "the repair");
+  await has(main, "Repairing");
+  await visible(action("pause"));
+  const workflow = await run();
+  assert.ok(workflow);
+  await shot("repair");
+  await submit("Check the century rule.");
+  await has(main, "Steering note");
+  await press("pause");
+  await has(main, "Pausing");
+  await shot("pausing");
+  writeFileSync(join(folder,"release"), "");
+  await visible(action("resume"));
+  await has(main, "Paused");
+  assert.equal(calls(), 2);
+  assert.ok(!await shown(action("keep")));
+  await shot("paused");
+  await press("resume");
+  await click(".st-pop [data-do=apply]");
+  await has(main, "Resumed from checkpoint");
+  await visible(action("keep"));
+  assert.equal(await run(), workflow);
+  assert.equal(calls(), 3);
+  await shot("result-light");
+  await resize(860,851);
+  await shot("result");
+  const timeline = await text(main);
+  for (const part of ["Failed","passed","Independent review","Ready to accept","calendar_math.py"]) {
+    assert.ok(timeline.includes(part), part + " missing in " + timeline);
+  }
+  await press("summary");
+  await has(".st-sheet","review");
+  await shot("summary");
+  await key("Escape");
+  await press("change");
+  await has(".st-sheet","year % 400");
+  await shot("changes");
+  await key("Escape");
+  await press("keep");
+  await has(main,"Changes accepted");
+  await submit("Why did the check fail?");
+  await has(".st-icard","Evidence");
+  assert.equal(await run(), workflow);
+  await shot("evidence");
+  assert.equal(calls(), 3);
+
+  await press("rename-open");
+  await insert("Calendar patch");
+  await key("Enter");
+  await has(".chat-groups","Calendar patch");
+  await press("session-menu");
+  await click(".st-pop [data-do=pin]");
+  await has(".chat-groups","Pinned");
+  await press("history");
+  await replace("[data-el=hsearch]", "calendar patch");
+  await has(".st-hlist","Calendar patch");
+  await shot("history");
+  await key("Escape");
+  for (const panel of ["queue", "usage"]) {
+    await press("open-" + panel);
+    await visible(".st-sheet");
+    await shot(panel);
+    await key("Escape");
+  }
+  await press("new");
+  await submit("Explain how leap years work in this code using Codex. Do not edit anything.");
+  await has(main, "Read-only question");
+  await visible(action("start"));
+  await shot("question");
+  await click(prompt);
+  await insert("Pending text");
+  assert.ok(!await shown(action("start")));
+  await click(".chat-groups [data-do=open-run]");
+  await press("open-draft");
+  assert.equal(await page.eval(item(prompt) + ".value"),"Pending text");
+  await replace(prompt, "");
+  assert.equal(calls(), 3);
+  await press("start");
+  await has(".chat-answer","checks divisibility");
+  const ask = await run();
+  assert.notEqual(ask,workflow);
+  await press("new");
+  await click(prompt);
+  await insert("Keep this request while I continue the other one");
+  await click(`.chat-groups [data-do=open-run][data-name="${ask}"]`);
+  await has(".chat-answer","checks divisibility");
+  await submit("And what happens in 2000?");
+  await has(main,"Continue this conversation");
+  assert.equal(calls(), 4);
+  await press("start");
+  await has(main, "A multiple of 400");
+  await has(main, "checks divisibility");
+  assert.equal(calls(), 5);
+  const continued = await run();
+  await click('.chat-draft[title^="Keep this request"]');
+  assert.ok((await page.eval(item(prompt) + ".value")).startsWith("Keep this request"));
+  await click(`.chat-groups [data-do=open-run][data-name="${continued}"]`);
+  assert.notEqual(continued,ask);
+  await page.goto(url + "#" + encodeURIComponent(continued));
+  await has(main, "A multiple of 400");
+  await has(main, "checks divisibility");
+  await shot("continued");
+  await press("new");
+  await submit("Explain the slow example in this code using Codex. Do not edit anything.");
+  await has(main,"Read-only question");
+  await press("start");
+  await until(() => existsSync(join(folder, "slow")), "stop example");
+  assert.ok(!await shown(action("pause")));
+  await press("stop");
+  await click(".st-pop [data-do=yes]");
+  await has(".chat-result", "Stopped");
+  await shot("stopped");
+  assert.equal(calls(), 6);
+  assert.deepEqual(page.errors(), []);
+  console.log("Chrome passed the conversation, approval, repair, steering, pause, resume, review, acceptance, history and Stop journeys.");
+} catch (error) {
+  await shot("failure");
+  console.error((await page.eval("document.body.innerText")).slice(-2200), page.errors());
+  throw error;
+} finally {
+  await page.close();
+}

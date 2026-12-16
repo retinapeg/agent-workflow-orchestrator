@@ -14,6 +14,17 @@ const svg = (body, box = 24) =>
   `<svg class="st-i" viewBox="0 0 ${box} ${box}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
 
 export const ICON = {
+  compose: svg('<path d="M13 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-7M17 4a2.2 2.2 0 013 3l-9 9-4 1 1-4z"/>'),
+  controls: svg('<path d="M4 7h4m4 0h8M4 17h8m4 0h4"/><circle cx="10" cy="7" r="2.3"/><circle cx="14" cy="17" r="2.3"/>'),
+  chat: svg('<path d="M4 5a1 1 0 011-1h14a1 1 0 011 1v11a1 1 0 01-1 1H9l-5 4z"/>'),
+  queue: svg('<path d="M9 6h11M9 12h11M9 18h11M4 6h.1M4 12h.1M4 18h.1"/>'),
+  usage: svg('<path d="M5 19v-6m7 6V5m7 14V9"/>'),
+  expand: svg('<path d="M14 5h5v5m0-5-6 6m-3 8H5v-5m0 5 6-6"/>'),
+  shrink: svg('<path d="M19 10h-5V5m0 5 6-6M5 14h5v5m0-5-6 6"/>'),
+  pause: svg('<path d="M8 6v12M16 6v12" stroke-width="3"/>'),
+  arrow: svg('<path d="M5 12h14m-6-6 6 6-6 6"/>'),
+  code: svg('<path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/>'),
+  play: svg('<path d="m7 4 12 8-12 8z"/>'),
   check: svg('<path d="M5 12.5l4.5 4.5L19 7.5"/>'),
   cross: svg('<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>'),
   stop: svg('<rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/>'),
@@ -199,6 +210,7 @@ function groupHTML(node, mode, context) {
       passed: `${ICON.check} passed`,
       failing: "did not pass",
       stopped: "stopped",
+      paused: "paused",
       beaten: "stopped: another take passed first",
     };
     status = words[node.phase] || "";
@@ -310,7 +322,9 @@ export class Stage {
     // Whatever floats at the foot (the tray of models, the say bar and its hint) is left clear.
     const dock = this.root.querySelector(".st-dock");
     const foot = (dock ? dock.offsetHeight : 58) + 30;
-    return { x: left + 20, y: 60, w: rect.width - left - right - 40, h: rect.height - 60 - foot };
+    const tools = this.root.querySelector("[data-el=tools]");
+    const top = 62 + (tools?.offsetHeight || 0);
+    return { x: left + 20, y: top, w: Math.max(80, rect.width - left - right - 40), h: Math.max(80, rect.height - top - foot) };
   }
 
   setGraph(graph, context = {}) {

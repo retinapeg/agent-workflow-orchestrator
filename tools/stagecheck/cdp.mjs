@@ -9,6 +9,8 @@ export const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 export async function launch({ profile, port = 9333, width = 1280, height = 860, scheme = null }) {
   const chrome = spawn(CHROME, ["--headless=new", `--remote-debugging-port=${port}`,
     `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-gpu",
+    // A blank test profile needs no OS credentials or background services.
+    "--use-mock-keychain", "--disable-background-networking", "--disable-component-update", "--disable-sync",
     "--hide-scrollbars", `--window-size=${width},${height}`, "about:blank"], { stdio: "ignore" });
   let targets = [];
   for (let attempt = 0; attempt < 60 && !targets.length; attempt += 1) {

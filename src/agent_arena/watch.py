@@ -108,6 +108,9 @@ STAGE_FILES = {
     "index.html": "text/html; charset=utf-8",
     "stage.css": "text/css; charset=utf-8",
     "app.mjs": _SCRIPT,
+    "conversation.css": "text/css; charset=utf-8",
+    "conversation.mjs": _SCRIPT,
+    "timeline.mjs": _SCRIPT,
     "composer.mjs": _SCRIPT,
     "graph.mjs": _SCRIPT,
     "layout.mjs": _SCRIPT,
@@ -156,6 +159,7 @@ def read_chunk(run_dir: Path, offset: int) -> dict[str, Any]:
         "more": offset + end < size,
         "stop_requested": stop_requested(run_dir),
         "pause_requested": pause_requested(run_dir),
+        "has_answer": (run_dir / "answer.md").is_file(),
     }
 
 

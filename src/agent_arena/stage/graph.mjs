@@ -44,6 +44,7 @@ export function createRun(name = "") {
     steps: [], // a workflow's steps as they were visited: {step, type, lane, visit, outcome, ...}
     shared: [], // work shared out into parts: {lane, part, needs, files} for each take
     checks: [],
+    boundaries: [], // interruptions, pauses and resumption points in log order
     notes: [],
     receipts: new Map(), // "entry id|seat" -> what that seat did with something left for it
 
@@ -99,13 +100,17 @@ export function feed(run, event) {
       run.implementation = event.implementation || null;
       run.mode = event.mode || run.mode;
     } else if (kind === "run_resumed") {
+      if (run.end) run.boundaries.push(run.end);
+      run.boundaries.push(event);
       run.end = null; // carried on from its checkpoint: it has not ended after all
       run.implementation = event.implementation || null;
       if (event.limits && run.meta?.spec) run.meta = { ...run.meta, spec: { ...run.meta.spec, limits: event.limits } };
       // A step the earlier process never finished was cut short; it is visited again.
-      for (const step of run.steps) if (!step.finished) Object.assign(step, { finished: event.time, outcome: "stopped", detail: "cut short" });
+      for (const step of run.steps) if (!step.finished) Object.assign(step, { finished: event.time, endSeq: event.seq, outcome: "stopped", detail: "cut short" });
     } else if (kind === "step_started") {
       run.steps.push({
+        seq: event.seq,
+        revision: event.revision || "",
         step: String(event.step || ""),
         type: String(event.type || ""),
         lane: String(event.lane || ""),
@@ -121,11 +126,21 @@ export function feed(run, event) {
       });
     } else if (kind === "step_finished") {
       const open = [...run.steps].reverse().find((step) => !step.finished && step.step === event.step && step.lane === String(event.lane || ""));
-      if (open) Object.assign(open, { finished: event.time, outcome: String(event.outcome || ""), detail: String(event.detail || "") });
+      if (open) Object.assign(open, {
+        finished: event.time, endSeq: event.seq, outcome: String(event.outcome || ""), detail: String(event.detail || ""),
+        revision: event.revision || open.revision, seconds: event.seconds,
+      });
     } else if (kind === "run_finished") {
       run.end = event;
     } else if (kind === "check") {
       run.checks.push({
+        seq: event.seq,
+        command: event.command || "",
+        feedback: event.feedback || "",
+        passedTests: event.passed_tests,
+        step: event.step || "",
+        lane: event.lane || "",
+        visit: event.visit,
         name: String(event.name || ""),
         status: String(event.status || ""),
         detail: String(event.detail || ""),
@@ -136,6 +151,7 @@ export function feed(run, event) {
     } else if (kind === "note" && event.re) {
       // The run's answer to something left in its inbox: received, answered, read, applied, refused or missed.
       run.receipts.set(`${event.re}|${event.seat || ""}`, {
+        seq: event.seq,
         state: String(event.state || ""),
         seat: String(event.seat || ""),
         what: String(event.what || ""),
@@ -167,6 +183,8 @@ export function feed(run, event) {
     // work stays in `parts`, and it counts as working once more.
     if (agent.started) push(agent, { kind: "again", time: event.time });
     Object.assign(agent, {
+      seq: event.seq,
+      visit: event.visit,
       provider: event.provider || "",
       model: event.model || "",
       effort: event.effort || "",
@@ -214,6 +232,7 @@ export function feed(run, event) {
     });
   } else if (kind === "agent_finished") {
     agent.finished = event.time;
+    agent.canContinue = Boolean(event.session);
     agent.ok = Boolean(event.ok);
     agent.error = event.error || null;
     if (typeof event.text === "string" && event.text) agent.text = event.text.slice(0, MAX_TEXT);
@@ -379,7 +398,7 @@ function saidTo(run, said, key, live, isFlow = false) {
   for (const entry of said) {
     if (entry.to !== key && entry.to !== "all") continue;
     const receipt = run.receipts.get(`${entry.id}|${key}`);
-    const state = receipt ? receipt.state : live ? (isFlow ? "sent" : "delivered") : "missed";
+    const state = receipt ? receipt.state : live || (isFlow && run.end?.paused) ? (isFlow ? "sent" : "delivered") : "missed";
     if (entry.kind === "note") {
       const responder = receipt && receipt.by ? person(receipt.by) : null;
       notes.push({
@@ -468,6 +487,24 @@ export function testCounts(detail) {
   return null;
 }
 
+// The same recorded verdict must cover the checks and selected revision in
+// the timeline and the graph. A model's free text is never an approval.
+export function approvedReview(run, agent) {
+  const match = agent?.id.match(/^(?:(b\d+)\.)?review-(\d+)$/);
+  if (!match || !agent.finished || !agent.ok) return false;
+  const [, lane, visit] = match;
+  const label = lane ? lane + "." : "";
+  const latest = numbered(run, label + "round-").at(-1)?.[0];
+  const verdict = agent.review;
+  if (latest !== Number(visit) || !verdict?.revision || verdict.approved !== true ||
+      !Array.isArray(verdict.findings) || verdict.findings.length) return false;
+  const checks = run.checks.filter((c) => c.name.startsWith(label) && c.round === latest);
+  const attempt = run.end?.attempts?.find((a) => a.builder === (lane || "b1"));
+  return checks.length === (run.meta.checks || []).length &&
+    checks.every((c) => c.status === "PASS" && c.revision === verdict.revision) &&
+    (!run.end || (attempt || run.end).revision === verdict.revision);
+}
+
 function take(run, index, live, said) {
   const meta = run.meta;
   const count = Math.max(1, meta.builders || 1);
@@ -493,11 +530,7 @@ function take(run, index, live, said) {
   const verdict = reviewAgent?.finished && (reviewAgent.review || jsonIn(reviewAgent.text));
   const attempt = ((run.end && run.end.attempts) || []).find((one) => one.builder === key);
   const failing = latest.filter((check) => check.status !== "PASS");
-  const approved = reviewAgent?.ok && reviewAgent.review?.approved === true &&
-    reviewAgent.review.revision && Array.isArray(reviewAgent.review.findings) && !reviewAgent.review.findings.length &&
-    latest.length === names.length && !failing.length &&
-    latest.every((check) => check.revision === reviewAgent.review.revision) &&
-    (!run.end || (attempt || run.end).revision === reviewAgent.review.revision);
+  const approved = approvedReview(run, reviewAgent);
 
   let phase = "planned";
   let why = "";
@@ -988,9 +1021,10 @@ function flowGraph(run, live, said) {
     let phase = "planned";
     let why = "";
     if (run.end) {
-      const state = lane ? (ending ? ending.state : mine.length ? "stopped" : "planned") : run.end.state;
+      const state = lane ? (ending ? ending.state : run.end.paused ? "paused" : mine.length ? "stopped" : "planned")
+        : run.end.paused ? "paused" : run.end.state;
       why = lane ? (ending ? ending.reason : "") : String(run.end.reason || "");
-      phase = { parked: "passed", merged: "passed", done: "passed", passed: "passed", unverified: "passed", lost: "beaten", failed: "failing", stopped: "stopped", broke: "stopped", held: "stopped", "out of budget": "stopped", planned: "planned" }[state] || "stopped";
+      phase = { paused: "paused", parked: "passed", merged: "passed", done: "passed", passed: "passed", unverified: "passed", lost: "beaten", failed: "failing", stopped: "stopped", broke: "stopped", held: "stopped", "out of budget": "stopped", planned: "planned" }[state] || "stopped";
     } else if (!meta.draft) {
       if (!live) phase = mine.length ? "stopped" : "planned";
       else if (lane && run.receipts.has(`stop|${lane}`)) phase = "stopped";
@@ -1209,7 +1243,7 @@ function flowGraph(run, live, said) {
         kind: "result",
         state: passed ? "chosen" : over ? "none" : "open",
         stopped: Boolean(over && (!run.end || run.end.stopped)),
-        head: run.end ? heads[run.end.state] || "" : over ? "Cut short" : "",
+        head: run.end?.paused ? "Paused" : run.end ? heads[run.end.state] || "" : over ? "Cut short" : "",
         take: tried ? tried.id : "",
         title: passed ? (lanes.length === 1 || merge ? "It passed" : `${chosen ? chosen.title : "One take"} is chosen`) : "",
         files: run.end ? (run.end.files_changed ?? null) : null,
@@ -1235,7 +1269,7 @@ function flowGraph(run, live, said) {
         text: run.end ? firstWords(run.end.final, 320) : "",
         checks: gates.map(([name, how]) => ({ name: how === "not run" ? `${name} (never ran)` : name, status: how === "pass" ? "PASS" : "FAIL" })),
         by: author ? author.who.short : "",
-        stamp: run.end ? (gates.length && state === "unverified" ? String(run.end.reason || "") : stamps[state] || "") : "",
+        stamp: run.end?.paused ? "Paused at a checkpoint." : run.end ? (gates.length && state === "unverified" ? String(run.end.reason || "") : stamps[state] || "") : "",
         verified: state === "passed",
         waits: nodes.some((node) => node.kind === "verify") ? "Delivered once it has been verified." : "Delivered when the work is in.",
       },

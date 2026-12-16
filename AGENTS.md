@@ -98,7 +98,8 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
 
 | Path | Responsibility |
 |---|---|
-| `stage/app.mjs`, `stage/composer.mjs`, `stage/panels.mjs` | Stage controller, workflow/limits composer with undo, and native Queue, Usage and git diff panels. |
+| `stage/app.mjs`, `stage/conversation.mjs`, `stage/timeline.mjs` | Stage controller, conversation, checked proposals and chronological execution evidence. |
+| `stage/composer.mjs`, `stage/panels.mjs` | Advanced workflow and limits editor with undo, Queue, Usage and Git diff panels. |
 | `stage/graph.mjs`, `stage/layout.mjs`, `stage/view.mjs`, `stage/people.mjs` | Fold `events.jsonl` into live graph state (including independent swarm challenges and mail), layout and canvas rendering. |
 | `watch.py` | Local `127.0.0.1` HTTP server, strict `STAGE_POLICY`, intent/proposal/queue/run APIs and live workflow mail (`tell_flow`). |
 | `intent.py`, `recipe.py`, `workflows.py`, `workflows/` | Zero-probe local intent routing, role-conflict detection, revision hashing, build/answer proposals and workflow templates. |

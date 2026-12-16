@@ -4,6 +4,8 @@
 // that is drawn calls a route that exists.
 
 import { contextUsage, createRun, draftRun, feedAll, flatNodes, graphOf, transcript } from "./graph.mjs";
+import { canApprove, limitSummary, projectName, promptHTML, proposalHTML, sidebarHTML, stageLabel, stageMark, stateLabel, welcomeHTML } from "./conversation.mjs";
+import { askHTML, canAccept, canContinue, resultHTML, timelineHTML, usageLabel } from "./timeline.mjs";
 import { queueSheetHTML, summarizeQueue, terminalDiffHTML, usageSheetHTML } from "./panels.mjs";
 import { EFFORTS, effortName, money, person, plural, seconds } from "./people.mjs";
 import { ICON, Stage, avatar, esc } from "./view.mjs";
@@ -43,13 +45,22 @@ const S = {
   run: null, // the open run, folded from its log
   offset: 0,
   draft: null,
+  parked: new Map(), // Unsaved drafts in this window, never written to disk.
   selected: "",
   folded: new Set(),
   density: new Map(),
   changes: new Map(), // run name -> what /api/diff said about its result
   said: [], // the open run's inbox: what has been told to it while it works
-  strip: true, // the sidebar is showing (worked out in paint from what there is to show)
-  stripWish: "", // "on" or "off" once the person has chosen; otherwise it shows when it has something
+  advanced: false,
+  strip: true,
+  stripWish: "",
+  drawer: false,
+  resolving: false,
+  pendingRunText: new Map(),
+  questions: new Map(), // local explanations for this window, indexed by run
+  earlier: [],
+  follow: true,
+  expanded: false,
   hist: { open: false, query: "", archived: false, folded: new Set() },
   graph: null,
   busy: "",
@@ -101,8 +112,9 @@ function hint(text, bad = false) {
   if (!text) return;
   const el = document.createElement("div");
   el.className = `st-hint st-glass${bad ? " is-bad" : ""}`;
-  el.style.cssText = "left:50%;top:64px;transform:translate(-50%,0);animation:st-pop .2s ease";
+  el.style.cssText = "left:50%;transform:translate(-50%,0);animation:st-pop .2s ease";
   el.textContent = text;
+  el.setAttribute("role", bad ? "alert" : "status");
   over.appendChild(el);
   clearTimeout(hintTimer);
   hintTimer = setTimeout(() => el.remove(), bad ? 9000 : 3200);
@@ -125,7 +137,9 @@ function popover(anchor, html, handlers = {}, wide = false) {
   $("over").appendChild(el);
   const box = root.getBoundingClientRect();
   const at = anchor.getBoundingClientRect();
-  const size = el.getBoundingClientRect();
+  // The popover animates in at a reduced scale. Measure its full layout
+  // size so the last action and toolbar stay reachable on small windows.
+  const size = { width: el.offsetWidth, height: el.offsetHeight };
   let left = at.left - box.left + at.width / 2 - size.width / 2;
   left = Math.max(8, Math.min(box.width - size.width - 8, left));
   let top = at.bottom - box.top + 8;
@@ -142,14 +156,21 @@ function popover(anchor, html, handlers = {}, wide = false) {
   return el;
 }
 
+let previousFocus = null;
 function closeSheet() {
+  S.activeSheet = "";
   $("sheet").innerHTML = "";
+  if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
+  previousFocus = null;
 }
 
 function sheet(title, sub, body, { narrow = false, actions = "" } = {}) {
-  $("sheet").innerHTML = `<div class="st-sheetwrap" data-do="close-sheet"><div class="st-sheet${narrow ? " is-narrow" : ""}" role="dialog" aria-label="${esc(title)}">
+  if (!$("sheet").firstChild) previousFocus = document.activeElement;
+  S.activeSheet = "";
+  $("sheet").innerHTML = `<div class="st-sheetwrap" data-do="close-sheet"><div class="st-sheet${narrow ? " is-narrow" : ""}" role="dialog" aria-modal="true" aria-label="${esc(title)}">
     <div class="st-sh"><h3>${esc(title)}<small>${esc(sub)}</small></h3><span class="st-gap"></span>${actions}<button class="st-x" data-do="close-sheet" aria-label="Close">${ICON.x}</button></div>
     <div class="st-sb">${body}</div></div></div>`;
+  $("sheet").querySelector(".st-sb input:not(:disabled), .st-sh .st-x")?.focus({ preventScroll: true });
 }
 
 function when(iso) {
@@ -209,6 +230,11 @@ function blankDraft(from = {}) {
   return {
     id: Math.random().toString(36).slice(2, 10),
     text: from.text || "",
+    pendingText: "",
+    turns: [],
+    answer: Boolean(from.answer),
+    continues: from.continues || "",
+    earlier: from.earlier || [],
     repo: from.repo ?? keep("repo"),
     repoExplicit: explicitRepo && Boolean(from.repo),
     team: from.team || "solo",
@@ -234,6 +260,13 @@ function blankDraft(from = {}) {
 
 function proposeBody(draft) {
   const body = { text: draft.text, repo: draft.repo, team: draft.team };
+  if (draft.answer) {
+    body.answer = true;
+    body.cwd = draft.repo;
+    delete body.repo;
+    if (!draft.models?.length) body.models = defaultModel() ? [defaultModel()] : [];
+    if (draft.continues) body.continue = draft.continues;
+  }
   for (const key of ["models", "agent", "plan", "review", "lead", "workers", "layers", "rounds", "effort", "checks"]) {
     if (draft[key] !== undefined && draft[key] !== "") body[key] = draft[key];
   }
@@ -338,28 +371,70 @@ function assign(slot, model) {
   propose();
 }
 
-function arrange(style) {
+function arrange(style, confirmed = false) {
   const draft = S.draft;
+  if (!settleLimits()) return;
+  if (draft.flow && !confirmed) {
+    sheet("Switch to Direct?", "Direct uses its own settings",
+      `<p>The current workflow, limits and protected paths will stay in a separate draft. Check the new proposal before approving it. Direct has no dollar limit.</p>
+        <div class="chat-actions"><button class="st-btn" data-do="close-sheet">Cancel</button>
+          <button class="st-btn is-main" data-do="confirm-direct" data-style="${esc(style)}">Switch to Direct</button></div>`,
+      {narrow:true});
+    return;
+  }
+  draft.answer = false;
+  draft.continues = "";
+  draft.earlier = [];
+  draft.automatic = false;
   Object.assign(draft, { team: style, roleSelections: {}, models: undefined, agent: undefined, plan: undefined, review: undefined, lead: undefined, workers: undefined, layers: undefined, flow: null, proposal: null });
   S.selected = "";
   stage.moved = false;
   propose();
 }
 
-function openDraft(from) {
-  if (from || !S.draft) {
-    S.draft = blankDraft(from);
-    $("input").value = "";
-    S.intentCard = null;
+function leaveRoom() {
+  hint("");
+  const text = $("input").value || S.pendingIntent || "";
+  if (S.room.kind === "draft" && S.draft) {
+    S.draft.pendingText = text;
+    S.draft.card = S.intentCard;
+  } else if (S.room.kind === "run") {
+    if (text) S.pendingRunText.set(S.room.name, text);
+    else S.pendingRunText.delete(S.room.name);
   }
-  history.replaceState(null, "", location.pathname);
-  S.room = { kind: "draft" };
+  intentTicket++;
+  S.resolving = false;
+  S.pendingIntent = "";
+  S.intentCard = null;
+  S.expanded = false;
+  S.hist.open = false;
+  S.drawer = false;
+  S.follow = true;
   S.selected = "";
-  S.run = null;
   S.folded = new Set();
   stage.moved = false;
+  closePop();
   clearStage();
-  propose();
+}
+
+function openDraft(from, id = "") {
+  const existing = id && S.parked.get(id);
+  leaveRoom();
+  if ((from || existing) && S.draft && (S.draft.text || S.draft.pendingText || S.draft.flow || S.draft.turns.length)) {
+    S.parked.set(S.draft.id, S.draft);
+  }
+  if (existing) {
+    S.parked.delete(id);
+    S.draft = existing;
+  } else if (from || !S.draft) S.draft = blankDraft(from);
+  history.replaceState(null, "", location.pathname);
+  S.room = { kind: "draft" };
+  S.run = null;
+  S.intentCard = S.draft.card || null;
+  $("input").value = S.draft.pendingText;
+  if (S.draft.flow) checkDraft();
+  else propose();
+  paintSlash();
   draw();
   $("input").focus();
 }
@@ -381,8 +456,8 @@ async function start() {
     return;
   }
   const proposal = draft.proposal;
-  if (!proposal?.ready || draft.checking || draft.error || S.busy) return;
-  const rev = proposal.revision || "";
+  if (!canApprove(S, $("input").value)) return;
+  const rev = proposal.revision;
   const requestBody = {
     ...proposal.request,
     ...(rev ? { revision: rev, launch_key: `${draft.id}:${rev}` } : {}),
@@ -400,13 +475,17 @@ async function start() {
       found = S.runs.find((run) => run.pid === reply.pid && run.state === "running") || S.runs.find((run) => run.pid === reply.pid);
       if (!found) await new Promise((resolve) => setTimeout(resolve, 350));
     }
-    if (draft === S.draft && found) {
-      S.draft = null;
-      S.intentCard = null;
+    if (found) {
+      S.parked.delete(draft.id);
+      if (draft === S.draft) {
+        S.draft = null;
+        if (S.room.kind === "draft") S.intentCard = null;
+      }
     }
     if (found && S.room.kind === "draft" && !S.draft) openRun(found.name);
     else if (found) hint("Started. See History for the run.");
-    else hint("It started, but has not shown up yet. It will appear at the top of the strip.");
+    else hint("Started. The conversation will appear in history when the first event is recorded.");
+    refreshLists();
   } catch (error) {
     hint(error.message, true);
   }
@@ -426,8 +505,8 @@ async function enqueue() {
     return;
   }
   const proposal = draft.proposal;
-  if (!proposal?.ready || draft.checking || draft.error || S.busy) return;
-  const rev = proposal.revision || "";
+  if (!canApprove(S, $("input").value)) return;
+  const rev = proposal.revision;
   const requestBody = {
     ...proposal.request,
     ...(rev ? { revision: rev } : {}),
@@ -438,11 +517,16 @@ async function enqueue() {
   try {
     S.queue = await api("/api/queue", { action: "add", request: requestBody });
     if (draft.repo) keep("repo", draft.repo);
-    draft.text = "";
-    if (draft.flow?.spec) draft.flow.spec.task = "";
-    S.intentCard = null;
-    propose();
-    showQueue();
+    if (S.draft === draft) {
+      draft.text = "";
+      draft.turns = [];
+      if (draft.flow?.spec) draft.flow.spec.task = "";
+      if (S.room.kind === "draft") {
+        S.intentCard = null;
+        propose();
+        showQueue();
+      }
+    }
   } catch (error) {
     hint(error.message, true);
   }
@@ -451,53 +535,98 @@ async function enqueue() {
 }
 
 function openRun(name) {
+  leaveRoom();
   S.room = { kind: "run", name };
   S.run = createRun(name);
   S.offset = 0;
   S.said = [];
-  S.intentCard = null;
+  S.earlier = [];
   S.stopAsked = false;
-  $("input").value = "";
-  S.selected = "";
-  S.folded = new Set();
-  stage.moved = false;
-  clearStage();
-  history.replaceState(null, "", `#${name}`);
+  S.pauseAsked = false;
+  S.changes.delete(name);
+  $("input").value = S.pendingRunText.get(name) || "";
+  paintSlash();
+  history.replaceState(null, "", `#${encodeURIComponent(name)}`);
   draw();
-  pollEvents(true);
+  return pollEvents(true);
 }
 
-let polling = false;
+async function loadEarlier(run) {
+  // Follow only the recorded ask chain, never adjacent runs or similarly named projects.
+  let previous = run.meta.continues;
+  const seen = new Set([run.name]);
+  const earlier = [];
+  while (previous && !seen.has(previous) && earlier.length < 12 && S.run === run) {
+    if (summaryOf(previous)?.mode !== "ask") break;
+    seen.add(previous);
+    const parent = createRun(previous);
+    let offset = 0;
+    do {
+      const data = await api(`/api/events?run=${encodeURIComponent(previous)}&offset=${offset}`);
+      if (S.run !== run) return;
+      feedAll(parent, data.events);
+      if (!data.more || data.offset <= offset) break;
+      offset = data.offset;
+    } while (true);
+    if (parent.mode !== "ask") break;
+    earlier.unshift(parent);
+    previous = parent.meta.continues;
+  }
+  if (S.run === run) {
+    S.earlier = earlier;
+    draw();
+  }
+}
+
+async function readAnswer(run) {
+  try {
+    const file = await api(`/api/file?run=${encodeURIComponent(run.name)}&name=answer.md`);
+    if (S.run === run) {
+      run.answer = file.text;
+      draw();
+    }
+  } catch {
+    // A workflow that stopped early might have no answer.
+  }
+}
+
 async function pollEvents(first = false) {
-  if (S.room.kind !== "run" || polling) return;
-  const name = S.room.name;
-  polling = true;
+  const run = S.run;
+  if (S.room.kind !== "run" || !run || run.polling) return;
+  const name = run.name;
+  run.polling = true;
   try {
     let more = true;
     while (more) {
       const data = await api(`/api/events?run=${encodeURIComponent(name)}&offset=${S.offset}`);
-      if (S.room.kind !== "run" || S.room.name !== name) return;
-      feedAll(S.run, data.events);
+      if (S.run !== run) return;
+      const changed = S.stopAsked !== data.stop_requested || S.pauseAsked !== Boolean(data.pause_requested);
+      const opening = !run.meta;
+      feedAll(run, data.events);
+      run.hasAnswer = data.has_answer;
+      if (opening && run.meta?.continues) loadEarlier(run).catch(() => {
+        if (S.run === run) hint("An earlier turn could not be opened.", true);
+      });
+      more = data.more && data.offset > S.offset;
       S.offset = data.offset;
       S.stopAsked = data.stop_requested;
-      more = data.more;
-      if (data.events.length || first) draw();
+      S.pauseAsked = Boolean(data.pause_requested);
+      if (data.events.length || first || changed) draw();
     }
-    if (hears(S.run.mode)) await loadSaid(name);
+    if (hears(run.mode)) await loadSaid(name);
+    if (S.run !== run) return;
     const summary = summaryOf(name);
-    if (S.run.end && hears(S.run.mode) && S.run.end.branch && !S.changes.has(name)) loadChange(name);
-    if (S.run.end && summary && summary.state === "running") refreshRuns();
+    if (run.end && hears(run.mode) && run.end.branch && !S.changes.has(name)) loadChange(name);
+    if (run.end && !run.end.branch && run.hasAnswer && ["flow", "swarm"].includes(run.mode)) readAnswer(run);
+    if (run.end && summary?.state === "running") {
+      await refreshRuns();
+      draw();
+    }
   } catch (error) {
-    if (first) hint(error.message, true);
+    if (first && S.run === run) hint(error.message, true);
   } finally {
-    polling = false;
+    run.polling = false;
   }
-}
-
-// A team that finished with nothing checking its answer is not shown as plainly finished.
-// (One model asked a question is: nobody takes that for verified.)
-function shownState(state, summary, mode) {
-  return state === "done" && summary && summary.outcome === "unverified" && mode !== "ask" ? "unverified" : state;
 }
 
 // The kinds of run that have an inbox: they can be told things while they work.
@@ -547,7 +676,11 @@ async function loadChange(name, branch = "") {
 async function refreshRuns() {
   try {
     const [data, queue] = await Promise.all([api("/api/runs"), api("/api/queue")]);
+    const old = S.room.kind === "run" ? summaryOf(S.room.name) : null;
     S.runs = data.runs || [];
+    if (old && S.room.name === old.name && old.state !== "running" && summaryOf(old.name)?.state === "running" && S.run?.end) {
+      openRun(old.name);
+    }
     S.queue = queue || { held: false, worker: false, items: [] };
     if (S.activeSheet === "queue" && $("sheet").firstChild) showQueue(false);
     else if (S.activeSheet === "usage" && $("sheet").firstChild) showUsage(S.usageDays, false);
@@ -563,6 +696,7 @@ async function refreshLists() {
     S.providers = models.providers || [];
     S.registry = models.registry || S.registry;
     S.models = S.registry.models.map((model) => model.id);
+    if (S.draft || S.run) draw();
   } catch {
     /* as above */
   }
@@ -580,8 +714,10 @@ async function loadCatalog() {
 
 function editFlow(spec, mode, saved = "", { builtin = false, history = [] } = {}) {
   const draft = S.draft;
-  draft.text = spec.task || $("input").value.trim() || draft.text;
-  $("input").value = "";
+  draft.text = spec.task || draft.text;
+  draft.answer = false;
+  draft.continues = "";
+  draft.earlier = [];
   draft.repo = spec.repo || draft.repo || "";
   if (spec.repo) draft.repoExplicit = true;
   draft.flow = { spec, mode, saved, builtin, history, requireCheck: projectModes.includes(mode) };
@@ -599,11 +735,14 @@ function checkDraft() {
   spec.task = draft.text;
   if (draft.repo) spec.repo = draft.repo;
   else delete spec.repo;
-  if (!spec.nodes.length) {
+  const needsRepo = draft.flow.requireCheck && !draft.repo && spec.nodes.some((node) => node.kind === "build");
+  const missing = spec.nodes.some((node) => node.kind === "check" && !node.command?.trim());
+  if (!spec.nodes.length || needsRepo || missing) {
     proposing++;
     draft.proposal = null;
     draft.checking = false;
-    draft.error = "Add a step to the workflow.";
+    draft.error = needsRepo ? "Choose a Git project to check this plan." :
+      missing ? "Add a test command before you approve this change." : "Add a step to the workflow.";
     draw();
     return Promise.resolve(null);
   }
@@ -615,8 +754,12 @@ let sheetTicket = 0;
 
 function chooseMode(name) {
   const draft = S.draft;
+  if (!settleLimits()) return;
   if (name === "direct") return arrange("solo");
-  if (name === "custom") return editFlow({ name: "Custom", repo: draft.repo, nodes: [], edges: [], limits: {} }, name);
+  if (name === "custom") {
+    draft.automatic = false;
+    return editFlow({ name: "Custom", repo: draft.repo, nodes: [], edges: [], limits: {} }, name);
+  }
   if (!projectModes.includes(name)) return prepareFlow(name);
   const title = MODES.find((item) => item.toLowerCase() === name);
   const projects = S.projects.filter((project) => project.exists !== false);
@@ -632,7 +775,10 @@ function chooseMode(name) {
   const repo = $("sheet").querySelector("[name=repo]");
   const checks = $("sheet").querySelector("[name=checks]");
   const alertEl = $("sheet").querySelector("[role=alert]");
+  let projectPath = repo.value.trim();
   let manualChecks = Boolean(lines.length);
+  sheetTicket++;
+  sheetDiscovery = null;
   checks.addEventListener("input", () => {
     manualChecks = Boolean(checks.value.trim());
     alertEl.textContent = "";
@@ -656,20 +802,27 @@ function chooseMode(name) {
       .catch(() => { /* Server prepare will validate and report honestly if needed. */ });
   };
   let debounce = 0;
-  repo.addEventListener("input", () => {
-    manualChecks = false;
+  const discover = (immediate) => {
     clearTimeout(debounce);
-    debounce = setTimeout(() => discoverFor(repo.value.trim()), 180);
-  });
-  repo.addEventListener("change", () => {
-    clearTimeout(debounce);
-    discoverFor(repo.value.trim());
-  });
+    const path = repo.value.trim();
+    if (path !== projectPath) {
+      projectPath = path;
+      sheetTicket++;
+      sheetDiscovery = null;
+      manualChecks = false;
+      checks.value = "";
+    }
+    if (immediate) discoverFor(path);
+    else debounce = setTimeout(() => { if (repo.isConnected) discoverFor(path); }, 180);
+  };
+  repo.addEventListener("input", () => discover(false));
+  repo.addEventListener("change", () => discover(true));
   if (draft.repo && !lines.length) discoverFor(draft.repo);
 }
 
 async function prepareFlow(name, panel = null) {
   const draft = S.draft;
+  if (!settleLimits()) return;
   const entry = S.workflows.find((item) => item.name === name);
   const repo = panel ? panel.querySelector("[name=repo]").value.trim() : entry?.needs_repo ? draft.repo : "";
   const body = { name, repo, text: $("input").value.trim() || draft.text };
@@ -682,7 +835,9 @@ async function prepareFlow(name, panel = null) {
   };
   if (panel) {
     if (!repo) return showError("Choose or enter a Git project.");
+    const ticket = sheetTicket;
     if (sheetDiscovery) await sheetDiscovery;
+    if (!panel.isConnected || ticket !== sheetTicket || repo !== panel.querySelector("[name=repo]").value.trim()) return;
     const typedChecks = panel.querySelector("[name=checks]").value.split("\n").map((line) => line.trim()).filter(Boolean);
     if (typedChecks.some((line) => !/^[^=]+=.*\S/.test(line))) return showError("Give each test as name=command.");
     if (typedChecks.length) body.checks = typedChecks;
@@ -694,10 +849,18 @@ async function prepareFlow(name, panel = null) {
     const checked = await api("/api/workflows/prepare", body);
     const { spec } = checked;
     if (draft !== S.draft || S.room.kind !== "draft" || (panel && !panel.isConnected)) return;
-    if (panel) closeSheet();
+    if (panel) {
+      const current = panel.querySelector("[name=checks]").value.split("\n").map((line) => line.trim()).filter(Boolean);
+      if (repo !== panel.querySelector("[name=repo]").value.trim() || current.join("\n") !== (body.checks || []).join("\n")) {
+        return showError("Project or checks changed. Review them and show the workflow again.");
+      }
+      closeSheet();
+    }
     // Only a project chosen here may be carried into this room.
     if (!repo) delete spec.repo;
     const isBuiltin = Boolean(!entry || entry.builtin);
+    $("input").value = "";
+    draft.automatic = false;
     editFlow(spec, !isBuiltin ? "custom" : name, !isBuiltin ? name : "", { builtin: isBuiltin });
   } catch (error) {
     showError(error.message);
@@ -771,12 +934,14 @@ function saveFlow(anchor) {
 
 function readLimitsForm(el, hasProtect) {
   const values = {};
+  let invalid = "";
   for (const key of Object.keys(LIMITS)) {
     const field = el.querySelector(`[name=${key}]`);
+    if (field?.validity.badInput) invalid ||= key;
     if (field) values[key] = field.value;
   }
   return {
-    values,
+    values, invalid,
     context: el.querySelector("[name=context]")?.value || "selective",
     protect: hasProtect ? el.querySelector("[name=protect]")?.value || "" : null,
     overnight: Boolean(el.querySelector("[name=overnight]")?.checked),
@@ -791,9 +956,13 @@ function applyPendingLimits(popEl = null) {
   const hasBuild = spec.nodes.some((step) => step.kind === "build");
   const pending = popEl ? readLimitsForm(popEl, hasBuild) : draft.pendingLimits;
   if (!pending) return { ok: true, applied: false };
+  // An unfinished number can have an empty value. It must never silently
+  // clear a spending cap when the popover is dismissed.
+  if (pending.invalid) {
+    popEl?.querySelector(`[name=${pending.invalid}]`)?.reportValidity();
+    return {ok:false, error: `Finish entering ${LIMITS[pending.invalid][0].toLowerCase()} or discard the edit.`};
+  }
   for (const key of Object.keys(LIMITS)) {
-    const raw = String(pending.values?.[key] ?? "").trim();
-    if (!raw) continue;
     const field = popEl?.querySelector(`[name=${key}]`);
     if (field && !field.reportValidity()) return { ok: false, error: `Invalid ${LIMITS[key][0].toLowerCase()}.` };
   }
@@ -803,13 +972,27 @@ function applyPendingLimits(popEl = null) {
   return result;
 }
 
+// Escape closes a popover without discarding typed values. Keep those
+// values attached to their original plan until applied or discarded.
+function settleLimits() {
+  const draft = S.draft;
+  if (!draft?.pendingLimits?.dirty) return true;
+  const result = applyPendingLimits();
+  if (!result.ok || !draft.flow) {
+    hint(result.error || "Open Limits to review your pending changes.", true);
+    return false;
+  }
+  checkDraft();
+  return true;
+}
+
 function limitsPopover(anchor, resume = false) {
   const run = S.room.name;
   const spec = resume ? S.run.meta.spec : S.draft.flow.spec;
   const baseLimits = resume ? spec.limits : S.draft.proposal?.request.spec.limits || spec.limits;
   const pending = !resume ? S.draft.pendingLimits : null;
   const shownLimits = pending
-    ? Object.fromEntries(Object.keys(LIMITS).map((k) => [k, pending.values[k] ?? ""]))
+    ? Object.fromEntries(Object.keys(LIMITS).map((k) => [k, pending.invalid === k ? baseLimits[k] ?? "" : pending.values[k] ?? ""]))
     : baseLimits;
   const shownContext = pending ? pending.context : spec.context;
   const shownProtect = pending && pending.protect !== null ? pending.protect : (spec.protect || []).join("\n");
@@ -907,12 +1090,28 @@ function showSummary() {
       ${summary ? `<div class="st-il">Agent summary</div><div class="st-prose">${esc(summary)}</div>` : ""}`, { narrow: true });
 }
 
+async function pauseRun() {
+  const run = S.run;
+  if (!run || !summaryOf(run.name)?.can_pause || S.pauseAsked || S.stopAsked) return;
+  try {
+    await api(`/api/pause?run=${encodeURIComponent(run.name)}`, null);
+    if (S.run === run) {
+      S.pauseAsked = true;
+      draw();
+    }
+  } catch (error) {
+    hint(error.message, true);
+  }
+}
+
 async function stopRun() {
+  const run = S.run;
   if (S.room.kind !== "run") return;
   try {
     await api(`/api/stop?run=${encodeURIComponent(S.room.name)}`, null);
+    if (S.run !== run) return;
     S.stopAsked = true;
-    hint("Stopping. What has been committed so far stays on its branch.");
+    if (run.mode === "build" || run.mode === "flow") hint("Stopping. Any commits stay on the run’s branch.");
   } catch (error) {
     hint(error.message, true);
   }
@@ -931,17 +1130,27 @@ function stopTake(anchor, takeId) {
 }
 
 async function keepResult(name = S.room.name, revision = S.changes.get(name)?.revision) {
-  if (S.room.kind !== "run" || name !== S.room.name || !revision || revision !== S.run.end?.revision) {
-    hint("Open the verified change again before keeping it.", true);
+  if (S.busy) return;
+  if (!S.run || name !== S.room.name || !revision || revision !== S.run.end?.revision ||
+      !canAccept(S.run, S.changes.get(name))) {
+    hint("Open the verified change again before accepting it.", true);
     return;
   }
+  S.busy = "accept";
+  draw();
   try {
     await api(`/api/accept?run=${encodeURIComponent(name)}`, { revision });
-    hint("Kept. Your project now has this change. Nothing was pushed.");
-    await loadChange(name);
+    if (S.room.name === name) {
+      closeSheet();
+      if (S.advanced) hint("Changes accepted locally. Nothing was pushed.");
+    }
     refreshLists();
   } catch (error) {
     hint(error.message, true);
+  } finally {
+    await loadChange(name);
+    S.busy = "";
+    draw();
   }
 }
 
@@ -1026,6 +1235,7 @@ function draftNotes(draft) {
 
 function paint(options = {}) {
   const room = S.room;
+  if (room.kind === "draft" && !S.draft) return; // Lists can still be loading on resize.
   let graph;
   let context;
   if (room.kind === "draft") {
@@ -1046,25 +1256,148 @@ function paint(options = {}) {
   S.graph = graph;
   // What frames the stage is settled first, so the picture is fitted to the room it really has.
   const node = findNode(graph, S.selected);
-  const inspecting = Boolean(node) && ["seat", "group", "tests", "step"].includes(node.kind);
-  const framed = (strip) => `${strip}|${inspecting}`;
-  // The sidebar shows when it has something to show (running or pinned work, or a visit to
-  // an earlier run), unless the person has said otherwise.
-  const busy = S.runs.some((run) => (run.state === "running" && !run.archived) || run.pinned);
-  S.strip = S.stripWish ? S.stripWish === "on" : busy;
+  const inspecting = S.advanced && Boolean(node) && ["seat", "group", "tests", "step"].includes(node.kind);
+  const overlay = S.advanced || window.innerWidth <= 760;
+  S.strip = overlay ? S.drawer : S.stripWish !== "off";
   root.classList.toggle("no-strip", !S.strip);
+  root.classList.toggle("overlay-nav", overlay);
   root.classList.toggle("has-ins", inspecting);
-  const reframed = framed(S.strip) !== S.frame;
-  S.frame = framed(S.strip);
-  paintDock(graph);
-  stage.setGraph(graph, { ...context, refit: reframed, keepView: Boolean(options.keepView) });
-  stage.select(S.selected);
-  if (inspecting && !options.keepView) stage.reveal(S.selected);
-  paintWelcome(graph);
+  root.classList.toggle("in-chat", !S.advanced);
+  root.classList.toggle("in-advanced", S.advanced);
+  $("sidebar").hidden = !S.strip;
+  $("sidebtn").hidden = S.strip && !overlay;
+  $("scrim").hidden = !overlay || !S.strip;
+  $("thread").hidden = S.advanced;
+  $("surface").hidden = !S.advanced;
+  $("zoom").hidden = !S.advanced;
+  $("ins").hidden = !inspecting;
+  $("view").setAttribute("aria-pressed", String(S.advanced));
+  updateHTML($("view"), S.advanced ? ICON.chat + "Conversation" : ICON.controls + "Advanced");
   paintBar(graph);
   paintStrip();
   paintHistory();
-  if (inspecting) paintInspector(graph, node);
+  paintDock(graph);
+  if (S.advanced) {
+    const frame = `${inspecting}|${$("dock").offsetHeight}|${$("tools").offsetHeight}`;
+    stage.setGraph(graph, { ...context, refit: frame !== S.frame, keepView: Boolean(options.keepView) });
+    S.frame = frame;
+    stage.select(S.selected);
+    if (inspecting && !options.keepView) stage.reveal(S.selected);
+    paintWelcome(graph);
+    if (inspecting) paintInspector(graph, node);
+  } else {
+    $("welcome").hidden = true;
+    paintConversation(graph);
+  }
+}
+
+// Preserve the selected text, scroll and keyboard focus on unchanged polls.
+const rendered = new WeakMap();
+function updateHTML(el, html) {
+  if (rendered.get(el) === html) return;
+  const focused = el.contains(document.activeElement) ? document.activeElement : null;
+  const actions = [...el.querySelectorAll("[data-do]")];
+  const at = actions.indexOf(focused);
+  const open = new Set([...el.querySelectorAll("details[open]")].map((detail) =>
+    [detail.closest("[data-event]")?.dataset.event, detail.querySelector("summary")?.textContent].join("|")));
+  el.innerHTML = html;
+  rendered.set(el, html);
+  if (open.size) {
+    for (const detail of el.querySelectorAll("details")) {
+      const key = [detail.closest("[data-event]")?.dataset.event, detail.querySelector("summary")?.textContent].join("|");
+      if (open.has(key)) detail.open = true;
+    }
+  }
+  if (at >= 0) {
+    const next = el.querySelectorAll("[data-do]")[at];
+    if (next?.dataset.do === focused.dataset.do && next.dataset.name === focused.dataset.name) next.focus({ preventScroll: true });
+  }
+}
+
+function setView(advanced) {
+  if (S.advanced === advanced) return;
+  S.advanced = advanced;
+  S.selected = "";
+  S.drawer = false;
+  S.hist.open = false;
+  S.frame = "";
+  stage.moved = false;
+  closePop();
+  draw();
+}
+
+function earlierHTML(earlier, run) {
+  const older = (earlier[0] || run)?.meta?.continues;
+  const link = older && summaryOf(older) ? `<button class="chat-link" data-do="open-run" data-name="${esc(older)}">Open earlier messages</button>` : "";
+  return link + earlier.map((r) => promptHTML(r.meta.question) + askHTML(r)).join("");
+}
+
+function messagesHTML(turns) {
+  return turns.map((turn, i) => {
+    const old = i < turns.length - 1 || !S.intentCard;
+    const answer = old && turn.answer ? stageLabel(turn.evidence ? "From the run log" : "Stage") + `<p class="chat-evidence">${esc(turn.answer)}</p>` : "";
+    return promptHTML(turn.text) + answer;
+  }).join("");
+}
+
+function paintConversation(graph) {
+  const draft = S.room.kind === "draft" ? S.draft : null;
+  const input = $("input").value.trim();
+  const blank = draft && !draft.text && !draft.flow && !draft.turns.length && !S.intentCard && !S.resolving;
+  const log = $("log");
+  log.classList.toggle("is-blank", Boolean(blank));
+  let html = "";
+  let status = "";
+  if (draft) {
+    const project = projectOf(draft.repo);
+    if (blank) html = welcomeHTML(draft, project);
+    else {
+      html = earlierHTML(draft.earlier) + messagesHTML(draft.turns);
+      if (draft.text && !draft.turns.some((t) => t.text === draft.text)) html += promptHTML(draft.text);
+      if ((draft.text || draft.flow) && !S.resolving) {
+        const ready = canApprove(S, input);
+        html += proposalHTML(draft, project, { ready, input, busy: S.busy, resolving: S.resolving });
+        status = ready ? "Proposal ready for approval." : draft.error || draft.proposal?.problems?.[0] || "";
+      }
+    }
+  } else {
+    const run = S.run;
+    const summary = summaryOf(run.name);
+    const live = isLive();
+    if (!run.meta) html = '<p class="chat-meta">Opening conversation…</p>';
+    else {
+      html = earlierHTML(S.earlier, run) + promptHTML(graph.task);
+      if (run.meta.spec?.limits) html += `<div class="chat-meta">${esc(limitSummary(run.meta.spec.limits))}</div>`;
+      if (run.mode === "ask") html += askHTML(run, live);
+      html += timelineHTML(run, S.said, live);
+      if (live) {
+        const update = S.stopAsked ? "Stopping active work…" : S.pauseAsked ?
+          "Pausing after active steps finish…" : graph.totals.working ? `${plural(graph.totals.working,"agent")} working` : "Working…";
+        status = update;
+        html += `<p class="chat-meta">${esc(update)} · ${esc(usageLabel(run, graph.totals))}</p>`;
+      } else {
+        html += resultHTML(run, summary, S.changes.get(run.name), graph.totals, S.busy, run.answer);
+        status = run.end?.paused ? "Paused" : summary && stateLabel(summary);
+      }
+      html += messagesHTML(S.questions.get(run.name) || []);
+    }
+  }
+  if (S.resolving) {
+    html += promptHTML(S.pendingIntent);
+    html += '<p class="chat-meta">Checking your request locally…</p>';
+  }
+  if (S.intentCard) status = S.intentCard.question || S.intentCard.summary || status;
+  updateHTML($("turns"), html);
+  if ($("status").textContent !== status) $("status").textContent = status || "";
+  if (S.follow) $("thread").scrollTop = $("thread").scrollHeight;
+  updateFollow();
+}
+
+function updateFollow() {
+  if (S.advanced) return;
+  const thread = $("thread");
+  S.follow = thread.scrollHeight - thread.clientHeight - thread.scrollTop < 52;
+  $("latest").hidden = S.follow;
 }
 
 function paintWelcome(graph) {
@@ -1100,7 +1433,17 @@ function paintBar(graph) {
   const t2 = $("t2");
   const read = $("read");
   const actions = $("actions");
-  $("lead").innerHTML = S.strip ? "" : `<button class="st-ib${S.hist.open ? " is-on" : ""}" data-do="history" title="History" aria-label="History">${ICON.clock}</button><button class="st-ib" data-do="new" title="New room" aria-label="New room">${ICON.plus}</button>`;
+  updateHTML($("lead"), S.strip ? "" : `<button class="st-ib" data-do="new" title="New conversation" aria-label="New conversation">${ICON.compose}</button>`);
+  $("tools").hidden = !S.advanced || S.room.kind !== "draft";
+  const more = `<button class="st-ib" data-do="more" title="More" aria-label="More">${ICON.more}</button>`;
+  if (!S.advanced && S.room.kind === "draft") {
+    const draft = S.draft;
+    t1.textContent = draft.text ? shortTitle(draft.text) : "New conversation";
+    t2.textContent = draft.repo ? projectName(projectOf(draft.repo), draft.repo) : "";
+    read.textContent = "";
+    updateHTML($("actions"), more);
+    return;
+  }
   const qInfo = summarizeQueue(S.queue);
   const queuePill = qInfo.active > 0 || qInfo.held
     ? `<button class="st-btn${qInfo.held ? " is-warn" : ""}" data-do="open-queue" title="${esc(qInfo.status)}">Queue · ${qInfo.held ? "held" : qInfo.active}</button>`
@@ -1109,12 +1452,11 @@ function paintBar(graph) {
     const draft = S.draft;
     const project = projectOf(draft.repo);
     const proposal = draft.proposal;
-    t1.textContent = draft.flow ? draft.flow.saved || draft.flow.spec.name : "New room";
+    t1.textContent = draft.flow ? draft.flow.saved || draft.flow.spec.name : "Direct";
     t2.innerHTML = `<button data-do="project">${ICON.folder}${esc(draft.repo ? (project ? project.name : draft.repo.split("/").pop()) : "No project: just answer")}${ICON.chevron}</button>`;
     read.innerHTML = proposal ? `up to <b>${proposal.calls}</b> ${draft.flow ? "" : "model "}${proposal.calls === 1 ? "call" : "calls"}` : "";
     const pendingLim = Boolean(draft.pendingLimits?.dirty);
-    const hasUnsubmitted = Boolean($("input").value.trim());
-    const ready = proposal && proposal.ready && draft.text.trim() && !pendingLim && !hasUnsubmitted;
+    const ready = canApprove(S, $("input").value);
     const canUndo = Boolean(draft.flow?.history?.length);
     const edit = draft.flow ? `<button class="st-btn" data-do="add-step">${ICON.plus} Add step</button>
       ${canUndo ? '<button class="st-btn" data-do="undo-flow" title="Undo last graph edit">Undo</button>' : ""}
@@ -1122,32 +1464,30 @@ function paintBar(graph) {
       <button class="st-btn" data-do="validate">Validate</button>
       <button class="st-btn" data-do="save-flow"${!proposal || draft.checking || pendingLim ? " disabled" : ""}>Save</button>` : "";
     const queueBtn = `<button class="st-btn" data-do="enqueue" title="Run after queued work"${ready && !S.busy ? "" : " disabled"}>${S.busy === "queue" ? "Queueing…" : "Add to queue"}</button>`;
-    actions.innerHTML = `${queuePill}${edit}<button class="st-btn" data-do="load-flow">Open</button><button class="st-ib" data-do="more" title="More" aria-label="More">${ICON.more}</button>${queueBtn}<button class="st-btn is-main is-big st-main" data-do="start"${ready && !S.busy ? "" : " disabled"}>${S.busy === "start" ? "Starting…" : "Start"}</button>`;
+    updateHTML($("tools"), `${edit}<button class="st-btn" data-do="load-flow">Open</button>${queueBtn}`);
+    updateHTML(actions, `${queuePill}${more}<button class="st-btn is-main is-big st-main" data-revision="${esc(proposal?.revision)}" data-do="start"${ready ? "" : " disabled"}>${S.busy === "start" ? "Starting…" : "Start"}</button>`);
     return;
   }
   const summary = summaryOf(S.room.name);
   const live = isLive();
   const totals = graph.totals || {};
-  const whole = (summary && titleOf(summary)) || graph.task.split("\n")[0] || "Opening…";
+  const whole = (summary && titleOf(summary)) || graph.task?.split("\n")[0] || "Opening…";
   const shown = summary && summary.label ? summary.label : shortTitle(whole);
   t1.innerHTML = summary ? `<button data-do="rename-open" title="${esc(whole)} (click to rename)">${esc(shown)}</button>` : esc(shown);
-  const words = { running: totals.working ? `${plural(totals.working, "agent")} working` : "working", done: "finished", unverified: "finished, not verified", failed: "did not pass", stopped: "stopped", interrupted: "cut short" };
-  const where = summary && summary.project ? `${summary.project.name} · ` : "";
-  // The engine's own word for how it ended (out of budget, say), and why, when it has one.
-  const ending = graph.outcome === "out of budget" ? "out of budget" : words[shownState(graph.state, summary, graph.mode)] || "";
-  const reason = graph.reason && ["stopped", "failed", "unverified"].includes(graph.state) ? ` · ${graph.reason}` : "";
-  t2.textContent = `${where}${S.stopAsked && live ? "stopping…" : ending + reason}`;
-  const parts = [];
-  if (totals.calls) parts.push(`<b>${totals.calls}</b> ${totals.calls === 1 ? "call" : "calls"}`);
-  if (summary && summary.seconds !== null && summary.seconds !== undefined) parts.push(seconds(summary.seconds));
-  if (totals.calls && totals.priced) parts.push(money(totals.cost, totals.estimated));
-  read.innerHTML = parts.join(" · ");
+  const where = summary?.project?.path ? projectName(projectOf(summary.project.path), summary.project.path) : "";
+  const state = live ? S.stopAsked ? "Stopping…" : S.pauseAsked ? "Pausing…" : "Working"
+    : S.run.end?.paused ? "Paused" : summary ? stateLabel(summary) : "";
+  t2.textContent = [where, state].filter(Boolean).join(" · ");
+  read.textContent = S.advanced && totals.calls ? usageLabel(S.run, totals) : "";
   let main = "";
-  if (live) main = `<button class="st-btn is-stop st-main" data-do="stop"${S.stopAsked ? " disabled" : ""}>${ICON.stop} Stop</button>`;
-  else if (summary?.resumable && graph.mode === "flow" && S.run.meta?.spec) main = `<button class="st-btn is-main st-main" data-do="resume"${S.busy ? " disabled" : ""}>${S.busy === "resume" ? "Resuming…" : "Resume"}</button>`;
-  else main = '<button class="st-btn st-main" data-do="again">Ask again</button>';
-  if (graph.mode === "flow" && S.run.end?.facts?.length) main = '<button class="st-btn" data-do="summary">Summary</button>' + main;
-  actions.innerHTML = `${queuePill}<button class="st-ib" data-do="more" title="More" aria-label="More">${ICON.more}</button>${main}`;
+  if (live) {
+    if (summary?.can_pause || S.pauseAsked) main += `<button class="st-btn" data-do="pause" title="Finish active workflow steps and pause at a checkpoint"${S.pauseAsked || S.stopAsked ? " disabled" : ""}>${ICON.pause}${S.pauseAsked ? "Pausing…" : "Pause"}</button>`;
+    main += `<button class="st-btn is-stop" data-do="stop"${S.stopAsked ? " disabled" : ""}>${ICON.stop} Stop</button>`;
+  } else if (summary?.resumable && graph.mode === "flow" && S.run.meta?.spec) {
+    main = `<button class="st-btn is-main" data-do="resume"${S.busy ? " disabled" : ""}>${S.busy === "resume" ? "Resuming…" : "Resume"}</button>`;
+  } else if (S.advanced) main = '<button class="st-btn" data-do="again">Ask again</button>';
+  if (S.advanced && graph.mode === "flow" && S.run.end?.facts?.length) main = '<button class="st-btn" data-do="summary">Summary</button>' + main;
+  updateHTML(actions, `${S.advanced ? queuePill : ""}${more}${main}`);
 }
 
 function titleOf(run) {
@@ -1166,39 +1506,14 @@ function faces(run, limit = 4, size = 22) {
   return out.join("") || avatar(person(""), size);
 }
 
-// The strip holds what is being worked on: what is running, what was pinned, and the room
-// that is open. Everything else that ever ran is in History.
 function paintStrip() {
-  const open = S.room.kind === "run" ? S.room.name : "";
-  const pile = (run) => {
-    const dot = run.state === "running" ? '<i class="st-live"></i>' : "";
-    return `<button class="st-pile${run.name === open ? " is-on" : ""}" data-do="open-run" data-name="${esc(run.name)}" title="${esc(titleOf(run))}">${dot}<span class="st-cluster">${faces(run)}</span><span class="st-pt">${esc(titleOf(run))}</span><span class="st-pw">${esc(run.state === "running" ? "now" : when(run.started))}</span></button>`;
-  };
-  const piles = [];
-  if (S.draft) {
-    piles.push(`<button class="st-pile is-new${S.room.kind === "draft" ? " is-on" : ""}" data-do="open-draft"><span class="st-cluster">${ICON.plus}</span><span class="st-pt">New room</span></button>`);
-  }
-  const working = S.runs.filter((run) => run.state === "running" && !run.archived);
-  const pinned = S.runs.filter((run) => run.pinned && run.state !== "running").sort((a, b) => (a.group || "").localeCompare(b.group || ""));
-  const shown = new Set([...working, ...pinned].map((run) => run.name));
-  const visiting = open && !shown.has(open) ? summaryOf(open) : null;
-  if (visiting) piles.push(pile(visiting));
-  for (const run of working) piles.push(pile(run));
-  let group = "";
-  for (const run of pinned) {
-    if ((run.group || "") !== group) {
-      group = run.group || "";
-      if (group) piles.push(`<div class="st-glabel" title="${esc(group)}">${esc(group)}</div>`);
-    }
-    piles.push(pile(run));
-  }
-  const html = piles.join("");
-  const el = $("piles");
-  if (el.dataset.html !== html) {
-    el.innerHTML = html;
-    el.dataset.html = html;
-  }
-  $("histbtn").classList.toggle("is-on", S.hist.open);
+  const selectedRepo = S.room.kind === "draft" ? S.draft.repo : summaryOf(S.room.name)?.project?.path;
+  updateHTML($("piles"), sidebarHTML({ ...S, selectedRepo }, when));
+  const info = summarizeQueue(S.queue);
+  const badge = info.held ? " · held" : info.active ? ` · ${info.active}` : "";
+  updateHTML($("footer"), `<button class="chat-nav" data-do="open-queue" title="${esc(info.status)}">${ICON.queue}Queue${badge}</button>
+    <button class="chat-nav" data-do="open-usage">${ICON.usage}Usage</button>`);
+  $("histbtn").setAttribute("aria-expanded", String(S.hist.open));
 }
 
 // ---------------------------------------------------------------- history
@@ -1229,7 +1544,7 @@ function paintHistory() {
   const query = S.hist.query.trim().toLowerCase();
   const away = S.runs.filter((run) => run.archived).length;
   const pool = S.runs.filter((run) => (S.hist.archived ? run.archived : !run.archived));
-  const words = (run) => [titleOf(run), run.title, run.group, run.project ? run.project.name : "", ...(run.models || []).map((model) => person(model).name)].join(" ").toLowerCase();
+  const words = (run) => [titleOf(run), run.title, run.group, run.project ? run.project.name : "", run.project?.path?.split("/").at(-1), ...(run.models || []).map((model) => person(model).name)].join(" ").toLowerCase();
   const found = pool.filter((run) => !query || query.split(/\s+/).every((word) => words(run).includes(word)));
   const sections = new Map();
   for (const run of found) if (run.group) sections.set(run.group, [...(sections.get(run.group) || []), run]);
@@ -1238,7 +1553,6 @@ function paintHistory() {
     const rows = found.filter((run) => !run.group && bucket(run) === name);
     if (rows.length) sections.set(` ${name}`, rows); // a leading space keeps these apart from groups
   }
-  const state = { running: "working now", done: "finished", unverified: "finished, not verified", failed: "did not pass", stopped: "stopped", interrupted: "cut short" };
   const open = S.room.kind === "run" ? S.room.name : "";
   const out = [];
   for (const key of [...named, ...[...sections.keys()].filter((name) => name.startsWith(" "))]) {
@@ -1247,8 +1561,8 @@ function paintHistory() {
     out.push(`<button class="st-hsec${folded ? " is-folded" : ""}" data-do="hist-fold" data-key="${esc(key)}">${ICON.chevron}${esc(key.trim())}<em>${rows.length}</em></button>`);
     if (folded) continue;
     for (const run of rows) {
-      const where = run.project ? `${run.project.name} · ` : "";
-      out.push(`<button class="st-hrow${run.name === open ? " is-on" : ""}" data-do="open-run" data-name="${esc(run.name)}" title="${esc(titleOf(run))}"><span class="st-cluster">${faces(run, 2, 18)}</span><span><b>${esc(titleOf(run))}</b><small>${esc(where)}${esc(when(run.started))} · <i>${esc(run.outcome === "out of budget" ? "out of budget" : state[shownState(run.state, run, run.mode)] || run.state)}</i></small></span><span class="st-hact${run.pinned ? " is-pinned" : ""}"><span class="${run.pinned ? "is-on" : ""}" data-do="pin" data-name="${esc(run.name)}" title="${run.pinned ? "Unpin" : "Pin to the sidebar"}">${run.pinned ? ICON.pinned : ICON.pin}</span><span data-do="session-menu" data-name="${esc(run.name)}" title="More">${ICON.more}</span></span></button>`);
+      const where = run.project ? `${projectName(projectOf(run.project.path), run.project.path)} · ` : "";
+      out.push(`<button class="st-hrow${run.name === open ? " is-on" : ""}" data-do="open-run" data-name="${esc(run.name)}" title="${esc(titleOf(run))}"><span class="st-cluster">${faces(run, 2, 18)}</span><span><b>${esc(titleOf(run))}</b><small>${esc(where)}${esc(when(run.started))} · <i>${esc(stateLabel(run))}</i></small></span><span class="st-hact${run.pinned ? " is-pinned" : ""}"><span class="${run.pinned ? "is-on" : ""}" data-do="pin" data-name="${esc(run.name)}" title="${run.pinned ? "Unpin" : "Pin to the sidebar"}">${run.pinned ? ICON.pinned : ICON.pin}</span><span data-do="session-menu" data-name="${esc(run.name)}" title="More">${ICON.more}</span></span></button>`);
     }
   }
   if (!found.length) out.push(`<div class="st-empty">${query ? "Nothing matches." : S.hist.archived ? "Nothing is archived." : "Nothing has run yet."}</div>`);
@@ -1346,6 +1660,18 @@ function sayMode() {
 function paintDock(graph) {
   const bench = $("bench");
   const mode = sayMode();
+  const cardParent = S.advanced ? $("saywrap") : $("log");
+  if ($("icard").parentElement !== cardParent) {
+    if (S.advanced) cardParent.prepend($("icard"));
+    else cardParent.appendChild($("icard"));
+  }
+  $("latest").hidden = S.advanced || S.follow;
+  if (!S.advanced) {
+    bench.hidden = true;
+    paintPrompt(graph, mode);
+    paintIntentCard();
+    return;
+  }
   const ready = new Set(readyModels());
   const shown = [...S.models.filter((model) => model.startsWith("claude:")).slice(0, 4), ...S.models.filter((model) => model.startsWith("codex:")).slice(0, 3)];
   const faces = shown
@@ -1367,8 +1693,8 @@ function paintDock(graph) {
   }
   const input = $("input");
   const sug = $("sug");
+  rendered.delete($("to"));
   $("to").innerHTML = ICON.everyone;
-  $("send").innerHTML = ICON.up;
   let line = "";
   let warm = false;
   if (mode === "draft") {
@@ -1378,7 +1704,7 @@ function paintDock(graph) {
     const project = projectOf(draft.repo);
     const where = project ? ` in ${project.name}` : "";
     if (one) $("to").innerHTML = avatar(one, 24);
-    if (draft.text) input.placeholder = "Refine the request, modify the workflow, or press Start above";
+    if (draft.text) input.placeholder = "Refine the request or workflow…";
     else if (coding) input.placeholder = one ? `Tell ${one.short} what you want done${where}` : `Tell the team what you want done${where}`;
     else input.placeholder = one ? `Ask ${one.short} anything` : "Ask them anything";
     if (draft.pendingLimits?.dirty) [line, warm] = ["Unapplied changes in Limits. Press Apply in Limits or Validate before starting.", true];
@@ -1402,20 +1728,80 @@ function paintDock(graph) {
   } else {
     input.disabled = false;
     const talking = S.run && S.run.mode === "ask" && graph.seats.length;
-    input.placeholder = talking ? `Ask about this result, or continue with ${graph.seats.length === 1 ? graph.seats[0].who.short : "the models"}` : "Ask about this result (why a check failed, what changed), or use /new for a new task";
+    input.placeholder = talking ? "Ask a follow-up…" : "Ask about this result…";
     if (talking && graph.seats.length === 1) $("to").innerHTML = avatar(graph.seats[0].who, 24);
   }
   paintIntentCard();
   sug.hidden = !line;
   sug.classList.toggle("is-warm", warm);
   sug.innerHTML = line ? `${warm ? ICON.warn : ""}<span>${esc(line)}</span>` : "";
-  $("send").classList.toggle("is-ready", Boolean(input.value.trim()));
+  paintInput();
+}
+
+let inputFrame;
+function paintInput() {
+  const input = $("input");
+  const send = $("send");
+  const expanded = S.expanded;
+  $("say").classList.toggle("is-expanded", expanded);
+  $("expand").setAttribute("aria-expanded", String(expanded));
+  $("expand").title = expanded ? "Collapse prompt" : "Expand prompt";
+  $("expand").setAttribute("aria-label", $("expand").title);
+  updateHTML($("expand"), expanded ? ICON.shrink : ICON.expand);
+  input.readOnly = S.resolving || Boolean(S.busy);
+  const frame = [input.clientWidth, expanded, S.advanced, input.value, input.placeholder, window.innerHeight];
+  if (!inputFrame || frame.some((value, i) => value !== inputFrame[i])) {
+    const scroll = input.scrollTop;
+    input.style.height = "0px";
+    input.style.height = `${input.scrollHeight}px`;
+    input.scrollTop = scroll;
+    inputFrame = frame;
+  }
+  send.disabled = !input.value.trim() || input.disabled || input.readOnly;
+  send.classList.toggle("is-ready", !send.disabled);
+  updateHTML(send, ICON.up);
+}
+
+function paintPrompt(graph, mode) {
+  const input = $("input");
+  const draft = S.draft;
+  const repo = mode === "draft" ? draft.repo : summaryOf(S.room.name)?.project?.path || "";
+  const name = projectName(projectOf(repo), repo);
+  $("sug").hidden = true;
+  input.disabled = false;
+  let target = "";
+  let caption = "";
+  let help = "Enter to send · Shift + Enter for a new line";
+  if (mode === "draft") {
+    input.placeholder = draft.text ? "Refine the request or adjust the plan…" :
+      "Ask a question or describe a code change…";
+    target = `<button type="button" class="chat-repo" data-do="project" title="${esc(repo || "Select a Git folder")}">${ICON.folder}<span>${esc(repo ? name : "No project")}</span>${ICON.chevron}</button>`;
+    caption = draft.answer ? "Read only" : draft.flow ? draft.flow.spec.name || "Workflow" : "";
+  } else if (mode === "live") {
+    const canSteer = sayTarget(graph) && !S.stopAsked;
+    input.disabled = !canSteer;
+    input.placeholder = canSteer ? "Send guidance to the next agent…" :
+      S.stopAsked ? "Stopping…" : "This run can’t receive messages while working.";
+    target = ICON.everyone;
+    caption = canSteer ? "Steer this run" : "Working";
+    help = canSteer ? "Notes are read before the next agent step. A call in progress won’t see them." : "You can stop this run above.";
+  } else {
+    const linked = canContinue(S.run);
+    input.placeholder = linked ? "Ask a follow-up…" : "Ask what changed or why a check failed…";
+    caption = linked ? "Continue conversation" : "From the run log";
+    target = `<button type="button" class="chat-repo" data-do="new-here" title="Start a new task${repo ? " in " + esc(name) : ""}">${ICON.plus}<span>New task${repo ? " in " + esc(name) : ""}</span></button>`;
+    if (!linked) help = "Questions use recorded evidence. Choose New task for more work.";
+  }
+  updateHTML($("to"), target);
+  $("caption").textContent = caption;
+  $("help").textContent = help;
+  paintInput();
 }
 
 function paintIntentCard() {
   const box = $("icard");
   if (!box) return;
-  const card = S.intentCard;
+  const card = !S.advanced && S.intentCard?.kind === "engineering" && !S.draft?.repo ? null : S.intentCard;
   const draft = S.room.kind === "draft" ? S.draft : null;
   const conflicts = draft?.proposal?.conflicts || [];
   const ambiguous = draft?.proposal?.ambiguous_roles || [];
@@ -1433,8 +1819,8 @@ function paintIntentCard() {
 
   if (card?.kind === "conversation") {
     const links = (card.links || []).map((l, idx) => `<button class="st-btn${idx === 0 ? " is-main" : ""}" type="button" data-do="evidence-link" data-index="${idx}">${esc(l.label)}</button>`).join("");
-    const askModel = S.room.kind === "run" && S.run?.mode === "ask" && !isLive()
-      ? `<button class="st-btn" type="button" data-do="continue-ask" data-text="${esc(card.question)}">Send follow-up to model</button>` : "";
+    const askModel = S.room.kind === "run" && canContinue(S.run) && !isLive()
+      ? `<button class="st-btn" type="button" data-do="continue-ask" data-text="${esc(card.question)}">Preview model follow-up</button>` : "";
     html = `<div class="st-icard-h">${ICON.doc}<span>Evidence · ${esc(card.question)}</span>${dismiss}</div>
       <div class="st-icard-b">${esc(card.answer)}</div>
       ${links || askModel ? `<div class="st-prow">${links}${askModel}</div>` : ""}`;
@@ -1460,7 +1846,7 @@ function paintIntentCard() {
     tone = "is-warm";
     const prereqs = (card.prerequisites || []).map((p) => `<li>${esc(p)}</li>`).join("");
     const projBtns = (card.projects || []).map((p) => `<button class="st-btn" type="button" data-do="pick-intent-repo" data-path="${esc(p.path)}">${ICON.folder}${esc(p.name)}</button>`).join("");
-    const browse = card.kind === "engineering" && hasNativePicker() ? '<button class="st-btn" type="button" data-do="browse-intent-repo">Browse…</button>' : "";
+    const browse = card.kind === "engineering" ? '<button class="st-btn" type="button" data-do="project">Choose folder…</button>' : "";
     const choices = (card.choices || []).map((c, idx) => `<button class="st-btn${idx === 0 ? " is-main" : ""}" type="button" data-do="clarify-choice" data-index="${idx}">${esc(c.label)}</button>`).join("");
     html = `<div class="st-icard-h">${ICON.warn}<span>${esc(card.question || "Missing prerequisites")}</span>${dismiss}</div>
       ${prereqs ? `<ul class="st-icard-list">${prereqs}</ul>` : ""}
@@ -1785,12 +2171,11 @@ async function showChange(takeId) {
   }
   const chosen = group ? group.chosen : true;
   const current = chosen && S.run.end?.ok && data.revision && data.revision === S.run.end.revision;
-  const keepButton = current && (data.kept || data.accept) ? (data.kept ? `<span class="st-btn is-done">${ICON.check} Kept</span>` : `<button class="st-btn is-main" data-do="keep" data-run="${esc(name)}" data-revision="${esc(data.revision)}">Keep</button>`) : "";
+  const keepButton = current && (data.kept || data.accept) ? (data.kept ? `<span class="st-btn is-done">${ICON.check} Accepted</span>` : `<button class="st-btn is-main" data-do="keep" data-run="${esc(name)}" data-revision="${esc(data.revision)}">Accept changes</button>`) : "";
   sheet(title, `${statLine(data.stat) || "no changes"}${data.truncated ? " · only the first part is shown" : ""}`, diffHTML(data.diff) + terminalDiffHTML(data), { actions: keepButton });
 }
 
 function showQueue(reset = true) {
-  S.activeSheet = "queue";
   const info = summarizeQueue(S.queue);
   if (!reset && $("sheet").firstChild) {
     const bodyEl = $("sheet").querySelector(".st-sb");
@@ -1798,12 +2183,13 @@ function showQueue(reset = true) {
     return;
   }
   sheet("Queue", info.status, queueSheetHTML(S.queue));
+  S.activeSheet = "queue";
 }
 
 async function runQueueAction(body) {
   try {
     S.queue = await api("/api/queue", body);
-    showQueue(false);
+    if (S.activeSheet === "queue") showQueue(false);
     draw();
   } catch (error) {
     hint(error.message, true);
@@ -1813,7 +2199,6 @@ async function runQueueAction(body) {
 function showUsage(days = S.usageDays, reset = true) {
   S.usageDays = Number(days) || 0;
   keep("usageDays", String(S.usageDays));
-  S.activeSheet = "usage";
   const bodyHTML = usageSheetHTML(S.runs, S.usageDays);
   if (!reset && $("sheet").firstChild) {
     const bodyEl = $("sheet").querySelector(".st-sb");
@@ -1821,6 +2206,7 @@ function showUsage(days = S.usageDays, reset = true) {
     return;
   }
   sheet("Usage", "local runs and API list-price equivalents", bodyHTML);
+  S.activeSheet = "usage";
 }
 
 async function showAnswer(node) {
@@ -1838,12 +2224,14 @@ async function showAnswer(node) {
 
 // Said plainly in the app itself: what has been asked for and is not here yet.
 const NOT_ON_STAGE = [
+  ["Saving unsent drafts across restarts", "Drafts stay in this window. Reloading or closing it clears unsent messages. Started runs remain in your history."],
+  ["Freezing an active call", "Pause waits for active workflow steps, including their nested work, to finish. Stop cancels active work. Resuming a stopped step can repeat it. Direct runs and older workers have no checkpoint pause."],
   ["Interrupting an agent in the middle of a round", "What you tell a builder or workflow is received before the next agent step, not mid-call. Stopping a take or run is immediate."],
   ["Speaking to a standalone swarm or side-by-side answers", "Direct ask and standalone swarm calls have no multi-step inbox. Builds and workflows receive notes and show who answered."],
   ["Resuming a Direct run", "Only workflows keep checkpoints. Resume reuses completed calls and checks. An unfinished command may run again. Older checkpoints without integrity evidence cannot resume."],
   ["Changing the graph structure after Start", "During a run you can send notes, stop a take and adjust editable step settings. Add or connect steps before starting."],
   ["Sleep and reboot survival for unattended runs", "Queued and overnight runs continue when the window closes and keep an idle-sleep assertion while active, but forced sleep suspends work and reboot requires Resume."],
-  ["Carrying a coding session directly into a new task", "Replying to a finished question continues that session. Explaining a finished build uses local evidence; new coding work starts a fresh isolated branch."],
+  ["Carrying a coding session directly into a new task", "A question with a saved session can continue after approval. Explanations use the run log. New coding work starts on a fresh isolated branch."],
   ["Live token-by-token context metering", "The workflow summary counts shared project records prepared per step after completion. In-call tool reads are separate."],
 ];
 
@@ -1889,7 +2277,7 @@ async function showNotYet() {
   const rows = [...NOT_ON_STAGE.map(([name, why]) => ({ name, why })), ...extra]
     .map((item) => `<p style="margin-bottom:10px"><b>${esc(item.name)}.</b> ${esc(item.why)}</p>`)
     .join("");
-  sheet("What does not work yet", "everything else on this screen is real", `<div class="st-prose" style="white-space:normal">${rows}</div>`, { narrow: true });
+  sheet("What does not work yet", "Limits of the current interface", `<div class="st-prose" style="white-space:normal">${rows}</div>`, { narrow: true });
 }
 
 // ---------------------------------------------------------------- acting on the stage
@@ -1949,79 +2337,143 @@ function checksPopover(anchor) {
   );
 }
 
-function projectPopover(anchor) {
-  const draft = S.draft;
-  const rows = S.projects
-    .filter((project) => project.exists !== false)
+function projectPopover(anchor, addOnly = false) {
+  const room = S.room;
+  const repo = room.kind === "draft" ? S.draft.repo : "";
+  const rows = addOnly ? "" : S.projects
+    .filter((project) => project.exists !== false && project.git !== false)
     .map((project) => {
-      const rem = project.path !== draft.repo ? `<span class="st-x" data-do="remove-proj" data-path="${esc(project.path)}" role="button" title="Remove from list" aria-label="Remove ${esc(project.name)}">${ICON.x}</span>` : "";
-      return `<div class="st-wrow" style="margin-bottom:2px"><button class="st-opt${project.path === draft.repo ? " is-on" : ""}" style="flex:1" data-do="choose" data-path="${esc(project.path)}">${ICON.folder}<span><b>${esc(project.name)}</b><small>${esc(project.path.replace(/^\/Users\/[^/]+/, "~"))}</small></span></button>${rem}</div>`;
-    })
-    .join("");
-  const browseBtn = hasNativePicker() ? '<button class="st-btn" type="button" data-do="browse">Browse…</button>' : "";
-  const el = popover(
-    anchor,
-    `<h4>Work in</h4>${rows}<button class="st-opt${draft.repo ? "" : " is-on"}" data-do="choose" data-path="">${ICON.everyone}<span><b>No project</b><small>just answer; nothing is changed</small></span></button><h4>Another folder</h4><input type="text" placeholder="~/Projects/name" spellcheck="false"><div class="st-prow"><button class="st-btn" data-do="add">Use this folder</button>${browseBtn}</div>`,
-    {
-      choose: (data) => setProject(data.path, true),
-      "remove-proj": (data) => {
-        api("/api/projects", { action: "remove", path: data.path })
-          .then((res) => {
-            S.projects = res.projects;
-            closePop();
-            projectPopover(anchor);
-          })
-          .catch((err) => hint(err.message, true));
-        return "stay";
-      },
-      browse: () => {
-        pickNativeFolder().then((folder) => {
-          if (!folder) return;
-          el.querySelector("input").value = folder;
-          el.querySelector("[data-do=add]").click();
-        });
-        return "stay";
-      },
-      add: () => {
-        const path = el.querySelector("input").value.trim();
-        if (!path) return "stay";
-        api("/api/projects", { action: "add", path })
-          .then((data) => {
-            S.projects = data.projects;
-            const added = data.projects.find((project) => project.path.endsWith(path.replace(/^~/, "").replace(/\/$/, "")));
-            setProject(added ? added.path : path, true);
-            closePop();
-          })
-          .catch((error) => hint(error.message, true));
-        return "stay";
-      },
+      const rem = project.saved && project.path !== repo ? `<button class="st-x" data-do="remove-proj" data-path="${esc(project.path)}" title="Forget saved project settings" aria-label="Forget ${esc(project.name)}">${ICON.x}</button>` : "";
+      return `<div class="st-wrow"><button class="st-opt${project.path === repo ? " is-on" : ""}" style="flex:1" data-do="choose" data-path="${esc(project.path)}">${ICON.folder}<span><b>${esc(project.name)}</b><small>${esc(project.path.replace(/^\/Users\/[^/]+/, "~"))}</small></span></button>${rem}</div>`;
+    }).join("");
+  const browse = hasNativePicker() ? '<button class="st-btn" type="button" data-do="browse">Browse…</button>' : "";
+  const options = addOnly ? "" : `<h4>Work in</h4>${rows}<button class="st-opt${repo ? "" : " is-on"}" data-do="choose" data-path="">${ICON.everyone}<span><b>No project</b><small>Ask without a project</small></span></button>`;
+  const el = popover(anchor, `${options}<h4>Local Git folder</h4>
+    <input type="text" aria-label="Project folder" placeholder="~/Projects/name" spellcheck="false">
+    <p class="st-bad" role="alert"></p><div class="st-prow"><button class="st-btn is-main" data-do="add">Use this folder</button>${browse}</div>`, {
+    choose: (data) => setProject(data.path),
+    "remove-proj": ({path}) => {
+      api("/api/projects", { action: "remove", path }).then((res) => {
+        S.projects = res.projects;
+        if (openPop === el) projectPopover(anchor);
+        draw();
+      }).catch((err) => hint(err.message, true));
+      return "stay";
     },
-    true,
-  );
+    browse: () => {
+      pickNativeFolder().then((folder) => {
+        if (!folder || openPop !== el) return;
+        el.querySelector("input").value = folder;
+        el.querySelector("[data-do=add]").click();
+      });
+      return "stay";
+    },
+    add: (_, button) => {
+      const path = el.querySelector("input").value.trim();
+      if (!path || button.disabled) return "stay";
+      button.disabled = true;
+      api("/api/projects", { action: "add", path }).then((data) => {
+        if (openPop !== el || room !== S.room) return;
+        S.projects = data.projects;
+        closePop();
+        setProject(data.path || path);
+      }).catch((error) => {
+        el.querySelector("[role=alert]").textContent = error.message;
+        button.disabled = false;
+      });
+      return "stay";
+    },
+  }, true);
+  const field = el.querySelector("input");
+  if (addOnly || !rows) field.focus();
+  field.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      el.querySelector("[data-do=add]").click();
+    }
+  });
 }
 
-function setProject(path, explicitChoice = true) {
+function setProject(path, confirmed = false) {
+  if (S.busy) return;
+  if (S.room.kind !== "draft") openDraft({ repo: path });
   const draft = S.draft;
-  Object.assign(draft, { repo: path, repoExplicit: Boolean(path && explicitChoice), roleSelections: {}, models: undefined, agent: undefined, plan: undefined, review: undefined, lead: undefined, workers: undefined, layers: undefined, checks: undefined, untested: false });
+  const changed = path !== draft.repo;
+  if (!settleLimits()) return;
+  if (changed && !confirmed && draft.flow && (!draft.automatic || draft.flow.history?.length)) {
+    const commands = draft.flow.spec.nodes.filter((n) => n.command).map((n) => n.command);
+    sheet("Change project?", projectName(projectOf(path), path),
+      `<p>This workflow has custom steps. You can keep its current commands and protected paths, or prepare a new plan using the new project’s settings.</p>
+       <div class="st-prose">${esc(commands.join("\n"))}</div>
+       <div class="chat-actions"><button class="st-btn" data-do="move-flow" data-path="${esc(path)}">Keep workflow</button>
+       <button class="st-btn is-main" data-do="reset-project" data-path="${esc(path)}">New plan</button></div>`, {narrow:true});
+    return;
+  }
+  // Cancel an older intent before changing its project. Its response cannot
+  // attach to the new checkout, even if the user changes back while it loads.
+  const pending = S.pendingIntent;
+  intentTicket++;
+  proposing++;
+  draft.checking = false;
+  draft.proposal = null;
+  S.resolving = false;
+  S.pendingIntent = "";
+  S.drawer = false;
+  draft.repo = path;
+  draft.repoExplicit = Boolean(path);
   keep("repo", path);
   stage.moved = false;
-  if (draft.flow) {
-    if (path && draft.flow.mode === "engineering" && draft.flow.spec.nodes.some((n) => n.kind === "check" && !n.command)) {
-      api("/api/propose", { repo: path, team: "solo" }).then((p) => {
-        if (draft !== S.draft || !draft.flow) return;
-        const firstLine = (p.checks?.lines || [])[0] || "";
-        const cmd = firstLine.includes("=") ? firstLine.slice(firstLine.indexOf("=") + 1).trim() : "";
-        if (cmd) {
-          for (const n of draft.flow.spec.nodes) if (n.kind === "check" && !n.command) n.command = cmd;
-        }
-        if (S.intentCard?.kind === "engineering") S.intentCard = null;
-        checkDraft();
-      }).catch(() => checkDraft());
-      return;
+  S.follow = true;
+  if (changed) {
+    draft.checks = undefined;
+    draft.checkSource = "";
+    draft.untested = false;
+    draft.continues = "";
+    draft.earlier = [];
+    if (draft.flow && confirmed) {
+      draft.automatic = false;
+      draft.flow.history = [];
     }
-    if (draft.flow.spec.nodes.some((node) => node.command)) hint("Project changed. Review each test command before starting.");
-    checkDraft();
-  } else propose();
+  }
+  if (pending || (changed && draft.automatic && draft.text && !confirmed)) {
+    const previous = draft.text;
+    if (draft.automatic && !draft.flow?.history?.length) draft.flow = null;
+    draft.proposal = null;
+    submit(pending || previous, true);
+  } else if (draft.flow) checkDraft();
+  else propose();
+  $("input").focus();
+}
+
+function editChecks(anchor) {
+  const draft = S.draft;
+  const flow = draft.flow;
+  if (!flow) return checksPopover(anchor);
+  const nodes = flow.spec.nodes.filter((n) => n.command !== undefined);
+  if (!nodes.length) {
+    setView(true);
+    return hint("Add a project test step and connect it to the workflow.");
+  }
+  const fields = nodes.map((n) => `<label class="st-wfield">${esc(n.id)}
+    <input class="st-field" name="command" spellcheck="false" value="${esc(n.command)}" placeholder="python3 -m unittest discover -s tests"></label>`).join("");
+  const el = popover(anchor, `<b>Test commands</b>${fields}<p>Each command runs separately. Review it before approval.</p>
+    <div class="st-prow"><button class="st-btn is-main" data-do="apply">Apply</button></div>`, {
+    apply: () => {
+      const fields = [...el.querySelectorAll("[name=command]")];
+      for (const field of fields) {
+        if (!field.value.trim()) {
+          field.focus();
+          return "stay";
+        }
+      }
+      pushHistory(flow, S.selected);
+      nodes.forEach((node,i) => { node.command = fields[i].value.trim(); });
+      draft.checkSource = "your command";
+      if (S.intentCard?.kind === "engineering") S.intentCard = null;
+      checkDraft();
+    },
+  }, true);
+  el.querySelector("input").focus();
 }
 
 function effortPopover(anchor) {
@@ -2078,6 +2530,7 @@ function resolveRoleAction(stepId, action) {
   const step = flow.spec.nodes.find((n) => n.id === stepId);
   if (!step) return;
   if (action === "edit") {
+    setView(true);
     S.selected = "step:" + step.id;
     draw();
     setTimeout(() => $("insb")?.querySelector("[name=instructions], [name=role]")?.focus(), 40);
@@ -2121,12 +2574,14 @@ function openEvidenceLink(link) {
     else if (link.open === "tests") {
       const testNode = flatNodes((S.graph?.columns || []).flat()).find((n) => n.kind === "tests");
       if (testNode) {
+        setView(true);
         S.selected = testNode.id;
         draw();
       }
     } else if (link.open === "step-evidence") {
       const targetSeat = flatNodes((S.graph?.columns || []).flat()).find((n) => n.kind === "seat" && (n.step === link.target || n.id.endsWith("." + link.target)));
       if (targetSeat) {
+        setView(true);
         S.selected = targetSeat.id;
         draw();
       }
@@ -2134,53 +2589,65 @@ function openEvidenceLink(link) {
   };
   if (link.run && (S.room.kind !== "run" || S.room.name !== link.run)) {
     const keepCard = S.intentCard;
-    openRun(link.run);
-    S.intentCard = keepCard;
-    setTimeout(go, 350);
+    openRun(link.run).then(() => {
+      if (S.room.name !== link.run) return;
+      S.intentCard = keepCard;
+      paint();
+      go();
+    });
   } else go();
 }
 
-async function submit() {
+async function submit(override = "", rediscover = false) {
   const input = $("input");
-  const text = input.value.trim();
+  const text = override || input.value.trim();
   const mode = sayMode();
-  if (text.startsWith("/")) {
+  if (!text || S.busy || S.resolving) return;
+  if (!override && /^\/[a-z]+(?:\s|$)/i.test(text)) {
+    if (!/^\/(?:solo|pair|team|start|stop|keep|new)$/.test(text) && !/^\/(?:rounds|effort)\s+\S+$/.test(text)) {
+      return hint("Enter a slash command on its own, or remove the slash to send a message.", true);
+    }
     input.value = "";
     paintSlash();
     runCommand(text);
     draw();
     return;
   }
-  if (!text) {
-    // Empty Return never silently launches a draft. Start is always explicit.
-    draw();
-    return;
-  }
   if (mode === "live") {
     const target = sayTarget(S.graph);
-    if (!target) return;
+    if (!target || S.stopAsked) return;
+    const run = S.run;
     input.value = "";
-    tell(target.to, "note", text).then((sent) => {
-      if (sent) hint(target.who ? `Sent. ${target.who.short} receives it before its next round.` : "Sent. Delivered before the next step.");
-      else input.value = text;
-    });
+    S.follow = true;
+    const sent = await tell(target.to, "note", text);
+    if (!sent) {
+      if (S.run === run) input.value = [text, input.value].filter(Boolean).join("\n");
+      else S.pendingRunText.set(run.name, text);
+    }
     draw();
     return;
   }
-
+  const currentRoom = S.room;
+  const draftSnap = mode === "draft" ? S.draft : null;
+  if (draftSnap && !settleLimits()) return;
   const ticket = ++intentTicket;
-  const currentRoom = { ...S.room };
-  const draftSnap = S.draft;
-  input.value = "";
+  const beforeEdit = proposing;
+  S.pendingIntent = text;
+  S.resolving = true;
+  S.expanded = false;
+  S.follow = true;
+  if (!override) input.value = "";
+  paintSlash();
   draw();
   try {
     const decision = await api("/api/intent", {
       text,
+      conversational: rediscover || !S.advanced,
       room: currentRoom,
       selected_run: currentRoom.kind === "run" ? currentRoom.name : "",
-      models: draftSnap?.models?.length ? draftSnap.models : readyModels(),
+      models: draftSnap?.models?.length && (!draftSnap.automatic || draftSnap.continues) ? draftSnap.models : readyModels(),
       draft: draftSnap ? {
-        text: draftSnap.text,
+        text: rediscover ? "" : draftSnap.text,
         repo: draftSnap.repo,
         repo_explicit: Boolean(draftSnap.repoExplicit),
         checks: draftSnap.checks,
@@ -2192,10 +2659,25 @@ async function submit() {
           mode: draftSnap.flow.mode,
           saved: draftSnap.flow.saved,
         } : null,
-        proposal: draftSnap.proposal,
+        proposal: rediscover ? null : draftSnap.proposal,
       } : {},
     });
-    if (ticket !== intentTicket) return;
+    if (ticket !== intentTicket || currentRoom !== S.room || draftSnap && S.draft !== draftSnap) return;
+    S.resolving = false;
+    S.pendingIntent = "";
+    if (draftSnap && (beforeEdit !== proposing || draftSnap.pendingLimits?.dirty)) {
+      if (!override) input.value = text;
+      return hint("The plan changed while your message was being checked. Review the changes and send it again.", true);
+    }
+    if (decision.offer_continuation && canContinue(S.run)) return reply(text, decision.models);
+    const local = ["conversation", "clarify", "diagnostics"].includes(decision.intent);
+    const turns = draftSnap ? draftSnap.turns : S.questions.get(currentRoom.name) || [];
+    if ((local || draftSnap) && (!rediscover || turns.at(-1)?.text !== text)) {
+      const evidence = decision.intent === "conversation";
+      const answer = evidence ? decision.answer : local ? decision.question || decision.findings?.join("\n") : "";
+      turns.push({ text, answer, evidence });
+    }
+    if (!draftSnap && local) S.questions.set(currentRoom.name, turns);
 
     if (decision.intent === "conversation" || decision.intent === "clarify") {
       S.intentCard = { kind: decision.intent, ...decision, pendingText: text };
@@ -2212,10 +2694,8 @@ async function submit() {
     }
 
     if (S.room.kind !== "draft" || !S.draft) {
-      S.draft = blankDraft({ text: "", repo: "" });
-      S.room = { kind: "draft" };
-      S.run = null;
-      history.replaceState(null, "", location.pathname);
+      openDraft({ repo: "" });
+      S.draft.turns.push({ text });
     }
     const draft = S.draft;
 
@@ -2223,6 +2703,7 @@ async function submit() {
       const prevHistory = draft.flow?.history || [];
       if (draft.flow?.spec?.nodes?.length) pushHistory(draft.flow, S.selected);
       draft.text = decision.spec.task || "";
+      draft.automatic = false;
       S.intentCard = { kind: "create", summary: decision.summary, needsTask: decision.needs_task };
       editFlow(decision.spec, decision.mode || "custom", "", { history: prevHistory });
       return;
@@ -2242,58 +2723,70 @@ async function submit() {
       draft.text = text;
       draft.repo = decision.repo || "";
       draft.repoExplicit = Boolean(decision.repo);
-      S.intentCard = (!decision.repo || decision.prerequisites?.length)
+      draft.automatic = true;
+      draft.checkSource = decision.checks?.source || "";
+      S.intentCard = (!decision.repo || decision.prerequisites?.length && decision.checks?.lines?.length)
         ? { kind: "engineering", question: decision.question, prerequisites: decision.prerequisites, projects: decision.projects }
         : null;
       editFlow(decision.spec, "engineering", "", { builtin: true });
       return;
     }
 
-    // Standard task or role conflict on an open draft.
+    // A read-only proposal is still bound, previewed and explicitly approved.
+    if (decision.answer === true) {
+      // A read-only request supersedes any editable proposal, including
+      // its pending model, commands and launch revision.
+      const continued = draft.continues && draft.repo === decision.cwd;
+      const models = decision.models || (continued || draft.answer && !draft.automatic ? draft.models : undefined);
+      const earlier = continued ? draft.earlier : [];
+      const repo = decision.cwd || "";
+      Object.assign(draft, blankDraft({ repo, models, answer: true,
+        continues: continued ? draft.continues : "", earlier,
+        team: models?.length > 1 ? "pair" : "solo" }), { turns: draft.turns, automatic: true });
+      S.selected = "";
+      clearStage();
+    }
     if (decision.detached_repo) {
       draft.repo = "";
       draft.repoExplicit = false;
-      hint("Answering without modifying the remembered project. Choose a project at top left if you want a build.");
+      hint("This question will be sent without project access.");
     }
     S.intentCard = null;
     draft.text = text;
     await (draft.flow ? checkDraft() : propose());
   } catch (error) {
     if (ticket !== intentTicket) return;
-    input.value = text;
+    if (rediscover && S.draft) {
+      S.draft.proposal = null;
+      S.draft.error = error.message;
+    }
+    if (!input.value) input.value = text;
     hint(error.message, true);
-    draw();
+  } finally {
+    if (ticket === intentTicket) {
+      S.resolving = false;
+      S.pendingIntent = "";
+      draw();
+    }
   }
 }
 
-// Carry a conversation on: the same agents, each with its own session of what was said.
-async function reply(text) {
-  const name = S.room.name;
-  const agents = [...S.run.agents.values()].map((agent) => (agent.model ? `${agent.provider}:${agent.model}` : agent.provider));
-  S.busy = "start";
-  try {
-    const started = await api("/api/start", { mode: "ask", text, agents: agents.join(" "), continue: name, cwd: (S.run.meta && S.run.meta.cwd) || "" });
-    const deadline = Date.now() + 15000;
-    let found = null;
-    while (!found && Date.now() < deadline) {
-      await refreshRuns();
-      found = S.runs.find((run) => run.pid === started.pid);
-      if (!found) await new Promise((resolve) => setTimeout(resolve, 350));
-    }
-    if (found) openRun(found.name);
-  } catch (error) {
-    hint(error.message, true);
-    $("input").value = text;
-  }
-  S.busy = "";
-  draw();
+function reply(text, selected) {
+  const run = S.run;
+  if (!canContinue(run)) return;
+  const models = selected?.length ? selected : run.meta.models || [...run.agents.values()].map((agent) =>
+    [agent.provider, agent.model].filter(Boolean).join(":"));
+  openDraft({
+    text, models, team: models.length > 1 ? "pair" : "solo",
+    answer: true, repo: run.meta.cwd || "", continues: run.name, earlier: [...S.earlier, run],
+  });
 }
 
 function againFrom(name) {
   const summary = summaryOf(name);
   const task = S.run && S.run.meta ? String(S.run.meta.task || S.run.meta.question || "") : "";
   const spec = S.run?.meta?.spec;
-  openDraft({ text: task.trim() || (summary ? summary.title : ""), repo: summary && summary.project ? summary.project.path : "" });
+  openDraft({ text: task.trim() || (summary ? summary.title : ""), repo: summary?.project?.path || "", answer: S.run?.mode === "ask" });
   if (spec?.nodes) editFlow(structuredClone(spec), "custom");
 }
 
@@ -2443,18 +2936,84 @@ $("insb").addEventListener("change", (event) => {
   checkDraft();
 });
 
-S.stripWish = ["on", "off"].includes(keep("strip")) ? keep("strip") : "";
-$("sidebtn").innerHTML = ICON.sidebar;
-$("histbtn").innerHTML = ICON.clock;
+S.stripWish = keep("chatSidebar");
+$("mark").innerHTML = stageMark;
+$("sidebtn").innerHTML = $("collapse").innerHTML = ICON.sidebar;
+$("histbtn").insertAdjacentHTML("afterbegin", ICON.search);
 $("zoom").innerHTML = `<button data-do="zoom-out" aria-label="Zoom out">${ICON.minus}</button><span class="st-pc">100%</span><button data-do="zoom-in" aria-label="Zoom in">${ICON.plus}</button><span class="st-sep"></span><button data-do="fit">Fit</button>`;
-$("newbtn").innerHTML = ICON.plus;
+$("newbtn").insertAdjacentHTML("afterbegin", ICON.compose);
+$("thread").addEventListener("scroll", updateFollow);
 
 root.addEventListener("click", (event) => {
   const button = event.target.closest("[data-do]");
+  const outside = openPop && !event.target.closest(".st-pop");
   const keepLimitsPop = openPop?.dataset.pop === "limits" && button?.dataset.do === "validate";
-  if (openPop && !event.target.closest(".st-pop") && !keepLimitsPop) closePop();
+  if (outside && !keepLimitsPop) {
+    if (openPop.dataset.pop === "limits" && S.draft?.pendingLimits?.dirty) {
+      const result = applyPendingLimits(openPop);
+      if (!result.ok) {
+        event.preventDefault();
+        openPop.querySelector("[data-el=limerr]").textContent = result.error;
+        return;
+      }
+      checkDraft();
+    }
+    closePop();
+  }
   if (!button || button.closest(".st-pop")) return;
   const action = button.dataset.do;
+  if (action === "view") return setView(!S.advanced);
+  if (["start", "queue", "prepare"].includes(S.busy) && S.room.kind === "draft" &&
+      !["sidebar", "latest", "history", "close-sheet", "open-run"].includes(action)) return;
+  if (action === "latest") {
+    S.follow = true;
+    $("thread").scrollTop = $("thread").scrollHeight;
+    return updateFollow();
+  }
+  if (action === "expand") {
+    S.expanded = !S.expanded;
+    $("input").focus();
+    return draw();
+  }
+  if (action === "confirm-direct") {
+    closeSheet();
+    const { text, repo } = S.draft;
+    const pending = $("input").value;
+    openDraft({ text, repo });
+    $("input").value = pending;
+    return arrange(button.dataset.style, true);
+  }
+  if (action === "select-project") return setProject(button.dataset.path);
+  if (action === "add-project") return projectPopover(button, true);
+  if (action === "edit-checks") return editChecks(button);
+  if (action === "edit-request") {
+    $("input").value = S.draft.text;
+    $("input").focus();
+    $("input").select();
+    return draw();
+  }
+  if (action === "move-flow" || action === "reset-project") {
+    closeSheet();
+    if (action === "reset-project") {
+      const text = S.draft.text;
+      const unsent = $("input").value;
+      openDraft({repo: button.dataset.path});
+      $("input").value = unsent;
+      keep("repo", S.draft.repo);
+      if (text) submit(text, true);
+    } else setProject(button.dataset.path, true);
+    return;
+  }
+  if (action === "new-here") {
+    const text = $("input").value;
+    $("input").value = "";
+    openDraft({ repo: summaryOf(S.room.name)?.project?.path || "" });
+    $("input").value = text;
+    draw();
+    return;
+  }
+  if (action === "answer") return showAnswer({});
+  if (action === "pause") return pauseRun();
   if (action === "close-sheet") {
     if (event.target === button || button.classList.contains("st-x")) closeSheet();
     return;
@@ -2466,7 +3025,7 @@ root.addEventListener("click", (event) => {
   }
   if (action === "session-menu") return sessionMenu(button, button.dataset.name);
   if (action === "new") openDraft({});
-  else if (action === "open-draft") openDraft();
+  else if (action === "open-draft") openDraft(undefined, button.dataset.id);
   else if (action === "open-run") {
     S.hist.open = false;
     openRun(button.dataset.name);
@@ -2485,9 +3044,7 @@ root.addEventListener("click", (event) => {
   else if (action === "rename-open") renamePopover(button, S.room.name);
   else if (action === "add-seat") pickFor(button, button.dataset.slot, "", false);
   else if (action === "start") {
-    if ($("input").value.trim()) {
-      submit().then(() => hint("Proposal updated. Review the steps and press Start to launch."));
-    } else start();
+    if (S.draft?.proposal?.revision === button.dataset.revision) start();
   } else if (action === "enqueue") {
     if ($("input").value.trim()) {
       submit().then(() => hint("Proposal updated. Review the steps and press Add to queue."));
@@ -2532,13 +3089,7 @@ root.addEventListener("click", (event) => {
   else if (action === "approve-smoke") {
     const smoke = S.intentCard?.smoke_test?.spec;
     if (smoke) {
-      if (S.room.kind !== "draft" || !S.draft) {
-        S.draft = blankDraft({ text: smoke.task, repo: "" });
-        S.room = { kind: "draft" };
-        S.run = null;
-      }
-      S.draft.text = smoke.task;
-      S.draft.repo = "";
+      openDraft({ text: smoke.task, repo: "" });
       S.draft.repoExplicit = false;
       S.intentCard = null;
       editFlow(structuredClone(smoke), "custom", "");
@@ -2551,19 +3102,7 @@ root.addEventListener("click", (event) => {
     S.intentCard = null;
     if (q) reply(q);
   }
-  else if (action === "pick-intent-repo") setProject(button.dataset.path, true);
-  else if (action === "browse-intent-repo") {
-    pickNativeFolder().then((folder) => {
-      if (!folder) return;
-      api("/api/projects", { action: "add", path: folder })
-        .then((data) => {
-          S.projects = data.projects;
-          const added = data.projects.find((p) => p.path.endsWith(folder.replace(/^~/, "").replace(/\/$/, "")));
-          setProject(added ? added.path : folder, true);
-        })
-        .catch((err) => hint(err.message, true));
-    });
-  }
+  else if (action === "pick-intent-repo") setProject(button.dataset.path);
   else if (action === "clarify-choice") {
     const choice = S.intentCard?.choices?.[Number(button.dataset.index)];
     const pendingText = S.intentCard?.pendingText || "";
@@ -2571,7 +3110,9 @@ root.addEventListener("click", (event) => {
     if (!choice) draw();
     else if (choice.act === "inspect-last" && choice.run) openRun(choice.run);
     else if (choice.act === "choose-repo" && choice.path) {
-      openDraft({ text: pendingText, repo: choice.path });
+      openDraft({ repo: choice.path });
+      $("input").value = pendingText;
+      hint("Describe the change you want in this project.");
     } else if (choice.act === "mode-engineering") chooseMode("engineering");
     else if (choice.act === "mode-swarm") chooseMode("swarm");
     else if (choice.act === "load-flow") workflowPicker($("actions")?.querySelector("[data-do=load-flow]") || button);
@@ -2599,7 +3140,7 @@ root.addEventListener("click", (event) => {
   }
   else if (button.closest(".st-ins") && /^(add|remove)-/.test(action)) stepAction(action, Number(button.dataset.index));
   else if (action === "again") againFrom(S.room.name);
-  else if (action === "keep") keepResult(button.dataset.run, button.dataset.revision).then(() => closeSheet());
+  else if (action === "keep") keepResult(button.dataset.run, button.dataset.revision);
   else if (action === "change") showChange(button.dataset.take);
   else if (action === "check-models") showModels(Array.from($("sheet").querySelectorAll("[name=probe]:checked"), (field) => field.value));
   else if (action === "project") projectPopover(button);
@@ -2635,13 +3176,16 @@ root.addEventListener("click", (event) => {
     const here = S.room.kind === "run" ? summaryOf(S.room.name) : null;
     const session = here ? `<button data-do="pin">${here.pinned ? "Unpin from the sidebar" : "Pin to the sidebar"}</button><button data-do="group">${here.group ? "Move to another group…" : "Put in a group…"}</button><button data-do="archive">${here.archived ? "Unarchive" : "Archive"}</button>` : "";
     const folder = S.room.kind === "run" ? '<button data-do="folder">Show this run\'s folder</button>' : "";
-    const effort = S.room.kind === "draft" && !S.draft.flow ? `<button data-do="effort">Effort for everyone: ${esc(effortName(S.draft.effort) || "each model's own")}…</button>` : "";
+    const effort = S.advanced && S.room.kind === "draft" && !S.draft.flow ? `<button data-do="effort">Effort for everyone: ${esc(effortName(S.draft.effort) || "each model's own")}…</button>` : "";
     const repo = S.room.kind === "draft" ? S.draft.repo : here?.project?.path || S.run.meta?.repo;
     const projFolder = repo ? '<button data-do="proj-folder">Open project folder</button>' : "";
-    const context = repo ? '<button data-do="context">Shared project context…</button>' : "";
+    const context = S.advanced && repo ? '<button data-do="context">Shared project context…</button>' : "";
     const qInfo = summarizeQueue(S.queue);
     const qBadge = qInfo.active ? ` (${qInfo.active})` : qInfo.held ? " (held)" : "";
-    popover(button, `<div class="st-menu">${effort}${session}${folder}${projFolder}${context}<button data-do="queue">Queue${esc(qBadge)}…</button><button data-do="usage">Usage & totals…</button><button data-do="models">Check which models answer…</button><button data-do="notyet">What does not work yet</button></div>`, {
+    const models = S.advanced ? '<button data-do="models">Check which models answer…</button>' : "";
+    const again = here && !isLive() ? '<button data-do="again">Use this request again</button>' : "";
+    popover(button, `<div class="st-menu">${again}${effort}${session}${folder}${projFolder}${context}<button data-do="queue">Queue${esc(qBadge)}…</button><button data-do="usage">Usage & totals…</button>${models}<button data-do="notyet">What does not work yet</button></div>`, {
+      again: () => againFrom(here.name),
       context: () => showContext(repo),
       effort: () => {
         setTimeout(() => effortPopover(button), 0);
@@ -2674,14 +3218,17 @@ $("input").addEventListener("input", () => {
   draw();
 });
 $("input").addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault();
     submit();
   }
 });
 function toggleStrip() {
-  S.stripWish = S.strip ? "off" : "on";
-  keep("strip", S.stripWish);
+  if (S.advanced || window.innerWidth <= 760) S.drawer = !S.drawer;
+  else {
+    S.stripWish = S.strip ? "off" : "on";
+    keep("chatSidebar", S.stripWish);
+  }
   draw();
 }
 
@@ -2699,11 +3246,29 @@ document.addEventListener("keydown", (event) => {
       return;
     }
   }
+  if (event.key === "Tab" && $("sheet").firstChild) {
+    const items = [...$("sheet").querySelectorAll("input:enabled, button:enabled, textarea:enabled, select:enabled, summary")].filter((el) => el.getClientRects().length);
+    const start = event.shiftKey ? items.at(-1) : items[0];
+    const end = event.shiftKey ? items[0] : items.at(-1);
+    if (start && (document.activeElement === end || !$("sheet").contains(document.activeElement))) {
+      event.preventDefault();
+      start.focus();
+    }
+  }
   if (event.key !== "Escape") return;
   if ($("sheet").firstChild) closeSheet();
-  else if (openPop) closePop();
+  else if (openPop?.dataset.pop === "limits" && S.draft?.pendingLimits?.invalid) {
+    const {error} = applyPendingLimits(openPop);
+    openPop.querySelector("[data-el=limerr]").textContent = error;
+  } else if (openPop) closePop();
   else if (S.hist.open) {
     S.hist.open = false;
+    draw();
+  } else if (S.drawer) {
+    S.drawer = false;
+    draw();
+  } else if (S.expanded) {
+    S.expanded = false;
     draw();
   } else if (S.selected) {
     S.selected = "";
@@ -2717,7 +3282,10 @@ root.addEventListener("contextmenu", (event) => {
   sessionMenu(pile, pile.dataset.name);
 });
 // The picture always follows the window.
-window.addEventListener("resize", () => stage.fitAll(true));
+window.addEventListener("resize", () => {
+  S.frame = "";
+  draw();
+});
 
 // Picking a model up from the bench: drop it on a seat to change who sits there, or anywhere
 // else to add it. A plain click adds it too, so nothing depends on dragging.
@@ -2805,11 +3373,15 @@ async function boot() {
     $("version").textContent = commit + (dirty ? " · modified" : "");
   }).catch(() => { $("version").textContent = "Revision unknown"; });
   await Promise.all([refreshRuns(), refreshLists()]);
+  const hash = location.hash;
   openDraft({});
-  openFromHash();
+  if (hash) {
+    history.replaceState(null, "", location.pathname + hash);
+    openFromHash();
+  }
   setInterval(async () => {
     await refreshRuns();
-    if (S.room.kind === "draft" || !polling) draw();
+    if (!S.run?.polling) draw();
   }, 2500);
   // Keep reading while the run is alive, and a little after the server says it is not: the
   // last events of a run can be written just after its process is seen to have gone.

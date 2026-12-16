@@ -76,8 +76,11 @@ def test_events_are_read_incrementally_by_offset(server: str, root: Path) -> Non
         "text",
     ]
     assert first["events"][2]["text"] == "héllo </script>" and first["more"] is False
+    assert first["has_answer"] is False
+    (root / name / "answer.md").write_text("Ready")
     _, again = call(f"{server}/api/events?run={name}&offset={first['offset']}")
     assert again["events"] == [] and again["offset"] == first["offset"]
+    assert again["has_answer"] is True
     with (root / name / EVENTS_FILE).open("a") as handle:
         handle.write('{"seq": 4, "agent": "a1", "kind": "text", "text": "more"}\n')
         handle.write('{"seq": 5, "agent": "a1", "kind": "te')  # half-written

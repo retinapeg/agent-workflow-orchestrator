@@ -3,9 +3,16 @@
 These tools exercise the page separately when native window automation is unavailable.
 Report which interface was exercised. None of these tools is part of the application.
 
+Run `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/conversation.py .venv/chat-visuals`
+for the everyday journey. A fresh Chrome profile drives the real local page with keyboard
+and pointer input. It uses two disposable Git projects and stand-in CLIs. The exercise
+checks approval, command discovery, limits, repair, steering, Pause, Resume, diff, local
+acceptance, search, continued questions and Stop. It compares the accepted commit with
+the reviewed one and reruns the original tests. Omit the last argument to skip screenshots.
+
 Run `.venv/bin/python tools/stagecheck/workflows.py .venv/stage-visuals` for a self-contained
 exercise in a disposable home with stand-in CLIs and a headless Chrome profile. It checks
-the displayed revision, Custom save and reload, spending the last call, Resume, a nested
+the displayed revision, the switch to Advanced, Custom save and reload, spending the last call, Resume, a nested
 Swarm and a supervised Continuous build. The builder changes a protected test and the
 exercise verifies the original test ran and survived. Omit the last argument to skip pictures.
 This exercises the real page and engine with synthetic replies.

@@ -1,0 +1,207 @@
+// The conversation is another view of the same draft, checked request and run.
+// This module is deliberately pure. It cannot launch, validate or mutate a workflow.
+import { person, plural } from "./people.mjs";
+import { ICON, esc } from "./view.mjs";
+
+export const stageMark = `<svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M5 9l11 11L5 31"/><path d="M17 9l11 11-11 11" opacity=".56"/><path d="M27 31h8"/></svg>`;
+
+export function canApprove(state, pendingText) {
+  const { room, draft, busy, resolving, intentCard } = state;
+  if (room.kind !== "draft" || busy || resolving || pendingText.trim()) return false;
+  if (["clarify", "diagnostics"].includes(intentCard?.kind)) return false;
+  const proposal = draft?.proposal;
+  const request = proposal?.request;
+  const project = draft?.repo || "";
+  if (request?.mode === "ask" && (request.cwd || "") !== project) return false;
+  if ([request?.repo, request?.spec?.repo].some((path) => path && path !== project)) return false;
+  if ((request?.mode === "build" || request?.spec?.nodes?.some((n) => n.kind === "build")) &&
+      (!project || !(request.repo || request.spec?.repo))) return false;
+  return Boolean(proposal?.ready && proposal.revision && !draft.checking && !draft.error &&
+    !draft.pendingLimits?.dirty && draft.text.trim() && proposal.request?.text === draft.text &&
+    (!proposal.request.spec || proposal.request.spec.task === draft.text));
+}
+
+export function stateLabel(run) {
+  if (run.paused) return "Paused";
+  if (run.state === "done" && run.outcome === "failed") return "Checks failed";
+  if (run.outcome === "out of budget") return "Limit reached";
+  if (run.state === "done" && run.mode === "ask") return "Answered";
+  if (run.state === "done" && run.outcome === "unverified") return "Unverified";
+  return ({ running: "Working", done: "Finished", failed: "Failed", stopped: "Stopped",
+    unverified: "Unverified", interrupted: "Interrupted" })[run.state] || run.state;
+}
+
+export function projectName(project, repo) {
+  return project?.name || repo?.split("/").filter(Boolean).at(-1) || "Choose project";
+}
+
+export function sidebarHTML({ projects, runs, room, draft, selectedRepo, parked = new Map() }, when) {
+  const projectRows = projects.map((project) => {
+    const current = project.path === selectedRepo;
+    const available = project.exists !== false && project.git !== false;
+    const label = available ? project.branch : "Unavailable";
+    return `<button class="chat-nav chat-project${current ? " is-here" : ""}" data-do="select-project"
+      data-path="${esc(project.path)}" title="${esc(project.path)}"${available ? "" : " disabled"}>
+      ${ICON.folder}<span>${esc(project.name)}</span>${current || !available ? `<small>${esc(label)}</small>` : ""}</button>`;
+  });
+  const history = runs.filter((r) => !r.archived);
+  // Continued questions have their own run logs. Show the latest turn in the
+  // sidebar. Search still includes every turn, including forks and pinned runs.
+  const earlier = new Set(history.map((r) => r.continues).filter(Boolean));
+  const show = history.filter((r) => !earlier.has(r.name) || r.name === room.name || r.pinned);
+  function row(run) {
+    const active = run.name === room.name;
+    const title = run.label || run.title || run.mode;
+    const state = stateLabel(run);
+    const dot = run.paused ? "paused" : run.state;
+    const path = run.project?.path;
+    const where = [run.group, path ? projectName(projects.find((p) => p.path === path), path) : run.project?.name].filter(Boolean).join(" · ");
+    return `<div class="chat-row${active ? " is-here" : ""}">
+      <button class="chat-run" data-do="open-run" data-name="${esc(run.name)}" title="${esc(title)}"${active ? ' aria-current="page"' : ""}>
+        <i class="chat-dot is-${esc(dot)}" aria-label="${esc(state)}"></i>
+        <span>${esc(title)}<small>${esc([where, state, when(run.started)].filter(Boolean).join(" · "))}</small></span>
+      </button><button class="st-ib" data-do="session-menu" data-name="${esc(run.name)}" aria-label="Options for ${esc(title)}">${ICON.more}</button></div>`;
+  }
+  const pinned = show.filter((r) => r.pinned);
+  const recent = show.filter((r) => !r.pinned);
+  const draftRow = [draft, ...[...parked.values()].reverse()].map((item) => {
+    const label = item?.text || item?.pendingText || item?.flow?.spec.name || item?.turns?.at(-1)?.text;
+    if (!label) return "";
+    const active = room.kind === "draft" && item === draft;
+    return `<button class="chat-nav chat-draft${active ? " is-here" : ""}" data-do="open-draft" data-id="${esc(item.id)}"
+      title="${esc(label)} · Unsaved draft in this window">${ICON.compose}<span>${esc(label)}</span><small>Draft</small></button>`;
+  }).join("");
+  return `<section><h2>Projects${projectRows.length ? `<button class="st-ib" data-do="add-project" aria-label="Add project" title="Add project">${ICON.plus}</button>` : ""}</h2>
+      ${projectRows.join("") || `<button class="chat-nav chat-add" data-do="add-project">${ICON.folder}Add a project</button>`}</section>
+    ${pinned.length ? `<section><h2>Pinned</h2>${pinned.map(row).join("")}</section>` : ""}
+    <section><h2>Conversations</h2>${draftRow}${recent.map(row).join("")}
+      ${!history.length && !draftRow ? '<p>Your conversations will appear here.</p>' : ""}</section>`;
+}
+
+export function promptHTML(text, label = "") {
+  return `<div class="chat-prompt"><div>${esc(text)}</div>${label ? `<small>${esc(label)}</small>` : ""}</div>`;
+}
+
+export function stageLabel(title) {
+  return `<div class="chat-heading"><span>${stageMark}</span>${esc(title)}</div>`;
+}
+
+export function welcomeHTML(draft, project) {
+  const chosen = Boolean(draft.repo);
+  const lines = draft.proposal?.checks?.lines || [];
+  const detected = lines.length ? `<details class="chat-discovery"><summary>${ICON.flask}${plural(lines.length, "test command")} ${esc(draft.proposal.checks.source)}${ICON.chevron}</summary>${lines.map((line) => `<code>${esc(line)}</code>`).join("")}</details>` : "";
+  const status = draft.checking ? "Checking this project…" : !chosen ? "" : !lines.length ?
+    "You can supply a test command with your request." : "";
+  const sub = chosen ? "Ask about the code or describe a change. Review the plan before it runs."
+    : "Choose a project to work on code, or ask a question without one.";
+  return `<div class="chat-welcome">
+    <div class="chat-symbol">${stageMark}</div>
+    <h1>What would you like to work on?</h1>
+    <p>${sub}</p>
+    <button class="chat-choose" data-do="project" title="${esc(draft.repo || "Choose a local Git repository")}">
+      ${ICON.folder}<span>${esc(projectName(project, draft.repo))}</span>${project?.branch ? `<small>${ICON.branch}${esc(project.branch)}</small>` : ""}${ICON.chevron}</button>
+    ${detected}${draft.error ? `<p class="st-bad">${esc(draft.error)}</p>` : status ? `<p class="chat-muted">${esc(status)}</p>` : ""}
+    ${project?.changes ? `<p class="chat-warning">${plural(project.changes, "uncommitted change")} excluded from builds.</p>` : ""}
+  </div>`;
+}
+
+const roleNames = { plan: "Plan", build: "Implement", review: "Review", agent: "Answer",
+  verify: "Verify", swarm: "Research", merge: "Merge", summary: "Summarise", deliver: "Deliver" };
+const names = (list) => list.filter(Boolean).map((id) => esc(person(id).name)).join(", ");
+const split = (text) => String(text || "").split(/[,\s]+/).filter(Boolean);
+function roleRows(spec, request) {
+  if (!spec) {
+    if (request?.mode === "ask") return [["Answer", names(split(request.agents))]];
+    if (request?.mode === "swarm") return [["Lead", names([request.models[0]])], ["Workers", names(split(request.models[1]))]];
+    if (request?.mode === "build") return [["Plan", names([request.plan])], ["Implement", names(split(request.agent))], ["Review", names(split(request.review))]];
+    return [];
+  }
+  const rows = [];
+  for (const node of spec.nodes) {
+    if (node.command !== undefined || node.kind === "deliver") continue;
+    let who = names(node.models?.length ? node.models : [node.model]);
+    if (node.kind === "merge") who = "Combine the accepted changes";
+    if (node.takes > 1) who += ` · ${plural(node.takes, node.split ? "part" : "attempt")}`;
+    if (node.kind === "swarm") who += ` · ${node.protocol === "independent" ? "Independent reports and peer challenge" : "Lead and workers"}`;
+    if (node.independent) who += " · Independent review required";
+    if (node.access === "write") who += " · Can write files";
+    const role = node.kind === "agent" && node.access === "write" ? "Edit files" : roleNames[node.kind];
+    rows.push([role || node.id, who]);
+  }
+  return rows;
+}
+
+export function limitSummary(limits) {
+  if (!limits) return "";
+  return [limits.minutes && `${limits.minutes} min`, limits.calls && plural(limits.calls, "call"),
+    limits.parallel && `${limits.parallel} at once`,
+    limits.usd != null && limits.usd !== "" ? `$${limits.usd} limit` : "No dollar limit"].filter(Boolean).join(" · ");
+}
+
+export function proposalHTML(draft, project, { ready, busy, input, resolving }) {
+  const proposal = draft.proposal;
+  const request = proposal?.request;
+  const spec = request?.spec || draft.flow?.spec;
+  const ask = request?.mode === "ask";
+  const builds = request?.mode === "build" || spec?.nodes.some((n) => n.kind === "build");
+  const title = ask ? request.continue ? "Continue this conversation" : "Read-only question"
+    : builds ? "Proposed changes" : "Proposed workflow";
+  const writes = spec?.nodes.some((n) => n.access === "write");
+  const python = request?.mode === "swarm" && request.code || spec?.nodes.some((n) => n.kind === "swarm" && n.code);
+  const protect = spec?.protect || request?.protect || [];
+  const rows = roleRows(spec, request).filter(([,value]) => value);
+  const commands = spec ? spec.nodes.filter((n) => n.command !== undefined)
+    .map((n) => [n.id, n.command]) : (proposal?.checks?.lines || []).map((line) => {
+      const sep = line.indexOf("=");
+      return [line.slice(0, sep), line.slice(sep + 1)];
+    });
+  const needCommand = commands.some(([, cmd]) => !cmd);
+  const issue = draft.pendingLimits?.dirty ? "Apply or discard your changes in Limits first."
+    : !draft.repo && builds ? "Choose a Git project to check this plan."
+    : needCommand ? "Add a test command before you approve this change."
+    : draft.error || proposal?.problems?.[0];
+  const head = proposal?.repo_head?.slice(0, 8);
+  const projectInfo = [projectName(project, draft.repo), project?.branch, head].filter(Boolean).join(" · ");
+  const limits = spec?.limits;
+  const caps = limits ? limitSummary(limits) : proposal?.calls ? plural(proposal.calls, "call") + (request?.rounds ? ` · up to ${plural(request.rounds, "round")}` : "") : "";
+  const loops = spec?.edges?.some((e) => e.when === "fail" || e.when === "refused");
+  const extra = limits ? [loops ? limits.cycles != null && `${plural(limits.cycles, "repair")} in total` : "No repair loop",
+    limits.retries != null && plural(limits.retries, "provider retry", "provider retries"),
+    spec.overnight ? "Overnight supervision" : ""].filter(Boolean).join(" · ") : "";
+  const checking = draft.checking || resolving;
+  const pending = input && !checking ? "Send or clear your edits to approve this plan." : "";
+  const message = checking ? "Checking the proposal…" : issue || pending;
+  const commandEditor = builds && draft.repo || commands.some(([, cmd]) => cmd) || !builds && needCommand;
+  const source = draft.checkSource || proposal?.checks?.source;
+  const checks = commands.filter(([,cmd]) => cmd).map(([id, cmd]) =>
+    `<div class="chat-command"><span>${esc(id)}</span><code>${esc(cmd)}</code></div>`).join("");
+  const limitsButton = spec ? `<button class="chat-link" data-do="limits">${draft.pendingLimits?.dirty ? "Pending limits" : "Edit limits"}</button>` : "";
+  const canRead = split(request?.agents).some((model) => /^(claude|codex)(:|$)/.test(model));
+  const note = ask ? (canRead ? (request.cwd ? "Read-only tools start in this project." : "Read-only tools start in an empty folder.") + " No code changes." : "No file tools. No code changes.")
+    : builds ? "Work starts from the last commit in an isolated checkout. You decide whether to accept it."
+    : writes ? "File edits are confined to a separate work folder." : "";
+  return `<article class="chat-plan">
+    ${stageLabel(title)}
+    ${note ? `<p>${esc(note)}</p>` : ""}
+    ${python ? '<p class="chat-warning">Workers may run Python.</p>' : ""}
+    ${spec?.sandbox_checks === false && commands.length ? '<p class="chat-warning">These commands will run outside the sandbox.</p>' : ""}
+    ${draft.turns?.length > 1 ? `<details><summary>Request to approve</summary><pre>${esc(draft.text)}</pre></details>` : ""}
+    ${draft.repo ? `<button class="chat-repo" data-do="project" title="${esc(draft.repo)}">${ICON.folder}<span>${esc(projectInfo)}</span>${ICON.chevron}</button>` : ""}
+    ${project?.changes && builds ? `<p class="chat-warning">${plural(project.changes,"uncommitted change")} excluded. Acceptance requires a clean checkout.</p>` : ""}
+    ${rows.length ? `<dl class="chat-roles">${rows.map(([role, who]) => `<div><dt>${esc(role)}</dt><dd>${who}</dd></div>`).join("")}</dl>` : ""}
+    ${commandEditor ? `<div class="chat-section"><strong>Checks</strong>${source && source !== "none" ? `<small>${esc(source)}</small>` : ""}
+      <button class="chat-link" data-do="edit-checks">${needCommand || !checks ? "Add command" : "Edit"}</button></div>${checks}` : ""}
+    ${protect.length ? `<p class="chat-meta">Protected · ${esc(Array.isArray(protect) ? protect.join(", ") : protect)}</p>` : ""}
+    ${caps ? `<div class="chat-section"><strong>Limits</strong>${limitsButton}</div><p>${esc(caps)}</p>` : ""}
+    ${extra ? `<p class="chat-meta">${esc(extra)}</p>` : ""}
+    ${!limits && request ? '<p class="chat-meta">No dollar limit</p>' : ""}
+    ${limits?.usd != null && limits.usd !== "" ? '<p class="chat-meta">Based on API prices. A call in progress can exceed the limit.</p>' : ""}
+    ${message ? `<p class="${issue && !checking ? "chat-warning" : "chat-meta"}" role="status">${esc(message)}</p>` : ""}
+    <div class="chat-actions">
+      ${!draft.repo && builds ? `<button class="st-btn is-main" data-do="project">${ICON.folder} Choose project</button>` : ""}
+      ${draft.text ? `<button class="st-btn" data-do="edit-request"${busy || input || resolving ? " disabled" : ""}>Edit request</button>` : ""}
+      <button class="st-btn is-main" data-do="start" data-revision="${esc(proposal?.revision)}"${ready ? "" : " disabled"}>${busy === "start" ? "Starting…" : ask ? "Approve & send" : "Approve & run"}${ICON.arrow}</button>
+    </div>
+  </article>`;
+}
