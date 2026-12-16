@@ -107,6 +107,7 @@ from .build import (
     WRITERS,
     BuildJob,
     Crew,
+    approval,
     build_prompt,
     changed_paths,
     destination,
@@ -439,6 +440,7 @@ class Engine:
         *,
         repo: Path | None,
         base: str,
+        target: dict[str, str] | None = None,
         prices: PriceTable | None = None,
         saved: dict[str, Any] | None = None,
         supervisor_pid: int | None = None,
@@ -449,6 +451,7 @@ class Engine:
         self.repo, self.base = repo, base
         self.resumed = saved is not None
         saved = saved or {}
+        self.target = saved.get("destination") or target or (destination(repo) if repo else None)
         self.walkers: dict[str, Walker] = {
             lane: Walker(**data) for lane, data in (saved.get("walkers") or {}).items()
         } or {TRUNK: Walker(TRUNK, flow.start)}
@@ -607,7 +610,7 @@ class Engine:
                 pid=self.pid,
                 implementation=implementation_stamp(),
                 mode="flow",
-                destination=destination(self.repo) if self.repo else None,
+                destination=self.target,
                 name=flow.name or (self.repo.name if self.repo else ""),
                 task=flow.task,
                 repo=str(self.repo) if self.repo else None,
@@ -1462,7 +1465,8 @@ class Engine:
         name = self._agent_id(w, node, visit)
         kept: tuple[str, list[handoffs.Part]] | None = None  # the latest plan that can be run
         wrong = ""
-        for attempt in (1, 2):
+        tries = 1 + self.flow.limits.retries
+        for attempt in range(1, tries + 1):
             again = (
                 "\n## What was wrong with the plan you gave\n"
                 f"{wrong}\nGive the whole plan again with that put right.\n"
@@ -1472,7 +1476,11 @@ class Engine:
             result = self._call(
                 w,
                 AgentSpec(
-                    agent_id=name if attempt == 1 else f"{name}.again",
+                    agent_id=name
+                    if attempt == 1
+                    else f"{name}.again"
+                    if attempt == 2
+                    else f"{name}.try{attempt}",
                     provider=model[0],
                     model=model[1],
                     system=system,
@@ -1484,6 +1492,7 @@ class Engine:
                     script=self._script(node, visit + attempt - 1),
                 ),
                 log,
+                retries=0,
             )
             if self.repo is not None:  # a planner is only asked to read: what it wrote is not work
                 git(place, "checkout", "-q", "--", ".", check=False)
@@ -1491,6 +1500,13 @@ class Engine:
             if self._stopping(w):
                 return "stopped", ""
             if not result.ok or not result.text.strip():
+                if (
+                    attempt < tries
+                    and not self._over(node)
+                    and "timed out" not in (result.error or "")
+                ):
+                    wrong = result.error or "the planner wrote nothing"
+                    continue
                 if kept is None:
                     return "error", result.error or "the planner wrote nothing"
                 break
@@ -1508,7 +1524,7 @@ class Engine:
                 wrong = "\n".join(f"- {open_.message}" for open_ in handoffs.handoffs(parts))
             if not wrong or self._over(node):
                 break
-            if attempt == 1:
+            if attempt < tries:
                 log.emit(RUN, "note", message=f"The plan was sent back to its planner: {wrong}")
         if kept is None:
             return "error", f"the plan could not be used: {wrong}"
@@ -1753,6 +1769,10 @@ class Engine:
             independent
         )
         if not independent:
+            if node.independent:
+                raise ArenaError(
+                    f"{node.id} requires independent review. {model[0]} built this work."
+                )
             log.emit(
                 RUN,
                 "note",
@@ -2420,6 +2440,7 @@ class Engine:
                 "spec": self.flow.spec,
                 "repo": str(self.repo) if self.repo else None,
                 "base": self.base,
+                "destination": self.target,
                 "walkers": {
                     lane: self._inflight.get(lane) or asdict(walker)
                     for lane, walker in self.walkers.items()
@@ -2475,6 +2496,7 @@ class FlowPrinter(LivePrinter):
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--approved", help=argparse.SUPPRESS)
     parser.add_argument(
         "spec",
         nargs="?",
@@ -2666,6 +2688,7 @@ def execute(
     *,
     repo: Path | None,
     base: str,
+    target: dict[str, str] | None = None,
     listener: Listener | None = None,
     prices: PriceTable | None = None,
     saved: dict[str, Any] | None = None,
@@ -2693,6 +2716,7 @@ def execute(
                 log,
                 repo=repo,
                 base=base,
+                target=target,
                 prices=prices,
                 saved=saved,
                 supervisor_pid=supervisor_pid,
@@ -2733,6 +2757,7 @@ def run(
     stream = out or sys.stdout
     root = Path(args.out) if args.out else DEFAULT_RUN_ROOT
     saved: dict[str, Any] | None = None
+    target = None
     run_dir: Path | None = None  # a new run gets its folder only once it is known it can start
     if args.resume:
         run_dir = find_run(root, args.resume)
@@ -2762,6 +2787,9 @@ def run(
         if flow.repo is not None:
             repo = Path(git(flow.repo, "rev-parse", "--show-toplevel").strip())
             base = git(repo, "rev-parse", "HEAD").strip()
+            target = destination(repo)
+        if args.approved is not None and approval(flow.spec, base, target) != args.approved:
+            raise ArenaError("The approved workflow or destination changed. Validate again.")
     lacking = missing(flow)
     if lacking:
         raise ArenaError("this workflow cannot start here. " + "; ".join(lacking))
@@ -2773,6 +2801,7 @@ def run(
         run_dir,
         repo=repo,
         base=base,
+        target=target,
         listener=listener,
         prices=load_prices(args.pricing),
         saved=saved,

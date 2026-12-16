@@ -14,8 +14,9 @@ import re
 from pathlib import Path
 from typing import Any
 
-from . import catalog, events, projects, registry, workflows
+from . import catalog, controls, events, projects, registry, workflows
 from .ask import format_usd
+from .build import destination
 from .errors import ArenaError
 from .history import History
 from .runs import EVENTS_FILE
@@ -394,52 +395,25 @@ def repo_head_of(repo: str) -> str:
     resolved = projects.repository_root(Path(path).expanduser())
     if resolved is None:
         return ""
-    return (projects.git_read(resolved, "rev-parse", "HEAD") or "").strip()
+    return (projects.git_read(resolved, "rev-parse", "--verify", "HEAD") or "").strip()
+
+
+def _project(request: dict[str, Any]) -> str:
+    return str(request.get("repo") or _as_dict(request.get("spec")).get("repo") or "").strip()
 
 
 def canonical_proposal_payload(request: dict[str, Any], repo_head: str = "") -> dict[str, Any]:
-    """Canonical representation of every approval-relevant field of a launch request."""
-    mode = str(request.get("mode") or "").strip()
-    repo = str(request.get("repo") or "").strip()
-    resolved_repo = str(Path(repo).expanduser()) if repo else ""
+    """Include the complete approved graph, including check sandboxing and scripted inputs."""
+    mode, repo = str(request.get("mode") or "").strip(), _project(request)
     base: dict[str, Any] = {
         "mode": mode,
         "text": str(request.get("text") or "").strip(),
-        "repo": resolved_repo,
+        "repo": str(Path(repo).expanduser()) if repo else "",
         "repo_head": repo_head,
+        "destination": destination(Path(repo).expanduser()) if repo and repo_head else None,
     }
     if mode == "flow":
-        raw_spec = _as_dict(request.get("spec"))
-        nodes = []
-        for node in _as_list(raw_spec.get("nodes")):
-            if not isinstance(node, dict):
-                continue
-            clean_node = {
-                k: node[k]
-                for k in sorted(node)
-                if k not in ("script",) and node[k] not in (None, "", [], {})
-            }
-            nodes.append(clean_node)
-        edges = [
-            {
-                "from": str(e.get("from") or ""),
-                "to": str(e.get("to") or ""),
-                "when": str(e.get("when") or "always"),
-                **({"max": int(e["max"])} if e.get("max") is not None else {}),
-            }
-            for e in (raw_spec.get("edges") or [])
-            if isinstance(e, dict)
-        ]
-        limits = dict(raw_spec.get("limits") or {})
-        base["graph"] = {
-            "nodes": nodes,
-            "edges": edges,
-            "limits": {k: limits[k] for k in sorted(limits)},
-            "protect": list(raw_spec.get("protect") or []),
-            "context": str(raw_spec.get("context") or "selective"),
-            "overnight": bool(raw_spec.get("overnight")),
-            "role_decisions": dict(raw_spec.get("role_decisions") or {}),
-        }
+        base["graph"] = request.get("spec")
     else:
         for key in (
             "agent",
@@ -466,15 +440,14 @@ def canonical_proposal_payload(request: dict[str, Any], repo_head: str = "") -> 
     return base
 
 
+def _revision(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return "rev-" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
 def proposal_revision(request: dict[str, Any], repo_head: str | None = None) -> str:
-    """Deterministic SHA-256 revision binding task, graph, repo+HEAD, roles, checks, and limits."""
-    repo = str(request.get("repo") or "").strip()
-    head = repo_head_of(repo) if repo_head is None else repo_head
-    canonical = json.dumps(
-        canonical_proposal_payload(request, head), sort_keys=True, separators=(",", ":")
-    )
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
-    return f"rev-{digest}"
+    head = repo_head_of(_project(request)) if repo_head is None else repo_head
+    return _revision(canonical_proposal_payload(request, head))
 
 
 def bind_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
@@ -482,7 +455,7 @@ def bind_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
     request = proposal.get("request")
     if not isinstance(request, dict):
         return proposal
-    repo = str(request.get("repo") or proposal.get("repo") or "").strip()
+    repo = _project(request) or str(proposal.get("repo") or "").strip()
     head = repo_head_of(repo) if repo else ""
     rev = proposal_revision(request, head)
     bound_request = {**request, "revision": rev}
@@ -491,29 +464,23 @@ def bind_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
     return {**proposal, "revision": rev, "repo_head": head, "request": bound_request}
 
 
-def verify_bound_request(request: dict[str, Any]) -> None:
-    """Reject stale proposal revisions or changed repository targets at launch."""
-    if "repo_head" in request:
-        expected_head = str(request.get("repo_head") or "")
-        actual_head = repo_head_of(str(request.get("repo") or ""))
-        if expected_head and actual_head and actual_head != expected_head:
-            raise ArenaError(
-                "The target repository moved to a new commit since this proposal was approved. "
-                "Re-validate the proposal before starting."
-            )
-    if "revision" in request:
-        supplied = str(request.get("revision") or "")
-        head = (
-            str(request.get("repo_head") or "")
-            if "repo_head" in request
-            else repo_head_of(str(request.get("repo") or ""))
+def verify_bound_request(request: dict[str, Any]) -> dict[str, Any]:
+    """Reject stale requests and return the same snapshot for the worker to check."""
+    head = repo_head_of(_project(request))
+    if request.get("repo_head") and request["repo_head"] != head:
+        raise ArenaError(
+            "The target repository moved to a new commit since this proposal was approved. "
+            "Re-validate the proposal before starting."
         )
-        expected = proposal_revision(request, head)
-        if not supplied or supplied != expected:
-            raise ArenaError(
-                "Stale start request: the proposal changed after it was validated "
-                "(task, graph, roles, checks, limits or target repository differs)."
-            )
+    payload = canonical_proposal_payload(request, head)
+    if ("repo_head" in request or "launch_key" in request or "revision" in request) and (
+        request.get("revision") != _revision(payload)
+    ):
+        raise ArenaError(
+            "Stale start request: the proposal changed after it was validated "
+            "(task, graph, roles, checks, limits or target repository differs)."
+        )
+    return payload
 
 
 # --------------------------------------------------------------------------- intent patterns
@@ -529,6 +496,7 @@ _DIAG_RE = re.compile(
     r"(?:is\s+|are\s+)?(?:work(?:s|ing)?|respond(?:s|ing)?|healthy|ready|ok|configured|broken|failing)"
     r"|(?:does|is)\s+(?:the\s+|our\s+)?(?:saved\s+)?(?:swarm|stage|workflow|team|interface|app)"
     r"(?:\s+(?:interface|mode|runner|workflow)){0,2}\s+(?:work(?:ing)?|healthy|ready)"
+    r"|^(?:test|check|verify)\s+(?:the\s+)?(?:swarm|stage|workflow|team)\s+(?:interface|ui|mode)(?=[.?!]?$)"
     r"|(?:smoke[- ]test)\s+(?:the\s+|our\s+)?(?:saved\s+)?(?:swarm|stage|workflow|interface|team)"
     r"|(?:diagnose|debug)\s+(?:why\s+)?(?:the\s+|our\s+)?(?:saved\s+)?(?:swarm|workflow|team|stage)"
     r")\b",
@@ -591,6 +559,7 @@ _ENGINEERING_RE = re.compile(
     r"(?:[a-z0-9_./-]+\.(?:py|mjs|js|ts|tsx|rs|go|swift|toml|json|css|html)\b|"
     r"parser|cli|command|endpoint|route|module|function|class|method|handler|flag|option|"
     r"adapter|schema|validator|serializer|cache|worker|queue|api|server|component|feature|bug)"
+    r"|^(?:please\s+)?(?:fix|repair|patch|implement|refactor)\s+\w+"
     r"|(?:run|pass|add|write|update)\s+(?:the\s+)?(?:unit\s+|integration\s+)?tests?\s+and\s+review"
     r"|allow\s+(?:one|1|two|2|\d+)\s+repairs?"
     r")\b",
@@ -614,10 +583,8 @@ def is_diagnostic_request(text: str) -> bool:
 
 
 def _available_models(root: Path, given: list[str] | None = None) -> list[str]:
-    if given:
-        cleaned = [str(m).strip() for m in given if str(m).strip()]
-        if cleaned:
-            return cleaned
+    if given is not None:
+        return [str(m).strip() for m in given if str(m).strip()]
     found = registry.listing(root)
     ready_providers = {p["id"] for p in catalog.providers() if p["ready"]}
     failed = {
@@ -630,11 +597,7 @@ def _available_models(root: Path, given: list[str] | None = None) -> list[str]:
         for m in found["models"]
         if m["id"].partition(":")[0] in ready_providers and m["id"] not in failed
     ]
-    if listed:
-        return listed
-    # Offline / stand-in fallback so previews still construct valid editable graphs without probing.
-    all_listed = [m["id"] for m in found["models"] if m.get("id")]
-    return all_listed or ["codex:default", "claude:sonnet"]
+    return listed
 
 
 def _word_number(text: str, pattern: str, default: int) -> int:
@@ -879,7 +842,7 @@ def _extract_topic_from_create(text: str) -> str:
         candidate = match.group(1).strip().rstrip(".")
         # Ignore pure protocol clauses like "to exchange findings and agree".
         if not re.match(
-            r"^(?:exchange|challenge|critique|reconcile|agree|verify|review)\b",
+            r"^(?:independently|exchange|challenge|critique|reconcile|agree|verify|review)\b",
             candidate,
             re.IGNORECASE,
         ):
@@ -894,7 +857,7 @@ def _create_workflow(
     low = text.lower()
     count = _word_number(
         low,
-        r"\b(two|three|four|five|\d+)[-\s]+(?:independent[-\s]+)?(?:researchers?|investigators?|analysts?|workers?|agents?|builders?|takes?)\b",
+        r"\b(two|three|four|five|\d+)[-\s]+(?:independent[-\s]+)?(?:researchers?|investigators?|analysts?|workers?|agents?|models?|builders?|takes?)\b",
         3,
     )
     count = max(2, min(8, count))
@@ -913,17 +876,15 @@ def _create_workflow(
             low,
         )
     )
-    needs_code_build = (
-        bool(
-            re.search(
-                r"\b(repository|checkout|branch|merge\s+takes|build\s+step|unit\s+tests?|pytest)\b",
-                low,
-            )
-        )
-        and not independent_research
-    )
-
     extracted_task = _extract_topic_from_create(text) or prior_task.strip()
+    needs_code_build = re.search(
+        r"\b(engineering|repository|checkout|branch|merge\s+takes|build\s+step|builders?|"
+        r"implementation|builds?|implements?|unit\s+tests?|pytest)\b",
+        low,
+    )
+    if needs_code_build and not re.search(r"\b(?:researchers?|investigat\w*|analysts?)\b", low):
+        return _engineering_proposal(root, text, repo, models, objective=extracted_task)
+    choices = controls.parse(text, models)
     max_repairs = _word_number(
         low, r"\b(zero|no|one|two|three|\d+)\s+(?:repairs?|retries|loops?|returns?)\b", 1
     )
@@ -987,6 +948,7 @@ def _create_workflow(
                 "retries": 0 if no_retry else 1,
             },
         }
+        spec["limits"].update(choices.limits)
         checked = workflows.check(spec, extracted_task, "")
         return {
             "intent": "create",
@@ -998,74 +960,6 @@ def _create_workflow(
                 f"Proposed editable independent-research graph: {count} isolated first reports → "
                 f"1 bounded peer challenge → reconciliation ({parts['lead']}) → "
                 f"verification gate ({parts['verifier']})."
-            ),
-            "needs_task": not bool(extracted_task),
-        }
-
-    if needs_code_build:
-        resolved_repo = ""
-        checks: list[str] = []
-        if repo:
-            top = projects.repository_root(Path(repo).expanduser())
-            if top:
-                resolved_repo = str(top)
-                from . import recipe as recipe_mod
-
-                checks, _ = recipe_mod._checks_for(root, top, {})
-        parallel = (
-            "parallel" in low or "merge" in low or count > 1 and ("take" in low or "builder" in low)
-        )
-        takes = count if parallel else 1
-        nodes = [{"id": "plan", "kind": "plan", "model": parts["planner"]}]
-        build_node: dict[str, Any] = {"id": "build", "kind": "build", "model": parts["builder"]}
-        if takes > 1:
-            build_node["takes"] = takes
-            build_node["models"] = parts["builders"]
-            if "split" in low or "merge" in low or "part" in low:
-                build_node["split"] = True
-        nodes.append(build_node)
-        edges = [{"from": "plan", "to": "build"}]
-        prev = "build"
-        if build_node.get("split"):
-            nodes.append({"id": "merge", "kind": "merge"})
-            edges.append({"from": "build", "to": "merge"})
-            prev = "merge"
-        check_cmd = checks[0].partition("=")[2] if checks else "python3 -m pytest -q"
-        nodes.append({"id": "tests", "kind": "check", "command": check_cmd})
-        edges.append({"from": prev, "to": "tests"})
-        nodes.append({"id": "review", "kind": "review", "model": parts["reviewer"]})
-        nodes.append({"id": "deliver", "kind": "deliver"})
-        edges.append({"from": "tests", "to": "review", "when": "pass"})
-        if max_repairs > 0 and not build_node.get("split"):
-            edges.append({"from": "tests", "to": "build", "when": "fail", "max": max_repairs})
-        edges.append({"from": "review", "to": "deliver", "when": "approved"})
-        if max_repairs > 0 and not build_node.get("split"):
-            edges.append({"from": "review", "to": "build", "when": "refused", "max": max_repairs})
-        spec = {
-            "name": "Custom engineering",
-            "task": extracted_task,
-            **({"repo": resolved_repo} if resolved_repo else {}),
-            "nodes": nodes,
-            "edges": edges,
-            "limits": {
-                "minutes": 90,
-                "calls": 20,
-                "parallel": min(4, max(1, takes)),
-                "rounds": max(1, max_repairs),
-                "cycles": max(1, max_repairs * 2),
-                "retries": 0 if no_retry else 1,
-            },
-        }
-        checked = workflows.check(spec, extracted_task, resolved_repo)
-        return {
-            "intent": "create",
-            "mutate_draft": True,
-            "mode": "custom",
-            "spec": checked["spec"],
-            "checked": checked,
-            "summary": (
-                "Proposed editable engineering workflow with checks, cross-provider review, "
-                "and bounded limits."
             ),
             "needs_task": not bool(extracted_task),
         }
@@ -1099,6 +993,7 @@ def _create_workflow(
             "retries": 0 if no_retry else 1,
         },
     }
+    spec["limits"].update(choices.limits)
     checked = workflows.check(spec, extracted_task, "")
     return {
         "intent": "create",
@@ -1315,7 +1210,9 @@ def compute_graph_diff(before: dict[str, Any], after: dict[str, Any]) -> dict[st
 
 def _modify_workflow(before_spec: dict[str, Any], text: str, models: list[str]) -> dict[str, Any]:
     spec = copy.deepcopy(before_spec)
-    low = text.lower()
+    choices = controls.parse(text, models)
+    models = choices.restricted or models
+    low = controls.edit_text(text)
     parts = workflows.roles(models)
     nodes: list[dict[str, Any]] = [
         dict(n) for n in (spec.get("nodes") or []) if isinstance(n, dict)
@@ -1338,7 +1235,7 @@ def _modify_workflow(before_spec: dict[str, Any], text: str, models: list[str]) 
     # 2. Remove retry / return / repair loops.
     remove_retry = bool(
         re.search(
-            r"\b(?:remove|drop|delete|disable|eliminate|no|without)\s+"
+            r"\b(?:remove|drop|delete|disable|eliminate)\s+"
             r"(?:the\s+|all\s+|any\s+)?(?:failure\s+)?"
             r"(?:retr(?:y|ies)(?:\s+loop)?|return(?:\s+path|\s+edge|\s+loop)?|repair(?:\s+loop|\s+edge|s)?|loop(?:s|ing)?)\b",
             low,
@@ -1360,8 +1257,12 @@ def _modify_workflow(before_spec: dict[str, Any], text: str, models: list[str]) 
 
     # 3. Remove named step kinds if requested ("remove review", "remove plan", "remove summary").
     for removable in ("review", "plan", "summary", "verify"):
-        if re.search(
-            rf"\b(?:remove|drop|delete)\s+(?:the\s+)?{removable}(?:er|\s+step|\s+gate)?\b", low
+        if (
+            (removable == "review" and choices.review is False)
+            or (removable == "plan" and choices.plan is False)
+            or re.search(
+                rf"\b(?:remove|drop|delete)\s+(?:the\s+)?{removable}(?:er|\s+step|\s+gate)?\b", low
+            )
         ):
             gone_ids = {str(n["id"]) for n in nodes if n.get("kind") == removable}
             for gid in gone_ids:
@@ -1381,7 +1282,7 @@ def _modify_workflow(before_spec: dict[str, Any], text: str, models: list[str]) 
             nodes = [n for n in nodes if str(n.get("id")) not in gone_ids]
 
     # 4. Add review / verify gate before deliver (or at the end).
-    wants_review = bool(
+    wants_review = choices.review is True or bool(
         re.search(
             r"\b(?:add|insert|include|require|with)\s+(?:a\s+|an\s+|independent\s+)?review(?:er|\s+step|\s+gate)?\b",
             low,
@@ -1457,7 +1358,7 @@ def _modify_workflow(before_spec: dict[str, Any], text: str, models: list[str]) 
                 )
             edges.append({"from": gate_id, "to": "deliver", "when": "approved"})
 
-        if not remove_retry:
+        if not remove_retry and any(e.get("when") in ("fail", "refused") for e in edges):
             return_target = next(
                 (str(n["id"]) for n in nodes if n.get("kind") in ("build", "agent", "swarm")),
                 "",
@@ -1473,9 +1374,10 @@ def _modify_workflow(before_spec: dict[str, Any], text: str, models: list[str]) 
                 )
 
     # 5. Add plan at start or summary at end if asked.
-    if re.search(r"\b(?:add|insert|include)\s+(?:a\s+)?plan(?:ner|\s+step)?\b", low) and not any(
-        n.get("kind") == "plan" for n in nodes
-    ):
+    if (
+        choices.plan
+        or re.search(r"\b(?:add|insert|include)\s+(?:a\s+)?plan(?:ner|\s+step)?\b", low)
+    ) and not any(n.get("kind") == "plan" for n in nodes):
         first_id = str(nodes[0]["id"]) if nodes else ""
         nodes.insert(0, {"id": "plan", "kind": "plan", "model": parts["planner"]})
         if first_id:
@@ -1496,21 +1398,29 @@ def _modify_workflow(before_spec: dict[str, Any], text: str, models: list[str]) 
                 }
             )
 
-    # 6. Limit tweaks mentioned in natural language.
-    calls_match = re.search(r"\b(\d+)\s*(?:model\s+|agent\s+)?calls?\b", low)
-    if calls_match:
-        limits["calls"] = int(calls_match.group(1))
-    hours_match = re.search(r"\b(eight|\d+)\s*[- ]?hours?\b", low)
-    if hours_match:
-        raw_h = hours_match.group(1)
-        limits["minutes"] = (8 if raw_h == "eight" else int(raw_h)) * 60
-    cycles_match = re.search(r"\b(one|two|three|\d+)\s*[- ]?cycles?\b", low)
-    if cycles_match:
-        limits["cycles"] = _word_number(low, r"\b(one|two|three|\d+)\s*[- ]?cycles?\b", 1)
-    usd_match = re.search(r"\$(\d+(?:\.\d+)?)", low)
-    if usd_match:
-        limits["usd"] = usd_match.group(1)
-
+    if choices.repairs is not None or "rounds" in choices.limits:
+        repairs = choices.repairs if choices.repairs is not None else choices.limits["rounds"]
+        if repairs == 0:
+            edges = [e for e in edges if e.get("when") not in ("fail", "refused")]
+        else:
+            for edge in edges:
+                if edge.get("when") in ("fail", "refused"):
+                    edge["max"] = repairs
+            if choices.repairs is not None and has_build:
+                if any(n["kind"] == "merge" for n in nodes):
+                    raise controls.Clarify("Which step should repair a failed merged build?")
+                builder = next(n["id"] for n in nodes if n["kind"] == "build")
+                for node in nodes:
+                    if node["kind"] in ("check", "review") and not any(
+                        e["from"] == node["id"] and e.get("when") in ("fail", "refused")
+                        for e in edges
+                    ):
+                        edges.append(
+                            {"from": node["id"], "to": builder, "when": "fail", "max": repairs}
+                        )
+            limits.update(rounds=repairs, cycles=repairs)
+    limits.update(choices.limits)
+    choices.apply_roles(nodes, models)
     spec["nodes"] = nodes
     spec["edges"] = edges
     spec["limits"] = limits
@@ -1536,9 +1446,22 @@ def _engineering_proposal(
     text: str,
     repo: str,
     models: list[str],
+    *,
+    objective: str | None = None,
+    settings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    settings = settings or {}
+    choices = controls.parse(text, models)
+    models = choices.restricted or models
+    choices.include_settings(settings, models)
+    if not any(m.partition(":")[0] in ("claude", "codex") for m in models):
+        raise controls.Clarify(
+            "Which available Claude Code or Codex model may implement the change?"
+        )
     parts = workflows.roles(models)
     low = text.lower()
+    creating = objective is not None
+    task = text.strip() if objective is None else objective
 
     # Check if user named a known project in their prompt when repo was blank.
     known_projects = [
@@ -1561,7 +1484,7 @@ def _engineering_proposal(
     if top is not None:
         from . import recipe as recipe_mod
 
-        checks, checks_source = recipe_mod._checks_for(root, top, {})
+        checks, checks_source = recipe_mod._checks_for(root, top, settings)
         for line in checks:
             parse_check(line)
         if not checks:
@@ -1585,9 +1508,8 @@ def _engineering_proposal(
         bool(re.search(r"\b(review|reviewer|second\s+look|approve)\b", low))
         or len({m.partition(":")[0] for m in models}) > 1
     )
-    no_review = bool(re.search(r"\b(?:no|without|skip)\s+review(?:er)?\b", low))
-    if no_review:
-        wants_review = False
+    if choices.review is not None:
+        wants_review = choices.review
 
     wants_parallel = bool(
         re.search(
@@ -1605,31 +1527,47 @@ def _engineering_proposal(
         else 1
     )
 
-    # Offer one implementer by default!
-    builder = parts["builder"]
-    reviewer = parts["reviewer"]
+    builder = choices.roles.get("build", parts["builder"])
+    if choices.independent and "review" in choices.roles and "build" not in choices.roles:
+        judge = choices.roles["review"].partition(":")[0]
+        builder = next(
+            (
+                m
+                for m in models
+                if m.partition(":")[0] in ("claude", "codex") and m.partition(":")[0] != judge
+            ),
+            builder,
+        )
+    reviewer = choices.roles.get("review") or next(
+        (m for m in models if m.partition(":")[0] != builder.partition(":")[0]), builder
+    )
     same_provider_review = wants_review and reviewer.partition(":")[0] == builder.partition(":")[0]
     if same_provider_review:
         b_prov = builder.partition(":")[0]
         missing_prereqs.append(
-            f"Only {b_prov} is ready; review will be a second look by the builder's provider "
-            "rather than an independent provider."
+            f"Both roles use {b_prov}. This review is a second look by the builder's provider."
         )
 
-    repairs = _word_number(
-        low,
-        r"\b(?:allow|permit|at\s+most|up\s+to|max(?:imum)?)\s+(zero|no|one|two|three|four|\d+)\s+repairs?\b",
-        -1,
+    repairs = (
+        choices.repairs
+        if choices.repairs is not None
+        else choices.limits.get("rounds", 1 if creating else 2)
     )
-    if repairs < 0:
-        repairs = _word_number(low, r"\b(zero|no|one|two|three|\d+)\s+(?:repairs?|retries)\b", 2)
-    if re.search(r"\b(?:no|zero|without)\s+(?:repairs?|retries)\b", low):
-        repairs = 0
-
+    if choices.repairs and wants_split:
+        raise controls.Clarify(
+            "Split builds cannot return to a single builder. Use one builder for repairs?"
+        )
+    if choices.plan is False and wants_split:
+        raise controls.Clarify("Splitting work requires a planner. Use one builder without a plan?")
     multi_part_goal = (
-        bool(re.search(r"\b(and\s+update|then\s+update|across|plan\s+first|architect)\b", low))
-        or wants_split
-        or "," in text
+        choices.plan
+        if choices.plan is not None
+        else bool(
+            creating
+            or wants_split
+            or re.search(r"\b(and\s+update|then\s+update|across|plan\s+first|architect)\b", low)
+            or "," in text.split(".")[0]
+        )
     )
     nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
@@ -1684,13 +1622,13 @@ def _engineering_proposal(
     )
 
     # Shared repair allowance: setting cycles = repairs enforces one shared repair pool across
-    # both tests and review!
+    # both tests and review.
     base_calls = (1 if multi_part_goal else 0) + takes * (1 + (1 if wants_review else 0)) * (
         1 + max(0, repairs)
     )
     spec: dict[str, Any] = {
         "name": "Engineering",
-        "task": text.strip(),
+        "task": task,
         **({"repo": resolved_repo} if resolved_repo else {}),
         "nodes": nodes,
         "edges": edges,
@@ -1701,9 +1639,20 @@ def _engineering_proposal(
             "rounds": max(1, repairs),
             "cycles": max(1, repairs) if repairs > 0 else 1,
             "retries": 0 if repairs == 0 else 1,
+            **choices.limits,
         },
     }
-    checked = workflows.check(spec, text.strip(), resolved_repo)
+    choices.apply_roles(nodes, models)
+    if settings.get("protect"):
+        value = settings["protect"]
+        spec["protect"] = value if isinstance(value, list) else str(value).split()
+    for node in nodes:
+        if "model" in node:
+            seat = "b1" if node["kind"] == "build" else node["kind"]
+            effort = _as_dict(settings.get("efforts")).get(seat, settings.get("effort"))
+            if effort:
+                node["effort"] = effort
+    checked = workflows.check(spec, task, resolved_repo)
     # If checks were missing, remove the temporary 'true' command so Stage blocks honestly until
     # the user gives a real test command!
     if not checks:
@@ -1712,9 +1661,11 @@ def _engineering_proposal(
             for n in checked["spec"]["nodes"]
         ]
     return {
-        "intent": "engineering",
+        "intent": "create" if creating else "engineering",
         "mutate_draft": True,
-        "mode": "engineering",
+        "mode": "custom" if creating else "engineering",
+        "needs_task": not bool(task),
+        "summary": "Engineering workflow with project checks and bounded execution.",
         "repo": resolved_repo,
         "spec": checked["spec"],
         "checked": checked,
@@ -1900,6 +1851,13 @@ def resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
 
     Zero provider calls are ever made here.
     """
+    try:
+        return _resolve(root, body)
+    except controls.Clarify as exc:
+        return {"intent": "clarify", "mutate_draft": False, "question": str(exc), "choices": []}
+
+
+def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     text = str(body.get("text") or "").strip()
     if not text:
         raise ArenaError("say what you want to do")
@@ -1949,7 +1907,9 @@ def resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         return _diagnostics_response(root, text, draft, models)
 
     # 4. Natural-language workflow creation.
-    if _CREATE_RE.search(text):
+    if _CREATE_RE.search(text) or re.search(
+        r"^ask\s+(?:\d+|two|three|four|five)\s+models?\b.*\bindependently\b", text, re.I
+    ):
         prior_task = str(draft.get("text") or "").strip()
         repo = str(draft.get("repo") or "").strip()
         return _create_workflow(root, text, repo, models, prior_task=prior_task)
@@ -1970,9 +1930,15 @@ def resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             re.IGNORECASE,
         )
     )
-    if _MODIFY_VERB_RE.search(text) and (
-        explicit_graph_edit
-        or (bool(existing_task) and has_existing_graph and not _ENGINEERING_RE.search(text))
+    control_edit = re.match(
+        r"^(?:please\s+)?(?:use|have|require|cap|limit|set|allow|budget|do not|don't|keep|"
+        r"skip|omit|never|at most|up to|no|without|zero)\b",
+        text,
+        re.I,
+    )
+    if (control_edit and has_existing_graph and (draft_spec or draft.get("proposal"))) or (
+        _MODIFY_VERB_RE.search(text)
+        and (explicit_graph_edit or (existing_task and not _ENGINEERING_RE.search(text)))
     ):
         lifted = draft_to_flow_spec(draft, models)
         if lifted is None or not lifted.get("nodes"):
@@ -2022,8 +1988,11 @@ def resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     raw_flow = draft.get("flow")
     flow_box: dict[str, Any] | None = raw_flow if isinstance(raw_flow, dict) else None
     repo = str(draft.get("repo") or "").strip()
-    if not flow_box and _ENGINEERING_RE.search(text):
-        return _engineering_proposal(root, text, repo, models)
+    if not flow_box and (
+        _ENGINEERING_RE.search(text)
+        or (repo and not _PURE_QUESTION_RE.search(text) and controls.parse(text, models).explicit)
+    ):
+        return _engineering_proposal(root, text, repo, models, settings=draft)
 
     # 8. Active saved/custom flow already open on stage: check for conflicting or ambiguous roles
     # BEFORE mutating the draft's objective if there is a conflict!
@@ -2045,6 +2014,13 @@ def resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
                 "conflicts": conflicts,
                 "ambiguous": ambiguous,
             }
+        if workflows.needs_repo(active_spec) and not ambiguous:
+            options = controls.parse(text, models)
+            if options.explicit:
+                edited = _modify_workflow({**active_spec, "task": text}, text, models)
+                edited["before_spec"] = active_spec
+                edited["diff"] = compute_graph_diff(active_spec, edited["spec"])
+                return edited
         return {
             "intent": "task",
             "mutate_draft": True,

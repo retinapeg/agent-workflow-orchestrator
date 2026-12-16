@@ -1266,6 +1266,7 @@ def test_the_planner_is_asked_once_to_settle_an_open_handoff_and_a_plan_that_can
     tight = contract_spec(contract, client_needs=["schema"])["nodes"][0]["script"][0]
     spec = contract_spec(contract, client_needs=[])
     spec["nodes"][0]["script"] = [loose, tight]
+    spec["limits"]["retries"] = 1  # this test explicitly permits the second attempt
     code, result = go(tmp_path, capsys, spec)
     assert (
         code == 0
@@ -1289,6 +1290,25 @@ def test_the_planner_is_asked_once_to_settle_an_open_handoff_and_a_plan_that_can
         "plan-1",
         "plan-1.again",
     ]  # no builder was started for a plan that cannot run
+
+    spec["limits"]["retries"] = 0
+    spec["nodes"][0]["script"].append(tight)
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 1 and "wait for each other in a circle" in result["reason"]
+    assert [e["agent"] for e in events(result) if e["kind"] == "agent_started"] == ["plan-1"]
+
+
+def test_independence_required_by_the_workflow_is_enforced_before_review(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+    spec = build_spec(repo, role="Follow the project conventions.")
+    spec["nodes"][3] = {"id": "review", "kind": "review", "model": "codex", "independent": True}
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 1 and "independent" in result["reason"] and not result["ok"]
+    started = [e for e in events(result) if e["kind"] == "agent_started"]
+    assert [e["agent"] for e in started] == ["plan-1", "b1.build-1"]
+    assert "Follow the project conventions." in started[-1]["system"]
 
 
 def test_a_part_whose_dependency_failed_is_never_started_and_the_rest_are_not_held_up(

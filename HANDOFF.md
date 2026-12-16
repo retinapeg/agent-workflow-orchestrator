@@ -26,10 +26,12 @@ configuration as trusted. Avoid other writers while applying a result.
 implementation at `8ceb07cb`. Commit `c60a3737` is the shared baseline. The recovered
 `e5d56dc0` snapshot is a separate historical branch. Keep their results separate.
 
-**Open issues reproduced on `8ceb07cb`.** “Test the swarm interface.” resolves to a task.
-Negated edits can remove a review or retry, and a requested three-call limit can stay at seven.
-See the [offline reproduction](docs/AUDIT.md#reproduced-on-the-review-target) before relying on
-the narrower examples below.
+**Engineering controls.** Local regression tests now cover the original
+[audit examples](docs/AUDIT.md#reproduced-on-the-review-target) for diagnostics, negated
+edits and call limits. Explicit planner, builder and reviewer choices, independent review,
+time, call, dollar, repair and provider retry limits are carried into the checked graph.
+Queue and worker startup recheck the destination and approved inputs. Unrecognised
+wording remains possible. Inspect the proposed graph, commands and limits before launch.
 
 **Implementation handoff.** Stage resolves intent locally before mutating a draft, blocks conflicting
 saved role instructions in both UI and backend, protects pending limits, supports independent

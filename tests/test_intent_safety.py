@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import threading
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -374,6 +376,7 @@ def test_all_five_usability_intents_and_paraphrases_make_zero_provider_calls(
         "challenge each other and reconcile.",
         "Build a three-researcher workflow where everyone reports independently "
         "before challenging peers.",
+        "Ask three models to investigate independently, exchange findings and agree on what to do.",
     ):
         created = intent.resolve(
             root,
@@ -464,6 +467,7 @@ def test_all_five_usability_intents_and_paraphrases_make_zero_provider_calls(
     # 5. Diagnostics (raw + paraphrase)
     for prompt in (
         "Test whether the swarm interface works.",
+        "Test the swarm interface.",
         "Check if our saved swarm workflow mode is working.",
     ):
         diag = intent.resolve(
@@ -490,6 +494,251 @@ def test_all_five_usability_intents_and_paraphrases_make_zero_provider_calls(
             and q_only["repo"] == ""
             and q_only.get("detached_repo") == rem_repo
         )
+
+
+def test_engineering_controls_survive_check_prepare_and_draft_edits(
+    api_server: tuple[str, Path], sample_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url, root = api_server
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("unexpected provider or probe")
+
+    monkeypatch.setattr(flow, "run_agent", forbidden)
+    monkeypatch.setattr(watch.registry, "refresh", forbidden)
+    checks = ["unit=python3 -m unittest", "extra=python3 app.py"]
+    monkeypatch.setattr(recipe, "_checks_for", lambda *args: (checks, "fixture"))
+    text = (
+        "Fix app.py. Use Claude for implementation and Codex for independent review. "
+        "Limit to 15 minutes, 4 calls and $2.50. Allow one repair and zero retries."
+    )
+    body = {
+        "text": text,
+        "models": ["codex:fixture", "claude:fixture"],
+        "draft": {"repo": str(sample_repo)},
+    }
+    code, decision = _http_post(f"{url}/api/intent", body)
+    assert code == 200 and decision["intent"] == "engineering"
+    code, checked = _http_post(f"{url}/api/flow/check", {"spec": decision["spec"]})
+    assert code == 200
+    request = {
+        **{k: checked[k] for k in ("spec", "revision", "repo_head")},
+        "mode": "flow",
+        "text": text,
+        "repo": str(sample_repo),
+    }
+    argv, log = launch.prepare(root, request)
+    saved = json.loads(log.with_suffix(".json").read_text())
+    assert str(log.with_suffix(".json")) in argv
+    assert saved == checked["spec"] == decision["spec"]
+    nodes = {n["kind"]: n for n in saved["nodes"]}
+    assert nodes["build"]["model"] == "claude:fixture"
+    assert nodes["review"]["model"] == "codex:fixture" and nodes["review"]["independent"]
+    assert [n["command"] for n in saved["nodes"] if n["kind"] == "check"] == [
+        "python3 -m unittest",
+        "python3 app.py",
+    ]
+    limits = saved["limits"]
+    assert (limits["minutes"], limits["calls"], Decimal(limits["usd"])) == (15, 4, Decimal("2.50"))
+    assert limits["cycles"] == 1 and limits["retries"] == 0
+    returns = [e for e in saved["edges"] if e["when"] == "fail"]
+    assert len(returns) == 3 and all(e["max"] == 1 for e in returns)
+    active = {
+        "text": text,
+        "repo": str(sample_repo),
+        "flow": {"mode": "engineering", "spec": saved},
+    }
+    for edit in ("Keep the objective. Do not remove the review.", "Do not remove the retry.", ""):
+        result = intent.resolve(
+            root, {**body, "text": edit + " Set the call limit to 3.", "draft": active}
+        )
+        assert result["intent"] == "modify"
+        assert result["spec"] == {**saved, "limits": {**limits, "calls": 3}}
+    change = "Set the budget to $1.50, time limit to 5 minutes and retries to two."
+    edited = intent.resolve(root, {**body, "text": change, "draft": active})
+    assert edited["spec"]["limits"] == {**limits, "minutes": 5, "usd": "1.50", "retries": 2}
+    assert edited["spec"]["nodes"] == saved["nodes"]
+    assert edited["spec"]["edges"] == saved["edges"]
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "Use Claude for implementation and Codex for review.",
+        "Require independent review.",
+        "Have Codex implement and Claude review.",
+        "Use codex:absent as the builder.",
+        "Use Codex for review. Do not review.",
+        "Use Codex as builder. Cap at 3 calls. Limit to 8 calls.",
+    ],
+)
+def test_impossible_or_contradictory_controls_preserve_the_draft(
+    tmp_path: Path, sample_repo: Path, words: str
+) -> None:
+    body = {
+        "text": "Fix app.py. " + words,
+        "draft": {"repo": str(sample_repo)},
+        "models": ["codex:fixture"],
+    }
+    result = intent.resolve(tmp_path, body)
+    assert result["intent"] == "clarify" and result["question"]
+    assert result["mutate_draft"] is False and "spec" not in result
+
+
+@pytest.mark.parametrize(
+    "prefix", ["Fix incorrect leap year detection.", "Create an engineering workflow."]
+)
+def test_create_and_engineering_obey_named_models_hours_review_and_no_repair(
+    sample_repo: Path, tmp_path: Path, prefix: str
+) -> None:
+    text = (
+        prefix + " Have claude:large implement and codex:small review. Don't skip review. "
+        "Up to two hours and six calls, no repairs. Allow two provider retries."
+    )
+    body = {
+        "text": text,
+        "draft": {"repo": str(sample_repo)},
+        "models": ["codex:small", "claude:tiny", "claude:large"],
+    }
+    result = intent.resolve(tmp_path, body)
+    assert result["intent"] == ("create" if prefix.startswith("Create") else "engineering")
+    spec = result["spec"]
+    nodes = {node["kind"]: node for node in spec["nodes"]}
+    assert nodes["build"]["model"] == "claude:large"
+    assert nodes["review"]["model"] == "codex:small"
+    assert "check" in nodes and not any(e["when"] == "fail" for e in spec["edges"])
+    assert {k: spec["limits"][k] for k in ("minutes", "calls", "retries")} == {
+        "minutes": 120,
+        "calls": 6,
+        "retries": 2,
+    }
+
+
+def test_all_engineering_entry_points_keep_explicit_assignments_and_limits(
+    tmp_path: Path, sample_repo: Path
+) -> None:
+    models = ["codex:fixture", "claude:fixture"]
+    text = (
+        "Add leap year support to the calendar. Use Claude Code to implement and Codex to review. "
+        "Cap at 0.5 hours and 3 total calls, $ 1.50 budget. Do not retry."
+    )
+    base = {"repo": str(sample_repo), "text": text, "models": models}
+    proposal = recipe.propose(tmp_path, {**base, "team": "solo"})
+    assert proposal["request"]["mode"] == "flow"
+    prepared = recipe.prepare_workflow(tmp_path, {**base, "name": "engineering"})
+    direct = intent.resolve(tmp_path, {**base, "draft": {"repo": str(sample_repo)}})
+    assert direct["intent"] == "engineering"
+    for spec in (prepared["spec"], direct["spec"], proposal["request"]["spec"]):
+        steps = {n["kind"]: n for n in spec["nodes"]}
+        assert spec["task"] == text
+        assert steps["build"]["model"] == "claude:fixture" and not steps["build"].get("models")
+        assert steps["review"]["model"] == "codex:fixture"
+        assert spec["limits"]["minutes"] == 30 and spec["limits"]["calls"] == 3
+        assert spec["limits"]["usd"] == "1.50" and spec["limits"]["retries"] == 0
+    for words in ("Use Claude only", "Do not use Codex to implement. Use Claude"):
+        only = intent.resolve(
+            tmp_path, {**base, "text": f"Fix app.py. {words}, with no review.", "draft": base}
+        )
+        assert only["intent"] == "engineering"
+        assert [n["model"] for n in only["spec"]["nodes"] if "model" in n] == ["claude:fixture"]
+
+
+def test_edits_preserve_the_objective_checks_and_disabled_repairs(
+    tmp_path: Path, sample_repo: Path
+) -> None:
+    models = ["codex:fixture", "claude:fixture"]
+    text = "Fix app.py. No review and no repairs."
+    draft: dict[str, Any] = {"repo": str(sample_repo)}
+    spec = intent.resolve(tmp_path, {"text": text, "models": models, "draft": draft})["spec"]
+    draft.update(text=text, flow={"mode": "engineering", "spec": spec})
+
+    def edit(words: str) -> dict[str, Any]:
+        response = intent.resolve(tmp_path, {"text": words, "models": models, "draft": draft})
+        assert response["intent"] == "modify" and response["diff"]["objective_preserved"]
+        assert response["spec"]["task"] == text
+        return response["spec"]
+
+    assert edit("Do not add review.") == spec
+    assert edit("At most 2 calls.")["limits"]["calls"] == 2
+    assert edit("No provider retries.")["limits"]["retries"] == 0
+    reviewed = edit("Add review.")
+    assert any(n["kind"] == "review" for n in reviewed["nodes"])
+    assert not any(e["when"] == "fail" for e in reviewed["edges"])
+    draft["flow"]["spec"] = reviewed
+    fixed = edit("Allow one repair.")
+    assert [e["max"] for e in fixed["edges"] if e["when"] == "fail"] == [1, 1]
+    draft["flow"]["spec"] = fixed
+    assert edit("Do not remove the retry.") == fixed
+    assert edit("Do not remove the review.") == fixed
+    assert not any(n["kind"] == "review" for n in edit("Skip review.")["nodes"])
+
+
+def test_seat_choices_and_limits_survive_the_form_and_queue(
+    tmp_path: Path, sample_repo: Path
+) -> None:
+    body = {
+        "repo": str(sample_repo),
+        "text": "Fix app.py.",
+        "models": ["codex:test", "claude:test"],
+        "agent": ["claude:test"],
+        "review": "codex:test",
+        "plan": "",
+        "efforts": {"b1": "medium", "review": "high"},
+        "limits": {"calls": 4, "minutes": 7, "retries": 0, "usd": "3.00"},
+        "protect": ["fixture.yaml"],
+    }
+    plan = recipe.propose(tmp_path, body)
+    item = jobs.add(tmp_path, plan["request"])
+    _, log = launch.prepare(tmp_path, item["body"])
+    saved = json.loads(log.with_suffix(".json").read_text())
+    assert saved == plan["spec"] and saved["protect"] == body["protect"]
+    assert all(saved["limits"][k] == v for k, v in body["limits"].items())
+    assert [(n["model"], n["effort"]) for n in saved["nodes"] if n.get("model")] == [
+        ("claude:test", "medium"),
+        ("codex:test", "high"),
+    ]
+    with pytest.raises(ArenaError, match="limit"):
+        recipe.propose(tmp_path, {**body, "text": "Fix app.py with at most 2 calls."})
+    with pytest.raises(ArenaError, match="limits"):
+        launch.prepare(tmp_path, {**body, "mode": "build"})
+
+
+def test_approved_graph_and_branch_are_pinned_through_worker_start(
+    tmp_path: Path, sample_repo: Path
+) -> None:
+    spec = {
+        "task": "Report the local value.",
+        "repo": str(sample_repo),
+        "nodes": [
+            {"id": "answer", "kind": "agent", "model": "scripted", "script": ["original"]},
+            {"id": "deliver", "kind": "deliver"},
+        ],
+        "edges": [{"from": "answer", "to": "deliver"}],
+    }
+    checked = workflows.check(spec)
+    request = {**checked, "mode": "flow", "text": spec["task"], "repo": str(sample_repo)}
+    argv, log = launch.prepare(tmp_path, request)
+    with pytest.raises(ArenaError, match="Stale"):
+        launch.prepare(tmp_path, {k: v for k, v in request.items() if k != "revision"})
+    queued = jobs.add(tmp_path, {"mode": "flow", "text": spec["task"], "spec": spec})["body"]
+    assert queued["repo_head"] == checked["repo_head"] and queued["revision"]
+    changed = json.loads(json.dumps(checked["spec"]))
+    changed["nodes"][0]["script"] = ["injected"]
+    for altered in (changed, {**checked["spec"], "sandbox_checks": False}):
+        with pytest.raises(ArenaError, match="Stale"):
+            launch.prepare(tmp_path, {**request, "spec": altered})
+    git(sample_repo, "checkout", "-qb", "other")
+    with pytest.raises(ArenaError, match="Stale|branch"):
+        launch.prepare(tmp_path, queued)
+    with pytest.raises(ArenaError, match="Stale|branch"):
+        launch.prepare(tmp_path, request)
+    for attempt in ("destination", "spec"):
+        if attempt == "spec":
+            git(sample_repo, "checkout", "-q", "main")
+            log.with_suffix(".json").write_text(json.dumps(changed))
+        refused = subprocess.run(argv, capture_output=True, check=False, text=True)
+        assert refused.returncode == 2 and "approved" in refused.stderr.lower()
+        assert not list(tmp_path.glob("*-flow-*"))
 
 
 def test_proposal_revision_binding_rejects_stale_starts_duplicate_starts_and_moved_repo(

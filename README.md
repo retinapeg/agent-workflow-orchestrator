@@ -111,6 +111,13 @@ Earlier runs without this evidence remain viewable. The application does not pus
 
 ## Workflows
 
+For example, try “Fix app.py. Use Claude for implementation and Codex for independent
+review. Allow one repair and zero retries. Limit to 15 minutes and 4 calls.” Confirm
+the chosen models, checks and limits in the proposal. A repair sends rejected work back
+to the builder. A retry repeats a failed provider call or an unusable verdict or plan.
+Both consume call slots. A dollar ceiling requires known prices and stops new dispatches
+once reached. An in-flight call can exceed it.
+
 `team flow FILE.json` runs a graph of steps as one run. The steps are `plan`, `agent`, `swarm`,
 `build`, `check`, `review`, `verify`, `merge`, `deliver` and `summary`; each has its own model,
 effort and instructions. `check`, `review` and `verify` are gates: an edge out of one says

@@ -1,0 +1,282 @@
+"""Explicit engineering choices shared by new proposals and edits. No model calls."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Any
+
+from .build import WRITERS
+from .errors import ArenaError
+from .workflow import LIMIT_RANGES, _limits
+
+
+class Clarify(ArenaError):
+    """No unambiguous workflow can honour the requested controls."""
+
+
+_NUMBERS = {
+    "zero": 0,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "no": 0,
+    "none": 0,
+    "once": 1,
+    "twice": 2,
+    "single": 1,
+}
+_NUMBER = r"(?:-?\d+(?:\.\d+)?|" + "|".join(_NUMBERS) + ")"
+_PROVIDER = r"(?:claude|codex|gemini|anthropic|openai)(?::[\w.+-]*[\w-])?"
+_ROLES = {
+    "build": r"(?:implementation|implement(?:er|ing|s)?|build(?:er|ing|s)?|coding|writer)",
+    "review": r"(?:review(?:er|ing|s)?|verification|verify|verifier|judge)",
+    "plan": r"(?:plan(?:ner|ning|s)?)",
+}
+_UNITS = {
+    "calls": r"(?:(?:total|agent|model|provider|api)\s+)*calls?",
+    "minutes": r"(?:minutes?|mins?)",
+    "hours": r"(?:hours?|hrs?)",
+    "retries": r"(?:(?:agent|provider|model)\s+)?retr(?:y|ies)",
+    "repairs": r"repairs?(?:\s+(?:attempts?|rounds?))?",
+    "cycles": r"cycles?",
+    "rounds": r"rounds?",
+}
+_NEGATED_EDIT = re.compile(
+    r"\b(?:do\s+not|don't|never|must\s+not|cannot)\s+"
+    r"(?:remove|drop|delete|disable|eliminate|clear|skip|omit|add|insert|change|replace)\b"
+)
+
+
+def edit_text(text: str) -> str:
+    return _NEGATED_EDIT.sub("", text.lower().replace("’", "'"))
+
+
+def _one(values: set[Any], name: str) -> Any:
+    if len(values) > 1:
+        raise Clarify(f"Which {name} should I use? The request gives conflicting choices.")
+    return next(iter(values), None)
+
+
+@dataclass
+class Controls:
+    roles: dict[str, str] = field(default_factory=dict)
+    limits: dict[str, Any] = field(default_factory=dict)
+    repairs: int | None = None
+    review: bool | None = None
+    plan: bool | None = None
+    independent: bool = False
+    restricted: list[str] | None = None
+
+    @property
+    def explicit(self) -> bool:
+        return self != Controls()
+
+    def include_settings(self, settings: dict[str, Any], models: list[str]) -> None:
+        """An explicit seat or limit in a form must also survive a text-based proposal."""
+        for role, key in (("build", "agent"), ("plan", "plan"), ("review", "review")):
+            if key not in settings or settings[key] is None:
+                continue
+            raw = settings[key]
+            values = raw if isinstance(raw, list) else str(raw).replace(",", " ").split()
+            if not values and role == "build":
+                continue
+            if len(values) > 1:
+                raise Clarify(f"Which single {role} model should I use for this workflow?")
+            name = values[0] if values else ""
+            if role != "build" and getattr(self, role) not in (None, bool(name)):
+                raise Clarify(f"The selected role and request differ. Should I include {role}?")
+            if name and (name not in models or self.roles.get(role, name) != name):
+                raise Clarify(
+                    f"The {role} selection is unavailable or conflicts. Which model should I use?"
+                )
+            if name:
+                self.roles[role] = name
+            if role != "build":
+                setattr(self, role, bool(name))
+        limits = settings.get("limits", {})
+        if not isinstance(limits, dict):
+            raise Clarify("Which workflow limits should I use?")
+        _, checked = _limits(limits)
+        for key in limits:
+            value = checked.get(key)
+            if value is None:
+                continue
+            if key in self.limits and str(value) != str(self.limits[key]):
+                raise Clarify(f"Which limit on {key} should I use?")
+            self.limits[key] = value
+
+    def apply_roles(self, nodes: list[dict[str, Any]], models: list[str]) -> None:
+        """An explicit role replaces all per-take and later model overrides for that role."""
+        for node in nodes:
+            role = node["kind"]
+            selected = self.roles.get(role)
+            if (
+                self.restricted
+                and node.get("model")
+                and any(m not in self.restricted for m in [node["model"], *node.get("models", [])])
+            ):
+                selected = selected or self.restricted[0]
+            if selected:
+                node["model"] = selected
+                node.pop("models", None)
+                if node.get("escalate"):
+                    node["escalate"] = [
+                        {"after": rule["after"], "effort": rule["effort"]}
+                        for rule in node["escalate"]
+                        if rule.get("effort")
+                    ]
+                    if not node["escalate"]:
+                        node.pop("escalate")
+        writers = {
+            name.split(":")[0]
+            for node in nodes
+            if node["kind"] == "build" or node.get("access") == "write"
+            for name in (node.get("models") or [node["model"]])[: node.get("takes", 1)]
+        }
+        for node in nodes:
+            if node["kind"] != "review":
+                continue
+            if self.independent:
+                node["independent"] = True
+            if node.get("independent") and node["model"].split(":")[0] in writers:
+                other = next((m for m in models if m.split(":")[0] not in writers), None)
+                if not other or "review" in self.roles:
+                    raise Clarify(
+                        "Independent review needs another provider. Which reviewer can I use?"
+                    )
+                node["model"] = other
+
+
+def parse(text: str, models: list[str]) -> Controls:
+    """Parse explicit units and role assignments, keeping provider retries separate from repairs."""
+    low = text.lower().replace("’", "'").replace("claude code", "claude")
+    choices = Controls()
+    for key, unit in _UNITS.items():
+        amounts = re.findall(rf"(?<![\w.-])({_NUMBER})[\s-]*{unit}\b", low)
+        amounts += re.findall(
+            rf"\b{unit}(?:\s+(?:cap|limit|budget))?\s*(?:to|of|at|=|:|is)\s*({_NUMBER})\b", low
+        )
+        if key == "retries":
+            amounts += re.findall(r"\bretry\s+(once|twice)\b", low)
+            if re.search(r"\b(?:do not|don't|never)\s+retry\b", low):
+                amounts.append("0")
+        if not amounts:
+            continue
+        value = _one({Decimal(str(_NUMBERS.get(a, a))) for a in amounts}, key)
+        if key == "hours":
+            key, value = "minutes", 60 * value
+        if value != int(value):
+            raise Clarify(f"What whole number of {key} should I use?")
+        n = int(value)
+        if key == "repairs":
+            if not 0 <= n <= LIMIT_RANGES["rounds"][1]:
+                raise Clarify("How many repairs should I allow, from 0 to 50?")
+            choices.repairs = n
+            continue
+        lo, hi = LIMIT_RANGES[key]
+        if not lo <= n <= hi:
+            raise Clarify(f"What limit on {key} should I use, from {lo} to {hi}?")
+        if key in choices.limits and choices.limits[key] != n:
+            raise Clarify("What total time limit should I use in minutes?")
+        choices.limits[key] = n
+    dollars = re.findall(r"(?:\$|\busd)\s*(-?(?:\d+\.?\d*|\.\d+))", low)
+    dollars += re.findall(r"(?<![\w.])(-?\d+(?:\.\d+)?)\s*(?:usd|dollars?)\b", low)
+    budget = _one({Decimal(amount) for amount in dollars}, "dollar budget")
+    if budget is not None:
+        if budget <= 0:
+            raise Clarify(
+                "A zero or negative dollar budget prevents dispatch. Keep this as a preview?"
+            )
+        choices.limits["usd"] = str(budget)
+
+    def matches(model: str, name: str) -> bool:
+        return name in (model.lower(), model.partition(":")[0].lower())
+
+    exclude = rf"\b(?:(?:do not|don't|never)\s+use|without|no|avoid)\s+({_PROVIDER})\b"
+    blocked = re.findall(exclude, low)
+    low = re.sub(exclude, "", low)
+    only = _one(
+        set(
+            re.findall(rf"\bonly\s+({_PROVIDER})\b", low)
+            + re.findall(rf"\b({_PROVIDER})\s+only\b", low)
+        ),
+        "provider",
+    )
+    if blocked or only:
+        models = [
+            m
+            for m in models
+            if (not only or matches(m, only)) and not any(matches(m, name) for name in blocked)
+        ]
+        if not models:
+            raise Clarify(
+                "No selected model meets the provider restrictions. Which model can I use?"
+            )
+        choices.restricted = models
+    qualifier = r"(?:(?:an?|the|independent|independently|code|primary|final)\s+)*"
+    for role, names in _ROLES.items():
+        chosen = re.findall(
+            rf"\b({_PROVIDER})\s+(?:(?:to|for|as|will|should|must|does|handles)\s+)?"
+            rf"{qualifier}{names}\b",
+            low,
+        )
+        chosen += re.findall(rf"\b{names}\s*(?:(?:by|with|using|to|is|=|:)\s*)({_PROVIDER})\b", low)
+        if role == "build":
+            chosen += re.findall(
+                rf"\b(?:use|using)\s+(?:only\s+)?({_PROVIDER})(?:\s+only)?(?=\s*[,;.!?]|\s*$)", low
+            )
+        if not chosen:
+            continue
+        requested = _one(set(chosen), role)
+        selected = next((m for m in models if matches(m, requested)), None)
+        if not selected or (role == "build" and selected.partition(":")[0] not in WRITERS):
+            raise Clarify(
+                f"{requested} is unavailable for {role}. Which available model should I use?"
+            )
+        choices.roles[role] = selected
+
+    choices.independent = bool(
+        re.search(
+            r"\b(?:independent(?:ly)?\s+(?:code\s+)?review|review\w*\s+independently|"
+            r"(?:another|different|separate)\s+provider\s+(?:to|for)\s+review)",
+            low,
+        )
+    )
+    edits = edit_text(low)
+    for role in ("review", "plan"):
+        name = r"(?:code\s+)?review(?:er)?" if role == "review" else r"plan(?:ner|ning)?"
+        negative = re.search(
+            rf"\b(?:no|without|skip|omit|remove|disable|do not|don't|never)\s+"
+            rf"(?:the\s+|a\s+)?{name}\b",
+            edits,
+        )
+        required = (
+            role in choices.roles
+            or (role == "review" and choices.independent)
+            or re.search(
+                rf"\b(?:require|include|add|keep|must)\s+(?:(?:an?|the|independent)\s+)*{name}\b",
+                edits,
+            )
+            or re.search(
+                rf"\b(?:do not|don't|never)\s+(?:skip|omit)\s+(?:the\s+)?{name}\b",
+                low,
+            )
+        )
+        if negative and required:
+            raise Clarify(
+                f"Should this workflow include {role}? The request both requires and excludes it."
+            )
+        if negative or required:
+            setattr(choices, role, bool(required))
+    return choices

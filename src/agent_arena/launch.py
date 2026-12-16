@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .agents import PROVIDERS
-from .build import EFFORTS, parse_agent, parse_agents, parse_efforts
+from .build import EFFORTS, approval, parse_agent, parse_agents, parse_efforts
 from .errors import ArenaError
 from .events import being_written
 from .runs import EVENTS_FILE
@@ -157,6 +157,11 @@ def command(root: Path, body: dict[str, Any], request: Path) -> list[str]:
             parse_check(check)
             argv += ["--check", check]
     else:
+        if any(
+            k in body
+            for k in ("limits", "calls", "max_calls", "minutes", "usd", "retries", "cycles")
+        ):
+            raise ArenaError("Build limits require a checked engineering workflow.")
         repo = Path(_text(body, "repo")).expanduser()
         if not _text(body, "repo") or not repo.is_dir():
             raise ArenaError(f"repository folder not found: {_text(body, 'repo') or '(empty)'}")
@@ -205,8 +210,7 @@ def build_settings(body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def check(root: Path, body: dict[str, Any]) -> str:
-    """Raise ArenaError unless this request could be started. Returns its text."""
+def _validated(root: Path, body: dict[str, Any], request: Path) -> tuple[list[str], dict[str, Any]]:
     text = _text(body, "text")
     if not text:
         raise ArenaError("say what the agents should do")
@@ -214,23 +218,32 @@ def check(root: Path, body: dict[str, Any]) -> str:
         raise ArenaError("that request is too long")
     from . import intent
 
-    intent.verify_bound_request(body)
-    command(root, body, root / INBOX / "request.md")
-    return text
+    return command(root, body, request), intent.verify_bound_request(body)
+
+
+def check(root: Path, body: dict[str, Any]) -> str:
+    """Raise ArenaError unless this request could be started. Returns its text."""
+    _, validated = _validated(root, body, root / INBOX / "request.md")
+    return str(validated["text"])
 
 
 def prepare(root: Path, body: dict[str, Any]) -> tuple[list[str], Path]:
     """Check the request and write its text down. Returns its command and its launch log."""
-    text = check(root, body)  # validate before anything is written
     inbox = root / INBOX
-    inbox.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     request = inbox / f"{stamp}.md"
+    argv, validated = _validated(root, body, request)
+    text = str(validated["text"])
+    spec = flow_spec(body) if body.get("mode") == "flow" else None
+    if spec or body.get("mode") == "build":
+        digest = approval(spec or text, validated["repo_head"], validated["destination"])
+        argv += ["--approved", digest]
+    inbox.mkdir(parents=True, exist_ok=True)
     request.write_text(text + "\n", encoding="utf-8")
-    if body.get("mode") == "flow":
-        workflow = json.dumps(flow_spec(body), indent=1) + "\n"
+    if spec:
+        workflow = json.dumps(spec, indent=1) + "\n"
         request.with_suffix(".json").write_text(workflow, encoding="utf-8")
-    return command(root, body, request), inbox / f"{stamp}.log"
+    return argv, inbox / f"{stamp}.log"
 
 
 def spawn(argv: list[str], log_path: Path) -> subprocess.Popen[bytes]:

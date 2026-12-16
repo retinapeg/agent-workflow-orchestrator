@@ -166,6 +166,11 @@ def recorded(folder: Path) -> Delivery:
                     raise missing
             elif not approved((lane, name), gate["visit"]):
                 raise missing
+            if (
+                node.get("independent")
+                and last.get("independent", {}).get(f"{lane}.{name}") is not True
+            ):
+                raise missing
     elif start.get("mode") == "build":
         label = branch.removeprefix(first_branch).lstrip("-")
         prefix = label + "." if label else ""

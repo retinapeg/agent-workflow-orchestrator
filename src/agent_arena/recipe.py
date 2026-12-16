@@ -26,7 +26,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from . import catalog, launch, projects, registry, workflows
+from . import catalog, controls, launch, projects, registry, workflows
 from .build import WRITERS, BuildJob, parse_agent, preflight
 from .errors import ArenaError
 from .swarm import parse_check
@@ -208,7 +208,15 @@ def prepare_workflow(root: Path, body: dict[str, Any]) -> dict[str, Any]:
                 raise ArenaError("give this project a check written as name=command")
             for line in checks:
                 parse_check(line)
-        spec = workflows.fill(spec, workflows.roles(_models(body)), checks)
+        models = _models(body)
+        spec = workflows.fill(spec, workflows.roles(models), checks)
+        text = str(body.get("text") or "")
+        if workflows.needs_repo(spec) and controls.parse(text, models).explicit:
+            from . import intent
+
+            spec = intent._modify_workflow({**spec, "task": text, "repo": repo}, text, models)[
+                "spec"
+            ]
     return workflows.check(
         spec,
         str(body.get("text") or ""),
@@ -393,6 +401,8 @@ def _answer(body: dict[str, Any], text: str, models: list[str]) -> dict[str, Any
 
 def propose(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     """The workflow that fits this request, ready to start or to adjust."""
+    from . import intent
+
     text = str(body.get("text") or "").strip()
     models = _models(body)
     if not models:
@@ -400,12 +410,25 @@ def propose(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             "No model is ready on this Mac. Install and sign in to Claude Code or Codex first."
         )
     with_repo = bool(str(body.get("repo") or "").strip())
+    if with_repo and (body.get("limits") or controls.parse(text, models).explicit):
+        decision = intent._engineering_proposal(root, text, body["repo"], models, settings=body)
+        spec, checked = decision["spec"], decision["checked"]
+        problems = decision["prerequisites"][:]
+        if checked.get("budget_issue"):
+            problems.append(checked["budget_issue"])
+        return {
+            **checked,
+            "request": {"mode": "flow", "text": text, "repo": decision["repo"], "spec": spec},
+            "kind": "flow",
+            "models": models,
+            "calls": spec["limits"]["calls"],
+            "problems": problems,
+            "ready": bool(text) and not problems,
+        }
     plan = _build(root, body, text, models) if with_repo else _answer(body, text, models)
     effort = str(body.get("effort") or "")
     if effort:
         plan["request"]["effort"] = effort
-    from . import intent
-
     repo_str = str(plan.get("repo") or plan["request"].get("repo") or "")
     head = intent.repo_head_of(repo_str) if repo_str else ""
     rev = intent.proposal_revision(plan["request"], head)

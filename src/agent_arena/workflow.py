@@ -73,10 +73,20 @@ OPTIONS: dict[str, frozenset[str]] = {
         }
     ),
     "build": frozenset(
-        {"model", "effort", "instructions", "timeout", "escalate", "takes", "models", "split"}
+        {
+            "model",
+            "effort",
+            "instructions",
+            "role",
+            "timeout",
+            "escalate",
+            "takes",
+            "models",
+            "split",
+        }
     ),
     "check": frozenset({"command", "timeout"}),
-    "review": frozenset(_COMMON | {"escalate"}),
+    "review": frozenset(_COMMON | {"escalate", "independent"}),
     "verify": frozenset(_COMMON | {"escalate", "access", "command"}),
     "merge": frozenset(),
     "deliver": frozenset(),
@@ -120,6 +130,7 @@ class Node:
     effort: str | None = None
     instructions: str = ""
     role: str = ""
+    independent: bool = False  # the reviewer must not have built any of this work
     timeout: int = 0  # seconds for one go; 0 means the usual for its kind
     access: str = "read"  # agent, verify
     takes: int = 1  # build
@@ -267,6 +278,10 @@ def _node(raw: object) -> tuple[Node, dict[str, Any]]:
     out: dict[str, Any] = {"id": node_id, "kind": kind}
     fields: dict[str, Any] = {}
 
+    if "independent" in raw:
+        if type(raw["independent"]) is not bool:
+            raise ArenaError(f"{where}: independent must be true or false")
+        fields["independent"] = out["independent"] = raw["independent"]
     if raw.get("model"):
         allowed = WRITERS if kind == "build" else PROVIDERS
         fields["model"] = parse_agent(_words(raw["model"], f"{where}: model"), where, allowed)

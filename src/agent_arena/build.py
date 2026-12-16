@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -272,6 +273,12 @@ def destination(repo: Path) -> dict[str, str]:
         "ref": git(repo, "symbolic-ref", "-q", "HEAD", check=False).strip(),
         "checkout": f"{folder.st_dev}:{folder.st_ino}",
     }
+
+
+def approval(content: object, base: str, target: dict[str, str] | None) -> str:
+    """Pin the file a queued or detached worker actually reads and its destination."""
+    stamp = json.dumps([content, base, target], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(stamp.encode()).hexdigest()
 
 
 def changed_paths(worktree: Path) -> list[str]:
@@ -639,6 +646,7 @@ def run_build(
     *,
     listener: Listener | None = None,
     prices: PriceTable | None = None,
+    approved: str | None = None,
 ) -> BuildResult:
     """Run the job. With several builders, each works in its own worktree and branch at once.
 
@@ -648,6 +656,8 @@ def run_build(
     repo = Path(git(job.repo, "rev-parse", "--show-toplevel").strip())
     base = git(repo, "rev-parse", "HEAD").strip()
     target = destination(repo)
+    if approved is not None and approval(job.task.strip(), base, target) != approved:
+        raise ArenaError("The approved task or destination changed. Validate again.")
     if len({check.name for check in job.checks}) != len(job.checks):
         raise ArenaError("Each check needs a distinct name.")
     run_dir = new_run_dir(run_root, "build")
@@ -1128,6 +1138,7 @@ def read_task(value: str, base: Path | None = None) -> str:
 
 
 def add_build_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--approved", help=argparse.SUPPRESS)
     parser.add_argument("task", help="what to do, or a path to a file describing it")
     parser.add_argument("--repo", default=".", help="the Git repository to work in")
     parser.add_argument(
@@ -1279,6 +1290,7 @@ def run(args: argparse.Namespace, out: TextIO | None = None) -> int:
         Path(args.out) if args.out else DEFAULT_RUN_ROOT,
         listener=listener,
         prices=load_prices(args.pricing),
+        approved=args.approved,
     )
     if args.json:
         print(json.dumps(as_json(result), indent=2), file=stream)

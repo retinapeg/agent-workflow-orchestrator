@@ -265,6 +265,11 @@ async function propose() {
         )
       : await api("/api/propose", proposeBody(draft));
     if (mine !== proposing || draft !== S.draft) return;
+    if (!flow && proposal.request?.mode === "flow") {
+      draft.checking = false;
+      editFlow(proposal.request.spec, "engineering", "", { builtin: true });
+      return;
+    }
     draft.proposal = proposal;
     draft.error = "";
     draft.checking = false;
@@ -2166,11 +2171,17 @@ async function submit() {
       text,
       room: currentRoom,
       selected_run: currentRoom.kind === "run" ? currentRoom.name : "",
-      models: readyModels(),
+      models: draftSnap?.models?.length ? draftSnap.models : readyModels(),
       draft: draftSnap ? {
         text: draftSnap.text,
         repo: draftSnap.repo,
         repo_explicit: Boolean(draftSnap.repoExplicit),
+        checks: draftSnap.checks,
+        agent: draftSnap.agent,
+        plan: draftSnap.plan,
+        review: draftSnap.review,
+        effort: draftSnap.effort,
+        efforts: draftSnap.efforts,
         flow: draftSnap.flow ? {
           spec: draftSnap.flow.spec,
           mode: draftSnap.flow.mode,

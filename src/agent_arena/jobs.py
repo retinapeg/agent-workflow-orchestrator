@@ -126,6 +126,10 @@ def snapshot(root: Path, history: History | None = None) -> dict[str, Any]:
 def add(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     """Line a run up. It is checked now, with the same rules as starting it at once."""
     text = launch.check(root, body)
+    if body.get("mode") in ("flow", "build") and "revision" not in body:
+        from .intent import bind_proposal
+
+        body = bind_proposal({"request": body})["request"]
     item = {
         "id": secrets.token_hex(4),
         "mode": str(body.get("mode")),
