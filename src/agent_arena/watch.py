@@ -6,7 +6,7 @@ time without affecting a run or the queue.
 
     GET  /                          the stage: the application's screen
     GET  /stage/<file>              the files the stage is made of
-    GET  /classic                   the earlier page, kept while the stage takes over its jobs
+    GET  /classic                   compatibility alias serving the stage screen
     GET  /api/version               backend revision and source hash captured at server startup
     GET  /api/context?repo=         shareable records, newest first
     POST /api/workflows/prepare     fill a template or open a checked, saved workflow
@@ -96,15 +96,11 @@ STAGE_FILES = {
     "composer.mjs": _SCRIPT,
     "graph.mjs": _SCRIPT,
     "layout.mjs": _SCRIPT,
+    "panels.mjs": _SCRIPT,
     "people.mjs": _SCRIPT,
     "view.mjs": _SCRIPT,
 }
-# The earlier page is one file with its script inline. The stage is separate files, so its
-# scripts may come only from this server and nothing inline can run.
-PAGE_POLICY = (
-    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-    "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-)
+# Scripts come only from this server and no inline script can run.
 STAGE_POLICY = (
     "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; "
@@ -338,10 +334,6 @@ def reveal(path: Path) -> None:
     )
 
 
-def _page() -> bytes:
-    return resources.files("agent_arena").joinpath("watch.html").read_bytes()
-
-
 def stage_file(name: str) -> tuple[bytes, str]:
     """One of the stage's own files and its type. Read each time, so an edit shows on reload."""
     if name not in STAGE_FILES:
@@ -451,7 +443,7 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
             return
 
         def _send(
-            self, status: int, body: bytes, content_type: str, policy: str = PAGE_POLICY
+            self, status: int, body: bytes, content_type: str, policy: str = STAGE_POLICY
         ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
@@ -489,9 +481,10 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
             query = parse_qs(url.query)
             run_name = query.get("run", [""])[0]
             try:
-                if url.path == "/classic":
-                    self._send(HTTPStatus.OK, _page(), "text/html; charset=utf-8")
-                elif url.path in ("/", "/stage") or url.path.startswith("/stage/"):
+                if url.path in ("/", "/stage", "/classic"):
+                    body_bytes, kind = stage_file("index.html")
+                    self._send(HTTPStatus.OK, body_bytes, kind, STAGE_POLICY)
+                elif url.path.startswith("/stage/"):
                     try:
                         body_bytes, kind = stage_file(url.path[7:] or "index.html")
                     except ArenaError:

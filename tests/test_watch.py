@@ -548,8 +548,17 @@ def test_the_stage_is_served_as_its_own_files_and_nothing_else(server: str) -> N
         assert status == 200 and kind == expected and body.strip(), name
     for odd in ("/stage/watch.py", "/stage/../watch.py", "/stage/%2e%2e/cli.py", "/stage/nope.mjs"):
         assert fetch(odd)[0] == 404, odd
-    status, _, policy, page = fetch("/classic")  # the earlier page, with the policy it needs
-    assert status == 200 and "script-src 'unsafe-inline'" in policy and "<script>" in page
+    status, kind, compat_policy, compat_page = fetch("/classic")
+    assert status == 200 and kind.startswith("text/html") and compat_page == page
+    assert (
+        "script-src 'self'" in compat_policy
+        and "'unsafe-inline'" not in compat_policy.split(";")[1]
+    )
+    assert (
+        "<script>" not in compat_page
+        and 'from "./panels.mjs"' in fetch("/stage/app.mjs")[3]
+        and fetch("/stage/panels.mjs")[0] == 200
+    )
 
 
 def test_accept_moves_a_project_forward_only_when_that_is_all_it_takes(

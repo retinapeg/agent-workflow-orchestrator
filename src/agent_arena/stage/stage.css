@@ -603,6 +603,33 @@ button.st-loop:hover { color: var(--st-fg); box-shadow: inset 0 0 0 0.5px var(--
 .st-icard-list { margin: 0; padding-left: 16px; color: var(--st-fg2); font-size: 11.5px; display: grid; gap: 2px; }
 .st-icard .st-prow { padding-top: 4px; margin-top: 0; }
 .st-btn.is-warn { background: var(--st-warm-soft); color: var(--st-warm-tx); font-weight: 600; }
+.st-qbar { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; font-size: 12px; }
+.st-qlist { display: grid; gap: 6px; }
+.st-qrow { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 12px; border-radius: 10px; background: var(--st-obj); box-shadow: inset 0 0 0 0.5px var(--st-line); }
+.st-qmain { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.st-qmain b { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.st-qmain small { font-size: 11px; color: var(--st-fg2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.st-qacts { display: flex; align-items: center; gap: 5px; flex: none; font-size: 11.5px; }
+.st-utiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(136px, 1fr)); gap: 8px; margin-bottom: 12px; }
+.st-utile { padding: 10px 12px; border-radius: 10px; background: var(--st-obj); box-shadow: inset 0 0 0 0.5px var(--st-line); display: flex; flex-direction: column; gap: 2px; }
+.st-utile b { font-size: 20px; line-height: 24px; font-variant-numeric: tabular-nums; }
+.st-utile small { font-size: 10.5px; color: var(--st-fg2); }
+.st-ucharts { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 10px; }
+.st-ucard { padding: 12px 14px; border-radius: 10px; background: var(--st-obj); box-shadow: inset 0 0 0 0.5px var(--st-line); display: flex; flex-direction: column; gap: 4px; }
+.st-uchart { width: 100%; height: auto; margin-top: 6px; overflow: visible; }
+.st-ch-grid { stroke: var(--st-line2); stroke-width: 0.75; }
+.st-ch-axis { stroke: var(--st-fg3); stroke-width: 1; }
+.st-ch-tick { fill: var(--st-fg2); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.st-ch-val { fill: var(--st-fg); font-size: 10.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.st-ch-col { fill: var(--st-accent); opacity: 0.86; }
+.st-ch-col:hover { opacity: 1; }
+.st-utable { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
+.st-utable th, .st-utable td { text-align: left; padding: 5px 8px; border-top: 0.5px solid var(--st-line); }
+.st-utable thead th { border-top: 0; color: var(--st-fg2); font-weight: 600; font-size: 11px; }
+.st-utable .is-num { text-align: right; font-variant-numeric: tabular-nums; }
+.st-term-cmds { margin-top: 14px; padding: 10px 12px; border-radius: 10px; background: var(--st-obj); }
+.st-cmdrow { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; }
+.st-cmdrow code { flex: 1; padding: 5px 8px; border-radius: 6px; background: var(--st-bg); font: 11px/16px ui-monospace, Menlo, monospace; overflow-wrap: anywhere; }
 @media (max-width: 985px) {
   .st.has-ins .st-dock { flex-wrap: wrap; }
   .st.has-ins .st-saywrap { flex-basis: 100%; order: -1; }

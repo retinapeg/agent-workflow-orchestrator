@@ -4,6 +4,7 @@
 // that is drawn calls a route that exists.
 
 import { contextUsage, createRun, draftRun, feedAll, flatNodes, graphOf, transcript } from "./graph.mjs";
+import { queueSheetHTML, summarizeQueue, terminalDiffHTML, usageSheetHTML } from "./panels.mjs";
 import { EFFORTS, effortName, money, person, plural, seconds } from "./people.mjs";
 import { ICON, Stage, avatar, esc } from "./view.mjs";
 import {
@@ -30,6 +31,9 @@ const HEADERS = { "Content-Type": "application/json", "X-Team-Watch": "1" };
 
 const S = {
   runs: [],
+  queue: { held: false, worker: false, items: [] },
+  usageDays: 30,
+  activeSheet: "",
   projects: [],
   models: [],
   providers: [],
@@ -401,7 +405,41 @@ async function start() {
   draw();
 }
 
-// ---------------------------------------------------------------- an open run
+async function enqueue() {
+  if (S.room.kind !== "draft") return;
+  const draft = S.draft;
+  if (draft.pendingLimits?.dirty) {
+    hint("Apply or discard your pending Limits edits (or press Validate) before queueing.", true);
+    return;
+  }
+  if ($("input").value.trim()) {
+    hint("Press Return to update the proposal before queueing.", true);
+    return;
+  }
+  const proposal = draft.proposal;
+  if (!proposal?.ready || draft.checking || draft.error || S.busy) return;
+  const rev = proposal.revision || "";
+  const requestBody = {
+    ...proposal.request,
+    ...(rev ? { revision: rev } : {}),
+    ...(proposal.repo_head ? { repo_head: proposal.repo_head } : {}),
+  };
+  S.busy = "queue";
+  draw();
+  try {
+    S.queue = await api("/api/queue", { action: "add", request: requestBody });
+    if (draft.repo) keep("repo", draft.repo);
+    draft.text = "";
+    if (draft.flow?.spec) draft.flow.spec.task = "";
+    S.intentCard = null;
+    propose();
+    showQueue();
+  } catch (error) {
+    hint(error.message, true);
+  }
+  S.busy = "";
+  draw();
+}
 
 function openRun(name) {
   S.room = { kind: "run", name };
@@ -499,8 +537,11 @@ async function loadChange(name, branch = "") {
 
 async function refreshRuns() {
   try {
-    const data = await api("/api/runs");
+    const [data, queue] = await Promise.all([api("/api/runs"), api("/api/queue")]);
     S.runs = data.runs || [];
+    S.queue = queue || { held: false, worker: false, items: [] };
+    if (S.activeSheet === "queue" && $("sheet").firstChild) showQueue(false);
+    else if (S.activeSheet === "usage" && $("sheet").firstChild) showUsage(S.usageDays, false);
   } catch {
     /* the server is restarting; the next tick tries again */
   }
@@ -658,9 +699,24 @@ async function workflowPicker(anchor) {
   try {
     await loadCatalog();
     if (S.room.kind !== "draft") return;
-    const rows = S.workflows.map((item) => `<button class="st-opt" data-do="load" data-name="${esc(item.name)}"><span><b>${esc(item.title)}</b><small>${item.builtin ? esc(item.about) : `Saved · ${plural(item.steps, "step")}`}</small></span></button>`).join("");
+    const rows = S.workflows
+      .map((item) => {
+        const del = !item.builtin ? `<span class="st-x" data-do="remove-saved" data-name="${esc(item.name)}" title="Delete saved workflow" role="button" aria-label="Delete ${esc(item.name)}">${ICON.x}</span>` : "";
+        return `<div class="st-wrow" style="margin-bottom:2px"><button class="st-opt" style="flex:1" data-do="load" data-name="${esc(item.name)}"><span><b>${esc(item.title)}</b><small>${item.builtin ? esc(item.about) : `Saved · ${plural(item.steps, "step")}`}</small></span></button>${del}</div>`;
+      })
+      .join("");
     popover(anchor, `<h4>Open workflow</h4>${rows}`, {
       load: ({ name }) => S.workflows.find((entry) => entry.name === name)?.builtin ? chooseMode(name) : prepareFlow(name),
+      "remove-saved": ({ name }) => {
+        api("/api/workflows", { action: "remove", name })
+          .then((res) => {
+            S.workflows = res.workflows;
+            closePop();
+            workflowPicker(anchor);
+          })
+          .catch((err) => hint(err.message, true));
+        return "stay";
+      },
     }, true);
   } catch (error) {
     hint(error.message, true);
@@ -1030,6 +1086,10 @@ function paintBar(graph) {
   const read = $("read");
   const actions = $("actions");
   $("lead").innerHTML = S.strip ? "" : `<button class="st-ib${S.hist.open ? " is-on" : ""}" data-do="history" title="History" aria-label="History">${ICON.clock}</button><button class="st-ib" data-do="new" title="New room" aria-label="New room">${ICON.plus}</button>`;
+  const qInfo = summarizeQueue(S.queue);
+  const queuePill = qInfo.active > 0 || qInfo.held
+    ? `<button class="st-btn${qInfo.held ? " is-warn" : ""}" data-do="open-queue" title="${esc(qInfo.status)}">Queue · ${qInfo.held ? "held" : qInfo.active}</button>`
+    : "";
   if (S.room.kind === "draft") {
     const draft = S.draft;
     const project = projectOf(draft.repo);
@@ -1046,7 +1106,8 @@ function paintBar(graph) {
       <button class="st-btn${pendingLim ? " is-warn" : ""}" data-do="limits">${draft.flow.spec.overnight ? "Overnight · " : ""}Limits${pendingLim ? " • pending" : ""}</button>
       <button class="st-btn" data-do="validate">Validate</button>
       <button class="st-btn" data-do="save-flow"${!proposal || draft.checking || pendingLim ? " disabled" : ""}>Save</button>` : "";
-    actions.innerHTML = `${edit}<button class="st-btn" data-do="load-flow">Open</button><button class="st-ib" data-do="more" title="More" aria-label="More">${ICON.more}</button><button class="st-btn is-main is-big st-main" data-do="start"${ready && !S.busy ? "" : " disabled"}>${S.busy === "start" ? "Starting…" : "Start"}</button>`;
+    const queueBtn = `<button class="st-btn" data-do="enqueue" title="Run after queued work"${ready && !S.busy ? "" : " disabled"}>${S.busy === "queue" ? "Queueing…" : "Add to queue"}</button>`;
+    actions.innerHTML = `${queuePill}${edit}<button class="st-btn" data-do="load-flow">Open</button><button class="st-ib" data-do="more" title="More" aria-label="More">${ICON.more}</button>${queueBtn}<button class="st-btn is-main is-big st-main" data-do="start"${ready && !S.busy ? "" : " disabled"}>${S.busy === "start" ? "Starting…" : "Start"}</button>`;
     return;
   }
   const summary = summaryOf(S.room.name);
@@ -1071,7 +1132,7 @@ function paintBar(graph) {
   else if (summary?.resumable && graph.mode === "flow" && S.run.meta?.spec) main = `<button class="st-btn is-main st-main" data-do="resume"${S.busy ? " disabled" : ""}>${S.busy === "resume" ? "Resuming…" : "Resume"}</button>`;
   else main = '<button class="st-btn st-main" data-do="again">Ask again</button>';
   if (graph.mode === "flow" && S.run.end?.facts?.length) main = '<button class="st-btn" data-do="summary">Summary</button>' + main;
-  actions.innerHTML = `<button class="st-ib" data-do="more" title="More" aria-label="More">${ICON.more}</button>${main}`;
+  actions.innerHTML = `${queuePill}<button class="st-ib" data-do="more" title="More" aria-label="More">${ICON.more}</button>${main}`;
 }
 
 function titleOf(run) {
@@ -1708,7 +1769,41 @@ async function showChange(takeId) {
   }
   const chosen = group ? group.chosen : true;
   const keepButton = chosen && S.run.end && S.run.end.ok ? (data.kept ? `<span class="st-btn is-done">${ICON.check} Kept</span>` : '<button class="st-btn is-main" data-do="keep">Keep</button>') : "";
-  sheet(title, `${statLine(data.stat) || "no changes"}${data.truncated ? " · only the first part is shown" : ""}`, diffHTML(data.diff), { actions: keepButton });
+  sheet(title, `${statLine(data.stat) || "no changes"}${data.truncated ? " · only the first part is shown" : ""}`, diffHTML(data.diff) + terminalDiffHTML(data), { actions: keepButton });
+}
+
+function showQueue(reset = true) {
+  S.activeSheet = "queue";
+  const info = summarizeQueue(S.queue);
+  if (!reset && $("sheet").firstChild) {
+    const bodyEl = $("sheet").querySelector(".st-sb");
+    if (bodyEl) bodyEl.innerHTML = queueSheetHTML(S.queue);
+    return;
+  }
+  sheet("Queue", info.status, queueSheetHTML(S.queue));
+}
+
+async function runQueueAction(body) {
+  try {
+    S.queue = await api("/api/queue", body);
+    showQueue(false);
+    draw();
+  } catch (error) {
+    hint(error.message, true);
+  }
+}
+
+function showUsage(days = S.usageDays, reset = true) {
+  S.usageDays = Number(days) || 0;
+  keep("usageDays", String(S.usageDays));
+  S.activeSheet = "usage";
+  const bodyHTML = usageSheetHTML(S.runs, S.usageDays);
+  if (!reset && $("sheet").firstChild) {
+    const bodyEl = $("sheet").querySelector(".st-sb");
+    if (bodyEl) bodyEl.innerHTML = bodyHTML;
+    return;
+  }
+  sheet("Usage", "local runs and API list-price equivalents", bodyHTML);
 }
 
 async function showAnswer(node) {
@@ -1726,14 +1821,13 @@ async function showAnswer(node) {
 
 // Said plainly in the app itself: what has been asked for and is not here yet.
 const NOT_ON_STAGE = [
-  ["Interrupting an agent in the middle of a round", "What you tell a builder is read before its next round, not during the one it is in. Stopping a take is immediate."],
-  ["Speaking to a swarm or to side-by-side answers", "Those are single calls, with no next round to read a note in. Builds and workflows can be spoken to."],
-  ["Resuming a Direct run", "Only workflows keep checkpoints. Stop a workflow and use Resume to carry it on. A step interrupted in the middle can run again."],
-  ["Changing the graph after Start", "You can send notes and stop a run. Add steps, change connections and choose the number of takes before you start."],
-  ["Queued runs and totals", "Use the earlier screen in the menu. Overnight supervision still needs a powered, awake Mac."],
-  ["Carrying on after a coding run or a swarm", "A reply to a finished question continues the same sessions. After a build or a swarm, a new request still starts fresh."],
-  ["Tracking context during a run", "The workflow summary lists the records prepared for each step after the run finishes. Tool lookups are separate."],
-  ["Choosing the team for you", "The default is one agent. Nothing yet decides from the request how many agents or which models it needs."],
+  ["Interrupting an agent in the middle of a round", "What you tell a builder or workflow is received before the next agent step, not mid-call. Stopping a take or run is immediate."],
+  ["Speaking to a standalone swarm or side-by-side answers", "Direct ask and standalone swarm calls have no multi-step inbox. Builds and workflows receive notes and show who answered."],
+  ["Resuming a Direct run", "Only workflows keep checkpoints. Stop a workflow and use Resume to carry it on. A step interrupted in the middle runs again from the last commit."],
+  ["Changing the graph structure after Start", "During a run you can send notes, stop a take and adjust editable step settings. Add or connect steps before starting."],
+  ["Sleep and reboot survival for unattended runs", "Queued and overnight runs continue when the window closes and keep an idle-sleep assertion while active, but forced sleep suspends work and reboot requires Resume."],
+  ["Carrying a coding session directly into a new task", "Replying to a finished question continues that session. Explaining a finished build uses local evidence; new coding work starts a fresh isolated branch."],
+  ["Live token-by-token context metering", "The workflow summary counts shared project records prepared per step after completion. In-call tool reads are separate."],
 ];
 
 // The registry, as the tools report it: every model they list, and what a real call to it found.
@@ -1743,6 +1837,7 @@ async function showModels(only = []) {
   try {
     const data = only.length ? await api("/api/models/refresh", { only }) : await api("/api/models");
     S.registry = data.registry;
+    if (data.providers) S.providers = data.providers;
     S.models = S.registry.models.map((model) => model.id);
     if (only.length && S.room.kind === "draft") propose();
   } catch (error) {
@@ -1750,7 +1845,8 @@ async function showModels(only = []) {
     return sheet("Models", "", `<div class="st-empty">${esc(error.message)}</div>`, { narrow: true });
   }
   if (!panel.isConnected) return;
-  const tools = S.registry.providers.map((tool) => `<div class="st-kv"><span>${esc(tool.name)}</span><b>${tool.installed ? esc(tool.used ? "installed" : tool.note) : "not installed"}</b></div>`).join("");
+  const readiness = (S.providers || []).map((p) => `<div class="st-kv"><span>${esc(p.name)} (${esc(p.id)}:…)</span><b class="${p.ready ? "st-good" : "st-dim"}">${esc(p.ready ? "Ready" : `Unavailable · ${p.detail}`)}</b></div>`).join("");
+  const tools = S.registry.providers.map((tool) => `<div class="st-kv"><span>${esc(tool.name)} catalogue</span><b>${tool.installed ? esc(tool.used ? "installed" : tool.note) : "not installed"}</b></div>`).join("");
   const rows = S.registry.models
     .map((model) => {
       const check = model.check;
@@ -1758,7 +1854,7 @@ async function showModels(only = []) {
       return `<label class="st-opt"><input type="checkbox" name="probe" value="${esc(model.id)}">${avatar(person(model.id), 24)}<span><b>${esc(model.name)}${model.default ? " · default" : ""}</b><small>${esc(model.id)} · ${esc(proof)}</small><small>Effort · ${esc(model.efforts.join(", "))}</small></span></label>`;
     })
     .join("");
-  sheet("Models", `${S.registry.models.length} listed by your tools`, `<div class="st-prose" style="white-space:normal">${tools}<p class="st-icap">Select models to check. Each check makes a real call and can use your allowance.</p>${rows}</div>`, { narrow: true, actions: '<button class="st-btn" data-do="check-models" disabled>Check selected</button>' });
+  sheet("Models", `${S.registry.models.length} listed by your tools`, `<div class="st-prose" style="white-space:normal">${readiness}${tools}<p class="st-icap">Select models to check. Each check makes a real call and can use your allowance.</p>${rows}</div>`, { narrow: true, actions: '<button class="st-btn" data-do="check-models" disabled>Check selected</button>' });
   $("sheet").firstChild.addEventListener("change", () => {
     $("sheet").querySelector("[data-do=check-models]").disabled = !$("sheet").querySelector("[name=probe]:checked");
   });
@@ -1840,7 +1936,10 @@ function projectPopover(anchor) {
   const draft = S.draft;
   const rows = S.projects
     .filter((project) => project.exists !== false)
-    .map((project) => `<button class="st-opt${project.path === draft.repo ? " is-on" : ""}" data-do="choose" data-path="${esc(project.path)}">${ICON.folder}<span><b>${esc(project.name)}</b><small>${esc(project.path.replace(/^\/Users\/[^/]+/, "~"))}</small></span></button>`)
+    .map((project) => {
+      const rem = project.path !== draft.repo ? `<span class="st-x" data-do="remove-proj" data-path="${esc(project.path)}" role="button" title="Remove from list" aria-label="Remove ${esc(project.name)}">${ICON.x}</span>` : "";
+      return `<div class="st-wrow" style="margin-bottom:2px"><button class="st-opt${project.path === draft.repo ? " is-on" : ""}" style="flex:1" data-do="choose" data-path="${esc(project.path)}">${ICON.folder}<span><b>${esc(project.name)}</b><small>${esc(project.path.replace(/^\/Users\/[^/]+/, "~"))}</small></span></button>${rem}</div>`;
+    })
     .join("");
   const browseBtn = hasNativePicker() ? '<button class="st-btn" type="button" data-do="browse">Browse…</button>' : "";
   const el = popover(
@@ -1848,6 +1947,16 @@ function projectPopover(anchor) {
     `<h4>Work in</h4>${rows}<button class="st-opt${draft.repo ? "" : " is-on"}" data-do="choose" data-path="">${ICON.everyone}<span><b>No project</b><small>just answer; nothing is changed</small></span></button><h4>Another folder</h4><input type="text" placeholder="~/Projects/name" spellcheck="false"><div class="st-prow"><button class="st-btn" data-do="add">Use this folder</button>${browseBtn}</div>`,
     {
       choose: (data) => setProject(data.path, true),
+      "remove-proj": (data) => {
+        api("/api/projects", { action: "remove", path: data.path })
+          .then((res) => {
+            S.projects = res.projects;
+            closePop();
+            projectPopover(anchor);
+          })
+          .catch((err) => hint(err.message, true));
+        return "stay";
+      },
       browse: () => {
         pickNativeFolder().then((folder) => {
           if (!folder) return;
@@ -2358,6 +2467,26 @@ root.addEventListener("click", (event) => {
     if ($("input").value.trim()) {
       submit().then(() => hint("Proposal updated. Review the steps and press Start to launch."));
     } else start();
+  } else if (action === "enqueue") {
+    if ($("input").value.trim()) {
+      submit().then(() => hint("Proposal updated. Review the steps and press Add to queue."));
+    } else enqueue();
+  } else if (action === "open-queue") showQueue();
+  else if (action === "open-usage") showUsage(S.usageDays);
+  else if (action === "queue-act") runQueueAction({ action: button.dataset.qact });
+  else if (action === "queue-move") runQueueAction({ action: "move", id: button.dataset.id, steps: Number(button.dataset.steps) });
+  else if (action === "queue-remove") runQueueAction({ action: "remove", id: button.dataset.id });
+  else if (action === "queue-open") {
+    closeSheet();
+    openRun(button.dataset.run);
+  } else if (action === "usage-days") showUsage(Number(button.dataset.days), false);
+  else if (action === "copy-cmd") {
+    const cmd = button.dataset.cmd || "";
+    navigator.clipboard?.writeText(cmd).then(() => {
+      const prev = button.textContent;
+      button.textContent = "Copied";
+      setTimeout(() => { button.textContent = prev; }, 1200);
+    }).catch(() => hint(cmd));
   }
   else if (action === "mode") chooseMode(button.dataset.mode);
   else if (action === "prepare") prepareFlow(button.dataset.name, button.closest(".st-sheet"));
@@ -2487,8 +2616,11 @@ root.addEventListener("click", (event) => {
     const folder = S.room.kind === "run" ? '<button data-do="folder">Show this run\'s folder</button>' : "";
     const effort = S.room.kind === "draft" && !S.draft.flow ? `<button data-do="effort">Effort for everyone: ${esc(effortName(S.draft.effort) || "each model's own")}…</button>` : "";
     const repo = S.room.kind === "draft" ? S.draft.repo : here?.project?.path || S.run.meta?.repo;
+    const projFolder = repo ? '<button data-do="proj-folder">Open project folder</button>' : "";
     const context = repo ? '<button data-do="context">Shared project context…</button>' : "";
-    popover(button, `<div class="st-menu">${effort}${session}${folder}${context}<button data-do="models">Check which models answer…</button><button data-do="notyet">What does not work yet</button><button data-do="classic">The earlier screen: queue and totals</button></div>`, {
+    const qInfo = summarizeQueue(S.queue);
+    const qBadge = qInfo.active ? ` (${qInfo.active})` : qInfo.held ? " (held)" : "";
+    popover(button, `<div class="st-menu">${effort}${session}${folder}${projFolder}${context}<button data-do="queue">Queue${esc(qBadge)}…</button><button data-do="usage">Usage & totals…</button><button data-do="models">Check which models answer…</button><button data-do="notyet">What does not work yet</button></div>`, {
       context: () => showContext(repo),
       effort: () => {
         setTimeout(() => effortPopover(button), 0);
@@ -2499,11 +2631,11 @@ root.addEventListener("click", (event) => {
       },
       archive: () => mark(here.name, { archived: !here.archived }),
       folder: () => api("/api/open", { run: S.room.name }).catch((error) => hint(error.message, true)),
+      "proj-folder": () => api("/api/open", { project: repo }).catch((error) => hint(error.message, true)),
+      queue: () => showQueue(),
+      usage: () => showUsage(S.usageDays),
       notyet: () => showNotYet(),
       models: () => showModels(),
-      classic: () => {
-        location.href = "/classic";
-      },
     });
   } else if (action === "slash") {
     $("input").value = `${button.dataset.command.split(" ")[0]} `;
@@ -2615,14 +2747,45 @@ function addModel(model) {
   else assign("layer:1", model);
 }
 
+function openFromHash() {
+  const wanted = decodeURIComponent(location.hash.slice(1));
+  if (!wanted) return false;
+  if (wanted === "queue") {
+    showQueue();
+    return true;
+  }
+  if (wanted === "usage") {
+    showUsage(S.usageDays);
+    return true;
+  }
+  if (wanted === "models") {
+    showModels();
+    return true;
+  }
+  if (wanted === "history") {
+    S.hist.open = true;
+    draw();
+    return true;
+  }
+  const runName = wanted.startsWith("run/") ? wanted.slice(4) : wanted;
+  if (runName && summaryOf(runName)) {
+    openRun(runName);
+    return true;
+  }
+  return false;
+}
+
+window.addEventListener("hashchange", () => openFromHash());
+
 async function boot() {
+  const savedDays = keep("usageDays");
+  if (savedDays !== null && savedDays !== "") S.usageDays = Number(savedDays) || 0;
   api("/api/version").then(({ commit, dirty }) => {
     $("version").textContent = commit + (dirty ? " · modified" : "");
   }).catch(() => { $("version").textContent = "Revision unknown"; });
   await Promise.all([refreshRuns(), refreshLists()]);
-  const wanted = decodeURIComponent(location.hash.slice(1));
-  if (wanted && summaryOf(wanted)) openRun(wanted);
-  else openDraft({});
+  openDraft({});
+  openFromHash();
   setInterval(async () => {
     await refreshRuns();
     if (S.room.kind === "draft" || !polling) draw();
