@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .events import RUN, being_written
-from .runs import EVENTS_FILE
+from .runs import EVENTS_FILE, FLOW_STATE_FILE, stop_requested
 
 TITLE_CHARS = 140
 PREVIEW_CHARS = 400
@@ -87,6 +87,7 @@ class Summary:
         self.started: str | None = None
         self.pid: int | None = None
         self.ended: dict[str, Any] | None = None
+        self.can_pause = False
         self.project: dict[str, str] | None = None
         self.branch = ""
         self.base = ""
@@ -113,6 +114,8 @@ class Summary:
     def feed(self, event: dict[str, Any]) -> None:
         kind = event.get("kind")
         if event.get("agent") == RUN:
+            if kind in ("run_started", "run_resumed"):
+                self.can_pause = event.get("can_pause") is True
             if kind == "run_started":
                 self._started(event)
             elif kind == "run_resumed":  # carried on by a new process: it has not ended after all
@@ -236,6 +239,7 @@ class Summary:
             "state": state,
             "outcome": self._outcome(state),
             "reason": (ended or {}).get("reason"),
+            "paused": bool(ended and ended.get("paused")),
             # A workflow keeps a checkpoint, so one that did not finish can be carried on.
             "resumable": self.mode == "flow"
             and (state == "interrupted" or bool(ended and ended.get("resumable"))),
@@ -290,7 +294,15 @@ class History:
                 seen.add(path.name)
                 summary = self._refresh(path.name, log, stat.st_size)
                 live = summary.ended is None and being_written(log)
-                found.append(summary.as_dict(live=live, modified=stat.st_mtime))
+                run = summary.as_dict(live=live, modified=stat.st_mtime)
+                run["can_pause"] = (
+                    live
+                    and summary.mode == "flow"
+                    and summary.can_pause
+                    and (path / FLOW_STATE_FILE).is_file()
+                    and not stop_requested(path)
+                )
+                found.append(run)
             for name in set(self._read) - seen:
                 del self._read[name]
         return sorted(found, key=lambda run: run["name"], reverse=True)

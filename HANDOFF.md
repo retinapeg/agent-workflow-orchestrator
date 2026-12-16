@@ -156,3 +156,9 @@ for the results reproduced during publication.
    topology rewiring after `Start`, no automatic reboot recovery without `Resume`, and no
    provider-enforced hard USD billing cap (a final in-flight call can exceed `limits.usd`, and API
    list-price estimates remain distinct from subscription allowances).
+
+**Workflow Pause (offline).** A running workflow advertises `can_pause` once it has a
+checkpoint. `POST /api/pause?run=…` lets active steps finish, including nested calls.
+Pausing a queued workflow also holds its queue, which resumes separately. A paused run
+records `paused: true` and a stopped state. Resume continues the saved steps with the
+same accounting. Stop still cancels active work.

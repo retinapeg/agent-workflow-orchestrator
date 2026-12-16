@@ -27,6 +27,7 @@ time without affecting a run or the queue.
     POST /api/preflight             try a project's checks now, with no agent
     POST /api/start                 start a run described by a JSON body
     POST /api/accept?run=           move the project forward to a build's result (never pushes)
+    POST /api/pause?run=            finish active workflow steps and wait for explicit resume
     POST /api/stop?run=             ask that run to stop (creates its STOP file)
     POST /api/session               name a run, group it, pin it or put it away (never deletes)
     POST /api/tell                  say something to a build that is working: a note for a
@@ -61,6 +62,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import (
     catalog,
     delivery,
+    flow,
     intent,
     jobs,
     launch,
@@ -79,8 +81,10 @@ from .runs import (
     DEFAULT_RUN_ROOT,
     EVENTS_FILE,
     INBOX_KINDS,
+    pause_requested,
     post,
     read_inbox,
+    request_pause,
     request_stop,
     stop_requested,
 )
@@ -88,7 +92,7 @@ from .version import implementation_stamp
 
 DEFAULT_PORT = 8765
 APP_ID = "agent-workflow-orchestrator"
-API_VERSION = 3  # raised when the page needs something an older server cannot give
+API_VERSION = 4  # raised when the page needs something an older server cannot give
 MAX_CHUNK_BYTES = 2_000_000  # per poll; the page asks again straight away if there is more
 STOP_HEADER = "X-Team-Watch"
 MAX_BODY_BYTES = 300_000
@@ -151,6 +155,7 @@ def read_chunk(run_dir: Path, offset: int) -> dict[str, Any]:
         "offset": offset + end,
         "more": offset + end < size,
         "stop_requested": stop_requested(run_dir),
+        "pause_requested": pause_requested(run_dir),
     }
 
 
@@ -558,7 +563,7 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
             # this page's own script can start, stop or change anything.
             posts = {"/api/stop", "/api/start", "/api/queue", "/api/projects", "/api/open"}
             posts |= {"/api/propose", "/api/preflight", "/api/accept", "/api/tell", "/api/intent"}
-            posts |= {"/api/session", "/api/models/refresh"}
+            posts |= {"/api/session", "/api/models/refresh", "/api/pause"}
             posts |= {"/api/workflows/prepare", "/api/workflows", "/api/flow/check", "/api/resume"}
             if url.path not in posts or self.headers.get(STOP_HEADER) != "1":
                 self._json({"error": "not allowed"}, HTTPStatus.FORBIDDEN)
@@ -567,6 +572,19 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
                 if url.path == "/api/stop":
                     request_stop(resolve_run(root, parse_qs(url.query).get("run", [""])[0]))
                     self._json({"stop_requested": True})
+                elif url.path == "/api/pause":
+                    name = parse_qs(url.query).get("run", [""])[0]
+                    folder = resolve_run(root, name)
+                    run = history.get(name) or {}
+                    if not run.get("can_pause"):
+                        raise ArenaError("Only a running workflow with a checkpoint can pause.")
+                    saved = json.loads((folder / flow.STATE_FILE).read_text(encoding="utf-8"))
+                    if not isinstance(saved, dict) or saved.get("ended") is not None:
+                        raise ArenaError("No active workflow checkpoint was found.")
+                    flow.check_checkpoint(folder, saved)
+                    jobs.hold_for_pause(root, run)
+                    request_pause(folder)
+                    self._json({"pause_requested": True})
                 elif url.path == "/api/start":
                     self._json(start(self._body()))
                 elif url.path == "/api/models/refresh":

@@ -23,7 +23,7 @@ from agent_arena import cli, delivery, flow
 from agent_arena.errors import ArenaError
 from agent_arena.events import read_events
 from agent_arena.history import History
-from agent_arena.runs import post, request_stop
+from agent_arena.runs import post, request_pause, request_stop
 
 PY = sys.executable
 FAKE_CODEX = '''#!{python}
@@ -442,8 +442,9 @@ def only_run(tmp_path: Path) -> Path:
     return wait_for("the run to appear", found)
 
 
+@pytest.mark.parametrize("pausing", [False, True])
 def test_stop_ends_a_working_run_cleanly_and_it_can_be_carried_on(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, pausing: bool
 ) -> None:
     install_codex(tmp_path, monkeypatch, "time.sleep(60)")
     spec = {
@@ -473,11 +474,14 @@ def test_stop_ends_a_working_run_cleanly_and_it_can_be_carried_on(
         ),
     )
     began = time.monotonic()
+    if pausing:
+        request_pause(run_dir)  # an immediate stop overrides a pending graceful pause
     request_stop(run_dir)
     worker.join(timeout=30)
     assert not worker.is_alive() and time.monotonic() - began < 20
     result = json.loads(capsys.readouterr().out)
     assert codes == [3] and result["state"] == "stopped" and result["resumable"]
+    assert not result["paused"]
     assert steps(result) == [("answer", "", 1, "pass"), ("slow", "", 1, "stopped")]
 
     install_codex(tmp_path, monkeypatch, 'reply = "a second thought"')
@@ -514,6 +518,88 @@ def build_spec(repo: Path, **build: Any) -> dict[str, Any]:
             {"from": "review", "to": "build", "when": "refused", "max": 2},
         ],
     }
+
+
+def test_pause_keeps_the_committed_candidate_before_checks_and_does_not_rebuild(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+    head = sh(repo, "rev-parse", "HEAD").strip()
+    folder = tmp_path / "runs" / "pause-flow"
+    folder.mkdir(parents=True)
+    spec = flow.validate({**build_spec(repo), "limits": {"calls": 3}})
+
+    def pause(event: dict[str, Any]) -> None:
+        if event["kind"] == "agent_started" and event["step"] == "build":
+            request_pause(folder)
+
+    result = flow.execute(spec, folder, repo=repo, base=head, listener=pause)
+    assert result["paused"] and result["calls"] == 2 and result["resumable"]
+    assert steps(result) == [("plan", "", 1, "pass"), ("build", "b1", 1, "pass")]
+    saved = json.loads((folder / flow.STATE_FILE).read_text())
+    flow.check_checkpoint(folder, saved)
+    lane = saved["walkers"]["b1"]
+    assert lane["cursor"] == "tests" and lane["tip"] != head
+    assert sh(repo, "show", f"{lane['tip']}:answer.txt") == "right"
+    assert sh(repo, "rev-parse", "HEAD").strip() == head
+    assert not result["revision"]
+    with pytest.raises(ArenaError):
+        delivery.recorded(folder)
+
+    code, done = resume(tmp_path, capsys, str(folder))
+    assert code == 0 and done["calls"] == 3 and done["revision"] == lane["tip"]
+    assert steps(done)[2:] == [
+        ("tests", "b1", 1, "pass"),
+        ("review", "b1", 1, "pass"),
+        ("deliver", "", 1, "pass"),
+    ]
+    assert delivery.recorded(folder).revision == lane["tip"]
+
+
+def test_pause_drains_both_parallel_builders_before_any_check(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+    folder = tmp_path / "runs" / "parallel-flow"
+    folder.mkdir(parents=True)
+    head = sh(repo, "rev-parse", "HEAD").strip()
+    spec = flow.validate(build_spec(repo, takes=2))
+    run = flow.run_agent
+    dispatched = threading.Barrier(2, action=lambda: request_pause(folder), timeout=10)
+
+    def wait_for_both(agent: Any, *args: Any, **kwargs: Any) -> Any:
+        if agent.provider == "codex":
+            dispatched.wait()  # both slots have already been claimed
+        return run(agent, *args, **kwargs)
+
+    def stop_one(event: dict[str, Any]) -> None:
+        if event["kind"] == "step_finished" and event["lane"] == "b1":
+            post(folder, "stop", "b1")  # can arrive after the last inbox poll before pause
+
+    monkeypatch.setattr(flow, "run_agent", wait_for_both)
+    result = flow.execute(spec, folder, repo=repo, base=head, listener=stop_one)
+    assert result["paused"] and result["calls"] == 3
+    assert sorted(steps(result)) == [
+        ("build", "b1", 1, "pass"),
+        ("build", "b2", 1, "pass"),
+        ("plan", "", 1, "pass"),
+    ]
+    assert not any(e["kind"] == "check" for e in events(result))
+    code, done = resume(tmp_path, capsys, str(folder))
+    assert code == 0 and done["state"] == "passed"
+    assert done["winner"] == "b2"
+    assert not any(step == "build" or lane == "b1" for step, lane, *_ in steps(done)[3:])
+
+
+def test_a_late_pause_does_not_turn_a_finished_step_into_a_retry(tmp_path: Path) -> None:
+    spec = flow.validate({"task": "q", "nodes": [answer("finished")]})
+
+    def pause(event: dict[str, Any]) -> None:
+        if event["kind"] == "agent_started":
+            request_pause(tmp_path)
+
+    result = flow.execute(spec, tmp_path, repo=None, base="", listener=pause)
+    assert result["state"] == "unverified" and not result["paused"] and not result["resumable"]
 
 
 def test_plan_build_check_review_deliver_with_a_failing_check_that_loops(

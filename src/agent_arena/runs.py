@@ -3,6 +3,7 @@
 A run is a directory holding ``events.jsonl``. Anything that wants to stop it (the watch page,
 another terminal) creates an empty file called ``STOP`` in that directory. The running process
 notices within a fraction of a second, cancels its agents and finishes the event log normally.
+Checkpointed workflows also honour ``PAUSE`` between steps, leaving active steps to finish.
 
 Anything else that is asked of a run while it works goes in its ``inbox.jsonl``, one JSON
 object on each line::
@@ -34,6 +35,8 @@ from .process import ProcessRunner, ProcessTerminationError
 DEFAULT_RUN_ROOT = Path("~/.team/runs")
 EVENTS_FILE = "events.jsonl"
 STOP_FILE = "STOP"
+PAUSE_FILE = "PAUSE"
+FLOW_STATE_FILE = "state.json"
 INBOX_FILE = "inbox.jsonl"
 INBOX_KINDS = ("note", "effort", "model", "reviewer", "stop", "edit")
 POLL_SECONDS = 0.2
@@ -52,6 +55,14 @@ def request_stop(run_dir: Path) -> None:
 
 def stop_requested(run_dir: Path) -> bool:
     return (run_dir / STOP_FILE).exists()
+
+
+def request_pause(run_dir: Path) -> None:
+    (run_dir / PAUSE_FILE).touch()
+
+
+def pause_requested(run_dir: Path) -> bool:
+    return (run_dir / PAUSE_FILE).exists()
 
 
 def post(run_dir: Path, kind: str, to: str, value: str = "") -> dict[str, Any]:

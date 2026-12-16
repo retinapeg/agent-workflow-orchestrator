@@ -177,6 +177,24 @@ def hold(root: Path, held: bool) -> None:
         data["held"] = held
 
 
+def hold_for_pause(root: Path, run: dict[str, Any]) -> None:
+    """Hold the owning queue before signalling the workflow, even if either worker dies."""
+    if not (root / STORE).is_file():
+        return
+    with _editing(root) as data:
+        for item in data["items"]:
+            if item["state"] != RUNNING or item["mode"] != "flow":
+                continue
+            # The worker records the PID first. A later snapshot fills in the run name.
+            if item.get("run") == run["name"] or (
+                not item.get("run")
+                and run.get("pid") is not None
+                and item.get("pid") == run["pid"]
+                and (run.get("started") or "") >= (item.get("started") or "")
+            ):
+                data["held"] = True
+
+
 def clear(root: Path) -> None:
     """Forget the items that have ended. Their runs stay in the run list."""
     with _editing(root) as data:

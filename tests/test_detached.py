@@ -19,7 +19,7 @@ from agent_arena import awake, detached, flow, launch
 from agent_arena.errors import ArenaError
 from agent_arena.events import RUN, EventLog, read_events
 from agent_arena.history import History
-from agent_arena.runs import EVENTS_FILE, request_stop
+from agent_arena.runs import EVENTS_FILE, request_pause, request_stop
 from agent_arena.workflow import validate
 
 
@@ -233,6 +233,22 @@ def test_never_resume_another_owner_or_replay_a_terminal_event(tmp_path: Path) -
         log.emit(RUN, "step_started", lane="", step="test")
         log.emit(RUN, "run_finished", state="passed", ok=True)
     assert not detached._interrupted(tmp_path, 123, deadline)
+
+
+def test_a_pending_pause_prevents_supervised_replacement(tmp_path: Path) -> None:
+    checkpoint(tmp_path, 123)
+    request_pause(tmp_path)
+    assert not detached._interrupted(tmp_path, 123, time.time() + 500)
+    workflow = validate(launch.flow_spec(request()))
+    with pytest.raises(ArenaError, match="automatic recovery refused"):
+        flow.execute(
+            workflow,
+            tmp_path,
+            repo=None,
+            base="",
+            saved=detached._checkpoint(tmp_path),
+            recover_owner=123,
+        )
 
 
 def test_manual_and_automatic_resume_check_the_claim_before_writing_the_log(tmp_path: Path) -> None:

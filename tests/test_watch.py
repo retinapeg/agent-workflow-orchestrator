@@ -11,11 +11,12 @@ from typing import Any
 
 import pytest
 
-from agent_arena import cli, delivery, watch
+from agent_arena import cli, delivery, flow, jobs, watch
 from agent_arena.agents import STOPPED, AgentSpec, run_agents
 from agent_arena.build import destination
 from agent_arena.errors import ArenaError
 from agent_arena.events import EventLog, read_events
+from agent_arena.history import History
 from agent_arena.process import ProcessRunner
 from agent_arena.runs import EVENTS_FILE, request_stop, stoppable
 from agent_arena.watch import make_server, read_chunk, resolve_run
@@ -919,6 +920,101 @@ def ended(server: str, pid: int) -> Any:
         return next((r for r in runs if r["pid"] == pid and r["state"] != "running"), None)
 
     return wait_for("the run to end", found)
+
+
+def test_pause_is_only_for_active_workflows_with_checkpoints(server: str, root: Path) -> None:
+    folder = root / "workflow"
+    url = f"{server}/api/pause?run={folder.name}"
+    assert call(url, method="POST")[0] == 403
+    assert call(url, method="POST", headers={**PAGE, "Host": "evil.example"})[0] == 403
+    assert call(url, headers=PAGE)[0] == 404
+    assert post(f"{server}/api/pause?run=..", {}, PAGE)[0] == 400
+    with EventLog(folder / EVENTS_FILE) as log:
+        log.emit("run", "run_started", mode="flow", can_pause=True)
+        assert post(url, {}, PAGE)[0] == 400  # no checkpoint yet
+        (folder / flow.STATE_FILE).write_text("{}")
+        assert post(url, {}, PAGE)[0] == 400  # invalid checkpoint
+    assert post(url, {}, PAGE)[0] == 400  # no longer running
+    assert not (folder / "PAUSE").exists()
+    for mode in ("build", "ask", "swarm", "flow"):  # including an older workflow worker
+        with EventLog(root / mode / EVENTS_FILE) as log:
+            log.emit("run", "run_started", mode=mode)
+            flow.write_checkpoint(root / mode, {"run": mode})
+            assert post(f"{server}/api/pause?run={mode}", {}, PAGE)[0] == 400
+            assert not (root / mode / "PAUSE").exists()
+
+
+@pytest.mark.parametrize(
+    ("recorded", "pid", "held"),
+    [("active", 42, True), (None, 42, True), ("other", 42, False), (None, 43, False)],
+)
+def test_pause_holds_only_the_owning_queue_even_if_the_worker_dies(
+    server: str, root: Path, recorded: str | None, pid: int, held: bool
+) -> None:
+    history = History(root)
+    spec = answer_flow("42", verdicts=(YES,))
+    item = jobs.add(root, {"mode": "flow", "text": "first", "spec": spec})
+    jobs.add(root, {"mode": "ask", "text": "second", "agents": "scripted"})
+    jobs._take(root, history)
+    jobs._update(root, item["id"], pid=pid, run=recorded)
+    folder = root / "active"
+    with EventLog(folder / EVENTS_FILE) as log:
+        log.emit("run", "run_started", mode="flow", pid=42, can_pause=True)
+        flow.write_checkpoint(folder, {"run": folder.name, "spec": spec})
+        assert post(f"{server}/api/pause?run={folder.name}", {}, PAGE)[0] == 200
+    # Neither the queue worker nor the run wrote a terminal status before exiting.
+    queue = jobs.snapshot(root, history)
+    assert queue["held"] is held
+    if held:
+        assert jobs._take(root, history) == (None, False)
+        assert queue["items"][1]["state"] == "waiting"
+
+
+def test_pause_finishes_current_step_and_resumes_with_pending_mail(server: str, root: Path) -> None:
+    folder = root / "workflow"
+    folder.mkdir()
+    url = f"{server}/api/pause?run={folder.name}"
+    spec = {
+        **answer_flow("42", verdicts=(YES,)),
+        "task": "Six times seven?",
+        "limits": {"calls": 2},
+    }
+
+    def summary() -> dict[str, Any]:
+        runs = call(f"{server}/api/runs")[1]["runs"]
+        return next(r for r in runs if r["name"] == folder.name)
+
+    def pause(event: dict[str, Any]) -> None:
+        if event["kind"] == "agent_started" and event["step"] == "answer":
+            assert summary()["can_pause"]
+            note = {"run": folder.name, "value": "Double-check the multiplication."}
+            assert post(f"{server}/api/tell", note, PAGE)[0] == 200
+            assert call(url, method="POST", headers=PAGE) == (200, {"pause_requested": True})
+            progress = call(f"{server}/api/events?run={folder.name}")[1]
+            assert progress["pause_requested"] and not progress["stop_requested"]
+
+    result = flow.execute(flow.validate(spec), folder, repo=None, base="", listener=pause)
+    assert result["paused"] and result["stopped"] and result["calls"] == 1
+    assert not result["ok"] and not result["revision"]
+    paused = summary()
+    assert paused["state"] == "stopped" and paused["resumable"] and paused["paused"]
+    assert not paused["can_pause"] and post(url, {}, PAGE)[0] == 400
+    before = list(read_events(folder / EVENTS_FILE))
+    assert [(e["step"], e["outcome"]) for e in before if e["kind"] == "step_finished"] == [
+        ("answer", "pass")
+    ]
+    assert not any(e.get("state") == "missed" for e in before)
+
+    status, started = post(f"{server}/api/resume?run={folder.name}", {}, PAGE)
+    assert status == 200
+    finished = ended(server, started["pid"])
+    assert finished["outcome"] == "passed" and not finished["paused"]
+    progress = call(f"{server}/api/events?run={folder.name}")[1]
+    assert not progress["pause_requested"]
+    events = progress["events"]
+    assert [e["step"] for e in events if e["kind"] == "agent_started"] == ["answer", "second"]
+    assert events[-1]["calls"] == 2
+    assert any(e.get("state") == "answered" and e["step"] == "second" for e in events)
 
 
 def test_a_workflow_is_checked_and_its_steps_placed_before_it_is_started(server: str) -> None:

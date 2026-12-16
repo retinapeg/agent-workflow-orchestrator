@@ -22,7 +22,7 @@ from . import flow
 from .awake import IdleSleepAssertion
 from .errors import ArenaError
 from .events import RUN, read_events
-from .runs import DEFAULT_RUN_ROOT, EVENTS_FILE, new_run_dir, stop_requested
+from .runs import DEFAULT_RUN_ROOT, EVENTS_FILE, new_run_dir, pause_requested, stop_requested
 from .workflow import validate
 
 RESTARTS = 2
@@ -80,6 +80,7 @@ def _interrupted(folder: Path, owner: int, deadline: float) -> bool:
         walkers = saved["walkers"]
         if (
             stop_requested(folder)
+            or pause_requested(folder)
             or saved["spent"].get("quota_pause")
             or any(w["status"] in ("stopped", "failed", "broke") for w in walkers.values())
         ):
@@ -98,7 +99,11 @@ def supervise(folder: Path, argv: list[str], deadline: float) -> int:
     previous = {sig: signal.signal(sig, stop) for sig in INTERRUPTS}
     try:
         for attempt in range(RESTARTS + 1):
-            if stopping or (attempt and stop_requested(folder)) or time.time() >= deadline:
+            if (
+                stopping
+                or (attempt and (stop_requested(folder) or pause_requested(folder)))
+                or time.time() >= deadline
+            ):
                 return 3
             command = [
                 sys.executable,

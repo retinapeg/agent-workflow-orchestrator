@@ -57,7 +57,7 @@ How a run ends
 ``passed``         it finished and every gate in the workflow passed
 ``unverified``     it finished, and nothing had to pass (or a gate never ran)
 ``failed``         a step could not do its job, or a gate was still failing
-``stopped``        you stopped it
+``stopped``        you stopped it, or paused it between steps
 ``out of budget``  it reached a limit: minutes, calls, cycles or spend
 
 A model never decides this. A verdict that cannot be read is not a pass.
@@ -132,12 +132,16 @@ from .replies import extract_json_object
 from .runs import (
     DEFAULT_RUN_ROOT,
     EVENTS_FILE,
+    FLOW_STATE_FILE,
+    PAUSE_FILE,
     STOP_FILE,
     Inbox,
     cancel_now,
     new_run_dir,
+    pause_requested,
     read_inbox,
     request_stop,
+    stop_requested,
     stoppable,
 )
 from .swarm import CheckSpec, Swarm, build_tree, count_calls, extract_final
@@ -176,7 +180,8 @@ LOADS_AGENTS_MD: frozenset[str] = frozenset({"codex"})
 # The tools that were seen to call the shared record's MCP tools and add to it
 # (tests/test_live.py). Only these are given them in a workflow.
 CONTEXT_TOOLS_WORK: frozenset[str] = frozenset({"claude", "codex"})
-STATE_FILE = "state.json"
+STATE_FILE = FLOW_STATE_FILE
+PAUSE_REASON = "Paused between workflow steps."
 CHILDREN_FILE = "children.json"
 TIMEOUTS = {"build": 1800, "check": 900, "verify": 900}  # seconds for one go; the rest get 600
 EDITABLE = ("model", "effort", "instructions", "role", "timeout", "escalate")  # while a run works
@@ -457,6 +462,8 @@ class Engine:
         self.resumed = saved is not None
         saved = saved or {}
         self._manual_retry = bool(saved.get("ended")) and not recovering
+        self._resume_pause = bool((saved.get("ended") or {}).get("paused"))
+        self._paused = False
         self.target = saved.get("destination") or target or (destination(repo) if repo else None)
         self.walkers: dict[str, Walker] = {
             lane: Walker(**data) for lane, data in (saved.get("walkers") or {}).items()
@@ -668,21 +675,26 @@ class Engine:
             if not self.recovering:
                 with contextlib.suppress(OSError):
                     (self.run_dir / STOP_FILE).unlink()
-                self.inbox.take(lambda entry: True)  # the person explicitly asked to resume
-            again = sorted(
-                lane or "the start"
+                (self.run_dir / PAUSE_FILE).unlink(missing_ok=True)
+            # Pausing keeps each cursor intact. Do not revive a failed or individually
+            # stopped take merely because a different take was paused.
+            retry = [
+                (lane, walker)
                 for lane, walker in self.walkers.items()
-                if walker.status in ("stopped", "broke", "failed")
-            )
+                if not self._resume_pause and walker.status in ("stopped", "broke", "failed")
+            ]
             self.log.emit(
                 RUN,
                 "run_resumed",
                 pid=self.pid,
+                can_pause=True,
                 implementation=implementation_stamp(),
-                again=again,
+                again=sorted(lane or "the start" for lane, _ in retry),
                 strays=strays,
                 limits=flow.spec["limits"],
             )
+            if not self.recovering:
+                self._resume_stops()
             if strays:
                 self.log.emit(
                     RUN,
@@ -690,9 +702,7 @@ class Engine:
                     message=f"Stopped {strays} agent process(es) the earlier run had left going.",
                 )
             takes = any(lane != TRUNK for lane in self.walkers)
-            for lane, walker in self.walkers.items():
-                if walker.status not in ("stopped", "broke", "failed"):
-                    continue
+            for lane, walker in retry:
                 at = flow.nodes.get(walker.cursor or "")
                 # The trunk failed because its takes did: it waits for them again. The takes
                 # and their branches are kept; they are never begun a second time.
@@ -719,6 +729,7 @@ class Engine:
                 RUN,
                 "run_started",
                 pid=self.pid,
+                can_pause=True,
                 implementation=implementation_stamp(),
                 mode="flow",
                 destination=self.target,
@@ -753,6 +764,12 @@ class Engine:
                     self._checkout(lane, walker.branch)
         self._save()
 
+    def _pause_at_boundary(self) -> bool:
+        """Drain active steps without cancelling them or changing the next saved cursor."""
+        if pause_requested(self.run_dir):
+            self._paused = True
+        return self._paused
+
     def _drive(self) -> None:
         if self._over(dispatch=False):
             return
@@ -762,7 +779,7 @@ class Engine:
             return
         trunk = self.walkers[TRUNK]
         try:
-            while not (self.cancel.is_set() or self._broke):
+            while not (self.cancel.is_set() or self._broke or self._pause_at_boundary()):
                 if trunk.status == "running":
                     self._advance(trunk)
                     if trunk.status != "waiting":
@@ -809,7 +826,7 @@ class Engine:
                 for future in done:
                     working.pop(future)
                     future.result()
-                if self.cancel.is_set() or self._broke:
+                if self.cancel.is_set() or self._broke or self._pause_at_boundary():
                     continue  # let what is running come to rest; start nothing new
                 for released in self._release():
                     working[pool.submit(walk, released)] = released
@@ -817,7 +834,7 @@ class Engine:
 
     def _advance(self, w: Walker) -> None:
         """Do this walk's steps until it ends, or has to wait for the others."""
-        while w.status == "running":
+        while w.status == "running" and not self._pause_at_boundary():
             if w.cursor is None:
                 w.status = "done"
                 break
@@ -1178,6 +1195,19 @@ class Engine:
             git(self.repo, "worktree", "remove", "--force", str(self._dir(lane)), check=False)
 
     # ------------------------------------------------------------------ what was said to it
+
+    def _resume_stops(self) -> None:
+        """Keep a stop that arrived between the last per-take inbox poll and a pause."""
+        for entry in self.inbox.take(lambda e: e.get("kind") == "stop"):
+            key = f"|{entry['id']}"
+            lane = str(entry.get("to") or "")
+            if not self._resume_pause:
+                self.mail.add(key)  # an explicit restart supersedes these earlier stops
+            elif key not in self.mail and lane in self.halts:
+                self.halts[lane].set()
+                w = self.walkers.get(lane)
+                if w and w.status in ("running", "held") and w.cursor:
+                    self._halted(w, self.flow.nodes[w.cursor])
 
     def _read_edits(self) -> None:
         """Apply any queued workflow edits before the next step begins."""
@@ -2583,10 +2613,12 @@ class Engine:
 
     def _verdict(self, provisional: bool = False) -> tuple[str, str]:
         trunk = self.walkers[TRUNK]
-        if self.cancel.is_set():
+        if self.cancel.is_set() or (self._paused and stop_requested(self.run_dir)):
             return "stopped", "stopped before it finished"
         if self._over(dispatch=False):
             return "out of budget", self._broke
+        if self._paused and not provisional:
+            return "stopped", PAUSE_REASON
         takes = [self.walkers[lane] for lane in self.flow.lanes if lane in self.walkers]
         if trunk.status == "failed":
             if takes and all(w.status == "stopped" for w in takes):
@@ -2666,6 +2698,7 @@ class Engine:
 
     def _close(self) -> dict[str, Any]:
         state, reason = self._verdict()
+        paused = state == "stopped" and reason == PAUSE_REASON
         trunk = self.walkers[TRUNK]
         branch = str(self.result.get("branch") or "")
         if not branch and trunk.said.strip():
@@ -2676,7 +2709,8 @@ class Engine:
             (f"{words}\n\n" if words else "") + "\n".join(f"- {line}" for line in facts) + "\n",
             encoding="utf-8",
         )
-        self._missed_mail()
+        if not paused:
+            self._missed_mail()
         gates = self._gates()
         if branch:
             final = f"{state}: {reason} · branch {branch}"
@@ -2685,6 +2719,7 @@ class Engine:
         outcome = {
             "ok": state == "passed",
             "stopped": state in ("stopped", "out of budget"),
+            "paused": paused,
             "state": state,
             "reason": reason,
             "final": final,
@@ -2703,7 +2738,7 @@ class Engine:
             "lanes": [
                 {
                     "lane": lane,
-                    "state": walker.status,
+                    "state": "paused" if paused and walker.status == "running" else walker.status,
                     "reason": walker.reason,
                     "branch": walker.branch,
                     "builds": walker.builds,
@@ -2718,7 +2753,8 @@ class Engine:
             "independent": self.result.get("independent") or {},
         }
         self.log.emit(RUN, "run_finished", **outcome)
-        self._save({"state": state, "reason": reason})
+        self._save({"state": state, "reason": reason, "paused": paused})
+        (self.run_dir / PAUSE_FILE).unlink(missing_ok=True)
         return {**outcome, "run_dir": str(self.run_dir), "answer": "" if branch else trunk.said}
 
     def _save(
@@ -3033,6 +3069,7 @@ def execute(
             or saved.get("owner") != recover_owner
             or saved.get("ended") is not None
             or (run_dir / STOP_FILE).exists()
+            or pause_requested(run_dir)
         ):
             raise ArenaError("automatic recovery refused: ownership changed or the run stopped")
         if saved is not None:
