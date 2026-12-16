@@ -372,6 +372,8 @@ def test_all_five_usability_intents_and_paraphrases_make_zero_provider_calls(
         "Design a workflow with three independent researchers who exchange findings.",
         "Create a research pipeline where 3 independent analysts investigate, "
         "challenge each other and reconcile.",
+        "Build a three-researcher workflow where everyone reports independently "
+        "before challenging peers.",
     ):
         created = intent.resolve(
             root,
@@ -409,6 +411,7 @@ def test_all_five_usability_intents_and_paraphrases_make_zero_provider_calls(
     for prompt in (
         "Keep the objective, remove the retry and add review.",
         "Preserve the goal, drop the repair loop and insert a review gate.",
+        "Preserve the current goal, drop the failure retry loop and insert a review gate.",
     ):
         mod = intent.resolve(
             root,

@@ -537,7 +537,7 @@ _DIAG_RE = re.compile(
 
 _CREATE_RE = re.compile(
     r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?"
-    r"(?:design|create|compose|set\s+up|propose|make|draft|configure|construct|define)\s+"
+    r"(?:design|create|compose|build|assemble|set\s+up|propose|make|draft|configure|construct|define)\s+"
     r"(?:a\s+|an\s+|the\s+|new\s+|custom\s+)?"
     r"(?:(?:\w+[- ]){0,3})?"
     r"(?:workflow|pipeline|flow|graph|research\s+protocol|"
@@ -547,9 +547,9 @@ _CREATE_RE = re.compile(
 
 _MODIFY_VERB_RE = re.compile(
     r"\b("
-    r"keep\s+the\s+(?:objective|goal|task)"
-    r"|(?:remove|drop|delete|disable|eliminate|clear)\s+(?:the\s+|all\s+|any\s+)?"
-    r"(?:retr(?:y|ies)|return(?:\s+path|\s+edge|\s+loop)?|repair(?:\s+loop|\s+edge)?|loop(?:s|ing)?|"
+    r"(?:keep|preserve|retain|maintain)\s+the\s+(?:current\s+|existing\s+)?(?:objective|goal|task)"
+    r"|(?:remove|drop|delete|disable|eliminate|clear)\s+(?:the\s+|all\s+|any\s+)?(?:failure\s+)?"
+    r"(?:retr(?:y|ies)(?:\s+loop)?|return(?:\s+path|\s+edge|\s+loop)?|repair(?:\s+loop|\s+edge)?|loop(?:s|ing)?|"
     r"review(?:er)?|plan(?:ner)?|summary|verify|verifier|merge)"
     r"|(?:add|insert|include|append|attach|wire\s+in)\s+(?:a\s+|an\s+|another\s+|the\s+)?"
     r"(?:review(?:er|\s+step|\s+gate)?|verif(?:y|ier|\s+gate)|plan(?:ner|\s+step)?|"
@@ -894,15 +894,22 @@ def _create_workflow(
     low = text.lower()
     count = _word_number(
         low,
-        r"\b(two|three|four|five|\d+)\s+(?:independent\s+)?(?:researchers?|investigators?|analysts?|workers?|agents?|builders?|takes?)\b",
+        r"\b(two|three|four|five|\d+)[-\s]+(?:independent[-\s]+)?(?:researchers?|investigators?|analysts?|workers?|agents?|builders?|takes?)\b",
         3,
     )
     count = max(2, min(8, count))
 
     independent_research = bool(
         re.search(
-            r"\b(independent\s+(?:research(?:ers?)?|investigat(?:ors?|ions?)|analysts?|reports?|workers?)|"
-            r"exchange\s+findings|peer\s+challenge|challenge\s+each\s+other|reconcil(?:e|iation)|consensus)\b",
+            r"\b("
+            r"independent[-\s]+(?:research(?:ers?)?|investigat(?:ors?|ions?)|analysts?|reports?|workers?)"
+            r"|independently"
+            r"|researchers?\b.*\b(?:exchange|challeng|peer|reconcil|independent)"
+            r"|exchange\s+(?:findings|reports?)"
+            r"|peer\s+challeng(?:e|es|ing)"
+            r"|challeng(?:e|es|ing)\s+(?:each\s+other|peers?)"
+            r"|reconcil(?:e|iation)|consensus"
+            r")\b",
             low,
         )
     )
@@ -1332,8 +1339,8 @@ def _modify_workflow(before_spec: dict[str, Any], text: str, models: list[str]) 
     remove_retry = bool(
         re.search(
             r"\b(?:remove|drop|delete|disable|eliminate|no|without)\s+"
-            r"(?:the\s+|all\s+|any\s+)?"
-            r"(?:retr(?:y|ies)|return(?:\s+path|\s+edge|\s+loop)?|repair(?:\s+loop|\s+edge|s)?|loop(?:s|ing)?)\b",
+            r"(?:the\s+|all\s+|any\s+)?(?:failure\s+)?"
+            r"(?:retr(?:y|ies)(?:\s+loop)?|return(?:\s+path|\s+edge|\s+loop)?|repair(?:\s+loop|\s+edge|s)?|loop(?:s|ing)?)\b",
             low,
         )
     )
@@ -1611,7 +1618,7 @@ def _engineering_proposal(
 
     repairs = _word_number(
         low,
-        r"\b(?:allow|at\s+most|up\s+to|max(?:imum)?)\s+(zero|no|one|two|three|four|\d+)\s+repairs?\b",
+        r"\b(?:allow|permit|at\s+most|up\s+to|max(?:imum)?)\s+(zero|no|one|two|three|four|\d+)\s+repairs?\b",
         -1,
     )
     if repairs < 0:
@@ -1955,8 +1962,8 @@ def resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     explicit_graph_edit = bool(
         re.search(
             r"\b("
-            r"keep\s+the\s+(?:objective|goal|task)"
-            r"|(?:remove|drop|delete|disable)\s+(?:the\s+)?(?:retr(?:y|ies)|return(?:\s+path|\s+edge)?|repair(?:\s+loop|\s+edge)?|loop(?:s)?)"
+            r"(?:keep|preserve|retain|maintain)\s+the\s+(?:current\s+|existing\s+)?(?:objective|goal|task)"
+            r"|(?:remove|drop|delete|disable)\s+(?:the\s+)?(?:failure\s+)?(?:retr(?:y|ies)(?:\s+loop)?|return(?:\s+path|\s+edge)?|repair(?:\s+loop|\s+edge)?|loop(?:s)?)"
             r"|(?:in|on)\s+this\s+(?:workflow|graph)"
             r")\b",
             text,

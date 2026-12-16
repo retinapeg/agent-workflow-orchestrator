@@ -10,9 +10,11 @@ against explicit gates before delivery.
 > The [capability matrix](docs/MATRIX.md) records evidence and the
 > [usability audit](docs/USABILITY.md) gives the next acceptance cases.
 
-The Stage window and `team flow` share one workflow engine. Stage runs editable graphs.
-It does not yet understand a request to design or change a graph. Confirm the project,
-role instructions, checks and applied limits before starting a run.
+The Stage window and `team flow` share one workflow engine. Stage resolves conversation,
+workflow creation, graph edits, engineering tasks and diagnostics locally with zero provider
+calls before changing a draft, separates reusable step `role` guidance from task
+`instructions`, and binds launch approval to the exact proposal revision. Confirm the project,
+role choices, checks and limits before starting a run.
 
 ## Install
 
@@ -39,16 +41,24 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. No terminal is 
 - The window is a small native program (`macapp.swift`) that starts a local server
   (`team app --serve`, `127.0.0.1` only) and shows its page. The server holds nothing that
   matters: everything it shows is read from the run directories.
-- Choose Direct with **No project** for a question. With a project selected, Direct
-  proposes a build. Engineering, Parallel, Swarm and Continuous open
-  editable workflows. In Custom, add steps, select a step to edit its role and connections,
-  and set a limit on each loop. **Save** keeps the graph, commands and limits while leaving
-  out the top-level task and checkout. **Open** loads it for reuse. Check individual
-  roles for instructions that still refer to a previous task.
+- Submitting a request resolves intent locally with zero model calls: **Conversation** answers
+  from the selected run's recorded evidence without creating a build draft; **Create** and
+  **Modify** propose or update multi-step gated graphs with undo; **Engineering** discovers the
+  project and test command without racing submission (one implementer by default, cross-provider
+  review when requested, and native folder selection inside the macOS app); and **Diagnostics**
+  flags conflicting saved step instructions and offers a bounded disposable smoke test.
+- Engineering, Parallel, Swarm, Continuous and Custom open editable workflows. Select a step to
+  edit its reusable `role`, task `instructions` and connections, or drag steps and draw edges on
+  the canvas (`Cmd+Z` / **Undo** restores edits, including removed steps and all disconnected
+  edges). **Save** keeps the graph, `role` guidance, commands and limits while omitting the
+  top-level task and checkout. When opening a template with ambiguous saved `instructions`,
+  choose **Retain**, **Edit** or **Remove** before launch.
 - **Limits** controls minutes, calls, concurrency, retries, loops, USD and context for a
-  workflow. Choose **Apply** before **Validate** and reopen Limits to confirm the
-  values. In a build, enter one tracked file pattern per line to protect the original
-  checks. **Summary** shows gate results, reviewer independence and shared records by step.
+  workflow. Pending edits in Limits are committed atomically on **Apply**, outside click or
+  **Validate** (or blocked visibly without losing edits). In a build, enter one tracked file
+  pattern per line to protect the original checks. **Summary** shows gate results, first unmet
+  rejection findings, reviewer independence, copyable `git` diff/merge commands and shared
+  records by step.
 - **Continuous** starts a supervised build with up to 480 minutes and 60 calls. Other
   workflows can opt in under Limits. It ends on success, an unrecovered failure, a stop or
   a limit. The worker runs independently of the window. Its supervisor requests macOS
@@ -59,8 +69,10 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. No terminal is 
   its full Git revision, source status and Python source hash. The model menu shows what
   the installed tools list. Only **Check selected** makes probe calls. Each consumes
   allowance. A requested model is confirmed only if the provider reports its identity.
-- The earlier page, with the queue and the usage totals, is still there at `/classic` (in the
-  stage's menu).
+- **Queue** (**Add to queue**, hold/start, reorder, cancel waiting, clear finished) and
+  **Usage** (`Today`, `7d`, `30d`, `All`, daily charts and per-model totals with unknown costs
+  shown explicitly rather than as `$0`) open directly as Stage sheets (`#queue`, `#usage`).
+  `/classic` remains as a tested compatibility route serving Stage under the same script policy.
 - The application runs the checkout it was installed from, with that shell's `PATH`. Run
   `team app --install` again after moving the checkout or changing your shell setup.
 
@@ -69,7 +81,7 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. No terminal is 
 | Command | What it does |
 |---|---|
 | `team ask` | One question to one or several agents, side by side. `--continue RUN` carries a conversation on. |
-| `team swarm` | A lead splits a question among workers and writes one answer from their reports. `--code` lets them run Python in a sandbox; `--check` decides if the answer is right. |
+| `team swarm` | A lead coordinates a team on a question (`--protocol divide` splits subtasks; `--protocol independent` freezes independent reports before one peer challenge round and reconciles evidence and dissent). `--code` enables sandboxed Python; `--check` gates the answer. |
 | `team build` | Keeps an agent working in a repository, on its own branch, until your checks pass. `--plan`, `--review` and `--builders N` add a planner, reviewers and parallel attempts. |
 | `team queue` | Several builds one after another, from a TOML file. |
 | `team flow` | A workflow of your own: steps, loops and gates, from a JSON file. See below. |
@@ -113,9 +125,13 @@ never decides which, and a verdict that cannot be read is not a pass. The run wr
 checkpoint after every step, so one that stopped is carried on from where it was, in the same
 event log. `team flow` runs in the foreground. Launch through Stage for detached supervision.
 
-A swarm step with `"layers": [1, 2, 4]` has one lead, two sub-leads and four leaves. Each
-lead plans and synthesises. Every dispatch, including nested calls and retries, uses the
-same run limits. A swarm needs a separate gate to produce a verified answer.
+A swarm step with `"layers": [1, 2, 4]` has one lead, two sub-leads and four leaves under
+`"protocol": "divide"` (the default). With `"protocol": "independent"`, researchers answer the
+same question in isolated directories, all first reports freeze (`reports_frozen`) before one
+bounded `:challenge` round, and the lead reconciles `## Evidence`, `## Agreement` and
+`## Dissent` before deterministic protocol verification. Every dispatch, including nested calls
+and retries, shares the parent run limits. A swarm still needs a gate to produce a verified
+answer.
 
 **Shared context.** A repository workflow defaults to `"context": "selective"`. Choose
 `all` for all shareable project records or `none` to disable the store for this run.
@@ -155,15 +171,15 @@ for saved graphs and `_context/` for project records.
 | `agents.py`, `streams.py`, `pricing.py` | The one place a model is called, the parsing of each tool's output, and what it cost. |
 | `events.py`, `runs.py`, `history.py` | The event log, run folders with their stop signal and inbox, and a summary of every run. |
 | `ask.py`, `swarm.py`, `build.py` | The three ways of working: side by side, a lead and a team, and build until the checks pass. |
-| `workflow.py`, `flow.py`, `workflows/` | A workflow as written down and the check that it can run; the engine that runs it (`team flow`); the workflows that come with the tool. |
+| `workflow.py`, `flow.py`, `verdicts.py`, `workflows/` | Workflow validation and budget rules; the graph execution engine (`team flow`); candidate-bound verdict parsing, rejection summaries and mail replies; built-in workflow templates. |
 | `handoffs.py` | What the parts of shared-out work need from each other: which must wait for which, and where a plan leaves that unsaid. |
 | `coderun.py`, `process.py` | Run agent-written Python in the macOS sandbox, and run any process so it can be stopped cleanly. |
 | `registry.py`, `catalog.py` | Local discovery and the results of explicitly selected probes. |
 | `detached.py`, `awake.py` | Bounded worker recovery and idle-sleep prevention. |
 | `context.py`, `context_mcp.py` | Shared project records, export, import, measurement and MCP tools. |
 | `version.py` | Loaded backend revision and source hash. |
-| `launch.py`, `jobs.py`, `recipe.py` | Start a run from the page, the page's queue, and the workflow proposed for a request. |
-| `watch.py`, `stage/`, `watch.html` | The local server, the stage, and the earlier page. |
+| `intent.py`, `recipe.py`, `launch.py`, `jobs.py` | Local zero-probe intent routing, role-conflict checks and proposal revision binding; build/answer proposals; starting or resuming runs; the persistent queue. |
+| `watch.py`, `stage/` | The local `127.0.0.1` server and the Stage ES-module interface (including `stage/panels.mjs` for Queue, Usage and git diff commands). |
 | `sessions.py`, `projects.py` | The names, pins and groups you gave runs, and the repositories builds work in. |
 | `app.py`, `macapp.swift` | The installer and the native window. |
 | `replies.py` | Find the JSON in a model's reply. |
@@ -171,10 +187,10 @@ for saved graphs and `_context/` for project records.
 Before a change is called done:
 
 ```bash
-ruff check src tests design && ruff format --check src tests design
-MYPYPATH=src mypy --config-file pyproject.toml src/agent_arena
-node --test tests/js
-pytest -q
+.venv/bin/ruff check src tests design && .venv/bin/ruff format --check src tests design
+MYPYPATH=src .venv/bin/mypy --config-file pyproject.toml src/agent_arena
+node --test tests/js && node --test tests/js/*.test.mjs
+env -u TEAM_LIVE .venv/bin/python -m pytest -q
 ```
 
 ## Earlier work

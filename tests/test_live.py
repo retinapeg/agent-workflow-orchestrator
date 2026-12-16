@@ -23,9 +23,11 @@ from typing import Any
 
 import pytest
 
-from agent_arena import cli, context, flow
+from agent_arena import cli, context, flow, intent, launch
 from agent_arena.agents import UNRUN_TOOL_CALL, AgentSpec, run_agent
+from agent_arena.errors import ArenaError
 from agent_arena.events import EventLog, read_events
+from agent_arena.swarm import verify_independent_protocol
 
 LIVE = os.environ.get("TEAM_LIVE") == "1"
 pytestmark = pytest.mark.skipif(not LIVE, reason="set TEAM_LIVE=1 to call the real tools")
@@ -689,3 +691,110 @@ def test_a_claude_ceiling_is_enforced_and_unknown_codex_pricing_is_refused(
             assert code == 4 and result["state"] == "unverified", result["reason"]
             assert result["calls"] == 1 and 0 < float(result["cost_usd"]) <= 1
             assert result["answer"].strip() == "42"
+
+
+def test_independent_research_freezes_reports_before_challenge_and_reconciles(
+    tmp_path: Path, capsys: Any
+) -> None:
+    """Three real researchers write independent reports first, challenge once, and reconcile."""
+    need("claude")
+    need("codex")
+    spec = tmp_path / "independent.json"
+    task = (
+        "From these measurements alone — Direct CLI run: 41s (2 commands); Stage UI run: 94s "
+        "(48 interface inputs), human supervision untimed — can you conclude that Stage saved "
+        "human active time? Answer with evidence and note any counter-argument."
+    )
+    check = (
+        f'{sys.executable} -c "'
+        "text = open('answer.md').read(); "
+        "assert '## Evidence' in text and '## Dissent' in text"
+        '"'
+    )
+    spec.write_text(
+        json.dumps(
+            {
+                "task": task,
+                "nodes": [
+                    {
+                        "id": "team",
+                        "kind": "swarm",
+                        "protocol": "independent",
+                        "model": f"claude:{CLAUDE}",
+                        "effort": "low",
+                        "workers": [
+                            f"claude:{CLAUDE}",
+                            f"codex:{CODEX}",
+                            f"claude:{CLAUDE}",
+                        ],
+                        "layers": [1, 3],
+                    },
+                    {"id": "checked", "kind": "verify", "command": check},
+                    {"id": "deliver", "kind": "deliver"},
+                ],
+                "edges": [
+                    {"from": "team", "to": "checked"},
+                    {"from": "checked", "to": "deliver", "when": "pass"},
+                ],
+                "limits": {"calls": 8, "parallel": 3, "minutes": 8, "retries": 0},
+            }
+        )
+    )
+    assert cli.main(["flow", str(spec), "--out", str(tmp_path / "runs"), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["state"] == "passed" and result["gates"] == {"checked": "pass"}
+    events = flow_events(result)
+    verified = verify_independent_protocol(
+        events,
+        root_id="team-1",
+        expected_workers=("team-1.1", "team-1.2", "team-1.3"),
+    )
+    assert verified.status == "PASS", verified.detail
+    assert any(
+        e["kind"] == "check" and e.get("name") == "protocol" and e.get("status") == "PASS"
+        for e in events
+    )
+
+
+def test_diagnostic_intent_blocks_stale_saved_role_before_real_provider_dispatch(
+    tmp_path: Path,
+) -> None:
+    """A saved swarm carrying 'Solve x-1=0' in role instructions cannot dispatch real tools."""
+    need("claude")
+    need("codex")
+    runs = tmp_path / "runs"
+    stale_spec = {
+        "nodes": [
+            {
+                "id": "team",
+                "kind": "swarm",
+                "model": f"claude:{CLAUDE}",
+                "workers": [f"claude:{CLAUDE}", f"codex:{CODEX}"],
+                "layers": [1, 2],
+                "instructions": "Solve x-1=0",
+            },
+            {"id": "verify", "kind": "verify", "model": f"codex:{CODEX}"},
+            {"id": "deliver", "kind": "deliver"},
+        ],
+        "edges": [
+            {"from": "team", "to": "verify"},
+            {"from": "verify", "to": "deliver", "when": "approved"},
+        ],
+        "limits": {"calls": 10, "minutes": 5},
+    }
+    request_text = "Test whether the swarm interface works."
+    resolved = intent.resolve(
+        runs,
+        {
+            "text": request_text,
+            "room": {"kind": "draft"},
+            "draft": {"way": "flow", "flow": {"spec": stale_spec}},
+            "models": [f"claude:{CLAUDE}", f"codex:{CODEX}"],
+        },
+    )
+    assert resolved["intent"] == "diagnostics"
+    assert resolved["conflicts"] and "Solve x-1=0" in resolved["conflicts"][0]["text"]
+    assert not list(runs.glob("*-flow-*"))
+    with pytest.raises(ArenaError, match="Solve x-1=0|conflict"):
+        launch.start(runs, {"mode": "flow", "text": request_text, "spec": stale_spec})
+    assert not list(runs.glob("*-flow-*"))
