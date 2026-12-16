@@ -94,7 +94,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from . import context as shared
-from . import handoffs, workflows
+from . import handoffs, intent, workflows
 from .agents import AgentResult, AgentSpec, quota_refusal, run_agent
 from .ask import LivePrinter, format_usd, load_prices
 from .build import (
@@ -159,7 +159,7 @@ CONTEXT_TOOLS_WORK: frozenset[str] = frozenset({"claude", "codex"})
 STATE_FILE = "state.json"
 CHILDREN_FILE = "children.json"
 TIMEOUTS = {"build": 1800, "check": 900, "verify": 900}  # seconds for one go; the rest get 600
-EDITABLE = ("model", "effort", "instructions", "timeout", "escalate")  # while a run works
+EDITABLE = ("model", "effort", "instructions", "role", "timeout", "escalate")  # while a run works
 
 AGENT_SYSTEM = """\
 You are one member of a team working unattended. Nobody is available to answer questions, so \
@@ -376,6 +376,7 @@ class Walker:
     taken: dict[str, int] = field(default_factory=dict)  # edge key -> times taken
     gates: dict[str, str] = field(default_factory=dict)  # gate -> how it last came out
     notes: list[str] = field(default_factory=list)
+    objective_conflicts: int = 0
 
 
 def _decisions(text: str) -> list[str]:
@@ -999,7 +1000,9 @@ class Engine:
                     f"{k} is {v or 'the default'}" for k, v in change.items()
                 )
                 said += " from its next visit"
-            self.flow = validate(spec)
+            checked = validate(spec)
+            intent.assert_no_workflow_conflicts(checked.spec, checked.task)
+            self.flow = checked
         except (ArenaError, ValueError) as exc:
             self._receipt(entry, to, "refused", str(exc))
         else:
@@ -1031,7 +1034,8 @@ class Engine:
         visit = w.visits.get(node.id, 0) + 1
         model, effort = self._who(w, node, visit)
         tags = {"step": node.id, "lane": w.lane, "visit": visit}
-        job = _first_line(w.part or node.instructions, 200)
+        guidance = "\n\n".join(part for part in (node.role, node.instructions) if part)
+        job = _first_line(w.part or guidance, 200)
         given = self._known(w, node) if model is not None else None
         self.log.emit(
             RUN,
@@ -1044,12 +1048,24 @@ class Engine:
             **tags,
         )
         began = time.monotonic()
-        try:
-            outcome, detail = getattr(self, f"_do_{node.kind}")(
-                w, node, visit, self.log.tagged(**tags), model, effort
+        decisions = (
+            self.flow.spec.get("role_decisions")
+            if isinstance(self.flow.spec.get("role_decisions"), dict)
+            else None
+        )
+        conflict = intent.check_step_conflict(self.flow.task, node, decisions)
+        if conflict is not None:
+            outcome, detail = (
+                "error",
+                f'conflicting instruction in step "{node.id}": {conflict["text"]}',
             )
-        except (ArenaError, OSError) as exc:
-            outcome, detail = "error", str(exc)
+        else:
+            try:
+                outcome, detail = getattr(self, f"_do_{node.kind}")(
+                    w, node, visit, self.log.tagged(**tags), model, effort
+                )
+            except (ArenaError, OSError) as exc:
+                outcome, detail = "error", str(exc)
         if outcome != "stopped" and self._stopping(w):
             outcome, detail = "stopped", ""
         if outcome == "error" and self._over():
@@ -1155,6 +1171,33 @@ class Engine:
         if node.kind in GATES:
             w.gates[node.id] = outcome
             w.judged[node.id] = self._revision(w)
+            if outcome == "fail":
+                mismatch = bool(
+                    re.search(
+                        r"\b(instead of|wrong (?:task|objective|problem)|"
+                        r"unrelated (?:task|objective|problem)|"
+                        r"conflicting (?:task|objective|instruction))\b",
+                        f"{detail}\n{w.feedback}",
+                        re.IGNORECASE,
+                    )
+                )
+                if mismatch:
+                    w.objective_conflicts += 1
+                decisions = (
+                    self.flow.spec.get("role_decisions")
+                    if isinstance(self.flow.spec.get("role_decisions"), dict)
+                    else None
+                )
+                has_role_conflict = any(
+                    intent.check_step_conflict(self.flow.task, other, decisions) is not None
+                    for other in self.flow.nodes.values()
+                )
+                if has_role_conflict or w.objective_conflicts >= 2:
+                    w.status = "failed"
+                    w.reason = (
+                        f"{node.id} stopped immediately on repeated objective conflict: {detail}"
+                    )
+                    return
         for edge in self.flow.edges:
             if (edge.source, edge.when) != (node.id, outcome):
                 continue
@@ -1275,8 +1318,9 @@ class Engine:
         system = PLAN_SYSTEM + (SPLIT_NOTE.format(count=split) if split else "")
         if self.store is not None:
             system += DECISIONS_NOTE
-        if node.instructions:
-            system += f"\n\n{node.instructions}"
+        guidance = "\n\n".join(part for part in (node.role, node.instructions) if part)
+        if guidance:
+            system += f"\n\n{guidance}"
         task = self._brief(w, node)
         if self.flow.checks:
             listed = "\n".join(f"- {c.name}: `{' '.join(c.argv)}`" for c in self.flow.checks)
@@ -1372,13 +1416,14 @@ class Engine:
     ) -> tuple[str, str]:
         place = self._place(w, node, visit)
         access = self._access(node, model, node.access)
+        guidance = "\n\n".join(part for part in (node.role, node.instructions) if part)
         result = self._call(
             w,
             AgentSpec(
                 agent_id=self._agent_id(w, node, visit),
                 provider=model[0],
                 model=model[1],
-                system=node.instructions or AGENT_SYSTEM,
+                system=guidance or AGENT_SYSTEM,
                 task=self._brief(w, node),
                 access=access,
                 cwd=place,
@@ -1416,8 +1461,9 @@ class Engine:
                 )
             return "stopped", self._broke
         question = self._brief(w, node)
-        if node.instructions:
-            question += f"\n## How to go about it\n{node.instructions}\n"
+        guidance = "\n\n".join(part for part in (node.role, node.instructions) if part)
+        if guidance:
+            question += f"\n## How to go about it\n{guidance}\n"
         swarm = Swarm(
             lead,
             question,
@@ -1468,7 +1514,8 @@ class Engine:
                 f"\n## Visit {visit}\nYour earlier work is still in this directory, and what "
                 "was checked passed. Take it further.\n"
             )
-        system = BUILD_SYSTEM + (f"\n\n{node.instructions}" if node.instructions else "")
+        guidance = "\n\n".join(part for part in (node.role, node.instructions) if part)
+        system = BUILD_SYSTEM + (f"\n\n{guidance}" if guidance else "")
         subject = f"team flow: {node.id}, visit {visit}"
         head = git(place, "rev-parse", "HEAD", check=False).strip()
         own = head not in {self.base, *w.based_on.values()}  # not where this take started from
@@ -1614,6 +1661,7 @@ class Engine:
         """Ask for a verdict. One that cannot be read is asked for once more, then is no pass."""
         name = self._agent_id(w, node, visit)
         verdict = None
+        guidance = "\n\n".join(part for part in (node.role, node.instructions) if part)
         for attempt in (1, 2):
             result = self._call(
                 w,
@@ -1621,7 +1669,7 @@ class Engine:
                     agent_id=name if attempt == 1 else f"{name}.again",
                     provider=model[0],
                     model=model[1],
-                    system=system + (f"\n\n{node.instructions}" if node.instructions else ""),
+                    system=system + (f"\n\n{guidance}" if guidance else ""),
                     task=task,
                     access=self._access(node, model, access),
                     cwd=place,
@@ -1743,13 +1791,14 @@ class Engine:
         )
         if not self.result.get("branch") and w.said.strip():
             task += f"\n## The answer that was delivered\n{w.said.strip()}\n"
+        guidance = "\n\n".join(part for part in (node.role, node.instructions) if part)
         result = self._call(
             w,
             AgentSpec(
                 agent_id=self._agent_id(w, node, visit),
                 provider=model[0],
                 model=model[1],
-                system=SUMMARY_SYSTEM + (f"\n\n{node.instructions}" if node.instructions else ""),
+                system=SUMMARY_SYSTEM + (f"\n\n{guidance}" if guidance else ""),
                 task=task,
                 effort=effort,
                 timeout_seconds=self._timeout(node),
@@ -2438,6 +2487,7 @@ def execute(
     recover_owner: int | None = None,
 ) -> dict[str, Any]:
     """Run the workflow in ``run_dir`` (new, or one being carried on) to its end."""
+    intent.assert_no_workflow_conflicts(flow.spec, flow.task)
     with _claimed(run_dir):
         if saved is not None:
             current = json.loads((run_dir / STATE_FILE).read_text(encoding="utf-8"))

@@ -90,13 +90,18 @@ def flow_spec(body: dict[str, Any]) -> dict[str, Any]:
     spec = body.get("spec")
     if not isinstance(spec, dict):
         raise ArenaError("a workflow request carries the workflow itself, as spec")
-    filled = {**spec, "task": _text(body, "text")}
+    text = _text(body, "text")
+    filled = {**spec, "task": text}
     repo = _text(body, "repo")
     if repo:
         if not Path(repo).expanduser().is_dir():
             raise ArenaError(f"repository folder not found: {repo}")
         filled["repo"] = str(Path(repo).expanduser())
-    return validate(filled).spec
+    checked_spec = validate(filled).spec
+    from . import intent
+
+    intent.assert_no_workflow_conflicts(checked_spec, text)
+    return checked_spec
 
 
 def _flow_command(spec: dict[str, Any]) -> list[str]:
@@ -207,6 +212,9 @@ def check(root: Path, body: dict[str, Any]) -> str:
         raise ArenaError("say what the agents should do")
     if len(text) > MAX_TEXT_CHARS:
         raise ArenaError("that request is too long")
+    from . import intent
+
+    intent.verify_bound_request(body)
     command(root, body, root / INBOX / "request.md")
     return text
 
@@ -280,11 +288,19 @@ def resume(
     saved = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
     if not isinstance(saved, dict) or not isinstance(saved.get("spec"), dict):
         raise ArenaError("the workflow checkpoint has no specification")
+    from . import intent
+
+    validated_saved = validate(saved["spec"]).spec
+    intent.assert_no_workflow_conflicts(validated_saved)
     argv = [*_flow_command(saved["spec"]), "--resume", str(run_dir)]
     for name, value in (limits or {}).items():
         if name not in (*LIMIT_RANGES, "usd") or isinstance(value, bool):
             raise ArenaError(f"{name} is not a limit")
-        if not isinstance(value, (int, float)):
+        if name == "usd" and isinstance(value, str):
+            value = value.strip()
+            if not value:
+                continue
+        elif not isinstance(value, (int, float)):
             raise ArenaError(f"the limit on {name} must be a number")
         argv += ["--limit", f"{name}={value}"]
     inbox = root / INBOX

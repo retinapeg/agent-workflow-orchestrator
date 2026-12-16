@@ -38,7 +38,14 @@ def needs_repo(spec: dict[str, Any]) -> bool:
     )
 
 
-def check(spec: dict[str, Any], task: str = "", repo: str = "") -> dict[str, Any]:
+def check(
+    spec: dict[str, Any],
+    task: str = "",
+    repo: str = "",
+    *,
+    source_name: str = "",
+    builtin: bool = False,
+) -> dict[str, Any]:
     """The workflow as it would run, checked: its plain form and where each step stands.
 
     A workflow being put together has no task yet, and one that builds may have no repository
@@ -57,7 +64,14 @@ def check(spec: dict[str, Any], task: str = "", repo: str = "") -> dict[str, Any
     checked: dict[str, Any] = {"spec": plain, "shape": shape(flow), "needs_repo": needs_repo(spec)}
     if flow.limits.usd is not None and (issue := budget_issue(flow, load_prices(None))):
         checked["budget_issue"] = issue
-    return checked
+    from . import intent
+
+    return intent.enrich_checked_workflow(
+        checked,
+        task=plain["task"],
+        source_name=source_name or str(plain.get("name") or ""),
+        builtin=builtin,
+    )
 
 
 def roles(models: list[str]) -> dict[str, Any]:

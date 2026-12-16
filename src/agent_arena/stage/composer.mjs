@@ -68,14 +68,37 @@ export function connect(spec, step, target) {
 // Task and project always come from the current room. A saved template must not later start
 // an old task or work in a different checkout from the one shown in the title.
 export function template(spec, name) {
-  const { task, repo, about, ...rest } = spec;
+  const { task, repo, about, role_decisions, ...rest } = spec;
   return { ...rest, name };
+}
+
+export function pushHistory(flow, selected = "") {
+  if (!flow?.spec) return;
+  flow.history ||= [];
+  const snap = JSON.stringify({ spec: flow.spec, selected });
+  if (flow.history.at(-1) !== snap) {
+    flow.history.push(snap);
+    if (flow.history.length > 50) flow.history.shift();
+  }
+}
+
+export function undoHistory(flow) {
+  if (!flow?.history?.length) return null;
+  const restored = JSON.parse(flow.history.pop());
+  flow.spec = restored.spec;
+  return restored;
 }
 
 export function flowProposal(checked, models, requireCheck = false) {
   const { spec, shape, needs_repo } = checked;
   const problems = [];
   if (checked.budget_issue) problems.push(checked.budget_issue);
+  for (const conflict of checked.conflicts || []) {
+    problems.push(`Conflicting instruction in ${conflict.source}: "${conflict.text}". Remove or edit it before starting.`);
+  }
+  for (const item of checked.ambiguous_roles || []) {
+    problems.push(`Saved instruction in ${item.source} requires confirmation: retain as role guidance, edit, or remove.`);
+  }
   if (needs_repo && !spec.repo) problems.push("Choose a Git project at the top left.");
   if (requireCheck && !spec.nodes.some((node) => node.kind === "check")) problems.push("This mode requires a project check. Add a check step and connect it.");
   for (const step of spec.nodes) {
@@ -85,7 +108,14 @@ export function flowProposal(checked, models, requireCheck = false) {
   }
   if (!spec.task.trim()) problems.push("Say what you want done below.");
   return {
-    problems, shape, calls: spec.limits.calls, ready: !problems.length,
+    problems,
+    shape,
+    calls: spec.limits.calls,
+    ready: !problems.length,
+    ...(checked.revision ? { revision: checked.revision } : {}),
+    ...(checked.repo_head ? { repo_head: checked.repo_head } : {}),
+    ...(checked.conflicts ? { conflicts: checked.conflicts } : {}),
+    ...(checked.ambiguous_roles ? { ambiguous_roles: checked.ambiguous_roles } : {}),
     request: { mode: "flow", spec, text: spec.task, repo: spec.repo || "" },
   };
 }
@@ -111,7 +141,10 @@ export function composerGraph(spec, shape) {
     const who = models.map((model) => person(model).short).join(", ");
     let detail = who || step.command || (callsAgent(step) ? "Choose a model" : KINDS[step.kind]);
     if (step.kind === "build" && step.takes > 1) detail = `${step.takes} takes · ${detail}`;
-    if (step.kind === "swarm") detail += ` · ${step.layers?.join(" / ") || plural(step.workers.length, "worker")}`;
+    if (step.kind === "swarm") {
+      const how = step.protocol === "independent" ? `independent · ${plural(step.workers.length, "researcher")}` : step.layers?.join(" / ") || plural(step.workers.length, "worker");
+      detail += ` · ${how}`;
+    }
     if (step.effort) detail += " · " + step.effort;
     columns.push([{ id, kind: "step", first: !i, step, detail, routes }]);
   }
@@ -147,7 +180,14 @@ export function inspector(spec, step, models, effortsOf) {
     const multi = Boolean(step.models?.length);
     body += label(multi ? "Fallback model" : step.kind === "swarm" ? "Lead" : "Model", select("model", step.model || "", modelChoices(choices, step.model)));
     body += label("Effort", select("effort", step.effort || "", levels(step.model)));
+    body += label("Reusable role guidance", `<textarea class="st-field" name="role" rows="2" placeholder="How this step works across tasks">${esc(step.role)}</textarea>`);
     body += label("Role and instructions", `<textarea class="st-field" name="instructions" rows="3">${esc(step.instructions)}</textarea>`);
+    if (step.instructions) {
+      body += `<div class="st-prow" style="padding-top:4px;margin-bottom:4px">
+        <button class="st-btn" type="button" data-do="role-retain" data-step="${esc(step.id)}">Retain as role</button>
+        <button class="st-btn is-stop" type="button" data-do="role-clear" data-step="${esc(step.id)}">Remove instruction</button>
+      </div>`;
+    }
     if (["agent", "verify"].includes(step.kind)) body += label("File access", select("access", step.access || "read", ["none", "read", "write"]));
     if (step.kind === "build") {
       body += label("Takes", input("takes", step.takes || 1, 'type="number" min="1" max="16"'));
@@ -156,6 +196,7 @@ export function inspector(spec, step, models, effortsOf) {
       if (multi) body += '<p class="st-icap">Each take uses this list, in order, instead of the fallback.</p>';
     }
     if (step.kind === "swarm") {
+      body += label("Collaboration protocol", select("protocol", step.protocol || "divide", [["divide", "Divide into sub-tasks"], ["independent", "Independent reports + peer challenge"]]));
       body += '<div class="st-il">Worker models</div>' + modelList(step, "workers", models);
       body += label("Agents per layer, starting with the lead", input("layers", step.layers?.join(", "), 'placeholder="e.g. 1, 2, 2"'));
       body += check("code", step.code, "Allow Python");
@@ -184,7 +225,7 @@ export function inspector(spec, step, models, effortsOf) {
   return body;
 }
 
-const LIMITS = {
+export const LIMITS = {
   minutes: ["Minutes", 1, 100000], calls: ["Model calls", 1, 100000],
   parallel: ["At once", 1, 16], rounds: ["Rounds per loop", 1, 50],
   cycles: ["Total loop cycles", 1, 10000], retries: ["Retries", 0, 5],
@@ -192,11 +233,39 @@ const LIMITS = {
 };
 
 export function limitsHTML(limits, resume = false, context = "selective") {
-  const inputs = Object.entries(LIMITS).map(([key, [title, min, max]]) =>
-    label(title, input(key, resume ? "" : limits[key], `type="number" min="${min}" ${max ? `max="${max}"` : 'step="any"'} placeholder="${resume ? "Keep" : "Default"}"`))
-  ).join("");
+  const inputs = Object.entries(LIMITS).map(([key, [title, min, max]]) => {
+    const keepHint = resume && limits && limits[key] != null && limits[key] !== "" ? `Keep (${limits[key]})` : "Keep";
+    return label(title, input(key, resume ? "" : limits[key], `type="number" min="${min}" ${max ? `max="${max}"` : 'step="any"'} placeholder="${resume ? keepHint : "Default"}"`));
+  }).join("");
   const records = resume ? "" : label("Shared project records", select("context", context, [
     ["selective", "Select relevant records"], ["all", "Include all shareable records"], ["none", "Off for this run"],
   ]));
   return `<div class="st-wlimits">${inputs}</div><p class="st-icap">A USD limit runs one call at a time and stops on unknown cost. The last call can exceed the limit. Amounts use API prices, separate from subscription allowances.</p>${records}`;
+}
+
+export function commitPendingLimits(flow, pending, hasBuild = false, selected = "") {
+  if (!flow?.spec || !pending) return { ok: true, applied: false };
+  const next = {};
+  for (const [key, [title, min, max]] of Object.entries(LIMITS)) {
+    const raw = String(pending.values?.[key] ?? "").trim();
+    if (!raw) continue;
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num < min || (max && num > max) || (key !== "usd" && !Number.isInteger(num))) {
+      return {
+        ok: false,
+        error: `${title} must be ${key === "usd" ? "greater than 0" : `a whole number from ${min} to ${max}`}.`,
+      };
+    }
+    next[key] = key === "usd" ? raw : num;
+  }
+  pushHistory(flow, selected);
+  flow.spec.limits = next;
+  flow.spec.context = pending.context || "selective";
+  if (hasBuild && pending.protect !== null && pending.protect !== undefined) {
+    const patterns = String(pending.protect || "").split("\n").map((line) => line.trim()).filter(Boolean);
+    if (patterns.length) flow.spec.protect = patterns;
+    else delete flow.spec.protect;
+  }
+  flow.spec.overnight = Boolean(pending.overnight);
+  return { ok: true, applied: true };
 }

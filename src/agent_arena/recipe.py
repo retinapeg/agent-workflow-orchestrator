@@ -209,7 +209,13 @@ def prepare_workflow(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             for line in checks:
                 parse_check(line)
         spec = workflows.fill(spec, workflows.roles(_models(body)), checks)
-    return workflows.check(spec, str(body.get("text") or ""), repo)
+    return workflows.check(
+        spec,
+        str(body.get("text") or ""),
+        repo,
+        source_name=name,
+        builtin=bool(entry["builtin"]),
+    )
 
 
 def _build(root: Path, body: dict[str, Any], text: str, models: list[str]) -> dict[str, Any]:
@@ -398,7 +404,15 @@ def propose(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     effort = str(body.get("effort") or "")
     if effort:
         plan["request"]["effort"] = effort
-    return {**plan, "models": models, "ready": not plan["problems"]}
+    from . import intent
+
+    repo_str = str(plan.get("repo") or plan["request"].get("repo") or "")
+    head = intent.repo_head_of(repo_str) if repo_str else ""
+    rev = intent.proposal_revision(plan["request"], head)
+    out = {**plan, "models": models, "ready": not plan["problems"], "revision": rev}
+    if head:
+        out["repo_head"] = head
+    return out
 
 
 def try_checks(repo: str, checks: list[str]) -> list[dict[str, str]]:

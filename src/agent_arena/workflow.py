@@ -54,11 +54,24 @@ MAX_SWARM_DEPTH, MAX_SWARM_SIZE = 8, 128
 ID = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 RESERVED = re.compile(r"all|run|trunk|m|b[0-9]+")
 
-_COMMON = {"model", "effort", "instructions", "timeout", "script"}
+_COMMON = {"model", "effort", "instructions", "role", "timeout", "script"}
+PROTOCOLS = ("divide", "independent")
 OPTIONS: dict[str, frozenset[str]] = {
     "plan": frozenset(_COMMON | {"escalate"}),
     "agent": frozenset(_COMMON | {"escalate", "access"}),
-    "swarm": frozenset({"model", "effort", "instructions", "timeout", "workers", "code", "layers"}),
+    "swarm": frozenset(
+        {
+            "model",
+            "effort",
+            "instructions",
+            "role",
+            "timeout",
+            "workers",
+            "code",
+            "layers",
+            "protocol",
+        }
+    ),
     "build": frozenset(
         {"model", "effort", "instructions", "timeout", "escalate", "takes", "models", "split"}
     ),
@@ -106,6 +119,7 @@ class Node:
     model: tuple[str, str] | None = None
     effort: str | None = None
     instructions: str = ""
+    role: str = ""
     timeout: int = 0  # seconds for one go; 0 means the usual for its kind
     access: str = "read"  # agent, verify
     takes: int = 1  # build
@@ -114,6 +128,7 @@ class Node:
     workers: tuple[tuple[str, str], ...] = ()  # swarm
     layers: tuple[int, ...] = ()  # lead, sub-leads and workers at each depth
     code: bool = False  # swarm: its agents may run Python
+    protocol: str = "divide"  # swarm: "divide" or "independent"
     command: tuple[str, ...] = ()  # check, verify
     escalate: tuple[Escalation, ...] = ()
     script: tuple[str, ...] = ()  # the scripted provider's reply for each visit (tests)
@@ -281,6 +296,9 @@ def _node(raw: object) -> tuple[Node, dict[str, Any]]:
     if raw.get("instructions"):
         text = _words(raw["instructions"], f"{where}: instructions").strip()
         fields["instructions"] = out["instructions"] = text
+    if raw.get("role"):
+        role_text = _words(raw["role"], f"{where}: role").strip()
+        fields["role"] = out["role"] = role_text
     if raw.get("timeout"):
         fields["timeout"] = out["timeout"] = _whole(raw["timeout"], f"{where}: timeout", 10, 86_400)
     if "access" in raw:
@@ -320,6 +338,12 @@ def _node(raw: object) -> tuple[Node, dict[str, Any]]:
             out["layers"] = sizes
         if raw.get("code"):
             fields["code"] = out["code"] = True
+        if raw.get("protocol"):
+            if raw["protocol"] not in PROTOCOLS:
+                raise ArenaError(f"{where}: protocol is one of {', '.join(PROTOCOLS)}")
+            fields["protocol"] = raw["protocol"]
+            if raw["protocol"] != "divide":
+                out["protocol"] = raw["protocol"]
     if raw.get("script"):
         script = raw["script"] if isinstance(raw["script"], list) else [raw["script"]]
         fields["script"] = tuple(_words(item, f"{where}: script") for item in script)
@@ -427,6 +451,8 @@ def validate(spec: object) -> Flow:
             "sandbox_checks",
             "overnight",
             "context",
+            "layout",
+            "role_decisions",
         },
         "the workflow",
     )
@@ -632,6 +658,35 @@ def validate(spec: object) -> Flow:
         raise ArenaError(f"context is one of {', '.join(CONTEXT)}")
     if shared != "selective":
         out["context"] = shared
+    if spec.get("layout") is not None:
+        raw_layout = spec["layout"]
+        if not isinstance(raw_layout, dict):
+            raise ArenaError("layout must be an object mapping step ids to {x, y}")
+        cleaned_layout: dict[str, dict[str, float]] = {}
+        for lid, coords in raw_layout.items():
+            if lid not in nodes or not isinstance(coords, dict):
+                continue
+            x, y = coords.get("x"), coords.get("y")
+            if (
+                isinstance(x, (int, float))
+                and not isinstance(x, bool)
+                and isinstance(y, (int, float))
+                and not isinstance(y, bool)
+            ):
+                cleaned_layout[str(lid)] = {"x": round(float(x), 1), "y": round(float(y), 1)}
+        if cleaned_layout:
+            out["layout"] = cleaned_layout
+    if spec.get("role_decisions") is not None:
+        raw_decisions = spec["role_decisions"]
+        if not isinstance(raw_decisions, dict):
+            raise ArenaError("role_decisions must be an object")
+        cleaned_decisions = {
+            str(k): str(v)
+            for k, v in raw_decisions.items()
+            if str(k) in nodes and str(v) in ("retain", "retained", "edited", "removed")
+        }
+        if cleaned_decisions:
+            out["role_decisions"] = cleaned_decisions
     return Flow(
         name=out["name"],
         task=task,

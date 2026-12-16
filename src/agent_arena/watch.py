@@ -48,6 +48,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import threading
 import webbrowser
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -57,7 +58,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from . import catalog, jobs, launch, projects, recipe, registry, sessions, workflows
+from . import catalog, intent, jobs, launch, projects, recipe, registry, sessions, workflows
 from . import context as shared
 from .agents import PROVIDERS
 from .build import EFFORTS, MAX_NOTE_CHARS, parse_agent
@@ -352,6 +353,9 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
     version = implementation_stamp()
     history = History(root)
+    start_lock = threading.Lock()
+    started_keys: set[str] = set()
+    inflight_keys: set[str] = set()
 
     def started(body: dict[str, Any]) -> None:
         """A build was started or queued: keep its settings with its project."""
@@ -359,13 +363,31 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
             projects.remember(root, body["repo"], launch.build_settings(body))
 
     def start(body: dict[str, Any]) -> dict[str, Any]:
-        asked = datetime.now(UTC).isoformat(timespec="milliseconds")
-        reply = launch.start(root, body)
-        # Ended already, badly, and left no run behind: it never got going. Say why.
-        if reply["exit"] not in (None, 0) and history.by_pid(reply["pid"], asked) is None:
-            tail = launch.log_tail(root / launch.INBOX / reply["log"], lines=4)
-            raise ArenaError(tail or "the run stopped before it started; nothing was recorded")
-        started(body)
+        key = str(body.get("launch_key") or body.get("revision") or "").strip()
+        if key:
+            with start_lock:
+                if key in started_keys or key in inflight_keys:
+                    raise ArenaError(
+                        "Duplicate start refused: this proposal has already been started."
+                    )
+                inflight_keys.add(key)
+        try:
+            asked = datetime.now(UTC).isoformat(timespec="milliseconds")
+            reply = launch.start(root, body)
+            # Ended already, badly, and left no run behind: it never got going. Say why.
+            if reply["exit"] not in (None, 0) and history.by_pid(reply["pid"], asked) is None:
+                tail = launch.log_tail(root / launch.INBOX / reply["log"], lines=4)
+                raise ArenaError(tail or "the run stopped before it started; nothing was recorded")
+            started(body)
+        except Exception:
+            if key:
+                with start_lock:
+                    inflight_keys.discard(key)
+            raise
+        if key:
+            with start_lock:
+                inflight_keys.discard(key)
+                started_keys.add(key)
         return reply
 
     tried: dict[tuple[str, str, tuple[str, ...]], list[dict[str, str]]] = {}
@@ -555,7 +577,7 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
             # A plain cross-site form cannot set a custom header, so requiring one means only
             # this page's own script can start, stop or change anything.
             posts = {"/api/stop", "/api/start", "/api/queue", "/api/projects", "/api/open"}
-            posts |= {"/api/propose", "/api/preflight", "/api/accept", "/api/tell"}
+            posts |= {"/api/propose", "/api/preflight", "/api/accept", "/api/tell", "/api/intent"}
             posts |= {"/api/session", "/api/models/refresh"}
             posts |= {"/api/workflows/prepare", "/api/workflows", "/api/flow/check", "/api/resume"}
             if url.path not in posts or self.headers.get(STOP_HEADER) != "1":
@@ -586,6 +608,8 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
                     said = self._body()
                     name = str(said.get("run") or "")
                     self._json(tell(resolve_run(root, name), history.get(name) or {}, said))
+                elif url.path == "/api/intent":
+                    self._json(intent.resolve(root, self._body()))
                 elif url.path == "/api/propose":
                     self._json(recipe.propose(root, self._body()))
                 elif url.path == "/api/workflows/prepare":
@@ -596,7 +620,16 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
                     if not isinstance(spec, dict):
                         raise ArenaError("send the workflow as spec")
                     task, repo = str(asked.get("text") or ""), str(asked.get("repo") or "")
-                    self._json(workflows.check(spec, task, repo))
+                    source = str(asked.get("saved") or spec.get("name") or "")
+                    self._json(
+                        workflows.check(
+                            spec,
+                            task,
+                            repo,
+                            source_name=source,
+                            builtin=bool(asked.get("builtin")),
+                        )
+                    )
                 elif url.path == "/api/workflows":
                     wanted = self._body()
                     name = str(wanted.get("name") or "")

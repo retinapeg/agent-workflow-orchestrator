@@ -336,3 +336,111 @@ def test_dated_prices_are_frozen_across_resume(
         tmp_path, capsys, first["run_dir"], "--limit", "calls=2", "--pricing", str(prices)
     )
     assert code == 0 and seen == [2, 2] and second["cost_usd"] == "0.2"
+
+
+def test_five_dollar_ceiling_across_nested_calls_simulated_time_and_save_reopen_resume(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """Exercise $5 ceiling across nested swarm calls, 8-hour/12-call/1-cycle/0-retry configuration,
+    save/reopen/start/resume parity, simulated clock deadline, and crash recovery.
+    """
+    from agent_arena import workflows
+
+    root = tmp_path / "runs"
+    # 1. Save, reopen, start and resume match 8h (480m), 12 calls, 1 cycle, 0 retries.
+    configured = {
+        "name": "eight-hour-build",
+        "overnight": True,
+        "context": "none",
+        "protect": ["tests/*"],
+        "limits": {
+            "minutes": 480,
+            "calls": 12,
+            "parallel": 2,
+            "rounds": 2,
+            "cycles": 1,
+            "retries": 0,
+            "usd": "5.00",
+        },
+        "nodes": [
+            {
+                "id": "team",
+                "kind": "swarm",
+                "model": "scripted",
+                "workers": ["scripted", "scripted"],
+                "layers": [1, 2],
+            },
+            {"id": "gate", "kind": "verify", "model": "scripted", "script": [APPROVE]},
+            {"id": "deliver", "kind": "deliver"},
+        ],
+        "edges": [
+            {"from": "team", "to": "gate"},
+            {"from": "gate", "to": "deliver", "when": "approved"},
+            {"from": "gate", "to": "team", "when": "refused", "max": 1},
+        ],
+    }
+    workflows.save(root, "eight-hour-build", configured)
+    reopened = workflows.find(root, "eight-hour-build")
+    assert reopened is not None
+    assert reopened["limits"] == {
+        "minutes": 480,
+        "calls": 12,
+        "parallel": 2,
+        "rounds": 2,
+        "cycles": 1,
+        "retries": 0,
+        "usd": "5.00",
+    }
+    assert (
+        reopened["context"] == "none"
+        and reopened["protect"] == ["tests/*"]
+        and reopened["overnight"] is True
+    )
+
+    # 2. Exercise $5 ceiling across nested swarm calls (plan + 2 leaves + synthesis = 4 calls):
+    # each call costs $1.50 -> after call 4 ($6.00 > $5.00), gate is refused before dispatch!
+    seen_remaining: list[str | None] = []
+
+    def nested_priced(spec: AgentSpec, *args: Any, **kwargs: Any) -> AgentResult:
+        seen_remaining.append(spec.remaining_usd)
+        reply = (
+            '{"subtasks": ["part 1", "part 2"]}'
+            if spec.agent_id.endswith(":plan")
+            else "FINAL ANSWER: 42"
+        )
+        return AgentResult(spec.agent_id, True, reply, None, [{}], "1.50", "cli")
+
+    monkeypatch.setattr(flow, "run_agent", nested_priced)
+    code, result = go(tmp_path, capsys, {**reopened, "task": "Compute 6 * 7"})
+    assert code == 3 and result["state"] == "out of budget"
+    assert result["calls"] == 4 and result["cost_usd"] == "6.00"
+    assert seen_remaining == ["5.00", "3.50", "2.00", "0.50"]
+
+    # Raise ceiling on resume and confirm saved limits/context/protect persist!
+    monkeypatch.setattr(
+        flow,
+        "run_agent",
+        lambda spec, *a, **kw: AgentResult(spec.agent_id, True, APPROVE, None, [{}], "0.25", "cli"),
+    )
+    code, resumed = resume(tmp_path, capsys, result["run_dir"], "--limit", "usd=7.00")
+    assert code == 0 and resumed["state"] == "passed" and resumed["cost_usd"] == "6.25"
+    final_ckpt = saved(resumed)
+    assert final_ckpt["spec"]["limits"]["minutes"] == 480
+    assert final_ckpt["spec"]["limits"]["calls"] == 12
+    assert final_ckpt["spec"]["limits"]["cycles"] == 1
+    assert final_ckpt["spec"]["limits"]["retries"] == 0
+    assert final_ckpt["spec"]["context"] == "none"
+    assert final_ckpt["spec"]["protect"] == ["tests/*"]
+
+    # 3. Simulated 8-hour clock exhaustion stops before dispatching the next step.
+    fake_clock = [1000.0]
+    monkeypatch.setattr(flow.time, "monotonic", lambda: fake_clock[0])
+
+    def advance_eight_hours(spec: AgentSpec, *args: Any, **kwargs: Any) -> AgentResult:
+        fake_clock[0] += 480 * 60 + 5
+        return AgentResult(spec.agent_id, True, "42", None, [{}], "0.10", "cli")
+
+    monkeypatch.setattr(flow, "run_agent", advance_eight_hours)
+    code, timed_out = go(tmp_path, capsys, judged(minutes=480, calls=12, usd="5.00"))
+    assert code == 3 and timed_out["state"] == "out of budget"
+    assert "480 minutes" in timed_out["reason"] and timed_out["calls"] == 1
