@@ -1983,3 +1983,183 @@ if {writer == "build"!r} or "touch acceptance" in prompt:
     branch = result["lanes"][0]["branch"]
     assert sh(repo, "diff", "main", branch, "--", "accept.py", "frozen.txt") == ""
     assert result["gates"]["review"] == "not run"
+
+
+def test_blocked_test_does_not_spend_a_repair_and_resume_keeps_candidate(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """An external fixture becomes available after a failure. No agent changes its tests."""
+    ready = tmp_path / "fixture-ready"
+    (repo / "pytest.ini").write_text("[pytest]\n")
+    (repo / "tests/test_it.py").write_text(
+        "from pathlib import Path\n"
+        "def test_access():\n"
+        f"    if not Path({str(ready)!r}).exists():\n"
+        "        raise PermissionError(1, 'Operation not permitted')\n"
+    )
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "Requires a local fixture")
+    base = sh(repo, "rev-parse", "HEAD").strip()
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+    spec = build_spec(repo)
+    spec["nodes"][2]["command"] = f"{PY} -m pytest -q"
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 1 and result["state"] == "failed" and result["resumable"]
+    assert result["calls"] == 2  # plan, build; no repair or review
+    assert steps(result)[-1] == ("tests", "b1", 1, "error")
+    (check,) = [e for e in events(result) if e["kind"] == "check"]
+    assert check["status"] == "FAIL"
+    if sys.platform == "darwin":
+        assert check["repair_blocked"] == "access was denied on both revisions"
+        assert check["existing"] == ["FAILED tests/test_it.py::test_access"]
+        assert check["baseline"]["revision"] == base and check["baseline"]["status"] == "FAIL"
+    else:
+        assert check["repair_blocked"] == "access was denied" and "baseline" not in check
+    folder = Path(result["run_dir"])
+    checkpoint = json.loads((folder / flow.STATE_FILE).read_text())
+    assert checkpoint["spent"]["cycles"] == 0
+    branch = checkpoint["walkers"]["b1"]["branch"]
+    tip = sh(repo, "rev-parse", branch).strip()
+    assert tip == check["revision"] and tip != base
+
+    def files() -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+
+    frozen = files()
+    trees = sh(repo, "worktree", "list", "--porcelain")
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("A diagnostic tried to continue or contact a provider")
+
+    with monkeypatch.context() as patch:
+        for attr in ("missing", "execute", "run_agent"):
+            patch.setattr(flow, attr, forbidden)
+        assert cli.main(["flow", "--resume", str(folder), "--check-only"]) == 0
+        assert "starting at plan" in capsys.readouterr().out
+        assert files() == frozen
+        command = ["flow", "--resume", str(folder), "--verify-only", "--json"]
+        assert cli.main([*command, "--limit", "calls=9"]) == 2
+        assert "no workflow overrides" in capsys.readouterr().err
+        if sys.platform == "darwin":
+            assert cli.main(command) == 1
+            evidence = json.loads(capsys.readouterr().out)
+            assert evidence["status"] == "FAIL" and evidence["agent_calls"] == 0
+            assert evidence["revision"] == tip and evidence["baseline"]["revision"] == base
+            ready.touch()
+            assert cli.main(command) == 0
+            evidence = json.loads(capsys.readouterr().out)
+            assert evidence["diagnostic_only"] and evidence["sandboxed"]
+            assert evidence["status"] == evidence["baseline"]["status"] == "PASS"
+            assert evidence["passed_tests"] == 1
+            sh(repo, "update-ref", f"refs/heads/{branch}", base, tip)
+            assert cli.main(command) == 2
+            assert "moved" in capsys.readouterr().err
+            sh(repo, "update-ref", f"refs/heads/{branch}", tip, base)
+        else:
+            assert cli.main(command) == 2
+            assert "macOS" in capsys.readouterr().err
+            ready.touch()
+        assert files() == frozen and sh(repo, "worktree", "list", "--porcelain") == trees
+        with pytest.raises(ArenaError):
+            delivery.recorded(folder)
+    # Only a real, explicit resume runs the remaining review (a scripted fixture here).
+    code, again = resume(tmp_path, capsys, str(folder))
+    assert code == 0 and again["ok"] and again["calls"] == 3
+    assert again["revision"] == tip and delivery.recorded(folder).revision == tip
+    assert [s for s in steps(again) if s[0] == "build"] == [("build", "b1", 1, "pass")]
+    assert sh(repo, "rev-parse", "HEAD").strip() == base
+    assert sh(repo, "status", "--porcelain") == ""
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="verification-only requires the macOS sandbox")
+def test_two_committed_attempts_recheck_without_refreshing_budget_or_changing_history(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    ready = tmp_path / "ready"
+    (repo / "pytest.ini").write_text("[pytest]\n")
+    (repo / "tests/test_it.py").write_text(
+        "from pathlib import Path\n"
+        "def test_optional_feature():\n"
+        f"    assert not Path('answer.txt').exists() or Path({str(ready)!r}).exists()\n"
+    )
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "A check requiring a local fixture for the new feature")
+    install_codex(tmp_path, monkeypatch, RIGHT_ON_SECOND_TRY)
+    spec = build_spec(repo)
+    spec["nodes"].pop(0)
+    spec["edges"].pop(0)
+    spec["edges"][2]["max"] = 1
+    spec["nodes"][1]["command"] = f"{PY} -m pytest -q"
+    spec["limits"] = {
+        "calls": 6,
+        "minutes": 30,
+        "cycles": 1,
+        "rounds": 1,
+        "retries": 0,
+        "parallel": 1,
+    }
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 1 and result["state"] == "failed" and result["calls"] == 2
+    assert steps(result)[-1] == ("tests", "b1", 2, "fail")
+    folder = Path(result["run_dir"])
+    checkpoint = (folder / flow.STATE_FILE).read_bytes()
+    saved = json.loads(checkpoint)
+    tip = saved["walkers"]["b1"]["tip"]
+    assert saved["spent"]["cycles"] == 1
+    assert sh(repo, "rev-list", "--count", f"main..{tip}").strip() == "2"
+    path = folder / "events.jsonl"
+    final = path.read_bytes()
+    command = ["flow", "--resume", str(folder), "--verify-only", "--json"]
+    with monkeypatch.context() as patch:
+
+        def forbidden(*args: Any, **kwargs: Any) -> None:
+            pytest.fail("Damaged recovery evidence reached execution")
+
+        patch.setattr(flow, "run_build_checks", forbidden)
+        patch.setattr(flow, "execute", forbidden)
+        for replacement in (
+            final + b"{",
+            final.replace(b'"seq": 1,', b'"seq": 3,', 1)
+            if b'"seq": 1,' in final
+            else final.partition(b"\n")[2],
+        ):
+            path.write_bytes(replacement)
+            assert cli.main(command) == 2
+            assert capsys.readouterr().err
+        path.write_bytes(final)
+    ready.touch()
+    assert cli.main(command) == 0
+    assert json.loads(capsys.readouterr().out)["revision"] == tip
+    assert path.read_bytes() == final and (folder / flow.STATE_FILE).read_bytes() == checkpoint
+    code, again = resume(tmp_path, capsys, str(folder), "--limit", "calls=3")
+    assert code == 0 and again["calls"] == 3 and again["revision"] == tip
+    assert [step[0] for step in steps(again) if step[0] == "build"] == ["build", "build"]
+    assert json.loads((folder / flow.STATE_FILE).read_text())["spent"]["cycles"] == 1
+
+
+def test_recovered_blocked_check_cannot_turn_into_a_paid_repair(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+    spec = build_spec(repo)
+    spec["nodes"][2]["command"] = f"{PY} -c \"raise PermissionError(1, 'Operation not permitted')\""
+    original = flow.Engine._route
+
+    def interrupt(
+        self: flow.Engine, w: flow.Walker, node: flow.Node, *args: Any, **kw: Any
+    ) -> None:
+        if node.kind == "check":
+            raise RuntimeError("interrupted after durable check")
+        original(self, w, node, *args, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(flow.Engine, "_route", interrupt)
+        with pytest.raises(RuntimeError, match="durable check"):
+            go(tmp_path, capsys, spec)
+    capsys.readouterr()
+    (folder,) = (tmp_path / "runs").glob("*-flow-*")
+    code, result = resume(tmp_path, capsys, str(folder))
+    assert code == 1 and result["calls"] == 2
+    assert steps(result)[-1] == ("tests", "b1", 1, "error")
+    assert len([e for e in events(result) if e["kind"] == "check"]) == 1
+    assert not result["revision"]

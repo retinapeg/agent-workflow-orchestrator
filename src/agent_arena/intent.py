@@ -796,7 +796,13 @@ def _failure_events(log: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if (
                 command
                 and command.get("status") == "FAIL"
-                and event["outcome"] == "fail"
+                and (
+                    event["outcome"] == "fail"
+                    or (
+                        command.get("repair_blocked")
+                        and event.get("detail") == command.get("detail")
+                    )
+                )
                 and command.get("visit") == event.get("visit")
                 and command.get("revision") == event.get("revision")
             ):
@@ -827,7 +833,11 @@ def _check_explanation(
         ),
         str(failed.get("detail") or "").strip(),
     )
-    if error:
+    if failed.get("comparison"):
+        sentence += f" {failed['comparison']}."
+    if failed.get("repair_blocked"):
+        sentence += f" Automatic repair stopped because {failed['repair_blocked']}."
+    elif error:
         sentence += " " + error[:300]
     revision = end.get("revision")
     if not (revision and end.get("ok") and not end.get("stopped")):

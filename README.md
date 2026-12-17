@@ -156,7 +156,9 @@ team flow verified-answer --task "..."      # comes with the tool: one model ans
 team flow my.json --repo ~/code/shop        # a workflow of your own, on a repository
 team flow my.json --check-only              # check it and describe it; run nothing
 team flow my.json --set tests.command='pytest -q' --limit minutes=90
-team flow --resume RUN                      # carry on after a stop, a kill or a limit
+team flow --resume RUN --check-only         # validate and describe, no execution
+team flow --resume RUN --verify-only        # macOS diagnostic, no agent calls
+team flow --resume RUN                      # continue, including any remaining model steps
 ```
 
 A run ends in one of five ways, kept apart: **passed** (every gate passed), **unverified**
@@ -164,6 +166,31 @@ A run ends in one of five ways, kept apart: **passed** (every gate passed), **un
 never decides which, and a verdict that cannot be read is not a pass. The run writes a
 checkpoint after every step, so one that stopped is carried on from where it was, in the same
 event log. `team flow` runs in the foreground. Launch through Stage for detached supervision.
+
+### When an engineering check fails
+
+On macOS, direct pytest and unittest checks use fresh temporary storage outside private
+run history. The sandbox still denies network access. For direct pytest, a test-only Python
+adapter can request real synchronous TCP sockets from the orchestrator. A server must
+bind a new port on `127.0.0.1` or `::1` (port zero). The adapter connects only to a live
+listener it issued to that check. Other local clients on the Mac can reach a listener
+while it is open. Use synthetic data. Fixed ports, wildcard binds, external services,
+UDP and child processes receive no such grant. Python `-I` and `-E` retain their
+normal environment isolation without the adapter.
+
+A failing sandboxed Python suite is compared with the same command on the original
+commit within the check's remaining time. The timeline shows which tests fail on both
+revisions and which fail only on the candidate when the output identifies them.
+A new failure merits investigation. One comparison cannot rule out intermittent failures.
+A setup failure, timeout, shared environment blocker or unchanged set of failing tests
+stops automatic repair. Every failing gate still blocks acceptance.
+
+Use `--verify-only` to diagnose a failed workflow with one candidate stopped at a direct
+sandboxed Python test. It checks the saved command, original project and candidate,
+then tests both commits in a disposable local clone. The test command must still be
+trusted. The run, spending ledger and approvals stay unchanged. Ordinary **Resume**
+reruns the required gate and can dispatch the remaining agents. A call limit is the
+total for the run, including calls already made.
 
 A swarm step with `"layers": [1, 2, 4]` has one lead, two sub-leads and four leaves under
 `"protocol": "divide"` (the default). With `"protocol": "independent"`, researchers answer the

@@ -138,11 +138,23 @@ function checkEntry(check) {
   const lane = (check.lane || check.name.split(".")[0]).match(/^b(\d+)$/);
   const stage = lane && lane[1] !== "1" ? `Take ${lane[1]}` : "";
   const label = join([stage, stepName(check.step || check.name), result]);
-  const line = join([check.command, rev(check.revision)]);
+  const line = join([check.command, rev(check.revision), check.comparison]);
   const issue = !pass && check.feedback?.split("\n").find((s) =>
     /^\s*(?:[\w.]+(?:Error|Exception):|E\s+(?:assert|[\w.]+Error)|FAILED\s+\S+::)/.test(s));
-  const more = details(pass ? "Test details" : "Failure output", check.feedback || check.detail);
-  return entry(pass ? "pass" : "fail", label, line, (issue ? `<p class="chat-reply">${esc(brief(issue))}</p>` : "") + more, check.seq);
+  const reason = check.repairBlocked ? `Automatic repair stopped because ${check.repairBlocked}.` : issue;
+  const group = (title, tests) => Array.isArray(tests) && tests.length ?
+    [title, ...tests].join("\n") : "";
+  const evidence = [
+    check.baseline && `Baseline ${rev(check.baseline.revision)} · ${check.baseline.status} · ${check.baseline.detail}`,
+    group("Newly failing", check.newFailures),
+    group("Failed with different diagnostics", check.changedFailures),
+    group("Failed on both revisions", check.existingFailures),
+    group("Failed only on the baseline", check.clearedFailures),
+    Number.isInteger(check.localConnections) && `Sandboxed pytest · ${plural(check.localConnections, "local TCP connection")}`,
+    check.feedback || check.detail,
+  ].filter(Boolean).join("\n\n");
+  const more = details(pass ? "Test details" : "Failure output", evidence);
+  return entry(pass ? "pass" : "fail", label, line, (reason ? `<p class="chat-reply">${esc(brief(reason))}</p>` : "") + more, check.seq);
 }
 
 function stepEntry(step, agents, live, end) {
@@ -233,9 +245,10 @@ export function timelineHTML(run, said, live) {
       const belongs = (event) => event.step === step.step && event.lane === step.lane &&
         (!event.visit || event.visit === step.visit) && (event.seq == null || step.seq == null ||
           event.seq > step.seq && (step.endSeq == null || event.seq < step.endSeq));
-      if (step.finished && ["pass","fail"].includes(step.outcome) &&
-          run.checks.some((c) => belongs(c) && c.status === step.outcome.toUpperCase() &&
-            (!step.revision || c.revision === step.revision))) continue;
+      if (step.finished && run.checks.some((c) => belongs(c) &&
+          (!step.revision || c.revision === step.revision) &&
+          (["pass","fail"].includes(step.outcome) && c.status === step.outcome.toUpperCase() ||
+            step.outcome === "error" && c.status === "FAIL" && c.repairBlocked && c.detail === step.detail))) continue;
       const assigned = agents.filter(belongs);
       const latest = latestReview.get([step.lane,step.step].join(".")) === step;
       add(step, stepEntry(step, assigned, live, latest ? run.end : null));
@@ -309,7 +322,10 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
   const rejection = end?.state === "failed" && run.steps?.findLast((step) =>
     step.type === "review" && step.outcome === "fail" && end.gates?.[step.step] === "fail" &&
     step.detail && reason?.includes(step.detail));
-  const why = run.mode === "ask" && end?.ok ? "" :
+  const blocked = end?.state === "failed" && run.checks?.findLast((c) =>
+    c.repairBlocked && c.status === "FAIL" && reason?.includes(c.repairBlocked));
+  const why = blocked ? `${stepName(blocked.step || blocked.name)} must pass before this change can be accepted.` :
+    run.mode === "ask" && end?.ok ? "" :
     rejection ? `The reviewer requested changes. ${rejection.detail}` : reason;
   const target = run.meta.repo?.split("/").at(-1);
   const location = join([target, ref]);
@@ -323,7 +339,9 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
     ${ok ? `<p>Apply this commit locally to <b>${esc(location)}</b>. Nothing will be pushed.</p>` :
       kept ? `<p>The current checkout contains this commit.</p>` :
       end?.branch && change && !change.error ? '<p>Available for inspection. Acceptance requires matching test and review evidence and a clean, unchanged destination.</p>' : ""}
-    ${summary?.resumable ? `<p>Resume from the saved checkpoint. Completed calls count towards your limits. An unfinished step can repeat.</p>` : ""}
+    ${summary?.resumable ? blocked ?
+      "<p>Resume reruns the saved check and may use your remaining agent calls. Completed calls still count.</p>" :
+      "<p>Resume from the saved checkpoint. Completed calls count towards your limits. An unfinished step can repeat.</p>" : ""}
     <div class="chat-actions">
       ${end?.branch ? `<button class="st-btn" data-do="change">${ICON.code} View changes</button>` : ""}
       ${ok ? `<button class="st-btn is-main" data-do="keep" data-run="${esc(run.name)}" data-revision="${esc(change.revision)}"${busy ? " disabled" : ""}>${busy === "accept" ? "Accepting…" : "Accept changes"}</button>` : ""}

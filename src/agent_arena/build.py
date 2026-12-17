@@ -44,9 +44,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from fnmatch import fnmatch
@@ -58,6 +60,7 @@ from .ask import LivePrinter, format_usd, load_prices
 from .coderun import SANDBOX_EXEC, sandbox_profile
 from .errors import ArenaError
 from .events import RUN, EventLog, Listener
+from .loopback import pytest_loopback
 from .pricing import PriceTable
 from .process import ProcessRunner, ProcessTerminationError, sanitized_environment
 from .runs import (
@@ -71,6 +74,7 @@ from .runs import (
 )
 from .swarm import CheckResult, CheckSpec, parse_check
 from .verdicts import read_verdict
+from .verification import Observation, compare, environment_issue
 
 WRITERS = ("claude", "codex")  # the providers that can edit files
 CHECK_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "VIRTUAL_ENV")
@@ -265,8 +269,33 @@ def stop_one(
 # --------------------------------------------------------------------------- git
 
 
+_OFFLINE_GIT = ContextVar("offline_git", default=False)
+
+
+@contextlib.contextmanager
+def offline_git() -> Iterator[None]:
+    """Keep diagnostic clones local, without global filters, helpers or process-wide env edits."""
+    token = _OFFLINE_GIT.set(True)
+    try:
+        yield
+    finally:
+        _OFFLINE_GIT.reset(token)
+
+
 def git(repo: Path, *args: str, check: bool = True) -> str:
     env = dict(os.environ)
+    if _OFFLINE_GIT.get():
+        env = sanitized_environment(
+            ("PATH", "LANG", "LC_ALL", "TMPDIR"),
+            {
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_NO_LAZY_FETCH": "1",
+                "GIT_ALLOW_PROTOCOL": "file",
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_OPTIONAL_LOCKS": "0",
+            },
+        )
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
     # Commits made here need an identity even on a machine with none configured.
     env.setdefault("GIT_AUTHOR_NAME", "team build")
@@ -332,12 +361,14 @@ def _test_file(path: str, checks: tuple[CheckSpec, ...], *, added: bool = False)
                 "setup.cfg",
                 "pyproject.toml",
                 "tox.ini",
+                "team_check_loopback.py",
+                "team_check_loopback.pyc",
                 "pytest.py",
                 "pytest.pyc",
                 "_pytest.py",
                 "_pytest.pyc",
             }
-            or {"pytest", "_pytest"}.intersection(folded.parts[:-1])
+            or {"pytest", "_pytest", "team_check_loopback"}.intersection(folded.parts[:-1])
         ):
             return True
         if unittest and (
@@ -441,7 +472,7 @@ def is_test(name: str, argv: Sequence[str]) -> bool:
     return name != "untested" and bool(argv) and Path(argv[0]).name != "true"
 
 
-def _python_runner(argv: Sequence[str]) -> str:
+def _python_runner(argv: Sequence[str], *, require_env: bool = False) -> str:
     """Only direct runners or Python's module argument, never script arguments."""
     if not argv:
         return ""
@@ -450,6 +481,8 @@ def _python_runner(argv: Sequence[str]) -> str:
         args = argv[1:]
         while args:
             flag = args[0]
+            if require_env and re.match(r"-[BEIOPsSu]*[EI]", flag):
+                return ""  # Python isolated/ignore-environment mode must stay intact.
             if module := re.fullmatch(r"-[BEIOPsSu]*m(.*)", flag):
                 tool = module[1] or (args[1] if len(args) > 1 else "")
                 break
@@ -499,6 +532,105 @@ def has_test_evidence(argv: Sequence[str], event: dict[str, Any]) -> bool:
     return not _python_runner(argv) or (type(count) is int and count > 0)
 
 
+@contextlib.contextmanager
+def _check_scratch(worktree: Path, tool: str) -> Iterator[Path]:
+    """Keep secure openat walks out of private run history, even for a custom TMPDIR."""
+    private = (Path.home() / ".team").resolve()
+    if tool or worktree.resolve().is_relative_to(private):
+        parent = Path(tempfile.gettempdir()).resolve()
+        if parent.is_relative_to(private):
+            parent = Path("/tmp").resolve()
+        with tempfile.TemporaryDirectory(prefix="team-check-", dir=parent) as folder:
+            yield Path(folder)
+        return
+    # Custom output roots keep their existing per-run command artifacts.
+    scratch = worktree.parent / "tmp"
+    scratch.mkdir(exist_ok=True)
+    if scratch.is_symlink() or not scratch.is_dir():
+        raise ArenaError("Unsafe check scratch directory")
+    yield scratch
+
+
+@dataclass(frozen=True)
+class BuildCheck(CheckResult):
+    evidence: dict[str, Any]
+
+    @property
+    def blocked(self) -> bool:
+        return bool(self.evidence.get("repair_blocked"))
+
+
+def _observe(
+    check: CheckSpec,
+    worktree: Path,
+    runner: ProcessRunner,
+    sandbox: bool,
+    revision: str,
+    timeout: float,
+) -> Observation:
+    """One command, one clean committed tree, one sandbox and one private socket service."""
+    argv = list(check.argv)
+    tool = _python_runner(argv)
+    broker = None
+    try:
+        with contextlib.ExitStack() as stack:
+            place = stack.enter_context(verification_tree(worktree, revision))
+            scratch = stack.enter_context(_check_scratch(worktree, tool))
+            env = sanitized_environment(CHECK_ENV, {"TMPDIR": str(scratch)})
+            fds: tuple[int, ...] = ()
+            if sandbox:
+                if not Path(SANDBOX_EXEC).is_file():
+                    raise ArenaError("The macOS check sandbox is unavailable.")
+                argv = [
+                    SANDBOX_EXEC,
+                    "-p",
+                    sandbox_profile(place, Path.home(), (scratch,), shared_tmp=False),
+                    *argv,
+                ]
+                if _python_runner(check.argv, require_env=True) == "pytest":
+                    fd, broker = stack.enter_context(pytest_loopback(env))
+                    fds = (fd,)
+            done = runner.run(
+                argv,
+                cwd=place,
+                timeout_seconds=timeout,
+                max_output_bytes=400_000,
+                env=env,
+                pass_fds=fds,
+            )
+    except (ArenaError, OSError) as exc:
+        return Observation("FAIL", f"{type(exc).__name__}: {exc}", "", blocked="check setup failed")
+    output = (done.stdout + ("\n" + done.stderr if done.stderr.strip() else "")).strip()
+    passed, blocked = 0, ""
+    status = "PASS" if done.ok else "FAIL"
+    last = output.splitlines()[-1][:300] if output else ""
+    detail = last if done.ok else f"exit {done.exit_code}: {last}"
+    if done.timed_out:
+        detail = f"timed out after {timeout:g}s"
+        blocked = "check timed out"
+    elif broker is not None and not broker.ready:
+        status = "FAIL"
+        blocked = environment_issue(output) or "the isolated pytest socket service did not start"
+    elif tool and done.ok:
+        passed = _passes(tool, done.stderr if tool == "unittest" else done.stdout)
+        if not passed:
+            status, blocked = "FAIL", "no confirmed test passes"
+            detail = f"No passing tests confirmed by {tool}. Check discovery and output."
+    elif tool == "pytest" and done.exit_code in {4, 5}:
+        blocked = "check invocation or test discovery failed"
+    elif not done.ok and (not tool or not sandbox):
+        blocked = environment_issue(output)
+    return Observation(
+        status,
+        detail,
+        output,
+        passed,
+        blocked,
+        broker.connections if broker and broker.ready else None,
+        done.stdout_truncated or done.stderr_truncated,
+    )
+
+
 def run_build_checks(
     job: BuildJob,
     worktree: Path,
@@ -507,67 +639,66 @@ def run_build_checks(
     round_number: int,
     label: str = "",
     revision: str = "",
-) -> list[tuple[CheckResult, str]]:
-    """Require exit 0 and positive test evidence from recognised Python runners."""
-    sandbox = job.sandbox_checks and sys.platform == "darwin" and Path(SANDBOX_EXEC).exists()
-    # Temporary files go beside the worktree, not in it (they would be committed) and not in
-    # the system temp directory (the sandbox does not allow writing there).
-    scratch = worktree.parent / "tmp"
-    scratch.mkdir(exist_ok=True)
-    env = sanitized_environment(CHECK_ENV, {"TMPDIR": str(scratch)})
+    *,
+    base: str = "",
+    compare_passing: bool = False,
+) -> list[tuple[BuildCheck, str]]:
+    """Keep the required candidate verdict. Diagnose failed Python suites before repairs.
+
+    Run only the approved argv on the exact original commit. Do not replay arbitrary
+    commands with unknown side effects. The comparison shares the step's time limit.
+    """
+    sandbox = job.sandbox_checks and sys.platform == "darwin"
     results = []
     for check in job.checks:
-        argv = list(check.argv)
-        tool = _python_runner(argv)
-        passed = 0
-        try:
-            with verification_tree(worktree, revision) as place:
-                if sandbox:
-                    argv = [
-                        SANDBOX_EXEC,
-                        "-p",
-                        sandbox_profile(place, Path.home(), (scratch,)),
-                        *argv,
-                    ]
-                done = runner.run(
-                    argv,
-                    cwd=place,
-                    timeout_seconds=job.check_timeout,
-                    max_output_bytes=400_000,
-                    env=env,
+        started = time.monotonic()
+        tool = _python_runner(check.argv)
+        current = _observe(check, worktree, runner, sandbox, revision, job.check_timeout)
+        original = None
+        if (
+            sandbox
+            and tool
+            and base
+            and revision
+            and (compare_passing or (current.status == "FAIL" and not current.blocked))
+        ):
+            left = job.check_timeout - (time.monotonic() - started)
+            if left <= 0:
+                original = Observation(
+                    "UNKNOWN", "No time left for baseline", "", blocked="timeout"
                 )
-            output = (done.stdout + ("\n" + done.stderr if done.stderr.strip() else "")).strip()
-            if done.timed_out:
-                status, detail = "FAIL", f"timed out after {job.check_timeout}s"
             else:
-                status = "PASS" if done.exit_code == 0 else "FAIL"
-                last = output.splitlines()[-1][:300] if output else ""
-                detail = last if status == "PASS" else f"exit {done.exit_code}: {last}"
-                if tool and status == "PASS":
-                    passed = _passes(tool, done.stderr if tool == "unittest" else done.stdout)
-                    if not passed:
-                        status, detail = (
-                            "FAIL",
-                            f"No passing tests confirmed by {tool}. Check discovery and output.",
-                        )
-        except (ArenaError, OSError) as exc:
-            status, detail, output = "FAIL", f"{type(exc).__name__}: {exc}", ""
-        result = CheckResult(check.name, status, detail)
+                original = _observe(check, worktree, runner, sandbox, base, left)
+        info = compare(tool, current, base, original)
+        if current.connections is not None:
+            info["test_loopback"] = current.connections
+        if current.passed:
+            info["passed_tests"] = current.passed
+        detail = current.detail
+        if info.get("comparison"):
+            detail += f" · {info['comparison']}"
+        if info.get("repair_blocked"):
+            detail += f" · Automatic repair stopped because {info['repair_blocked']}."
+        result = BuildCheck(check.name, current.status, detail, info)
         if log is not None:
             log.emit(
                 RUN,
                 "check",
                 name=label + check.name,
                 command=shlex.join(check.argv),
-                status=status,
-                detail=detail,
-                **({"passed_tests": passed} if tool and status == "PASS" else {}),
-                **({"feedback": feedback([(result, output)], [])} if status == "FAIL" else {}),
+                status=result.status,
+                detail=result.detail,
+                **info,
+                **(
+                    {"feedback": feedback([(result, current.output)], [])}
+                    if result.status == "FAIL"
+                    else {}
+                ),
                 round=round_number,
                 sandboxed=sandbox,
                 revision=revision,
             )
-        results.append((result, output))
+        results.append((result, current.output))
     return results
 
 
@@ -577,35 +708,61 @@ def probe_sandbox(job: BuildJob, worktree: Path, runner: ProcessRunner) -> None:
     It lists the directory and stats each of its parents, which is what Node and other tools
     do to resolve their own path before running anything.
     """
-    if not (job.sandbox_checks and sys.platform == "darwin" and Path(SANDBOX_EXEC).exists()):
+    if not job.sandbox_checks or sys.platform != "darwin":
         return
-    scratch = worktree.parent / "tmp"
-    scratch.mkdir(exist_ok=True)
-    argv = [
-        SANDBOX_EXEC,
-        "-p",
-        sandbox_profile(worktree, Path.home(), (scratch,)),
-        "/bin/ls",
-        "-d",
-        ".",
-    ]
-    argv += [str(parent) for parent in worktree.resolve().parents]
-    done = runner.run(
-        argv,
-        cwd=worktree,
-        timeout_seconds=30,
-        max_output_bytes=10_000,
-        env=sanitized_environment(CHECK_ENV),
-    )
+    if not Path(SANDBOX_EXEC).is_file():
+        raise ArenaError("The macOS check sandbox is unavailable.")
+    for check in job.checks:
+        if (
+            _python_runner(check.argv)
+            and Path(check.argv[0]).is_absolute()
+            and not os.access(check.argv[0], os.X_OK)
+        ):
+            raise ArenaError(f"The test interpreter is missing or not executable: {check.argv[0]}")
+    with _check_scratch(worktree, "probe") as scratch:
+        argv = [
+            SANDBOX_EXEC,
+            "-p",
+            sandbox_profile(worktree, Path.home(), (scratch,), shared_tmp=False),
+            "/bin/ls",
+            "-d",
+            ".",
+        ]
+        argv += [str(parent) for parent in worktree.resolve().parents]
+        done = runner.run(
+            argv,
+            cwd=worktree,
+            timeout_seconds=30,
+            max_output_bytes=10_000,
+            env=sanitized_environment(CHECK_ENV, {"TMPDIR": str(scratch)}),
+        )
+        if done.ok and any(
+            _python_runner(c.argv, require_env=True) == "pytest" for c in job.checks
+        ):
+            env = sanitized_environment(CHECK_ENV, {"TMPDIR": str(scratch)})
+            with pytest_loopback(env) as (fd, broker):
+                script = Path(env["PYTHONPATH"]) / "team_check_loopback.py"
+                trial = runner.run(
+                    [*argv[:3], sys.executable, "-ISB", str(script)],
+                    cwd=worktree,
+                    timeout_seconds=10,
+                    max_output_bytes=10_000,
+                    env=env,
+                    pass_fds=(fd,),
+                )
+            if not trial.ok or not broker.ready or broker.connections != 1:
+                raise ArenaError(
+                    "The sandbox could not verify private scratch and local test "
+                    f"sockets. {(trial.stderr or trial.stdout).strip()[-240:]}"
+                )
     if not done.ok:
         raise ArenaError(
             "the check sandbox cannot read the work directory, so no check could pass: "
-            f"{(done.stderr or done.stdout).strip()[:200]}. Use --unsandboxed-checks to run "
-            "the checks outside it."
+            f"{(done.stderr or done.stdout).strip()[:200]}. Verify the sandbox and check paths."
         )
 
 
-def feedback(results: list[tuple[CheckResult, str]], findings: list[str]) -> str:
+def feedback(results: Sequence[tuple[CheckResult, str]], findings: list[str]) -> str:
     parts = []
     for result, output in results:
         if result.status == "PASS":
@@ -1119,13 +1276,19 @@ def _work(
         require_candidate(worktree, result.branch, revision)
         if protected_changes(worktree, base, job.protect, job.checks, revision):
             raise ArenaError("the candidate changed protected acceptance files")
-        checked = run_build_checks(job, worktree, log, runner, round_number, label, revision)
+        checked = run_build_checks(
+            job, worktree, log, runner, round_number, label, revision, base=base
+        )
         result.checks = [item for item, _ in checked]
         failing = [item.name for item, _ in checked if item.status != "PASS"]
         findings: list[str] = []
         if stop_here():
             return
         require_candidate(worktree, result.branch, revision)
+        for check, _ in checked:
+            if check.blocked:
+                result.state, result.reason = "failing", f"{check.name}: {check.detail}"
+                return
         if not failing and reviewer is not None:
             reviewed = review(
                 job,

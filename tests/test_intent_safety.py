@@ -1993,3 +1993,35 @@ def test_plain_folder_keeps_read_only_questions_and_never_detaches_for_edits(
         assert blocked["intent"] == "clarify" and not blocked["mutate_draft"]
         assert "Git" in blocked["question"] and "read" in blocked["question"]
     assert not list(folder.iterdir())
+
+
+def test_blocked_repair_explains_the_baseline_once_from_recorded_events(tmp_path: Path) -> None:
+    context = dict(lane="b1", step="tests", visit=1, revision="abc", detail="1 failed")
+    with EventLog(tmp_path / "example" / EVENTS_FILE) as log:
+        log.emit("run", "run_started", mode="flow", task="Add a widget.")
+        log.emit(
+            "run",
+            "check",
+            **context,
+            round=1,
+            name="b1.tests",
+            status="FAIL",
+            comparison="Against ffffffff · 1 test failed on both revisions",
+            repair_blocked="access was denied on both revisions",
+        )
+        log.emit("run", "step_finished", **context, type="check", outcome="error")
+        log.emit("run", "run_finished", ok=False, state="failed", gates={"tests": "fail"})
+    answer = intent.resolve(
+        tmp_path,
+        {
+            "room": {"kind": "run", "name": "example"},
+            "conversational": True,
+            "models": CHAT_MODELS,
+            "text": "Why did the check fail?",
+        },
+    )
+    assert answer["intent"] == "conversation" and not answer["mutate_draft"]
+    assert "1 test failed on both revisions" in answer["display"]
+    assert answer["display"].count("Automatic repair stopped") == 1
+    assert "access was denied" in answer["display"]
+    assert any(item["seq"] == 2 for item in answer["links"])

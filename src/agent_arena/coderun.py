@@ -68,7 +68,9 @@ def extract_run_block(text: str) -> str | None:
     return blocks[-1] if blocks and blocks[-1].strip() else None
 
 
-def sandbox_profile(workdir: Path, home: Path, also: tuple[Path, ...] = ()) -> str:
+def sandbox_profile(
+    workdir: Path, home: Path, also: tuple[Path, ...] = (), *, shared_tmp: bool = True
+) -> str:
     """macOS sandbox profile: no network, no secrets, writes only in the directories given.
 
     Later rules win, so the directories being worked in are allowed last: a work directory
@@ -76,8 +78,8 @@ def sandbox_profile(workdir: Path, home: Path, also: tuple[Path, ...] = ()) -> s
     """
     working = [str(path.resolve()) for path in (workdir, *also)]
     profile = "(version 1)(allow default)(deny network*)(deny file-write*)"
-    # The same writable set the earlier control plane ran its checks under.
-    for path in ("/private/tmp", "/tmp", "/dev/null"):
+    # Repository checks have their own writable TMPDIR. Keep unrelated /tmp files protected.
+    for path in ("/private/tmp", "/tmp", "/dev/null") if shared_tmp else ("/dev/null",):
         profile += f"(allow file-write* (subpath {json.dumps(path)}))"
     for name in (
         ".ssh",
@@ -90,6 +92,7 @@ def sandbox_profile(workdir: Path, home: Path, also: tuple[Path, ...] = ()) -> s
         ".docker",
         ".kube",
         ".team",
+        ".local/share/agent-workflow-orchestrator/recovery",
         "Library/Keychains",
         "Library/Cookies",
         "Library/Application Support",

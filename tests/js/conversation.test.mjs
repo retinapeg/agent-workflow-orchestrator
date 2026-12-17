@@ -278,3 +278,27 @@ test("only the corresponding judge can claim an independent review", () => {
   assert.match(timelineHTML(reviewOnly,[],false),/No automated tests/);
   assert.doesNotMatch(timelineHTML(reviewOnly,[],false),/Untested · Passed/);
 });
+
+test("the failed test shows its baseline and why no agent repaired it", () => {
+  const step = {step:"tests",lane:"b1",visit:1,type:"check",revision:"bbbbbbbb"};
+  const run = fold(start("flow"),event("step_started",step),event("check",{
+    ...step,command:"python -m pytest",status:"FAIL",detail:"1 failed",name:"b1.tests",
+    comparison:"Against aaaaaaaa · 1 test failed on both revisions",
+    baseline:{revision:"aaaaaaaa",status:"FAIL",detail:"1 failed <script>"},
+    repair_blocked:"access was denied on both revisions",test_loopback:3,
+    existing:["FAILED test_app.py::test_a[<script>]"], new:["FAILED test_app.py::test_b"],
+  }),event("step_finished",{...step,outcome:"error",detail:"1 failed"}));
+  const html = timelineHTML(run,[],false);
+  assert.match(html,/1 test failed on both revisions/);
+  assert.match(html,/Automatic repair stopped because access was denied on both revisions/);
+  assert.match(html,/3 local TCP connections/);
+  assert.match(html,/test_app.py::test_a\[&#60;script&#62;\]/);
+  assert.match(html,/Newly failing/);
+  assert.doesNotMatch(html,/<script>/);
+  assert.equal(html.match(/class="chat-event /g)?.length,1);
+  assert.equal(canAccept(run),false);
+  run.end = {state:"failed",ok:false,reason:"access was denied on both revisions"};
+  const summary = resultHTML(run, {resumable:true}, null, {});
+  assert.match(summary,/Resume reruns the saved check and may use your remaining agent calls/);
+  assert.doesNotMatch(summary,/Accept changes/);
+});

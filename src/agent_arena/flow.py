@@ -85,6 +85,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -107,6 +108,7 @@ from .build import (
     WRITERS,
     BuildJob,
     Crew,
+    _python_runner,
     approval,
     build_prompt,
     changed_paths,
@@ -115,6 +117,7 @@ from .build import (
     git,
     has_test_evidence,
     is_test,
+    offline_git,
     probe_sandbox,
     protected_changes,
     require_candidate,
@@ -345,6 +348,7 @@ class Tracked(ProcessRunner):
         env: Mapping[str, str] | None = None,
         on_output: Callable[[str, bytes], None] | None = None,
         on_start: Callable[[int], None] | None = None,
+        pass_fds: tuple[int, ...] = (),
     ) -> ProcessResult:
         seen: list[int] = []
 
@@ -365,6 +369,7 @@ class Tracked(ProcessRunner):
                 env=env,
                 on_output=on_output,
                 on_start=started,
+                pass_fds=pass_fds,
             )
         finally:
             for pid in seen:
@@ -2098,7 +2103,7 @@ class Engine:
             if previous["status"] == "PASS":
                 return "pass", previous["detail"]
             w.feedback = previous["feedback"]
-            return "fail", previous["detail"]
+            return ("error" if previous.get("repair_blocked") else "fail"), previous["detail"]
         job = BuildJob(
             repo=place,
             task="",
@@ -2116,6 +2121,7 @@ class Engine:
             visit,
             f"{w.lane}." if w.lane else "",
             self._candidate_revs[w.lane] if w.branch else "",
+            base=self.base if w.branch else "",
         )
         if self._stopping(w):
             return "stopped", ""
@@ -2123,7 +2129,7 @@ class Engine:
         if result.status == "PASS":
             return "pass", result.detail
         w.feedback = feedback(checked, [])
-        return "fail", result.detail
+        return ("error" if result.blocked else "fail"), result.detail
 
     def _do_check(
         self, w: Walker, node: Node, visit: int, log: EventLog, model: Any, effort: str | None
@@ -2889,8 +2895,15 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="minutes, calls, parallel, rounds, cycles, retries or usd; replaces the "
         "workflow's own. Repeatable, and how a run that ran out is given more",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--check-only", action="store_true", help="check the workflow and describe it; run nothing"
+    )
+    mode.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="with --resume, repeat a failed sandboxed Python suite on the saved candidate "
+        "and baseline in a disposable copy. No agents, changes to history or acceptance.",
     )
     parser.add_argument("--out", help=f"run directory root (default {DEFAULT_RUN_ROOT})")
     parser.add_argument("--pricing", help="pricing TOML used to cost Codex calls")
@@ -3090,6 +3103,183 @@ def execute(
             return engine.run()
 
 
+def _require_failed_check(folder: Path, saved: dict[str, Any], lane: str, node: Node) -> None:
+    """A partial or mismatched journal cannot authorize a diagnostic command."""
+    walker = saved["walkers"][lane]
+    visit, revision = walker["visits"].get(node.id), walker["tip"]
+    error = ArenaError("Missing or inconsistent saved verification evidence.")
+    phase = ""
+    last: dict[str, Any] = {}
+    with (folder / EVENTS_FILE).open(encoding="utf-8") as journal:
+        for seq, line in enumerate(journal, 1):
+            event = json.loads(line)
+            if (
+                not isinstance(event, dict)
+                or type(event.get("seq")) is not int
+                or event["seq"] != seq
+                or not line.endswith("\n")
+            ):
+                raise error
+            kind = event.get("kind")
+            if seq == 1 and (
+                event.get("agent") != RUN
+                or kind != "run_started"
+                or event.get("mode") != "flow"
+                or any(
+                    event.get(k) != saved.get(k) for k in ("repo", "base", "destination", "spec")
+                )
+            ):
+                raise error
+            if kind == "run_resumed":
+                phase = ""
+            if event.get("lane") == lane and kind in {"step_started", "check", "step_finished"}:
+                if event.get("step") != node.id or event.get("visit") != visit:
+                    phase = ""
+                elif event.get("agent") != RUN or event.get("revision") != revision:
+                    raise error
+                elif kind == "step_started" and event.get("type") == "check" and not phase:
+                    phase = "started"
+                elif (
+                    kind == "check"
+                    and phase == "started"
+                    and event.get("sandboxed") is True
+                    and event.get("status") == "FAIL"
+                    and event.get("command") == shlex.join(node.command)
+                    and event.get("name") == f"{lane}.{node.id}"
+                    and event.get("round") == visit
+                ):
+                    phase = "checked"
+                elif (
+                    kind == "step_finished"
+                    and phase == "checked"
+                    and event.get("type") == "check"
+                    and event.get("outcome") in {"error", "fail"}
+                ):
+                    phase = "failed"
+                else:
+                    raise error
+            last = event
+    if (
+        phase != "failed"
+        or last.get("agent") != RUN
+        or last.get("kind") != "run_finished"
+        or last.get("state") != "failed"
+        or last.get("ok") is not False
+        or last.get("stopped") is not False
+        or last.get("calls") != saved["spent"]["calls"]
+    ):
+        raise error
+
+
+def _verify_only(folder: Path, saved: dict[str, Any], flow: Flow) -> dict[str, Any]:
+    """Read-only recovery diagnostic. Never enter execute(), claim a call or write a log."""
+    if sys.platform != "darwin" or not flow.sandbox_checks:
+        raise ArenaError("Verification-only requires the macOS check sandbox.")
+    if not saved.get("repo") or (saved.get("ended") or {}).get("state") != "failed":
+        raise ArenaError("Verification-only needs a failed repository workflow.")
+    for name in ("run.lock", EVENTS_FILE, STATE_FILE):
+        path = folder / name
+        if path.is_symlink() or not path.is_file():
+            raise ArenaError("Expected ordinary local recovery files.")
+    with (folder / "run.lock").open("rb") as lock, offline_git():
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ArenaError("The run is active.") from exc
+        if saved != json.loads((folder / STATE_FILE).read_text(encoding="utf-8")):
+            raise ArenaError("The saved run changed before verification.")
+        stopped = [
+            (lane, w)
+            for lane, w in saved["walkers"].items()
+            if w["status"] == "failed"
+            and w["branch"]
+            and w["cursor"] in flow.nodes
+            and flow.nodes[w["cursor"]].kind == "check"
+        ]
+        if len(stopped) != 1:
+            raise ArenaError("Expected a single candidate stopped at a failed command check.")
+        lane, walker = stopped[0]
+        node = flow.nodes[walker["cursor"]]
+        repo, base = Path(saved["repo"]), saved["base"]
+        revision, branch = walker["tip"], walker["branch"]
+        command = shlex.join(node.command)
+        if not _python_runner(node.command):
+            raise ArenaError("Verification-only supports direct pytest and unittest commands.")
+        error = ArenaError("Missing or inconsistent saved verification evidence.")
+        if (
+            not repo.is_absolute()
+            or not re.fullmatch(r"team/" + re.escape(folder.name) + r"(?:-b[1-9]\d?)?", branch)
+            or not all(re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", r) for r in (revision, base))
+            or walker["judged"].get(node.id) != revision
+            or walker["gates"].get(node.id) != "fail"
+        ):
+            raise error
+        _require_failed_check(folder, saved, lane, node)
+
+        def require_refs() -> None:
+            if (
+                destination(repo) != saved["destination"]
+                or git(repo, "rev-parse", "HEAD").strip() != base
+                or git(repo, "rev-parse", "--verify", f"refs/heads/{branch}").strip() != revision
+            ):
+                raise ArenaError("The project or candidate moved since the failed check.")
+
+        require_refs()
+        with tempfile.TemporaryDirectory(prefix="team-recheck-") as temp:
+            # Never register a worktree, run checkout hooks or write an index in the live repo.
+            replica = Path(temp) / "repo"
+            git(
+                Path(temp),
+                "clone",
+                "--quiet",
+                "--local",
+                "--no-hardlinks",
+                "--no-checkout",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "--single-branch",
+                "--branch",
+                branch,
+                "--",
+                str(repo),
+                str(replica),
+            )
+            if (
+                git(replica, "rev-parse", "HEAD").strip() != revision
+                or git(replica, "merge-base", base, revision).strip() != base
+                or protected_changes(replica, base, flow.protect, flow.checks, revision)
+            ):
+                raise error
+            job = BuildJob(
+                repo=replica,
+                task="",
+                agent=("scripted", "unused"),
+                checks=(CheckSpec(node.id, node.command),),
+                check_timeout=node.timeout or TIMEOUTS["check"],
+            )
+            result, _ = run_build_checks(
+                job,
+                replica,
+                None,
+                ProcessRunner(),
+                0,
+                revision=revision,
+                base=base,
+                compare_passing=True,
+            )[0]
+        require_refs()
+        return dict(
+            status=result.status,
+            detail=result.detail,
+            revision=revision,
+            command=command,
+            **result.evidence,
+            sandboxed=True,
+            agent_calls=0,
+            diagnostic_only=True,
+        )
+
+
 def report(result: dict[str, Any], out: TextIO) -> None:
     print(f"\n{result['state'].upper()} · {result['reason']}", file=out)
     for line in result["facts"][1:]:
@@ -3124,6 +3314,10 @@ def run(
     saved: dict[str, Any] | None = None
     target = None
     run_dir: Path | None = None  # a new run gets its folder only once it is known it can start
+    if args.verify_only and (
+        not args.resume or args.limit or args.task or args.settings or args.repo or args.spec
+    ):
+        raise ArenaError("Use --verify-only with --resume RUN and no workflow overrides.")
     if args.resume:
         run_dir = find_run(root, args.resume)
         saved = json.loads((run_dir / STATE_FILE).read_text(encoding="utf-8"))
@@ -3134,6 +3328,28 @@ def run(
         if ended in ("passed", "unverified"):
             raise ArenaError(f"{run_dir.name} finished ({ended}); there is nothing to carry on")
         flow = validate(_with_limits(saved["spec"], args.limit))
+        if args.check_only:
+            print(f"{len(flow.nodes)} steps, starting at {flow.start}", file=stream)
+            print("\n".join(describe(flow)), file=stream)
+            return 0
+        if args.verify_only:
+            diagnostic = _verify_only(run_dir, saved, flow)
+            if args.json:
+                print(json.dumps(diagnostic), file=stream)
+            else:
+                print("Diagnostic only · no agents, acceptance or changes to this run", file=stream)
+                if original := diagnostic.get("baseline"):
+                    print(
+                        f"Baseline {original['revision'][:8]} {original['status']} · "
+                        f"{original['detail']}",
+                        file=stream,
+                    )
+                print(
+                    f"Candidate {diagnostic['revision'][:8]} {diagnostic['status']} · "
+                    f"{diagnostic['detail']}",
+                    file=stream,
+                )
+            return 0 if diagnostic["status"] == "PASS" else 1
         repo = Path(saved["repo"]) if saved.get("repo") else None
         base = str(saved.get("base") or "")
     else:

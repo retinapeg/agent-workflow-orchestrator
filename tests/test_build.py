@@ -931,3 +931,68 @@ def test_native_python_summaries(argv: list[str], output: str, passed: int) -> N
 def test_runner_settings_are_protected_on_case_insensitive_filesystems(path: str) -> None:
     check = checks.CheckSpec("tests", ("python3", "-m", "pytest"))
     assert checks._test_file(path, (check,), added=True)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="baseline replay requires macOS isolation")
+def test_unchanged_failing_suite_blocks_repairs_but_runs_every_required_check(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+) -> None:
+    install_codex(tmp_path, monkeypatch, '(work / "answer.txt").write_text("right")')
+    (repo / "pytest.ini").write_text("[pytest]\n")
+    (repo / "tests/test_it.py").write_text("def test_original(): assert 'old' == 'expect'\n")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "A pre-existing failing test")
+    base = sh(repo, "rev-parse", "HEAD").strip()
+    code, result = build(
+        repo,
+        tmp_path,
+        capsys,
+        "--rounds",
+        "4",
+        "--check",
+        f"original={sys.executable} -m pytest -q",
+        "--check",
+        "required=test -f answer.txt",
+    )
+    assert code == 1 and not result["ok"] and result["rounds"] == 1
+    assert result["checks"] == {"answer": "PASS", "original": "FAIL", "required": "PASS"}
+    event = next(e for e in events(result) if e["kind"] == "check" and e["name"] == "original")
+    assert event["baseline"]["revision"] == base
+    assert event["existing"] == ["FAILED tests/test_it.py::test_original"]
+    assert "already fail" in event["repair_blocked"]
+    assert "new" not in event
+    with pytest.raises(ArenaError):
+        delivery.recorded(Path(result["run_dir"]))
+
+
+def test_new_failure_still_gets_a_bounded_repair(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_ON_SECOND_TRY)
+    (repo / "pytest.ini").write_text("[pytest]\n")
+    (repo / "tests/test_it.py").write_text(
+        "from pathlib import Path\n"
+        "def test_change():\n"
+        "    path = Path('answer.txt')\n"
+        "    assert not path.exists() or path.read_text() == 'right'\n"
+    )
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "A green baseline")
+    code, result = build(
+        repo, tmp_path, capsys, "--check", f"original={sys.executable} -m pytest -q"
+    )
+    assert code == 0 and result["rounds"] == 2
+    first, second = [e for e in events(result) if e["kind"] == "check" and e["name"] == "original"]
+    if sys.platform == "darwin":
+        assert first["new"] == ["FAILED tests/test_it.py::test_change"]
+        assert first["baseline"]["status"] == "PASS" and "repair_blocked" not in first
+    else:
+        assert "baseline" not in first
+    assert second["status"] == "PASS" and second["revision"] != first["revision"]
+    assert delivery.recorded(Path(result["run_dir"])).revision == second["revision"]

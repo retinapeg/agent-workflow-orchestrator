@@ -150,6 +150,7 @@ class ProcessRunner:
         env: Mapping[str, str] | None = None,
         on_output: Callable[[str, bytes], None] | None = None,
         on_start: Callable[[int], None] | None = None,
+        pass_fds: tuple[int, ...] = (),
     ) -> ProcessResult:
         if not argv or any("\x00" in part for part in argv):
             raise ValueError("argv must contain non-NUL strings")
@@ -167,6 +168,7 @@ class ProcessRunner:
                 stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                pass_fds=pass_fds,
                 start_new_session=(os.name == "posix"),
             )
             self._active[process.pid] = process

@@ -36,6 +36,32 @@ approval and blocked edit. The offline gates passed with 554 Python tests, 20 sk
 live tests, 61 JavaScript tests under both discovery commands, the Advanced browser
 journey and crash recovery. No provider calls, promotions or pushes were made.
 
+**Engineering check recovery.** On `testing` the macOS check sandbox retains its network
+deny rule. Direct pytest uses private temporary storage and a bounded socket service for
+its own ephemeral loopback TCP listeners. The preflight exercises secure directory opens
+and a TCP exchange. Read `build.py`, `loopback.py`, `_check/team_check_loopback.py` and
+`verification.py` before changing that boundary. The comparison uses clean copies and
+the remaining check timeout. A shared blocker leaves a failed gate, even after recovery.
+No real provider is needed for `tests/test_check_sandbox.py`, `tests/test_verification.py`
+or the two-commit recovery fixture in `tests/test_flow.py`.
+
+For a saved failure use `team flow --resume RUN --verify-only` on macOS. It holds a
+read-only lock, checks the checkpoint, journal and Git identities, and compares the direct
+Python suite in a disposable clone. It refuses ambiguous or edited evidence. Check-only
+just validates the workflow. Neither command continues agent work or enables acceptance.
+An offline replay of a real failed project exercised the saved command and 104 TCP
+connections. The original history and branch stayed unchanged. A separate intermittent
+concurrent file-creation failure appeared on both revisions. Inspect all failures before
+authorizing a real resume. Reopen the desktop app after preserving drafts to load the
+updated worker code.
+
+**Offline verification for recovery.** Ruff and mypy passed. Python passed 576 tests
+and skipped the 20 opt-in live cases. Both Node commands passed 62 tests. The Advanced,
+engineering recovery and conversation exercises passed with local stand-ins. Headless
+Chrome showed the baseline and reason for a real sandbox denial, with acceptance blocked.
+The stand-in replay kept both implementation commits and used one remaining dispatch
+for review within a three-call total. No live review was requested.
+
 **Consolidation.** The integration base is `7d67be53`. The interrupted Stage work was
 superseded. The former control ledger, mobile interface, ring experiments and autonomous
 engineering runtime are historical. Their data formats and scheduling differ from Stage.
