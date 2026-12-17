@@ -338,7 +338,7 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
     ${end?.branch && change?.error ? `<p class="st-bad">${esc(change.error)}</p>` : ""}
     ${ok ? `<p>Apply this commit locally to <b>${esc(location)}</b>. Nothing will be pushed.</p>` :
       kept ? `<p>The current checkout contains this commit.</p>` :
-      end?.branch && change && !change.error ? '<p>Available for inspection. Acceptance requires matching test and review evidence and a clean, unchanged destination.</p>' : ""}
+      end?.branch && change && !change.error ? '<p>Available for inspection. Acceptance requires passing tests, independent scope review and a clean, unchanged destination.</p>' : ""}
     ${summary?.resumable ? blocked ?
       "<p>Resume reruns the saved check and may use your remaining agent calls. Completed calls still count.</p>" :
       "<p>Resume from the saved checkpoint. Completed calls count towards your limits. An unfinished step can repeat.</p>" : ""}

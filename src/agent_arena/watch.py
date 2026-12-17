@@ -76,6 +76,7 @@ from . import context as shared
 from .agents import PROVIDERS
 from .build import EFFORTS, MAX_NOTE_CHARS, is_test, parse_agent
 from .errors import ArenaError
+from .events import being_written
 from .history import History
 from .runs import (
     DEFAULT_RUN_ROOT,
@@ -199,12 +200,16 @@ def changes(run: dict[str, Any], attempt: str = "", folder: Path | None = None) 
     ref = revision if pinned else f"refs/heads/{branch}"
     span = f"{base}..{ref}"
     accept_cmd = ""
-    if pinned and folder:
+    paths: list[str] = []
+    # The terminal event can reach Stage while the writer is still closing its log.
+    finalizing = bool(pinned and folder and being_written(folder / EVENTS_FILE))
+    if pinned and folder and not finalizing:
         try:
             result = delivery.recorded(folder)
             if result.branch == branch and result.revision == revision and result.repo == repo:
                 result.check()
-                accept_cmd = f"team accept {shlex.quote(str(folder))} --revision {revision}"
+                paths = result.paths
+                accept_cmd = result.command(folder)
         except (ArenaError, OSError, KeyError, ValueError, TypeError, AttributeError):
             pass  # Historical changes remain inspectable even if they cannot be kept.
     # Git's own diff only: a repository's configured diff programs are not run for a look.
@@ -231,6 +236,8 @@ def changes(run: dict[str, Any], attempt: str = "", folder: Path | None = None) 
         "truncated": len(patch) > MAX_DIFF_CHARS,
         "look": f"git -C {where} diff {span}",
         "accept": accept_cmd,
+        "finalizing": finalizing,
+        "paths": paths,
     }
 
 
@@ -670,7 +677,11 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
                     name = parse_qs(url.query).get("run", [""])[0]
                     body = self._body()
                     self._json(
-                        delivery.accept(resolve_run(root, name), str(body.get("revision", "")))
+                        delivery.accept(
+                            resolve_run(root, name),
+                            str(body.get("revision", "")),
+                            body.get("paths"),
+                        )
                     )
                 elif url.path == "/api/queue":
                     queue_action(self._body())

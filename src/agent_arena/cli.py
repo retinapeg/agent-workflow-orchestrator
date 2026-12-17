@@ -45,6 +45,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     accept.add_argument("folder", type=Path, help="the run directory")
     accept.add_argument("--revision", required=True, help="the full commit shown by the run")
+    accept.add_argument("--approve-path", action="append", help="repeat for every reviewed path")
     queue = commands.add_parser("queue", help="run several builds one after another")
     build_command.add_queue_arguments(queue)
 
@@ -84,7 +85,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "build":
             return build_command.run(args)
         if args.command == "accept":
-            print(json.dumps(delivery.accept(args.folder, args.revision)))
+            print(json.dumps(delivery.accept(args.folder, args.revision, args.approve_path)))
             return 0
         if args.command == "queue":
             return build_command.run_queue(args)

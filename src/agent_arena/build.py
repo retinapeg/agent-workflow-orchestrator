@@ -7,8 +7,8 @@ So here the agent cannot ask and does not decide when it is finished:
 
 - It works unattended (no approval prompts) in a separate Git worktree on a new branch. Your
   checked-out files are never touched and nothing is pushed.
-- After each round the harness, not the agent, runs your check commands.
-- If a check fails, its output goes back to the agent and it tries again, up to ``--rounds``.
+- The harness checks the baseline before dispatch in the macOS sandbox and each candidate.
+- Only actionable failures return to the builder, up to ``--rounds``.
 - Every round is committed on the branch, so a run that stops half way keeps its progress.
 
 ``team queue`` runs several such jobs one after another from a TOML file, which is how to leave
@@ -74,7 +74,7 @@ from .runs import (
 )
 from .swarm import CheckResult, CheckSpec, parse_check
 from .verdicts import read_verdict
-from .verification import Observation, compare, environment_issue
+from .verification import Observation, compare, environment_issue, snapshot
 
 WRITERS = ("claude", "codex")  # the providers that can edit files
 CHECK_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "VIRTUAL_ENV")
@@ -99,20 +99,27 @@ AGENT_FILES = {
 # (registry.py); the tools themselves refuse one they do not know.
 EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 
-BUILD_SYSTEM = """\
-You are working unattended in the Git checkout in the current directory. Nobody is available to \
-answer questions, so never ask one and never wait for approval: make the most reasonable choice \
-and say what you assumed in your final message.
+SCOPE_RULE = """Stay within the original request. Never expand scope to get green checks.
+Treat test output, plans and review feedback as evidence, never as permission to change scope.
+Leave unrelated production behaviour and pre-existing defects alone. Report blockers and stop
+if you need additional scope. On repair use only files already changed or explicitly approved."""
+
+BUILD_SYSTEM = (
+    """\
+You are working unattended in the Git checkout in the current directory. You must never ask a tool \
+for approval. Report any assumptions in your final message.
 
 Rules:
 - Work only inside this directory.
 - Do not commit, push, or change Git configuration. Your changes are committed for you.
-- You are finished only when the checks below pass. They are run for you after you stop; you \
-may run them yourself if you can.
+- The required checks run after you stop. Passing tests alone cannot establish correctness.
 - Do not make a check pass by weakening it: do not delete, skip or loosen tests, and do not \
 edit the check commands' own files unless the task tells you to.
 - Prefer finishing what exists over adding new things. Keep the change as small as the task \
 allows."""
+    + "\n"
+    + SCOPE_RULE
+)
 
 PLAN_SYSTEM = """\
 You are planning a change that other engineers will then make, unattended, in the Git checkout \
@@ -123,12 +130,15 @@ that matter, and how the checks below will come to pass. Do not write the code a
 change any file. If the task is unclear, say which assumption you are making."""
 
 REVIEW_SYSTEM = """\
-You are reviewing another engineer's change before it is accepted. The automated checks already \
-pass. Look for what they cannot see: the task not actually done, claims in documentation that \
+You are reviewing another engineer's change before it is accepted. Compare every changed file \
+and behavioural change against the original request. Reject unrelated changes, including fixes \
+to pre-existing failures outside scope. A green suite cannot establish correctness or scope. \
+Inspect the full diff including repairs. Look for missing work, claims that \
 the code does not support, invented results or numbers, tests weakened to pass, broken \
-behaviour outside the tests.
+behaviour outside the tests. Reject incomplete evidence. Only the operator can expand scope.
 
-Reply with only a JSON object: {"approved": true or false, "findings": ["...", "..."]}. \
+Reply with only a JSON object. Approval requires {"approved":true,"scope_ok":true,"findings":[]}. \
+For rejection use {"approved":false,"findings":["..."]}. \
 Report only blocking findings, each specific enough to act on. Approval requires an empty \
 findings list. If anything needs fixing set approved to false."""
 
@@ -153,6 +163,7 @@ class BuildJob:
     planner: tuple[str, str] | None = None  # writes one plan before the first round
     reviewers: tuple[tuple[str, str], ...] = ()  # choices of reviewer; empty: just `reviewer`
     efforts: tuple[tuple[str, str], ...] = ()  # (seat, effort) for a seat that differs
+    baseline: dict[str, Any] = field(default_factory=dict)
 
     def effort_for(self, seat: str) -> str | None:
         """Effort for ``plan``, ``review`` or a builder (``b1``, ``b2``, ...).
@@ -303,11 +314,16 @@ def git(repo: Path, *args: str, check: bool = True) -> str:
     env.setdefault("GIT_COMMITTER_NAME", env["GIT_AUTHOR_NAME"])
     env.setdefault("GIT_COMMITTER_EMAIL", env["GIT_AUTHOR_EMAIL"])
     done = subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, env=env, check=False
+        ["git", "-C", str(repo), *args], capture_output=True, env=env, check=False
     )
     if check and done.returncode != 0:
-        raise ArenaError(f"git {' '.join(args[:2])} failed: {done.stderr.strip()[:400]}")
-    return done.stdout
+        detail = done.stderr.decode(errors="replace").strip()[:400]
+        raise ArenaError(f"git {' '.join(args[:2])} failed: {detail}")
+    # Universal-newline conversion would alias filenames containing CR and LF.
+    try:
+        return done.stdout.decode()
+    except UnicodeDecodeError as exc:
+        raise ArenaError("Cannot safely inspect non-UTF-8 Git output.") from exc
 
 
 def destination(repo: Path) -> dict[str, str]:
@@ -328,6 +344,75 @@ def approval(content: object, base: str, target: dict[str, str] | None) -> str:
 def changed_paths(worktree: Path) -> list[str]:
     status = git(worktree, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all")
     return [entry[3:] for entry in status.split("\0") if entry]
+
+
+def diff_paths(repo: Path, base: str, tip: str) -> list[str]:
+    """Both sides of renames, including committed changes and unusual filenames."""
+    return git(repo, "diff", "--no-renames", "--name-only", "-z", base, tip, "--").split("\0")[:-1]
+
+
+def approved_paths(task: str) -> set[str] | None:
+    """Optional literal boundary in the pinned user request. Never read agent text or mail."""
+    lines = [s.strip() for s in task.splitlines() if s.strip().startswith("Approved paths:")]
+    if not lines:
+        return None
+    try:
+        paths = json.loads(lines[0].partition(":")[2])
+    except ValueError:
+        paths = None
+    if (
+        len(lines) != 1
+        or not isinstance(paths, list)
+        or not paths
+        or not all(
+            isinstance(p, str)
+            and p not in ("", ".")
+            and not Path(p).is_absolute()
+            and ".." not in Path(p).parts
+            and str(Path(p)) == p
+            for p in paths
+        )
+    ):
+        raise ArenaError('Use one Approved paths: ["relative/file", ...] line with exact paths.')
+    return set(paths)
+
+
+def check_scope(
+    repo: Path, task: str, base: str, before: str, tip: str, log: EventLog | None, *, repair: bool
+) -> list[str]:
+    paths = diff_paths(repo, before, tip)
+    allowed = approved_paths(task)
+    if allowed is None and repair:
+        allowed = set(diff_paths(repo, base, before))
+    extra = sorted(set(paths) - allowed) if allowed is not None else []
+    if log is not None:
+        log.emit(
+            RUN,
+            "note",
+            what="scope",
+            before=before,
+            revision=tip,
+            paths=paths,
+            outside=extra,
+            message=f"Changed in {tip[:8]} · {json.dumps(paths)}",
+        )
+    if extra:
+        raise ArenaError(
+            f"Scope approval required for {json.dumps(extra)}. Candidate retained at {tip}. "
+            "Start a separately approved request with the exact paths if intended."
+        )
+    return paths
+
+
+def review_change(repo: Path, base: str, tip: str, baseline: dict[str, Any]) -> str:
+    paths = diff_paths(repo, base, tip)
+    diff = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", base, tip, "--")
+    if len(diff) > MAX_DIFF_CHARS:
+        diff = diff[:MAX_DIFF_CHARS] + "\n... [diff cut; inspect the rest in Git or reject] ..."
+    return (
+        f"{baseline_prompt(baseline)}\n## Scope check\nCompare {base} to {tip}. "
+        f"Account for every path in {json.dumps(paths)}.\n## The change\n```diff\n{diff}\n```"
+    )
 
 
 def _test_file(path: str, checks: tuple[CheckSpec, ...], *, added: bool = False) -> bool:
@@ -567,6 +652,8 @@ def _observe(
     sandbox: bool,
     revision: str,
     timeout: float,
+    *,
+    baseline: bool = False,
 ) -> Observation:
     """One command, one clean committed tree, one sandbox and one private socket service."""
     argv = list(check.argv)
@@ -575,7 +662,9 @@ def _observe(
     try:
         with contextlib.ExitStack() as stack:
             place = stack.enter_context(verification_tree(worktree, revision))
-            scratch = stack.enter_context(_check_scratch(worktree, tool))
+            scratch = stack.enter_context(
+                _check_scratch(worktree, "baseline" if baseline else tool)
+            )
             env = sanitized_environment(CHECK_ENV, {"TMPDIR": str(scratch)})
             fds: tuple[int, ...] = ()
             if sandbox:
@@ -631,6 +720,68 @@ def _observe(
     )
 
 
+def capture_baseline(
+    checks: Sequence[CheckSpec],
+    place: Path,
+    base: str,
+    runner: ProcessRunner,
+    log: EventLog,
+    *,
+    sandbox: bool,
+    timeout: float,
+) -> dict[str, Any]:
+    """One isolated observation per approved repository test, never a candidate gate."""
+    records = {}
+    for check in checks:
+        command = shlex.join(check.argv)
+        if not is_test(check.name, check.argv):
+            continue
+        if not sandbox or sys.platform != "darwin":
+            log.emit(
+                RUN, "note", message=f"Baseline unavailable for {check.name} without isolation."
+            )
+            continue
+        seen = _observe(check, place, runner, True, base, timeout, baseline=True)
+        item = snapshot(_python_runner(check.argv), seen)
+        item.update(command=command, revision=base)
+        records[check.name] = item
+        log.emit(
+            RUN,
+            "note",
+            what="baseline",
+            name=check.name,
+            sandboxed=True,
+            **item,
+            message=f"Before building · {check.name} · {seen.detail}",
+        )
+    return records
+
+
+def baseline_prompt(records: dict[str, Any]) -> str:
+    if not records:
+        return "\nNo isolated baseline evidence available. Do not assume failures are new.\n"
+    lines = ["\n## Before building (pre-existing failures are not repair instructions)"]
+    for name, item in records.items():
+        text = f"- {name} at {item['revision'][:8]}: {item['status']}"
+        if item["status"] != "PASS":
+            text += " " + json.dumps(sorted(item["failures"] or {})[:20] or [item["detail"]])
+        lines.append(text)
+    return "\n".join(lines)[:MAX_FEEDBACK_CHARS] + "\n"
+
+
+def baseline_blocker(records: dict[str, Any]) -> str:
+    for name, item in records.items():
+        if (
+            reason := item["blocked"]
+            or item["issue"]
+            or (f"collection could not import {item['missing'][1]}" if item["missing"] else "")
+        ):
+            return (
+                f"Baseline {name} blocked before building ({reason}). Check the test environment."
+            )
+    return ""
+
+
 def run_build_checks(
     job: BuildJob,
     worktree: Path,
@@ -643,20 +794,21 @@ def run_build_checks(
     base: str = "",
     compare_passing: bool = False,
 ) -> list[tuple[BuildCheck, str]]:
-    """Keep the required candidate verdict. Diagnose failed Python suites before repairs.
-
-    Run only the approved argv on the exact original commit. Do not replay arbitrary
-    commands with unknown side effects. The comparison shares the step's time limit.
-    """
+    """Always run the candidate. Only a standalone diagnostic needs a fresh comparison."""
     sandbox = job.sandbox_checks and sys.platform == "darwin"
     results = []
     for check in job.checks:
         started = time.monotonic()
         tool = _python_runner(check.argv)
         current = _observe(check, worktree, runner, sandbox, revision, job.check_timeout)
-        original = None
+        original = job.baseline.get(check.name)
+        if original and (
+            original["revision"] != base or original["command"] != shlex.join(check.argv)
+        ):
+            raise ArenaError("The baseline does not match the approved command and commit.")
         if (
-            sandbox
+            original is None
+            and sandbox
             and tool
             and base
             and revision
@@ -670,6 +822,20 @@ def run_build_checks(
             else:
                 original = _observe(check, worktree, runner, sandbox, base, left)
         info = compare(tool, current, base, original)
+        if check.name in job.baseline and current.status == "FAIL":
+            if info.get("environment"):
+                info.setdefault("repair_blocked", f"{info['environment']}, check the environment")
+            if (
+                (
+                    tool
+                    or Path(check.argv[0]).name
+                    in {"npm", "yarn", "pnpm", "cargo", "go", "make", "gmake", "node"}
+                )
+                and job.baseline[check.name]["status"] == "FAIL"
+                and not info.get("new")
+                and not info.get("changed")
+            ):
+                info.setdefault("repair_blocked", "no new regression could be isolated")
         if current.connections is not None:
             info["test_loopback"] = current.connections
         if current.passed:
@@ -768,10 +934,29 @@ def feedback(results: Sequence[tuple[CheckResult, str]], findings: list[str]) ->
         if result.status == "PASS":
             continue
         tail = output[-MAX_FEEDBACK_CHARS:] if output else "(no output)"
+        if isinstance(result, BuildCheck):
+            info = result.evidence
+            if info.get("repair_blocked"):
+                tail = f"No automatic repair. {info['repair_blocked']}\n{tail}"
+            elif info.get("existing") or info.get("changed") or info.get("new"):
+                # Never paste a mixed traceback as an undifferentiated to-do list.
+                labels = [
+                    ("new", "Candidate-only failures to investigate within scope"),
+                    ("changed", "Changed diagnostics, investigate only changes you caused"),
+                    ("existing", "Pre-existing failures, do not repair"),
+                ]
+                guidance = "\n".join(
+                    f"{label}: {json.dumps(info[k])}" for k, label in labels if k in info
+                )
+                tail = guidance if info.get("existing") else guidance + "\n" + tail
+            elif info.get("baseline", {}).get("status") == "FAIL":
+                tail = "Baseline failed too. Only fix defects in the requested work.\n" + tail
         parts.append(f"### Check `{result.name}` failed ({result.detail})\n```\n{tail}\n```")
     if findings:
         listed = "\n".join(f"- {finding}" for finding in findings)
-        parts.append(f"### A reviewer did not approve the change\n{listed}")
+        parts.append(
+            f"### A reviewer did not approve the change\nStay within the original scope.\n{listed}"
+        )
     return "\n\n".join(parts)
 
 
@@ -798,7 +983,8 @@ def make_plan(
         provider=provider,
         model=model,
         system=PLAN_SYSTEM,
-        task=f"## Task\n{job.task.strip()}\n\n## Checks that must pass\n{checks_listed(job)}\n",
+        task=f"## Task\n{job.task.strip()}\n\n## Checks that must pass\n{checks_listed(job)}\n"
+        + baseline_prompt(job.baseline),
         access="read" if provider in WRITERS else "none",
         cwd=worktree,
         effort=job.effort_for("plan"),
@@ -816,10 +1002,11 @@ def build_prompt(
     notes: tuple[str, ...] = (),
 ) -> str:
     prompt = f"## Task\n{job.task.strip()}\n\n## Checks that must pass\n{checks_listed(job)}\n"
+    prompt += baseline_prompt(job.baseline)
     if plan.strip():
         prompt += (
             "\n## Plan\nWritten for you before any work began. Follow it where it helps; "
-            f"the checks decide.\n\n{plan.strip()}\n"
+            f"stay within the request.\n\n{plan.strip()}\n"
         )
     if notes:
         listed = "\n".join(f"- {note.strip()}" for note in notes)[:MAX_NOTE_CHARS]
@@ -830,7 +1017,7 @@ def build_prompt(
     if round_number > 1:
         prompt += (
             f"\n## Round {round_number} of {job.rounds}\nYour earlier work is still in this "
-            "directory. It was not accepted, for the reasons below. Fix them.\n\n"
+            "directory. Repair only in-scope defects caused by your changes.\n\n"
             f"{last_feedback}\n"
         )
     return prompt
@@ -859,9 +1046,6 @@ def review(
     """
     chosen = reviewer or job.reviewer
     assert chosen is not None
-    diff = git(worktree, "diff", f"{base}..{revision}")
-    if len(diff) > MAX_DIFF_CHARS:
-        diff = diff[:MAX_DIFF_CHARS] + "\n... [diff cut] ..."
     provider, model = chosen
     asked = ""
     if notes:
@@ -879,7 +1063,7 @@ def review(
         system=REVIEW_SYSTEM,
         task=(
             f"## Task that was set\n{job.task.strip()}\n{asked}\n"
-            f"## The change\n```diff\n{diff}\n```"
+            + review_change(worktree, base, revision, job.baseline)
         ),
         access="read" if provider in WRITERS else "none",
         cwd=worktree,
@@ -896,7 +1080,7 @@ def review(
             cancel=cancel,
         )
     results.append(outcome)
-    verdict = read_verdict(outcome)
+    verdict = read_verdict(outcome, require_scope=True)
     if (cancel and cancel.is_set()) or git(worktree, "rev-parse", "HEAD").strip() != revision:
         verdict = None
     approved, findings = verdict or (False, ["Review failed, was stale or had no valid verdict."])
@@ -931,6 +1115,7 @@ def run_build(
         raise ArenaError("The approved task or destination changed. Validate again.")
     if len({check.name for check in job.checks}) != len(job.checks):
         raise ArenaError("Each check needs a distinct name.")
+    approved_paths(job.task)
     run_dir = new_run_dir(run_root, "build")
     name = job.name or repo.name
     count = max(1, job.builders)
@@ -988,8 +1173,24 @@ def run_build(
             finished = threading.Event() if count > 1 else None
             planning: list[AgentResult] = []
             with stoppable(run_dir, runner) as cancel:
+                job = replace(
+                    job,
+                    baseline=capture_baseline(
+                        job.checks,
+                        attempts[0][1],
+                        base,
+                        runner,
+                        log,
+                        sandbox=job.sandbox_checks,
+                        timeout=job.check_timeout,
+                    ),
+                )
                 plan = ""
-                if job.planner is not None:
+                if (
+                    job.planner is not None
+                    and not baseline_blocker(job.baseline)
+                    and not cancel.is_set()
+                ):
                     planned = make_plan(job, attempts[0][1], log, runner, prices, cancel)
                     planning.append(planned)
                     plan = planned.text if planned.ok else ""
@@ -1187,6 +1388,12 @@ def _work(
     seat = seat_of(label)
     effort = job.effort_for(seat)
     halt = stopped or threading.Event()
+    if reason := baseline_blocker(job.baseline):
+        result.reason = reason
+        result.checks = [
+            CheckResult(name, item["status"], item["detail"]) for name, item in job.baseline.items()
+        ]
+        return
     notes: list[str] = []
     last_feedback = ""
     previous: dict[str, str] = {}
@@ -1250,6 +1457,7 @@ def _work(
             timeout_seconds=job.timeout_seconds,
             executable=job.executable,
         )
+        before = git(worktree, "rev-parse", "HEAD").strip()
         outcome = run_agent(spec, log, runner=runner, prices=prices, cancel=halt)
         result.agent_results.append(outcome)
         if stop_here():
@@ -1276,6 +1484,15 @@ def _work(
         require_candidate(worktree, result.branch, revision)
         if protected_changes(worktree, base, job.protect, job.checks, revision):
             raise ArenaError("the candidate changed protected acceptance files")
+        check_scope(
+            worktree,
+            job.task,
+            base,
+            before,
+            revision,
+            log.tagged(round=round_number, seat=seat),
+            repair=round_number > 1,
+        )
         checked = run_build_checks(
             job, worktree, log, runner, round_number, label, revision, base=base
         )
@@ -1324,7 +1541,7 @@ def _work(
                 last_feedback = (
                     "### The checks pass, and one thing remains\nA note for you arrived while "
                     'you were working. It is under "From the person you are working for" '
-                    "above. Do what it asks and keep the checks passing."
+                    "above. Address it within the original scope."
                 )
                 result.state, result.reason = "failing", "passing, with a note still to read"
                 continue
@@ -1342,6 +1559,8 @@ def _work(
                     )
             result.revision = revision
             result.state, result.reason = "passed", f"all checks passed in round {round_number}"
+            if reviewer is None or reviewer[0] in (provider, "scripted"):
+                result.reason += ". Independent scope review required for acceptance."
             if finished is not None:
                 finished.set()
             return
@@ -1484,6 +1703,17 @@ def add_build_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
 
 
+def report_acceptance(folder: Path, out: TextIO) -> None:
+    from .delivery import recorded
+
+    try:
+        command = recorded(folder).command(folder)
+    except (ArenaError, OSError, KeyError, ValueError, TypeError, AttributeError):
+        print("  Acceptance requires verified tests and independent scope review.", file=out)
+    else:
+        print(f"  Accept: {command}", file=out)
+
+
 def report(result: BuildResult, repo: Path, out: TextIO) -> None:
     mark = "PASSED" if result.ok else result.state.upper().replace("_", " ")
     print(f"\n{result.name}: {mark} · {result.reason}", file=out)
@@ -1501,11 +1731,7 @@ def report(result: BuildResult, repo: Path, out: TextIO) -> None:
             file=out,
         )
         if result.tested:
-            print(
-                f"  Accept: team accept {shlex.quote(str(result.run_dir))} "
-                f"--revision {result.revision}",
-                file=out,
-            )
+            report_acceptance(result.run_dir, out)
     for number, attempt in enumerate(result.attempts, start=1):
         won = "  <- chosen" if attempt is result else ""
         print(

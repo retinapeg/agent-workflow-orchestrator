@@ -16,8 +16,8 @@ from agent_arena.events import EventLog, read_events
 from agent_arena.runs import post
 
 from .test_flow import (  # noqa: F401
-    APPROVE,
     RIGHT_AT_ONCE,
+    SCOPE_APPROVE,
     build_spec,
     events,
     go,
@@ -26,6 +26,7 @@ from .test_flow import (  # noqa: F401
     refuse,
     repo,
     resume,
+    reviewed_spec,
     sh,
     steps,
 )
@@ -55,7 +56,7 @@ def test_settled_plan_builder_or_review_survives_loss_at_the_call_limit(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, dispatch: int
 ) -> None:
     install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
-    spec = {**build_spec(repo), "limits": {"calls": 3}}
+    spec = {**reviewed_spec(repo, tmp_path), "limits": {"calls": 3}}
     folder = interrupt_after_settlement(tmp_path, monkeypatch, capsys, spec, dispatch)
     code, result = resume(tmp_path, capsys, folder)
     assert code == 0 and result["ok"] and result["calls"] == 3
@@ -174,7 +175,7 @@ def test_review_at_its_return_limit_stays_rejected_on_resume(
 ) -> None:
     install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
     spec = build_spec(repo)
-    spec["nodes"][3]["script"] = [refuse("A"), refuse("B"), refuse("C"), APPROVE]
+    spec["nodes"][3]["script"] = [refuse("A"), refuse("B"), refuse("C"), SCOPE_APPROVE]
     code, first = go(tmp_path, capsys, spec)
     assert code == 1 and first["calls"] == 7
     taken = saved(first)["walkers"]["b1"]["taken"]
@@ -215,7 +216,7 @@ def test_a_budget_stop_cannot_turn_a_rejection_into_approval_without_a_repair(
     install_codex(tmp_path, monkeypatch, behaviour)
     spec = build_spec(repo)
     spec["limits"] = {"cycles": 1, "calls": 7}
-    spec["nodes"][3]["script"] = [refuse("missing A"), refuse("missing B"), APPROVE]
+    spec["nodes"][3]["script"] = [refuse("missing A"), refuse("missing B"), SCOPE_APPROVE]
     code, first = go(tmp_path, capsys, spec)
     assert code == 3 and first["calls"] == 5
     code, still = resume(tmp_path, capsys, first["run_dir"])
@@ -246,7 +247,7 @@ def test_loss_just_after_a_finished_test_does_not_repeat_the_command(
     with monkeypatch.context() as patch:
         patch.setattr(EventLog, "emit", interrupt)
         with pytest.raises(RuntimeError, match="lost after passing"):
-            go(tmp_path, capsys, build_spec(repo))
+            go(tmp_path, capsys, reviewed_spec(repo, tmp_path))
     folder = next((tmp_path / "runs").glob("*-flow-*"))
     code, result = resume(tmp_path, capsys, str(folder))
     assert code == 0
@@ -334,7 +335,7 @@ def test_loss_after_the_terminal_event_never_reopens_a_passed_run(
     with monkeypatch.context() as patch:
         patch.setattr(EventLog, "emit", cut)
         with pytest.raises(RuntimeError, match="lost at the end"):
-            go(tmp_path, capsys, build_spec(repo))
+            go(tmp_path, capsys, reviewed_spec(repo, tmp_path))
     folder = next((tmp_path / "runs").glob("*-flow-*"))
     initial = delivery.recorded(folder)
     prior = (folder / "events.jsonl").read_bytes()

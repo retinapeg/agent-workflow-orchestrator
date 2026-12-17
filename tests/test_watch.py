@@ -407,7 +407,9 @@ def test_diff_can_show_one_attempt_of_its_own_run_and_says_when_a_result_is_kept
     for odd in (f"team/{other}", "main", f"team/{name}x", "--output=/tmp/x"):
         status, body = call(f"{server}/api/diff?run={name}&branch={odd}")
         assert status == 400 and "does not belong to this run" in body["error"]
-    assert post(f"{server}/api/accept?run={name}", {"revision": revision}, PAGE)[0] == 200
+    assert post(f"{server}/api/accept?run={name}", {"revision": revision}, PAGE)[0] == 400
+    pin = {"revision": revision, "paths": ["a.txt"]}
+    assert post(f"{server}/api/accept?run={name}", pin, PAGE)[0] == 200
     assert call(f"{server}/api/diff?run={name}")[1]["kept"] is True
     assert call(f"{server}/api/diff?run={name}&branch=team/{name}-b2")[1]["kept"] is False
 
@@ -590,7 +592,11 @@ def _record_build(
             builders=2 if label else 1,
             checks=["tests"],
             commands={"tests": "test -s a.txt"},
-            reviewers=[],
+            reviewers=["claude:fixture"],
+        )
+        prefix = label + "." if label else ""
+        log.emit(
+            prefix + "round-1", "agent_started", access="write", provider="codex", model="fixture"
         )
         log.emit(
             "run",
@@ -601,6 +607,17 @@ def _record_build(
             status="PASS" if passed else "FAIL",
             revision=revision,
         )
+        reviewer = prefix + "review-1"
+        review = log.tagged(visit=1, revision=revision)
+        review.emit(reviewer, "agent_started", access="read", provider="claude", model="fixture")
+        review.emit(
+            reviewer,
+            "agent_finished",
+            ok=True,
+            error=None,
+            text='{"approved":true,"scope_ok":true,"findings":[]}',
+        )
+        review.emit(reviewer, "review", model="claude:fixture", approved=True, findings=[])
         log.emit(
             "run",
             "run_finished",
@@ -673,7 +690,7 @@ def test_accept_refuses_drift_without_touching_local_work(
     status = git(repo, "status", "--porcelain")
     before = {f.name: f.read_bytes() for f in repo.iterdir() if f.is_file()}
     with pytest.raises(ArenaError):
-        delivery.accept(root / branch.split("/")[1], candidate.revision)
+        delivery.accept(root / branch.split("/")[1], candidate.revision, candidate.paths)
     assert git(repo, "rev-parse", "HEAD") == candidate.base
     assert git(repo, "status", "--porcelain") == status
     assert {f.name: f.read_bytes() for f in repo.iterdir() if f.is_file()} == before
@@ -694,7 +711,7 @@ def test_drift_after_first_check_is_refused_under_locks(
 
     monkeypatch.setattr(delivery.Delivery, "check", switch)
     with pytest.raises(ArenaError, match="branch"):
-        delivery.accept(root / candidate.branch.split("/")[1], candidate.revision)
+        delivery.accept(root / candidate.branch.split("/")[1], candidate.revision, candidate.paths)
     assert calls == 2
     assert git(candidate.repo, "rev-parse", "HEAD") == candidate.base
     assert git(candidate.repo, "status", "--porcelain") == ""
@@ -707,7 +724,11 @@ def test_accept_reloads_proof_and_diff_stays_on_the_commit_it_displays(
     repo, branch = candidate.repo, candidate.branch
     name = branch.split("/")[1]
     diff = f"{server}/api/diff?run={name}"
-    assert call(diff)[1]["accept"]
+    with EventLog(root / name / EVENTS_FILE):
+        finishing = call(diff)[1]
+        assert finishing["finalizing"] and not finishing["accept"]
+    ready = call(diff)[1]
+    assert ready["accept"] and not ready["finalizing"] and ready["paths"] == candidate.paths
     git(repo, "update-ref", f"refs/heads/{branch}", candidate.base)
     status, shown = call(diff)
     assert status == 200 and "+change" in shown["diff"] and not shown["accept"]
@@ -715,7 +736,8 @@ def test_accept_reloads_proof_and_diff_stays_on_the_commit_it_displays(
     log = root / name / EVENTS_FILE
     rows = list(read_events(log))
     for key in ("check", "destination", "reviewers", "revision", "duplicate"):
-        start, check, end = [row.copy() for row in rows]
+        edited = [row.copy() for row in rows]
+        start, check, end = edited[0], next(e for e in edited if e["kind"] == "check"), edited[-1]
         if key == "check":
             check["status"] = "FAIL"
         elif key == "revision":
@@ -724,9 +746,13 @@ def test_accept_reloads_proof_and_diff_stays_on_the_commit_it_displays(
             start["checks"] = ["tests", "tests"]
         else:
             start.pop(key)
-        log.write_text("".join(json.dumps(row) + "\n" for row in (start, check, end)))
+        log.write_text("".join(json.dumps(row) + "\n" for row in edited))
         assert (
-            post(f"{server}/api/accept?run={name}", {"revision": candidate.revision}, PAGE)[0]
+            post(
+                f"{server}/api/accept?run={name}",
+                {"revision": candidate.revision, "paths": candidate.paths},
+                PAGE,
+            )[0]
             == 400
         )
         assert git(repo, "rev-parse", "HEAD") == candidate.base
@@ -761,7 +787,9 @@ def test_accept_moves_a_project_forward_only_when_that_is_all_it_takes(
     for unpinned in ({}, {"revision": ""}, {"revision": revision[:10]}, {"revision": base}):
         assert post(f"{server}/api/accept?run={first}", unpinned, PAGE)[0] == 400
         assert git(repo, "rev-parse", "HEAD") == base
-    status, body = post(f"{server}/api/accept?run={first}", {"revision": revision}, PAGE)
+    status, body = post(
+        f"{server}/api/accept?run={first}", {"revision": revision, "paths": ["a.txt"]}, PAGE
+    )
     assert status == 200 and body["accepted"] and body["branch"] == "main"
     assert body["revision"] == revision
     assert (repo / "a.txt").read_text() == f"one\n{first}\n"  # the project now has the work
@@ -842,11 +870,12 @@ def test_a_workflow_result_is_kept_only_if_it_passed(
     assert status == 400 and "did not pass" in body["error"]
     assert (repo / "a.txt").read_text() == "one\n"
     pin = {"revision": git(repo, "rev-parse", f"team/{passed}-b2")}
+    pin["paths"] = ["a.txt"]
     status, body = post(f"{server}/api/accept?run={passed}", pin, PAGE)
-    assert status == 200 and body["result"] == f"team/{passed}-b2"
-    assert (repo / "a.txt").read_text() == f"one\n{passed}\n"
+    assert status == 400 and "independent review" in body["error"]
+    assert (repo / "a.txt").read_text() == "one\n"
     status, body = call(f"{server}/api/diff?run={passed}")  # its change can be looked at
-    assert status == 200 and body["branch"] == f"team/{passed}-b2" and body["kept"]
+    assert status == 200 and body["branch"] == f"team/{passed}-b2" and not body["kept"]
 
 
 def test_checks_are_tried_once_for_each_state_of_the_project(

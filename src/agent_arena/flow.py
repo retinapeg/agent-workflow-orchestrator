@@ -105,13 +105,19 @@ from .build import (
     MAX_NOTE_CHARS,
     PLAN_SYSTEM,
     REVIEW_SYSTEM,
+    SCOPE_RULE,
     WRITERS,
     BuildJob,
     Crew,
     _python_runner,
     approval,
+    approved_paths,
+    baseline_blocker,
+    baseline_prompt,
     build_prompt,
+    capture_baseline,
     changed_paths,
+    check_scope,
     destination,
     feedback,
     git,
@@ -120,8 +126,10 @@ from .build import (
     offline_git,
     probe_sandbox,
     protected_changes,
+    report_acceptance,
     require_candidate,
     restore_protected,
+    review_change,
     run_build_checks,
     stop_one,
     verification_tree,
@@ -167,6 +175,7 @@ from .workflow import (
     Edge,
     Flow,
     Node,
+    _reach,
     budget_issue,
     describe,
     model_name,
@@ -509,6 +518,8 @@ class Engine:
         self._claims: dict[str, dict[str, Any]] = saved.get("claims", {})
         self._occurrences: dict[str, int] = {}
         self._checked: dict[str, dict[str, Any]] = {}
+        self._first_checked: dict[str, str] = {}
+        self._baseline_stop = ""
         self._commits: dict[str, dict[str, str]] = saved.get("commits", {})
         self._ending: dict[str, dict[str, Any]] = {}
         self._unpublished = saved.get("unpublished")
@@ -608,6 +619,8 @@ class Engine:
                     self._checked.pop(lane, None)
                 elif kind == "check" and "command" in event:
                     self._checked[lane] = event
+                    if event.get("revision"):
+                        self._first_checked.setdefault(lane, event["revision"])
         for key, claim in list(self._claims.items()):
             reply = finished.get(claim["slot"])
             result = None
@@ -663,6 +676,10 @@ class Engine:
                         expected = commit["revision"] = actual
             if not actual or actual != expected:
                 raise ArenaError(f"The recorded candidate for {lane} changed or is missing.")
+            # A legacy checkpoint may already include a repair made before scope checks.
+            first = self._first_checked.get(lane)
+            if first and first != actual:
+                check_scope(self.repo, self.flow.task, self.base, first, actual, None, repair=True)
             w.tip = actual
 
     def _open(self, strays: int) -> None:
@@ -752,7 +769,7 @@ class Engine:
             self._note("objective", _first_line(flow.task), flow.task.strip())
         if self.repo is not None:
             if self.resumed:
-                for lane in (*self.flow.lanes, MERGED):
+                for lane in (TRUNK, *self.flow.lanes, MERGED):
                     clean = self._dir(lane).with_name("verification")
                     if clean.exists():
                         git(self.repo, "worktree", "remove", "--force", str(clean))
@@ -784,6 +801,37 @@ class Engine:
             return
         trunk = self.walkers[TRUNK]
         try:
+            if self.flow.fork and "baseline" not in self.context and not self._pause_at_boundary():
+                approved_paths(self.flow.task)
+                records: dict[str, Any] = {}
+                during = _reach(self.flow.fork, self.flow.edges)
+                for check in self.flow.checks:
+                    if check.name not in during:
+                        continue
+                    if (
+                        self.cancel.is_set()
+                        or self._over(dispatch=False)
+                        or self._pause_at_boundary()
+                    ):
+                        return
+                    records.update(
+                        capture_baseline(
+                            (check,),
+                            self._dir(TRUNK),
+                            self.base,
+                            self.runners[TRUNK],
+                            self.log,
+                            sandbox=self.flow.sandbox_checks,
+                            timeout=self._timeout(self.flow.nodes[check.name]),
+                        )
+                    )
+                if self.cancel.is_set() or self._over(dispatch=False):
+                    return
+                self._baseline_stop = baseline_blocker(records)
+                if self._baseline_stop:
+                    return  # no cursor, budget or candidate has advanced; allow an explicit retry
+                self.context["baseline"] = records
+                self._save()
             while not (self.cancel.is_set() or self._broke or self._pause_at_boundary()):
                 if trunk.status == "running":
                     self._advance(trunk)
@@ -1441,9 +1489,40 @@ class Engine:
                     )
                 ):
                     raise ArenaError("the candidate changed protected acceptance files")
+                repair = bool(w.feedback) or w.builds > 0
                 outcome, detail = getattr(self, f"_do_{node.kind}")(
                     w, node, visit, self.log.tagged(**tags), model, effort
                 )
+                if (
+                    w.branch
+                    and outcome == "pass"
+                    and (node.kind == "build" or (node.kind == "agent" and node.access == "write"))
+                ):
+                    place, tip = self._dir(w.lane), self._revision(w)
+                    paths = check_scope(
+                        place,
+                        self.flow.task,
+                        self.base,
+                        bound_rev,
+                        tip,
+                        self.log.tagged(**tags),
+                        repair=repair,
+                    )
+                    if w.files:
+                        beyond = [p for p in paths if not handoffs.overlap([p], w.files)]
+                        if beyond:
+                            self.log.tagged(**tags).emit(
+                                RUN,
+                                "note",
+                                warning="undeclared",
+                                part=w.name,
+                                paths=beyond,
+                                message=f"{w.name or w.lane} changed {', '.join(beyond[:8])}, "
+                                "which its part did not say it would write.",
+                            )
+                            raise ArenaError(
+                                f"Scope approval required outside this part: {json.dumps(beyond)}"
+                            )
             except (ArenaError, OSError) as exc:
                 outcome, detail = "error", str(exc)
         if outcome != "stopped" and self._stopping(w):
@@ -1692,6 +1771,8 @@ class Engine:
     def _brief(self, w: Walker, node: Node, heading: str = "The work so far") -> str:
         """What an agent is told: the task, then what the run has learned since."""
         parts = [f"## Task\n{self.flow.task.strip()}\n"]
+        if self.flow.fork and (node.kind == "plan" or node.access == "write"):
+            parts.append(baseline_prompt(self.context.get("baseline", {})))
         if self._told.get(w.lane):
             parts.append(self._told[w.lane])
         plan = str(self.context.get("plan") or "").strip()
@@ -1708,7 +1789,7 @@ class Engine:
         if w.feedback.strip():
             parts.append(
                 "## Why it came back\nThe work above was not accepted, for the reasons below. "
-                f"Put them right.\n\n{w.feedback.strip()}\n"
+                f"Address only findings within the original scope.\n\n{w.feedback.strip()}\n"
             )
         return "\n".join(parts)
 
@@ -1845,7 +1926,8 @@ class Engine:
                 agent_id=self._agent_id(w, node, visit),
                 provider=model[0],
                 model=model[1],
-                system=guidance or AGENT_SYSTEM,
+                system=(guidance or AGENT_SYSTEM)
+                + ("\n" + SCOPE_RULE if access == "write" else ""),
                 task=self._brief(w, node),
                 access=access,
                 cwd=place,
@@ -1929,7 +2011,13 @@ class Engine:
             w.feedback = ""
             return "pass", "already committed"
         place = self._dir(w.lane)
-        job = BuildJob(repo=place, task=self.flow.task, agent=model, checks=self.flow.checks)
+        job = BuildJob(
+            repo=place,
+            task=self.flow.task,
+            agent=model,
+            checks=self.flow.checks,
+            baseline=self.context.get("baseline", {}),
+        )
         plan = str(self.context.get("plan") or "")
         prompt = build_prompt(job, 1, "", plan, tuple(w.notes))
         if self._told.get(w.lane):
@@ -1945,13 +2033,13 @@ class Engine:
         if w.feedback.strip() or w.warned:
             prompt += (
                 f"\n## Why the work came back (visit {visit})\nYour earlier work is still in "
-                "this directory. It was not accepted, for the reasons below. Fix them.\n\n"
+                "this directory. Repair only in-scope defects caused by your changes.\n\n"
                 f"{w.feedback.strip()}\n{w.warned}"
             )
         elif w.builds:
             prompt += (
                 f"\n## Visit {visit}\nYour earlier work is still in this directory, and what "
-                "was checked passed. Take it further.\n"
+                "was checked passed. Stay within the original scope.\n"
             )
         guidance = "\n\n".join(part for part in (node.role, node.instructions) if part)
         system = BUILD_SYSTEM + (f"\n\n{guidance}" if guidance else "")
@@ -1972,21 +2060,6 @@ class Engine:
         )
         if self._stopping(w):
             return "stopped", ""
-        if w.files:  # its part said what it would write: say so if it wrote elsewhere
-            beyond = [
-                path for path in changed_paths(place) if not handoffs.overlap([path], w.files)
-            ]
-            if beyond:
-                log.emit(
-                    RUN,
-                    "note",
-                    message=f"{w.name or w.lane} changed {', '.join(beyond[:8])}, which its part "
-                    "did not say it would write. What the plan says about who needs whom may "
-                    "not hold.",
-                    warning="undeclared",
-                    part=w.name,
-                    paths=beyond[:32],
-                )
         changed = self._commit(w, node, visit, model_name(model))
         if not result.ok and not changed:
             # Nothing was written, so going round again would fail the same way.
@@ -2111,6 +2184,7 @@ class Engine:
             checks=(CheckSpec(node.id, argv),),
             check_timeout=self._timeout(node),
             sandbox_checks=self.flow.sandbox_checks,
+            baseline=self.context.get("baseline", {}) if w.branch else {},
         )
         self.runners[w.lane].reset_cancellation()
         checked = run_build_checks(
@@ -2156,8 +2230,7 @@ class Engine:
         has_new_notes = bool(self._active_notes.get(w.lane))
         note_hint = (
             '\n\nA note from the user appears under "Asked for since". Include a concise '
-            'plain-text "reply" field in your JSON response answering the user directly: '
-            '{"approved": true or false, "findings": ["..."], "reply": "..."}.'
+            'plain-text "reply" field in addition to the required verdict fields.'
             if has_new_notes
             else ""
         )
@@ -2186,7 +2259,9 @@ class Engine:
                 )
                 if self._stopping(w):
                     return "stopped", ""
-                verdict = _read_verdict(result, allow_reply=has_new_notes)
+                verdict = _read_verdict(
+                    result, allow_reply=has_new_notes, require_scope=node.kind == "review"
+                )
                 if (
                     verdict is not None
                     or attempt == tries
@@ -2229,7 +2304,9 @@ class Engine:
         task = (
             f"## Task that was set\n{self.flow.task.strip()}\n{self._asked_since(w)}\n"
             f"{self._told.get(w.lane, '')}\n"
-            f"## The change\n```diff\n{self._diff(place, w)}\n```"
+            + review_change(
+                place, self.base, self._candidate_revs[w.lane], self.context.get("baseline", {})
+            )
         )
         return self._judge(w, node, visit, log, model, effort, REVIEW_SYSTEM, task, place, "read")
 
@@ -2625,6 +2702,8 @@ class Engine:
             return "out of budget", self._broke
         if self._paused and not provisional:
             return "stopped", PAUSE_REASON
+        if self._baseline_stop:
+            return "failed", self._baseline_stop
         takes = [self.walkers[lane] for lane in self.flow.lanes if lane in self.walkers]
         if trunk.status == "failed":
             if takes and all(w.status == "stopped" for w in takes):
@@ -2655,7 +2734,16 @@ class Engine:
             )
         if unrun:
             return "unverified", f"finished, but {', '.join(unrun)} never ran"
-        return "passed", f"every gate passed ({', '.join(gates)})"
+        reason = f"every gate passed ({', '.join(gates)})"
+        if self.flow.fork and not any(
+            node.kind == "review"
+            and node.model
+            and node.model[0] != "scripted"
+            and self.result.get("independent", {}).get(f"{self.result.get('winner')}.{node.id}")
+            for node in self.flow.nodes.values()
+        ):
+            reason += ". Independent scope review required for acceptance."
+        return "passed", reason
 
     def _cost(self) -> str | None:
         """What it cost, where every call that ran had a known cost; otherwise not known."""
@@ -3289,11 +3377,7 @@ def report(result: dict[str, Any], out: TextIO) -> None:
     if result["branch"]:
         print(f"  Branch: {result['branch']}", file=out)
         if result.get("tested") and result.get("revision"):
-            print(
-                f"  Accept: team accept {shlex.quote(result['run_dir'])} "
-                f"--revision {result['revision']}",
-                file=out,
-            )
+            report_acceptance(Path(result["run_dir"]), out)
     elif result.get("answer"):
         print(f"  Answer: {Path(result['run_dir']) / 'answer.md'}", file=out)
     if result["resumable"]:

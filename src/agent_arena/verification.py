@@ -74,8 +74,21 @@ def _missing_import(output: str) -> tuple[str, str] | None:
     return (paths[0], modules.pop()) if len(paths) == len(modules) == 1 else None
 
 
+def snapshot(tool: str, check: Observation) -> dict[str, Any]:
+    """Keep the original evidence across retries and recovery, without storing test logs."""
+    failures = _failed_tests(tool, check)
+    return {
+        "status": check.status,
+        "detail": check.detail,
+        "blocked": check.blocked,
+        "issue": environment_issue(check.output) if check.status == "FAIL" else "",
+        "failures": failures,
+        "missing": list(_missing_import(check.output) or ()) if not check.truncated else [],
+    }
+
+
 def compare(
-    tool: str, current: Observation, base: str, original: Observation | None
+    tool: str, current: Observation, base: str, original: Observation | dict[str, Any] | None
 ) -> dict[str, Any]:
     """Explain baseline overlap without blessing red tests or claiming causation."""
     info: dict[str, Any] = {}
@@ -83,17 +96,21 @@ def compare(
     issue = environment_issue(current.output) if current.status == "FAIL" else ""
     if issue in {"test runner could not start", "a host resource was exhausted"}:
         blocked = blocked or issue
+    if issue:
+        info["environment"] = issue
+    if isinstance(original, Observation):
+        original = snapshot(tool, original)
     if original is not None:
         info["baseline"] = {
             "revision": base,
-            "status": "UNKNOWN" if original.blocked else original.status,
-            "detail": original.detail,
-            **({"blocked": original.blocked} if original.blocked else {}),
+            "status": "UNKNOWN" if original["blocked"] else original["status"],
+            "detail": original["detail"],
+            **({"blocked": original["blocked"]} if original["blocked"] else {}),
         }
-        before, after = _failed_tests(tool, original), _failed_tests(tool, current)
+        before, after = original["failures"], _failed_tests(tool, current)
         shared = False
-        if original.blocked:
-            summary = f"the baseline was unavailable ({original.blocked})"
+        if original["blocked"]:
+            summary = f"the baseline was unavailable ({original['blocked']})"
             if current.status == "FAIL":
                 blocked = blocked or summary
         elif before is not None and after is not None:
@@ -114,20 +131,22 @@ def compare(
                     parts.append(f"{len(group)} {noun} {description}")
                     info[key] = [name[:240] for name in sorted(group)[:20]]
             summary = ", ".join(parts) or "both passed"
-            if current.status == "FAIL" and same and not new and not gone and not changed:
+            if current.status == "FAIL" and same and not new and not changed:
                 blocked = blocked or "the same tests already fail on the original revision"
-        elif original.status == "PASS":
+        elif original["status"] == "PASS":
             summary = "baseline passed, candidate failed"
+        elif current.status == "PASS":
+            summary = "baseline failed, candidate passed"
         else:
             summary = "baseline failed, exact test overlap unknown"
-            if current.status == "FAIL" and not current.truncated and not original.truncated:
+            if current.status == "FAIL" and not current.truncated:
                 missing = _missing_import(current.output)
-                if missing and missing == _missing_import(original.output):
+                if missing and list(missing) == original["missing"]:
                     blocked = f"both revisions could not import {missing[1]} during collection"
-                if issue and issue == environment_issue(original.output):
+                if issue and issue == original["issue"]:
                     blocked = "access to the test environment needs investigation"
         info["comparison"] = f"Against {base[:8]} · {summary}"
-        if shared and issue and issue == environment_issue(original.output):
+        if shared and issue and issue == original["issue"]:
             blocked = f"{issue} on both revisions"
     if blocked:
         info["repair_blocked"] = blocked

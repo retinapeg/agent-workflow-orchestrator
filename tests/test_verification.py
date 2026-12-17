@@ -93,3 +93,9 @@ def test_different_failure_in_the_same_test_is_not_dismissed_as_preexisting() ->
     info = compare("pytest", failed("save", error="KeyError: 'record'"), "abc", failed("save"))
     assert info["changed"] == ["FAILED tests/test_app.py::test_save"]
     assert "repair_blocked" not in info and "existing" not in info
+
+
+def test_one_intermittent_baseline_failure_clearing_does_not_order_an_unrelated_fix() -> None:
+    result = compare("pytest", failed("pin"), "base", failed("pin", "concurrency"))
+    assert result["cleared"] == ["FAILED tests/test_app.py::test_concurrency"]
+    assert "new" not in result and "already fail" in result["repair_blocked"]

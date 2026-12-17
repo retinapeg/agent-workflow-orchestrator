@@ -36,12 +36,23 @@ approval and blocked edit. The offline gates passed with 554 Python tests, 20 sk
 live tests, 61 JavaScript tests under both discovery commands, the Advanced browser
 journey and crash recovery. No provider calls, promotions or pushes were made.
 
+**Build scope and baseline.** On sandboxed macOS runs, the approved checks now run
+against the original commit before dispatch. Workflow checkpoints keep this evidence
+separate from candidate gates. Reproduce the regression with
+`env -u TEAM_LIVE .venv/bin/python -m pytest -q tests/test_scope.py tests/test_verification.py`.
+A private bundle replay confirmed that `76c74a49` stopped an unchanged failure after
+the first build. It lacked a general scope boundary. The new guard also refused a
+repair adding an unrelated production file in a copy of the legacy history. Keep the
+original run intact. A new request can specify an exact `Approved paths` list as described
+in [README.md](README.md). Review the complete diff for changes within existing files.
+
 **Engineering check recovery.** On `testing` the macOS check sandbox retains its network
 deny rule. Direct pytest uses private temporary storage and a bounded socket service for
 its own ephemeral loopback TCP listeners. The preflight exercises secure directory opens
 and a TCP exchange. Read `build.py`, `loopback.py`, `_check/team_check_loopback.py` and
-`verification.py` before changing that boundary. The comparison uses clean copies and
-the remaining check timeout. A shared blocker leaves a failed gate, even after recovery.
+`verification.py` before changing that boundary. Read-only recovery diagnostics compare both
+clean copies within the remaining check timeout. A shared blocker leaves a failed gate,
+even after recovery.
 No real provider is needed for `tests/test_check_sandbox.py`, `tests/test_verification.py`
 or the two-commit recovery fixture in `tests/test_flow.py`.
 
@@ -55,12 +66,13 @@ concurrent file-creation failure appeared on both revisions. Inspect all failure
 authorizing a real resume. Reopen the desktop app after preserving drafts to load the
 updated worker code.
 
-**Offline verification for recovery.** Ruff and mypy passed. Python passed 576 tests
+**Offline verification for scope and recovery.** Ruff and mypy passed. Python passed 584 tests
 and skipped the 20 opt-in live cases. Both Node commands passed 62 tests. The Advanced,
 engineering recovery and conversation exercises passed with local stand-ins. Headless
-Chrome showed the baseline and reason for a real sandbox denial, with acceptance blocked.
-The stand-in replay kept both implementation commits and used one remaining dispatch
-for review within a three-call total. No live review was requested.
+Chrome showed the file confirmation for the reviewed commit. A separate change passed
+its tests but failed review and could not be accepted.
+The crash exercise recovered the repair and spent its remaining simulated call on review.
+The scope and comparison suite passed all 17 cases. No live provider ran.
 
 **Consolidation.** The integration base is `7d67be53`. The interrupted Stage work was
 superseded. The former control ledger, mobile interface, ring experiments and autonomous
@@ -87,7 +99,10 @@ for the next agent. Direct pytest and unittest checks must report at least one a
 in a standard summary. Verification records the count for resume and Keep. Recheck older
 Python runs without this evidence. Use an explicit command for ambiguous mixed suites.
 
-**Acceptance.** Stage and `team accept RUN_DIR --revision FULL_COMMIT` check the
+**Acceptance.** Stage asks for confirmation of the full file list. The printed
+`team accept` command pins `--revision` and repeats `--approve-path` for each file.
+A positive code review must include `"scope_ok": true`. At least one reviewer must
+be independent of every provider that wrote the candidate. Both entry points check the
 original checkout, destination branch, clean base, chosen branch and full commit.
 They match the command, reviewer identity, dispatch and reply to that commit in the
 run log, then lock both Git refs before updating files. Older runs without this evidence,

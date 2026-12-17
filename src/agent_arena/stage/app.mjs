@@ -727,6 +727,8 @@ async function refreshRuns() {
     const old = S.room.kind === "run" ? summaryOf(S.room.name) : null;
     S.runs = data.runs || [];
     const current = old && summaryOf(old.name);
+    if (current && S.run?.end && S.changes.get(current.name)?.finalizing &&
+        !changeRequests.has(current.name)) loadChange(current.name);
     // A quick resume can also finish between polls in another window.
     if (current && old.state !== "running" && S.run?.end &&
         (current.state === "running" || current.modified !== old.modified || current.pid !== old.pid)) {
@@ -1180,17 +1182,27 @@ function stopTake(anchor, takeId) {
   });
 }
 
-async function keepResult(name = S.room.name, revision = S.changes.get(name)?.revision) {
+async function keepResult(name = S.room.name, revision = S.changes.get(name)?.revision, approved = false) {
   if (S.busy) return;
   if (!S.run || name !== S.room.name || !revision || revision !== S.run.end?.revision ||
       !canAccept(S.run, S.changes.get(name))) {
     hint("Open the verified change again before accepting it.", true);
     return;
   }
+  const paths = S.changes.get(name).paths;
+  if (!paths?.length) return hint("Reopen the change to check its file list.", true);
+  if (!approved) {
+    sheet("Approve scope and accept?", revision.slice(0, 8),
+      `<p>Confirm every change belongs to your request. This applies the commit locally.</p>
+       <pre class="st-prose">${esc(paths.map(path => JSON.stringify(path)).join("\n"))}</pre>
+       <div class="st-sp"><button class="st-btn is-main" data-do="approve-scope" data-run="${esc(name)}" data-revision="${esc(revision)}">Approve files and accept</button></div>`,
+      { narrow: true });
+    return;
+  }
   S.busy = "accept";
   draw();
   try {
-    await api(`/api/accept?run=${encodeURIComponent(name)}`, { revision });
+    await api(`/api/accept?run=${encodeURIComponent(name)}`, { revision, paths });
     if (S.room.name === name) {
       closeSheet();
       if (S.advanced) hint("Changes accepted locally. Nothing was pushed.");
@@ -3299,6 +3311,7 @@ root.addEventListener("click", (event) => {
   else if (button.closest(".st-ins") && /^(add|remove)-/.test(action)) stepAction(action, Number(button.dataset.index));
   else if (action === "again") againFrom(S.room.name);
   else if (action === "keep") keepResult(button.dataset.run, button.dataset.revision);
+  else if (action === "approve-scope") keepResult(button.dataset.run, button.dataset.revision, true);
   else if (action === "change") showChange(button.dataset.take);
   else if (action === "check-models") showModels(Array.from($("sheet").querySelectorAll("[name=probe]:checked"), (field) => field.value));
   else if (action === "project") projectPopover(button);

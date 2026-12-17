@@ -24,6 +24,8 @@ if "--help" in args:
     raise SystemExit
 task = sys.stdin.read()
 reply = '{"approved":true,"findings":[]}'
+if "## Scope check" in task:
+    reply = '{"approved":true,"scope_ok":true,"findings":[]}'
 if "--cd" in args:
     place = Path(args[args.index("--cd")+1])
     if (place/"base.py").exists() and "workspace-write" in args:

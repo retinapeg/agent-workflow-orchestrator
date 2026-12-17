@@ -105,7 +105,7 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
 | `team ask` | One question to one or several agents, side by side. `--continue RUN` carries a conversation on. |
 | `team swarm` | A lead coordinates a team on a question (`--protocol divide` splits subtasks; `--protocol independent` freezes independent reports before one peer challenge round and reconciles evidence and dissent). `--code` enables sandboxed Python; `--check` gates the answer. |
 | `team build` | Keeps an agent working in a repository, on its own branch, until your checks pass. `--plan`, `--review` and `--builders N` add a planner, reviewers and parallel attempts. |
-| `team accept RUN_DIR --revision FULL_COMMIT` | Verifies a completed build or workflow and fast-forwards the original clean local branch to the tested commit. |
+| `team accept RUN_DIR --revision FULL_COMMIT --approve-path=FILE …` | Verifies a completed build or workflow and fast-forwards the original clean local branch to the tested commit. |
 | `team queue` | Several builds one after another, from a TOML file. |
 | `team flow` | A workflow of your own: steps, loops and gates, from a JSON file. See below. |
 | `team context` | Inspect, search, add, export, import or measure shared project records. |
@@ -124,10 +124,20 @@ Each agent is written `provider:model`:
 | `scripted` | nothing; replays fixed text | nothing (for tests) |
 
 Builds start from committed files on separate local branches. Inspect the diff before
-choosing **Accept changes** or using the printed `team accept` command. Acceptance requires a
-passing command and every requested review on the same commit. Moving either branch,
-switching checkout, leaving local changes or losing verification evidence blocks it.
-Earlier runs without this evidence remain viewable. The application does not push.
+choosing **Accept changes** or using the printed `team accept` command. Confirm the complete
+file list in Stage or repeat `--approve-path=FILE` for each changed path. Acceptance requires
+passing tests, every configured gate and a separate provider's explicit review of correctness
+and scope on that exact commit. A tests-only run or a second look by the builder can finish
+but cannot be accepted. Moving either branch, switching checkout, leaving local changes or
+losing verification evidence blocks acceptance. Older runs remain viewable. Nothing is pushed.
+
+To limit a task to specific files from the first write, include one line such as
+`Approved paths: ["src/imports.py", "tests/test_imports.py"]` in the original request.
+Use exact repository-relative names. Without a list, a repair can only touch files already
+changed in the candidate. A new path stops the run and preserves the isolated commit.
+Review the proposed expansion separately before authorizing a new request. Plans, notes
+and test output cannot grant permission. A file boundary cannot decide whether a change
+inside a file belongs to the task. Check the behaviour as well as the paths.
 
 Run `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/engineering.py` to exercise
 the Stage APIs offline. The [reproduction guide](HANDOFF.md) covers the forced worker
@@ -178,12 +188,18 @@ while it is open. Use synthetic data. Fixed ports, wildcard binds, external serv
 UDP and child processes receive no such grant. Python `-I` and `-E` retain their
 normal environment isolation without the adapter.
 
-A failing sandboxed Python suite is compared with the same command on the original
-commit within the check's remaining time. The timeline shows which tests fail on both
-revisions and which fail only on the candidate when the output identifies them.
-A new failure merits investigation. One comparison cannot rule out intermittent failures.
-A setup failure, timeout, shared environment blocker or unchanged set of failing tests
-stops automatic repair. Every failing gate still blocks acceptance.
+Before planning or building, sandboxed macOS builds run approved repository checks
+on clean copies of the original commit. Use repeatable commands. This adds a test run
+and counts against the workflow time limit. The baseline is recorded separately and
+never satisfies a candidate gate. Without the macOS sandbox, the harness reports that
+the isolated baseline is unavailable and does not duplicate unsandboxed commands.
+
+Known setup, permission and resource problems stop work for diagnosis. For direct pytest
+and unittest, complete summaries distinguish failures on both revisions from new failures
+and changed diagnostics. If only pre-existing failures remain, automatic repair stops
+even when a different failure disappeared. With mixed results the builder sees separate lists.
+A new failure merits investigation within scope. One comparison cannot rule out flakiness.
+Every failing gate still blocks acceptance.
 
 Use `--verify-only` to diagnose a failed workflow with one candidate stopped at a direct
 sandboxed Python test. It checks the saved command, original project and candidate,

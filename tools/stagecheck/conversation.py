@@ -78,11 +78,11 @@ if Path(sys.argv[0]).name == "claude":
 def exercise(home: Path, shots: Path | None) -> None:
     marker = "prompt = sys.stdin.read()\n"
     assert PROVIDERS.count(marker) == 1
-    verdict = '{"approved": not bad, "findings": bad}'
+    verdict = '{"approved": not bad, "findings": bad, **({"scope_ok":True} if not bad else {})}'
     assert PROVIDERS.count(verdict) == 1
     providers = PROVIDERS.replace(
         verdict,
-        '{"approved": not bad, "findings": bad, '
+        '{"approved": not bad, "findings": bad, "scope_ok": True, '
         '"reply":"Compared 800 years. The century rule matches the calendar."}',
     )
     env = environment(home, providers.replace(marker, marker + CONTROL))

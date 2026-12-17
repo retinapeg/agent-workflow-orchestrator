@@ -82,10 +82,12 @@ if Path(sys.argv[0]).name == "codex":
 else:
     assert Path(sys.argv[0]).name == "claude"
     assert Decimal(sys.argv[sys.argv.index("--max-budget-usd")+1]) == Decimal("0.10")
+    assert "## Scope check" in prompt and "scope_ok" in prompt
+    assert 'Account for every path in ["calendar_math.py"]' in prompt
     assert "## The change" in prompt and "calendar_math.py" in prompt
     leap = runpy.run_path("calendar_math.py")["leap"]
     bad = [str(y) for y in range(1600,2400) if leap(y) != calendar.isleap(y)]
-    verdict = json.dumps({"approved": not bad, "findings": bad})
+    verdict = json.dumps({"approved": not bad, "findings": bad, **({"scope_ok":True} if not bad else {})})
     print(json.dumps({"type":"system","subtype":"init","model":"claude-fixture"}))
     print(json.dumps({"type":"result","result":verdict,"is_error":False,"total_cost_usd":0.10}))
 """
@@ -276,7 +278,7 @@ def exercise(home: Path) -> dict[str, Any]:
             else:
                 raise AssertionError("accepted the failed candidate")
             assert git(repo, "rev-parse", "HEAD") == base
-            kept = api(url, accept, {"revision": repaired})
+            kept = api(url, accept, {"revision": repaired, "paths": ["calendar_math.py"]})
             assert (
                 kept["accepted"] and kept["revision"] == git(repo, "rev-parse", "HEAD") == repaired
             )

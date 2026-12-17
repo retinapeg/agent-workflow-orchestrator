@@ -25,6 +25,8 @@ from agent_arena.events import read_events
 from agent_arena.history import History
 from agent_arena.runs import post, request_pause, request_stop
 
+from .test_build import install_scope_reviewer
+
 PY = sys.executable
 FAKE_CODEX = '''#!{python}
 """A stand-in for the Codex CLI: reads the prompt, edits files in the directory it is given."""
@@ -46,6 +48,7 @@ RIGHT_AT_ONCE = """
 """
 IS_RIGHT = f"{PY} -c \"import sys; sys.exit(open('answer.txt').read() != 'right')\""
 IS_42 = f"{PY} -c \"import sys; sys.exit(open('final.txt').read().strip() != '42')\""
+SCOPE_APPROVE = '{"approved": true, "scope_ok": true, "findings": []}'
 APPROVE = '{"approved": true, "findings": []}'
 
 
@@ -506,7 +509,7 @@ def build_spec(repo: Path, **build: Any) -> dict[str, Any]:
             {"id": "plan", "kind": "plan", "model": "scripted", "script": ["Write answer.txt."]},
             {"id": "build", "kind": "build", "model": "codex", **build},
             {"id": "tests", "kind": "check", "command": IS_RIGHT},
-            {"id": "review", "kind": "review", "model": "scripted", "script": [APPROVE]},
+            {"id": "review", "kind": "review", "model": "scripted", "script": [SCOPE_APPROVE]},
             {"id": "deliver", "kind": "deliver"},
         ],
         "edges": [
@@ -520,6 +523,19 @@ def build_spec(repo: Path, **build: Any) -> dict[str, Any]:
     }
 
 
+def reviewed_spec(repo: Path, tmp_path: Path) -> dict[str, Any]:
+    """Use a separate offline reviewer process for tests of acceptance evidence."""
+    install_scope_reviewer(tmp_path)
+    spec = build_spec(repo)
+    spec["nodes"][3] = {
+        "id": "review",
+        "kind": "review",
+        "model": "claude:fixture",
+        "independent": True,
+    }
+    return spec
+
+
 def test_pause_keeps_the_committed_candidate_before_checks_and_does_not_rebuild(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
@@ -527,7 +543,7 @@ def test_pause_keeps_the_committed_candidate_before_checks_and_does_not_rebuild(
     head = sh(repo, "rev-parse", "HEAD").strip()
     folder = tmp_path / "runs" / "pause-flow"
     folder.mkdir(parents=True)
-    spec = flow.validate({**build_spec(repo), "limits": {"calls": 3}})
+    spec = flow.validate({**reviewed_spec(repo, tmp_path), "limits": {"calls": 3}})
 
     def pause(event: dict[str, Any]) -> None:
         if event["kind"] == "agent_started" and event["step"] == "build":
@@ -650,7 +666,7 @@ def test_accept_needs_both_the_test_and_the_actual_review_of_the_winner(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
-    code, result = go(tmp_path, capsys, build_spec(repo))
+    code, result = go(tmp_path, capsys, reviewed_spec(repo, tmp_path))
     assert code == 0
     folder = Path(result["run_dir"])
     log = folder / "events.jsonl"
@@ -671,6 +687,8 @@ def test_accept_needs_both_the_test_and_the_actual_review_of_the_winner(
         "missing start",
         "missing dispatch",
         "different reviewer",
+        "scope missing",
+        "reviewer wrote the change",
         "stale",
         "lane",
     ):
@@ -706,10 +724,16 @@ def test_accept_needs_both_the_test_and_the_actual_review_of_the_winner(
             for e in rows:
                 if e.get("step") == "review":
                     e.pop("dispatch", None)
+        elif defect == "scope missing":
+            reviewed["text"] = APPROVE
+        elif defect == "reviewer wrote the change":
+            next(e for e in rows if e["kind"] == "agent_started" and e["access"] == "write")[
+                "provider"
+            ] = "claude"
         elif defect == "different reviewer":
             next(e for e in rows if e["kind"] == "agent_started" and e["step"] == "review")[
                 "provider"
-            ] = "claude"
+            ] = "codex"
         elif defect == "stale":
             gate = next(e for e in rows if e["kind"] == "step_finished" and e["step"] == "review")
             gate["revision"] = sh(repo, "rev-parse", "HEAD").strip()
@@ -717,10 +741,13 @@ def test_accept_needs_both_the_test_and_the_actual_review_of_the_winner(
             rows[-1]["winner"] = "b2"
         log.write_text("".join(json.dumps({**e, "seq": i}) + "\n" for i, e in enumerate(rows, 1)))
         with pytest.raises(ArenaError):
-            delivery.accept(folder, revision)
+            delivery.accept(folder, revision, ["answer.txt"])
         assert not (repo / "answer.txt").exists()
         log.write_bytes(original)
-    assert delivery.accept(folder, revision)["accepted"]
+    for wrong in (None, ["*"], ["answer.txt", "other"], []):
+        with pytest.raises(ArenaError, match="approve every"):
+            delivery.accept(folder, revision, wrong)
+    assert delivery.accept(folder, revision, ["answer.txt"])["accepted"]
     assert sh(repo, "rev-parse", "HEAD").strip() == revision
     assert (repo / "answer.txt").read_text() == "right"
 
@@ -773,7 +800,7 @@ def test_a_refused_review_goes_back_to_the_builder_with_the_findings(
 ) -> None:
     install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
     spec = build_spec(repo)
-    spec["nodes"][3]["script"] = [refuse("README invents a result"), APPROVE]
+    spec["nodes"][3]["script"] = [refuse("README invents a result"), SCOPE_APPROVE]
     code, result = go(tmp_path, capsys, spec)
     assert code == 0 and result["state"] == "passed"
     assert [s for s in steps(result) if s[0] == "review"] == [
@@ -870,7 +897,7 @@ part = prompt.split("## Your part")[1]
     )
     spec = split_spec(repo, "test -f a.txt -a -f b.txt")
     spec["nodes"].insert(
-        2, {"id": "review", "kind": "review", "model": "scripted", "script": [APPROVE]}
+        2, {"id": "review", "kind": "review", "model": "scripted", "script": [SCOPE_APPROVE]}
     )
     spec["edges"][1:2] = [
         {"from": "build", "to": "review"},
@@ -1003,6 +1030,7 @@ def test_a_failed_run_is_carried_on_with_its_branch_and_its_commits_kept(
     install_codex(tmp_path, monkeypatch, count + '(work / "answer.txt").write_text("wrong")')
     spec = build_spec(repo)
     spec["edges"][3]["max"] = 1
+    spec["task"] += '\nApproved paths: ["answer.txt", "try-1", "try-2", "try-3"]'
     code, result = go(tmp_path, capsys, spec)
     assert code == 1 and result["state"] == "failed" and result["resumable"]
     assert "tests was still failing after going back 1 time(s)" in result["reason"]
@@ -1237,7 +1265,7 @@ def test_a_template_run_from_a_terminal_must_be_given_the_projects_test_command(
     argv += ["--out", str(tmp_path / "runs"), "--json"]
     assert cli.main(argv) == 2
     assert "give it with --set tests.command=" in capsys.readouterr().err
-    reply = f"review.script=[{json.dumps(APPROVE)}]"
+    reply = f"review.script=[{json.dumps(SCOPE_APPROVE)}]"
     assert cli.main([*argv, "--set", f"tests.command={IS_RIGHT}", "--set", reply]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["state"] == "passed" and result["gates"] == {"tests": "pass", "review": "pass"}
@@ -1531,7 +1559,7 @@ def test_a_pass_counts_only_for_the_version_of_the_work_it_was_given(
     )
     spec = build_spec(repo)
     spec["nodes"].insert(4, {"id": "fix", "kind": "build", "model": "codex"})
-    spec["nodes"][3]["script"] = [refuse("tidy it"), APPROVE]
+    spec["nodes"][3]["script"] = [refuse("tidy it"), SCOPE_APPROVE]
     spec["edges"] = [
         {"from": "plan", "to": "build"},
         {"from": "build", "to": "tests"},
@@ -1671,7 +1699,7 @@ if "## The change" in prompt:
         tmp_path,
         monkeypatch,
         'review = "## The change" in prompt\n'
-        'reply = json.dumps({"approved": True, "findings": []}) if review else "again"\n'
+        'reply = json.dumps(dict(approved=True,scope_ok=True,findings=[])) if review else "-"\n'
         'if not review:\n    (work / "answer.txt").write_text("written twice")\n',
     )
     # The interrupted dispatch was the last available call. Recognize the
@@ -1705,7 +1733,7 @@ def test_a_review_by_the_builders_own_provider_is_said_not_to_be_independent(
         monkeypatch,
         """
 if "## The change" in prompt:
-    reply = json.dumps({"approved": True, "findings": []})
+    reply = json.dumps({"approved": True, "scope_ok": True, "findings": []})
 else:
     (work / "answer.txt").write_text("right")
     (work / "extra.txt").write_text("not asked for")
@@ -1718,7 +1746,12 @@ else:
     assert result["lanes"][0]["built_by"] == ["codex:default"]
     notes = [e for e in events(result) if e["kind"] == "note" and e.get("warning") == "review"]
     assert len(notes) == 1 and "a second look, not an independent one" in notes[0]["message"]
-    spec["nodes"][3] = {"id": "review", "kind": "review", "model": "scripted", "script": [APPROVE]}
+    spec["nodes"][3] = {
+        "id": "review",
+        "kind": "review",
+        "model": "scripted",
+        "script": [SCOPE_APPROVE],
+    }
     code, result = go(tmp_path, capsys, spec)
     assert result["independent"] == {"b1.review": True}
 
@@ -1735,6 +1768,7 @@ def test_a_part_that_writes_outside_what_it_declared_is_noticed(
     warned = [e for e in events(result) if e["kind"] == "note" and e.get("warning") == "undeclared"]
     assert [(e["part"], e["paths"]) for e in warned] == [("notes", ["schema.py"])]
     assert "which its part did not say it would write" in warned[0]["message"]
+    assert code == 1 and "Scope approval required" in result["reason"]
 
 
 def test_set_keeps_words_as_words(tmp_path: Path, capsys: Any) -> None:
@@ -1836,7 +1870,7 @@ def test_late_green_review_after_repair_is_rejected_and_empty_worker_exit_cannot
         "nodes": [
             {"id": "build", "kind": "build", "model": "codex"},
             {"id": "tests", "kind": "check", "command": IS_RIGHT},
-            {"id": "review", "kind": "review", "model": "scripted", "script": [APPROVE]},
+            {"id": "review", "kind": "review", "model": "scripted", "script": [SCOPE_APPROVE]},
             {"id": "deliver", "kind": "deliver"},
         ],
         "edges": [
@@ -1875,6 +1909,7 @@ def test_reviewer_answers_note_after_builder_finishes_and_stop_resume_preserves_
     review_reply = json.dumps(
         {
             "approved": True,
+            "scope_ok": True,
             "findings": [],  # Positive commentary belongs in the reply, never in blocking findings.
             "reply": "Tests fail. Must fix."
             if contradiction
@@ -1990,6 +2025,7 @@ def test_blocked_test_does_not_spend_a_repair_and_resume_keeps_candidate(
 ) -> None:
     """An external fixture becomes available after a failure. No agent changes its tests."""
     ready = tmp_path / "fixture-ready"
+    ready.touch()
     (repo / "pytest.ini").write_text("[pytest]\n")
     (repo / "tests/test_it.py").write_text(
         "from pathlib import Path\n"
@@ -2000,8 +2036,8 @@ def test_blocked_test_does_not_spend_a_repair_and_resume_keeps_candidate(
     sh(repo, "add", "-A")
     sh(repo, "commit", "-qm", "Requires a local fixture")
     base = sh(repo, "rev-parse", "HEAD").strip()
-    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
-    spec = build_spec(repo)
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE + f"Path({str(ready)!r}).unlink()")
+    spec = reviewed_spec(repo, tmp_path)
     spec["nodes"][2]["command"] = f"{PY} -m pytest -q"
     code, result = go(tmp_path, capsys, spec)
     assert code == 1 and result["state"] == "failed" and result["resumable"]
@@ -2010,9 +2046,9 @@ def test_blocked_test_does_not_spend_a_repair_and_resume_keeps_candidate(
     (check,) = [e for e in events(result) if e["kind"] == "check"]
     assert check["status"] == "FAIL"
     if sys.platform == "darwin":
-        assert check["repair_blocked"] == "access was denied on both revisions"
-        assert check["existing"] == ["FAILED tests/test_it.py::test_access"]
-        assert check["baseline"]["revision"] == base and check["baseline"]["status"] == "FAIL"
+        assert "access was denied" in check["repair_blocked"]
+        assert check["new"] == ["FAILED tests/test_it.py::test_access"]
+        assert check["baseline"]["revision"] == base and check["baseline"]["status"] == "PASS"
     else:
         assert check["repair_blocked"] == "access was denied" and "baseline" not in check
     folder = Path(result["run_dir"])
@@ -2044,6 +2080,8 @@ def test_blocked_test_does_not_spend_a_repair_and_resume_keeps_candidate(
             assert cli.main(command) == 1
             evidence = json.loads(capsys.readouterr().out)
             assert evidence["status"] == "FAIL" and evidence["agent_calls"] == 0
+            assert evidence["repair_blocked"] == "access was denied on both revisions"
+            assert evidence["existing"] == ["FAILED tests/test_it.py::test_access"]
             assert evidence["revision"] == tip and evidence["baseline"]["revision"] == base
             ready.touch()
             assert cli.main(command) == 0
@@ -2142,7 +2180,9 @@ def test_recovered_blocked_check_cannot_turn_into_a_paid_repair(
 ) -> None:
     install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
     spec = build_spec(repo)
-    spec["nodes"][2]["command"] = f"{PY} -c \"raise PermissionError(1, 'Operation not permitted')\""
+    spec["nodes"][2]["command"] = (
+        f"{PY} -c \"open('answer.txt'); raise PermissionError(1, 'Operation not permitted')\""
+    )
     original = flow.Engine._route
 
     def interrupt(

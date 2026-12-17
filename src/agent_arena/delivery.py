@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .agents import AgentResult
-from .build import destination, git, has_test_evidence, is_test
+from .build import approved_paths, destination, diff_paths, git, has_test_evidence, is_test
 from .errors import ArenaError
 from .events import RUN, being_written, read_events
 from .runs import EVENTS_FILE
@@ -27,6 +27,22 @@ class Delivery:
     base: str
     branch: str
     revision: str
+
+    @property
+    def paths(self) -> list[str]:
+        return diff_paths(self.repo, self.base, self.revision)
+
+    def command(self, folder: Path) -> str:
+        return shlex.join(
+            [
+                "team",
+                "accept",
+                str(folder),
+                *[f"--approve-path={p}" for p in self.paths],
+                "--revision",
+                self.revision,
+            ]
+        )
 
     def check(self) -> None:
         if (
@@ -79,6 +95,7 @@ def recorded(folder: Path) -> Delivery:
     reviews = {}
     dispatched = {}
     answers = {}
+    writers: dict[str, set[str]] = {}
     missing = ArenaError("Missing or inconsistent verification evidence. Run the gates again.")
     for seq, event in enumerate(read_events(log), 1):
         if event.get("seq") != seq:
@@ -100,6 +117,9 @@ def recorded(folder: Path) -> Delivery:
             key = (event.get("lane"), event.get("step")) if "step" in event else event["agent"]
             if kind == "agent_started":
                 dispatched[key] = event, assignments.get(key)
+                if event.get("access") == "write":
+                    lane_id = event.get("lane", event["agent"].partition("round-")[0].rstrip("."))
+                    writers.setdefault(lane_id, set()).add(event["provider"])
             else:
                 answers[key] = event
         elif kind == "review":
@@ -168,9 +188,18 @@ def recorded(folder: Path) -> Delivery:
         if expected_model != f"{sent['provider']}:{sent['model']}":
             return False
         reply = AgentResult(response["agent"], True, response["text"], response["error"])
-        return read_verdict(reply, allow_reply=sent.get("allow_reply") is True) == (True, [])
+        scope = not isinstance(key, tuple) or verdict.get("type") == "review"
+        return read_verdict(
+            reply, allow_reply=sent.get("allow_reply") is True, require_scope=scope
+        ) == (True, [])
 
     first_branch = f"team/{folder.name}"
+    independent = False
+
+    def separate_provider(lane: str, reviewer: str) -> bool:
+        authors = set().union(*writers.values()) if lane == "m" else writers.get(lane, set())
+        return bool(authors) and reviewer not in authors and reviewer != "scripted"
+
     if start.get("mode") == "flow":
         lane = last.get("winner")
         lanes = start["lanes"]
@@ -215,6 +244,12 @@ def recorded(folder: Path) -> Delivery:
                     raise missing
             elif not approved((lane, name), gate["visit"], gate):
                 raise missing
+            elif (
+                node["kind"] == "review"
+                and last.get("independent", {}).get(f"{lane}.{name}") is True
+                and separate_provider(lane, dispatched[lane, name][0]["provider"])
+            ):
+                independent = True
             if (
                 node.get("independent")
                 and last.get("independent", {}).get(f"{lane}.{name}") is not True
@@ -246,7 +281,7 @@ def recorded(folder: Path) -> Delivery:
             raise missing
         reviewer = f"{prefix}review-{count}"
         review = reviews.get(reviewer, {})
-        if (start["reviewers"] or review) and (
+        if (
             review.get("approved") is not True
             or review.get("findings") != []
             or review.get("model") not in start["reviewers"]
@@ -254,12 +289,19 @@ def recorded(folder: Path) -> Delivery:
             or not approved(reviewer, count, review)
         ):
             raise missing
+        independent = separate_provider(label, review["model"].partition(":")[0])
     else:
         raise missing
-    return Delivery(Path(start["repo"]), target, base, branch, revision)
+    if not independent:
+        raise ArenaError("Acceptance requires an independent review of correctness and scope.")
+    result = Delivery(Path(start["repo"]), target, base, branch, revision)
+    allowed = approved_paths(start.get("task", ""))
+    if allowed is not None and not allowed.issuperset(result.paths):
+        raise ArenaError("The candidate exceeds the approved paths.")
+    return result
 
 
-def accept(folder: Path, expected: str) -> dict[str, Any]:
+def accept(folder: Path, expected: str, paths: list[str] | None = None) -> dict[str, Any]:
     """Lock both refs by old object ID before touching the index or worktree."""
     try:
         result = recorded(folder)
@@ -268,6 +310,12 @@ def accept(folder: Path, expected: str) -> dict[str, Any]:
     if result.revision != expected:
         raise ArenaError("The verified commit differs from the one you viewed.")
     result.check()
+    if (
+        not isinstance(paths, list)
+        or not all(isinstance(p, str) for p in paths)
+        or sorted(paths) != sorted(result.paths)
+    ):
+        raise ArenaError("Explicitly approve every changed path for this commit before acceptance.")
     repo, base, revision = result.repo, result.base, result.revision
     # Git holds HEAD, its target, and the candidate until commit or abort.
     # A two-tree checkout rejects collisions and leaves unrelated local files alone.

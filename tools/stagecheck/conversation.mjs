@@ -226,6 +226,9 @@ try {
   await shot("changes");
   await key("Escape");
   await press("keep");
+  await has(".st-sheet","calendar_math.py");
+  await shot("scope-approval");
+  await click(".st-sheet [data-do=approve-scope]");
   await has(main,"Changes accepted");
   await submit("Why did the check fail?");
   await has(".st-icard","Evidence");

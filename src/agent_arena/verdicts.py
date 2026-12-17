@@ -47,7 +47,7 @@ def primary_rejection_finding(findings: Sequence[str]) -> str:
 
 
 def read_verdict(
-    result: AgentResult, *, allow_reply: bool = False
+    result: AgentResult, *, allow_reply: bool = False, require_scope: bool = False
 ) -> tuple[bool, list[str]] | None:
     """Only a successful, single, unambiguous verdict can grant approval.
 
@@ -62,6 +62,11 @@ def read_verdict(
         return None
     if not isinstance(data, dict) or not isinstance(data.get("approved"), bool):
         return None
+    if require_scope:
+        if "scope_ok" in data and type(data["scope_ok"]) is not bool:
+            return None
+        if not data.pop("scope_ok", False) and data["approved"]:
+            return None
     if allow_reply and "reply" in data:
         reply = data.pop("reply")
         if not isinstance(reply, str) or not reply.strip():
