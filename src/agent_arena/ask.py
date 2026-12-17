@@ -207,6 +207,15 @@ def _conversation_events(path: Path) -> Iterator[dict[str, Any]]:
         raise ArenaError("This conversation log is damaged. Ask a new question.") from exc
 
 
+def folder_identity(folder: Path) -> str:
+    """A replacement directory at a familiar path is a different project."""
+    try:
+        info = folder.stat()
+    except OSError as exc:
+        raise ArenaError("The selected folder is unavailable. Choose it again.") from exc
+    return f"{info.st_dev}:{info.st_ino}"
+
+
 def earlier_sessions(root: Path, wanted: str, cwd: str, *, cli: bool = False) -> Conversation:
     """Read a completed question once, deriving its fingerprint and sessions together."""
     if not wanted.strip():
@@ -241,7 +250,10 @@ def earlier_sessions(root: Path, wanted: str, cwd: str, *, cli: bool = False) ->
         if index == 1:
             if agent != RUN or kind != "run_started" or event.get("mode") != "ask":
                 raise ArenaError(invalid)
-            if (event.get("cwd") or event.get("repo") or "") != cwd:
+            if (event.get("cwd") or event.get("repo") or "") != cwd or (
+                event.get("folder_identity")
+                and event["folder_identity"] != folder_identity(Path(cwd))
+            ):
                 raise ArenaError("Stale conversation. Continue in the original project.")
         elif kind in ("run_started", "run_resumed"):
             raise ArenaError(invalid)
@@ -320,27 +332,26 @@ def run(args: argparse.Namespace, out: TextIO | None = None) -> int:
     if cwd and not cwd.is_dir():
         raise ArenaError(f"--cwd {args.cwd}: no such folder")
     earlier = None
-    if args.continues is not None or args.approved is not None:
+    if args.continues is not None:
         earlier = earlier_sessions(
             root, args.continues or "", str(cwd or ""), cli=args.approved is None
         )
     with ExitStack() as logs:
         with _reserve_turn(earlier):
-            if earlier:
-                digest = earlier.digest_for(args.agent)
-                if args.approved is not None:
-                    from .build import approval, destination
-                    from .intent import repo_head_of
+            digest = earlier.digest_for(args.agent) if earlier else None
+            identity = folder_identity(cwd) if cwd else None
+            if args.approved is not None:
+                from .build import approval
+                from .intent import question_destination, repo_head_of
 
-                    head = repo_head_of(str(cwd or ""))
-                    target = destination(cwd) if cwd and head else None
-                    if (
-                        approval([question.removesuffix("\n"), digest], head, target)
-                        != args.approved
-                    ):
-                        raise ArenaError(
-                            "The approved question, conversation or project changed. Preview again."
-                        )
+                folder = str(cwd or "")
+                head = repo_head_of(folder)
+                target = question_destination(folder, head)
+                content = [question.removesuffix("\n"), digest, args.agent, args.effort or ""]
+                if approval(content, head, target) != args.approved:
+                    raise ArenaError(
+                        "The approved question, conversation or project changed. Preview again."
+                    )
             run_dir = new_run_dir(root, "ask")
             if not cwd:
                 cwd = (
@@ -363,6 +374,7 @@ def run(args: argparse.Namespace, out: TextIO | None = None) -> int:
                 models=list(args.agent),
                 question=question,
                 cwd=str(cwd) if args.cwd else None,
+                folder_identity=identity,
                 continues=earlier.name if earlier else None,
                 parallel=args.parallel,
             )

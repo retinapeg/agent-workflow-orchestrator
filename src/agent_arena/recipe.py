@@ -299,7 +299,9 @@ def prepare_workflow(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             checks = _test_lines(body.get("checks"))
             if repo:
                 chosen = Path(repo).expanduser().resolve()
-                top = projects.repository_root(chosen) or chosen
+                top = projects.repository_root(chosen)
+                if top is None:
+                    raise ArenaError("Choose a Git project with a commit for this workflow.")
                 checks, _, protect = _project_settings(root, top, body)
                 if protect:
                     spec["protect"] = protect
@@ -529,9 +531,9 @@ def _chat(root: Path, body: dict[str, Any], text: str, models: list[str]) -> dic
     if cwd:
         folder = Path(cwd).expanduser().resolve()
         top = projects.repository_root(folder)
-        if not folder.is_dir() or (top is None and not previous):
-            raise ArenaError("Select a Git project for this question or choose no project.")
-        cwd = str(folder if previous else top)
+        if not folder.is_dir():
+            raise ArenaError("Select an existing folder for this question or choose no project.")
+        cwd = str(folder if previous else top or folder)
     earlier = earlier_sessions(root, previous, cwd) if previous else None
     if earlier and "models" not in body:
         models = earlier.models

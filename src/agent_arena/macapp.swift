@@ -76,13 +76,58 @@ final class LineReader {
     }
 }
 
+// MARK: - Folder drops
+
+// Take file drags before WebKit can insert a path in the prompt or navigate
+// away from an unsaved conversation. Leave text selection and text drops alone.
+private final class ProjectWebView: WKWebView {
+    var onFolder: ((URL) -> Void)?
+
+    private func folder(_ drag: NSDraggingInfo) -> URL? {
+        let urls = drag.draggingPasteboard.readObjects(
+            forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        guard let urls = urls, urls.count == 1,
+            (try? urls[0].resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+        else { return nil }
+        return urls[0]
+    }
+
+    private func hasFiles(_ drag: NSDraggingInfo) -> Bool {
+        drag.draggingPasteboard.types?.contains(.fileURL) == true
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard hasFiles(sender) else { return super.draggingEntered(sender) }
+        return folder(sender) == nil ? [] : .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard hasFiles(sender) else { return super.draggingUpdated(sender) }
+        return folder(sender) == nil ? [] : .copy
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard hasFiles(sender) else { return super.prepareForDragOperation(sender) }
+        return folder(sender) != nil
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard hasFiles(sender) else { return super.performDragOperation(sender) }
+        guard let url = folder(sender) else { return false }
+        onFolder?(url)
+        return true
+    }
+}
+
 // MARK: - The application
 
 final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate,
     WKScriptMessageHandlerWithReply
 {
     private var window: NSWindow!
-    private var web: WKWebView!
+    private var web: ProjectWebView!
+    private var pageReady = false
+    private var pendingFolder: String?
     private var backend: Process?
     private var keepOpen: Pipe?  // the server stops when this closes, which is when we exit
     private var reader: LineReader?
@@ -106,6 +151,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         return true
     }
 
+    // macOS may deliver a Dock drop before applicationDidFinishLaunching.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard urls.count == 1, let url = urls.first, url.isFileURL,
+            (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
+        else { return }
+        openProject(url.path)
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         backend?.terminationHandler = nil
         backend?.terminate()
@@ -115,10 +168,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     private func buildWindow() {
         let configuration = WKWebViewConfiguration()
-        // The page can ask for one thing a web page cannot do itself: a folder chooser.
         configuration.userContentController.addScriptMessageHandler(
             self, contentWorld: .page, name: "native")
-        web = WKWebView(frame: .zero, configuration: configuration)
+        web = ProjectWebView(frame: .zero, configuration: configuration)
+        web.registerForDraggedTypes(web.registeredDraggedTypes + [.fileURL])
+        web.onFolder = { [weak self] url in self?.openProject(url.path) }
         web.navigationDelegate = self
         web.uiDelegate = self
         window = NSWindow(
@@ -178,11 +232,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         process.executableURL = script
         process.standardOutput = output
         process.standardInput = input
-        let lines = LineReader { [weak self] line in
+        let lines = LineReader { [weak self, weak process] line in
             guard line.hasPrefix("READY "),
-                let url = URL(string: line.dropFirst(6).trimmingCharacters(in: .whitespaces))
+                let url = URL(string: line.dropFirst(6).trimmingCharacters(in: .whitespaces)),
+                let port = url.port, (1...65535).contains(port),
+                url.absoluteString == "http://127.0.0.1:\(port)/"
             else { return }
-            DispatchQueue.main.async { self?.open(url) }
+            DispatchQueue.main.async {
+                guard let owner = self, let server = process, owner.backend === server,
+                    owner.page == nil else { return }
+                owner.open(url)
+            }
         }
         output.fileHandleForReading.readabilityHandler = { handle in
             let chunk = handle.availableData
@@ -204,6 +264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     private func open(_ url: URL) {
         page = url
+        pageReady = false
         retries = 0
         web.load(URLRequest(url: url))
     }
@@ -234,8 +295,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
         guard let url = action.request.url else { return decisionHandler(.cancel) }
-        let ours = page.map { $0.host == url.host && $0.port == url.port } ?? false
-        if url.scheme == "about" || ours { return decisionHandler(.allow) }
+        if url.scheme == "about" || isOurPage(url) { return decisionHandler(.allow) }
         if url.scheme == "http" || url.scheme == "https" { NSWorkspace.shared.open(url) }
         decisionHandler(.cancel)  // anything else is not this application's page
     }
@@ -277,13 +337,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         completionHandler(alert.runModal() == .alertFirstButtonReturn)
     }
 
+    private func isOurPage(_ url: URL?) -> Bool {
+        guard let page = page, let url = url else { return false }
+        return url.scheme == page.scheme && url.host == page.host && url.port == page.port
+    }
+
+    private func openProject(_ path: String) {
+        guard pageReady, isOurPage(web.url) else {
+            pendingFolder = path
+            return
+        }
+        guard window.attachedSheet == nil else {
+            NSSound.beep()
+            return
+        }
+        window.makeKeyAndOrderFront(nil)
+        // Pass the file path as data. Finder names may include quotes and newlines.
+        web.callAsyncJavaScript(
+            "window.dispatchEvent(new CustomEvent('stage-open-folder', {detail: path}))",
+            arguments: ["path": path], in: nil, in: .page, completionHandler: nil)
+    }
+
     func userContentController(
         _ userContentController: WKUserContentController, didReceive message: WKScriptMessage,
         replyHandler: @escaping (Any?, String?) -> Void
     ) {
-        guard let request = message.body as? [String: Any],
-            request["command"] as? String == "chooseFolder"
-        else { return replyHandler(nil, "unknown request") }
+        guard message.frameInfo.isMainFrame, isOurPage(message.frameInfo.request.url),
+            let request = message.body as? [String: Any]
+        else { return replyHandler(nil, "unexpected page") }
+        if request["command"] as? String == "ready" {
+            pageReady = true
+            replyHandler(true, nil)
+            if let path = pendingFolder {
+                pendingFolder = nil
+                openProject(path)
+            }
+            return
+        }
+        guard request["command"] as? String == "chooseFolder", window.attachedSheet == nil
+        else { return replyHandler(nil, "unknown request or dialog already open") }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -297,8 +389,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     // MARK: The menu bar
 
+    @objc private func chooseFolder() { openProject("") }
+
     @objc private func reloadPage() {
-        if let url = page { web.load(URLRequest(url: url)) }
+        if let url = page { open(url) }
     }
 
     @objc private func zoomIn() { web.pageZoom = min(web.pageZoom + 0.1, 2.0) }
@@ -316,7 +410,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
         func add(_ menu: NSMenu, _ title: String, _ action: Selector, _ key: String = "") {
             let item = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
-            if action == #selector(reloadPage) || action == #selector(zoomIn)
+            if action == #selector(chooseFolder) || action == #selector(reloadPage)
+                || action == #selector(zoomIn)
                 || action == #selector(zoomOut) || action == #selector(zoomReset)
             {
                 item.target = self
@@ -329,6 +424,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         add(application, "Show All", #selector(NSApplication.unhideAllApplications(_:)))
         application.addItem(.separator())
         add(application, "Quit \(appName)", #selector(NSApplication.terminate(_:)), "q")
+
+        let file = menu("File")
+        add(file, "Open Folder…", #selector(chooseFolder), "o")
 
         let edit = menu("Edit")  // without these, Copy and Paste do not work in the page
         add(edit, "Undo", Selector(("undo:")), "z")

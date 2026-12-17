@@ -1,9 +1,7 @@
-"""The repositories builds work in, as the page lists them.
+"""Saved project folders and repositories discovered from past builds.
 
-A project is a Git repository on this machine, nothing more. The list is made of the folders
-added from the page (kept in ``_projects.json`` under the run root, with the checks last used
-there) and every repository a past build ran in. Removing a project from the list forgets
-those saved settings; it never touches the repository.
+Ordinary folders support read-only questions. Builds still need a Git checkout.
+Removing a project forgets its settings but never touches the folder.
 """
 
 from __future__ import annotations
@@ -62,18 +60,13 @@ def _save(root: Path, saved: list[dict[str, Any]]) -> None:
 
 
 def add(root: Path, folder: str, name: str = "") -> dict[str, Any]:
-    """Put a repository on the list. Any folder inside it will do; the repository is listed."""
+    """List a Git project at its root or an ordinary folder at the selected directory."""
     if not folder.strip():
         raise ArenaError("choose the project's folder")
     chosen = Path(folder.strip()).expanduser()
     if not chosen.is_dir():
         raise ArenaError(f"folder not found: {chosen}")
-    top = repository_root(chosen)
-    if top is None:
-        raise ArenaError(
-            f"{chosen} is not a Git repository. A build needs one, because every attempt is "
-            "kept on its own branch. Run `git init` in that folder and commit once, then add it."
-        )
+    top = repository_root(chosen) or chosen.resolve()
     saved = load(root)
     for item in saved:
         if item["path"] == str(top):

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from . import catalog, controls, events, projects, registry, workflows
-from .ask import format_usd
+from .ask import folder_identity, format_usd
 from .build import destination
 from .errors import ArenaError
 from .history import History
@@ -404,6 +404,16 @@ def _project(request: dict[str, Any]) -> str:
     return str(request.get("repo") or _as_dict(request.get("spec")).get("repo") or "").strip()
 
 
+def question_destination(repo: str, head: str) -> dict[str, str] | None:
+    """Bind read access to the chosen folder even when there is no Git checkout."""
+    if not repo:
+        return None
+    folder = Path(repo).expanduser().resolve()
+    if head:
+        return destination(folder)
+    return {"folder": str(folder), "identity": folder_identity(folder)}
+
+
 def canonical_proposal_payload(request: dict[str, Any], repo_head: str = "") -> dict[str, Any]:
     """Include the complete approved graph, including check sandboxing and scripted inputs."""
     mode, repo = str(request.get("mode") or "").strip(), _project(request)
@@ -412,7 +422,13 @@ def canonical_proposal_payload(request: dict[str, Any], repo_head: str = "") -> 
         "text": str(request.get("text") or "").strip(),
         "repo": str(Path(repo).expanduser()) if repo else "",
         "repo_head": repo_head,
-        "destination": destination(Path(repo).expanduser()) if repo and repo_head else None,
+        "destination": (
+            question_destination(repo, repo_head)
+            if mode == "ask"
+            else destination(Path(repo).expanduser())
+            if repo and repo_head
+            else None
+        ),
     }
     if mode == "flow":
         base["graph"] = request.get("spec")
@@ -469,12 +485,15 @@ def bind_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
 
 def verify_bound_request(request: dict[str, Any]) -> dict[str, Any]:
     """Reject stale requests and return the same snapshot for the worker to check."""
-    head = repo_head_of(_project(request))
+    repo = _project(request)
+    head = repo_head_of(repo)
     if request.get("repo_head") and request["repo_head"] != head:
         raise ArenaError(
             "The target repository moved to a new commit since this proposal was approved. "
             "Re-validate the proposal before starting."
         )
+    if repo and not head and request.get("mode") in {"build", "flow"}:
+        raise ArenaError("Choose a Git project with a commit before running changes or workflows.")
     payload = canonical_proposal_payload(request, head)
     if ("repo_head" in request or "launch_key" in request or "revision" in request) and (
         request.get("revision") != _revision(payload)
@@ -1738,6 +1757,10 @@ def _engineering_proposal(
     # Check if user named a known project in their prompt when repo was blank.
     chosen_repo = repo.strip()
     top = projects.repository_root(Path(chosen_repo).expanduser()) if chosen_repo else None
+    if chosen_repo and top is None and Path(chosen_repo).expanduser().is_dir():
+        raise controls.Clarify(
+            "Ask read-only questions here. Changes need a Git project with a commit."
+        )
     known_projects = (
         [] if top else [p for p in projects.listing(root, History(root).runs()) if p.get("git")]
     )
@@ -2379,6 +2402,15 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             raise controls.Clarify(
                 "A workflow cannot preserve these conversation sessions. Keep the current answer?"
             )
+        if (
+            chat
+            and pending.get("mode") == "ask"
+            and pending.get("cwd")
+            and projects.repository_root(Path(pending["cwd"]).expanduser()) is None
+        ):
+            raise controls.Clarify(
+                "This folder supports read-only questions. Choose a Git project for a workflow."
+            )
         lifted = draft_to_flow_spec(draft, models)
         if lifted is None or not lifted.get("nodes"):
             return {
@@ -2407,7 +2439,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
                     "label": f"Inspect latest run ({runs[0]['title'] or runs[0]['name']})",
                 }
             )
-        for p in [p for p in projects.listing(root, runs) if p.get("exists") is not False][:3]:
+        for p in [p for p in projects.listing(root, runs) if p.get("git")][:3]:
             choices.append(
                 {"act": "choose-repo", "path": p["path"], "label": f"Work in {p['name']}"}
             )
@@ -2549,6 +2581,8 @@ def enrich_checked_workflow(
     repo = str(spec.get("repo") or "")
     req = {"mode": "flow", "spec": spec, "text": effective_task, "repo": repo}
     head = repo_head_of(repo) if repo else ""
+    if repo and not head and Path(repo).expanduser().is_dir():
+        raise ArenaError("Choose a Git project with a commit for this workflow.")
     out["revision"] = proposal_revision(req, head)
     if head:
         out["repo_head"] = head

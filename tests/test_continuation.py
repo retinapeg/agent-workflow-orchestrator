@@ -248,3 +248,42 @@ def test_cli_ambiguous_run_name_needs_an_explicit_path(
     base = ["ask", "Next?", "--out", str(tmp_path), "--agent", MODELS[0], "--continue"]
     assert cli.main([*base, "prior"]) == 2 and not dispatched
     assert cli.main([*base, str(log.parent)]) == 0
+
+
+def test_plain_folder_questions_are_read_only_and_bound_to_the_approved_directory(
+    tmp_path: Path, dispatched: list[AgentSpec]
+) -> None:
+    folder = tmp_path / "Desktop" / "Folder & notes"
+    folder.mkdir(parents=True)
+    (folder / "notes.md").write_text("unchanged")
+    root = tmp_path / "history"
+    body = {"answer": True, "cwd": str(folder), "text": "Explain notes.md.", "models": MODELS[:1]}
+    first = recipe.propose(root, body)["request"]
+    assert first["mode"] == "ask" and first["cwd"] == str(folder.resolve())
+    assert not first.get("repo_head")
+    unbound = {key: value for key, value in first.items() if key != "revision"}
+    for validate in (launch.check, launch.prepare, jobs.add):
+        with pytest.raises(ArenaError, match="Stale start request"):
+            validate(root, unbound)
+    argv, _ = launch.prepare(root, first)
+    assert cli.main(argv[3:]) == 0
+    assert [(s.cwd, s.access) for s in dispatched] == [(folder.resolve(), "read")]
+    dispatched.clear()
+    assert cli.main([*argv[3:], "--agent", MODELS[1]]) == 2 and not dispatched
+    [previous] = root.glob("*-ask-*")
+    assert {p.name for p in folder.iterdir()} == {"notes.md"}
+    assert (folder / "notes.md").read_text() == "unchanged"
+    dispatched.clear()
+    jobs.add(root, first)
+    folder.rename(tmp_path / "original")
+    folder.mkdir()
+    for validate in (launch.check, launch.prepare, jobs.add):
+        with pytest.raises(ArenaError, match="Stale start request"):
+            validate(root, first)
+    assert jobs.work(root, patience=0.01) == 0
+    assert jobs.snapshot(root)["items"][0]["state"] == "failed"
+    assert cli.main(argv[3:]) == 2 and not dispatched
+    assert recipe.propose(root, body)["revision"] != first["revision"]
+    with pytest.raises(ArenaError, match="original project"):
+        recipe.propose(root, {**body, "continue": previous.name})
+    assert not list(folder.iterdir())

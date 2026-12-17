@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  canApprove, limitSummary, proposalHTML, sidebarHTML, startedRun, stateLabel,
+  canApprove, limitSummary, proposalHTML, sidebarHTML, startedRun, stateLabel, welcomeHTML,
 } from "../../src/agent_arena/stage/conversation.mjs";
 import { createRun, feedAll, graphOf } from "../../src/agent_arena/stage/graph.mjs";
 import {
@@ -80,6 +80,19 @@ test("sidebar deduplicates continued sessions, keeps pinned turns and escapes us
   assert.match(html,/keep this/);
   assert.match(html,/unsent/);
   assert.doesNotMatch(html,/hidden parent|archived|<img>|<folder>/);
+});
+
+test("present folders stay selectable without Git, while missing folders remain disabled", () => {
+  const folder = { name: "Desktop notes", path: "/Desktop/notes", exists: true, git: false };
+  const draft = { repo: folder.path };
+  const html = sidebarHTML({ projects: [folder, {...folder, path: "/missing", exists: false}],
+    runs: [], room: {kind:"draft"}, draft, selectedRepo: "/other" }, () => "");
+  assert.match(html, /data-do="add-project"/);
+  assert.match(html, /data-path="\/Desktop\/notes"[^>]*"\/Desktop\/notes">[\s\S]*?Read-only/);
+  assert.match(html, /data-path="\/missing"[^>]*disabled/);
+  const welcome = welcomeHTML(draft, folder);
+  assert.match(welcome, /read-only/);
+  assert.doesNotMatch(welcome, /test command|describe a change/);
 });
 
 test("only an offered, exact revision can be accepted, and never twice", () => {

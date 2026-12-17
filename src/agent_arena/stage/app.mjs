@@ -76,6 +76,7 @@ async function pickNativeFolder() {
   try {
     return (await window.webkit.messageHandlers.native.postMessage({ command: "chooseFolder" })) || null;
   } catch {
+    hint("The folder picker could not open. Try again.", true);
     return null;
   }
 }
@@ -288,6 +289,14 @@ async function propose() {
   const mine = (proposing += 1);
   // Never keep an earlier request launchable while an edit is being checked.
   if (draft.proposal) draft.proposal.ready = false;
+  const project = projectOf(draft.repo);
+  if (project?.exists && project.git === false && (draft.flow || !draft.answer)) {
+    draft.checking = false;
+    draft.proposal = null;
+    draft.error = draft.flow || draft.text ? "This folder is read-only. Choose a Git project for changes or workflows." : "";
+    draw();
+    return;
+  }
   draft.checking = true;
   draw();
   try {
@@ -804,7 +813,7 @@ function chooseMode(name) {
   }
   if (!projectModes.includes(name)) return prepareFlow(name);
   const title = MODES.find((item) => item.toLowerCase() === name);
-  const projects = S.projects.filter((project) => project.exists !== false);
+  const projects = S.projects.filter((project) => project.exists !== false && project.git !== false);
   const rows = projects.map((project) => `<option value="${esc(project.path)}">${esc(project.name)}</option>`).join("");
   const lines = draft.flow ? draft.flow.spec.nodes.filter((step) => step.kind === "check" && step.command).map((step) => step.id + "=" + step.command) : draft.proposal?.checks?.lines || [];
   const browseBtn = hasNativePicker() ? '<button class="st-btn" type="button" data-do="browse-sheet-repo">Browse…</button>' : "";
@@ -1820,8 +1829,8 @@ function paintPrompt(graph, mode) {
   let help = "Enter to send · Shift + Enter for a new line";
   if (mode === "draft") {
     input.placeholder = draft.text ? "Refine the request or adjust the plan…" :
-      "Ask a question or describe a code change…";
-    target = `<button type="button" class="chat-repo" data-do="project" title="${esc(repo || "Select a Git folder")}">${ICON.folder}<span>${esc(repo ? name : "No project")}</span>${ICON.chevron}</button>`;
+      projectOf(repo)?.git === false ? "Ask about this folder…" : "Ask a question or describe a code change…";
+    target = `<button type="button" class="chat-repo" data-do="project" title="${esc(repo || "Select a local folder")}">${ICON.folder}<span>${esc(repo ? name : "No project")}</span>${ICON.chevron}</button>`;
     if (draft.editing) {
       target += '<button type="button" class="chat-link" data-do="cancel-edit">Cancel edit</button>';
       input.placeholder = "Replace your request…";
@@ -2399,18 +2408,62 @@ function checksPopover(anchor) {
   );
 }
 
+// The menu, a Finder drop and Projects + all reach the same project API.
+// A delayed choice must never redirect a later conversation or change a plan under review.
+let folderTicket = 0;
+async function openNativeProject(path = "") {
+  const sheet = $("sheet").firstChild;
+  const field = sheet?.querySelector("[name=repo]");
+  if (sheet && !field || S.busy || S.resolving) return hint("Finish the current action before opening a folder.");
+  const ticket = ++folderTicket;
+  const room = S.room, draft = S.draft, intent = intentTicket, plan = proposing;
+  const current = () => ticket === folderTicket && room === S.room && draft === S.draft &&
+    intent === intentTicket && plan === proposing && !S.busy && !S.resolving && sheet === $("sheet").firstChild;
+  try {
+    const folder = path || await pickNativeFolder();
+    if (!folder || !current()) return;
+    if (field) {
+      field.value = folder;
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+      return;
+    }
+    const data = await api("/api/projects", { action: "add", path: folder });
+    if (!current()) return;
+    S.projects = data.projects;
+    openAddedProject(data.path);
+  } catch (error) {
+    if (current()) hint(error.message, true);
+  }
+}
+
+function openAddedProject(path) {
+  const draft = S.draft;
+  if (S.room.kind === "draft") {
+    if (!settleLimits()) return;
+    closePop();
+    // Attach the first project to a waiting request. A different project
+    // gets its own draft, with the original still available in the sidebar.
+    if (draft.repo && draft.repo !== path &&
+        (draft.flow || draft.text || draft.turns.length || $("input").value)) {
+      keep("repo", path);
+      return openDraft({ repo: path });
+    }
+  }
+  setProject(path);
+}
+
 function projectPopover(anchor, addOnly = false) {
   const room = S.room;
   const repo = room.kind === "draft" ? S.draft.repo : "";
   const rows = addOnly ? "" : S.projects
-    .filter((project) => project.exists !== false && project.git !== false)
+    .filter((project) => project.exists !== false)
     .map((project) => {
       const rem = project.saved && project.path !== repo ? `<button class="st-x" data-do="remove-proj" data-path="${esc(project.path)}" title="Forget saved project settings" aria-label="Forget ${esc(project.name)}">${ICON.x}</button>` : "";
-      return `<div class="st-wrow"><button class="st-opt${project.path === repo ? " is-on" : ""}" style="flex:1" data-do="choose" data-path="${esc(project.path)}">${ICON.folder}<span><b>${esc(project.name)}</b><small>${esc(project.path.replace(/^\/Users\/[^/]+/, "~"))}</small></span></button>${rem}</div>`;
+      return `<div class="st-wrow"><button class="st-opt${project.path === repo ? " is-on" : ""}" style="flex:1" data-do="choose" data-path="${esc(project.path)}">${ICON.folder}<span><b>${esc(project.name)}</b><small>${project.git === false ? "Read-only · " : ""}${esc(project.path.replace(/^\/Users\/[^/]+/, "~"))}</small></span></button>${rem}</div>`;
     }).join("");
   const browse = hasNativePicker() ? '<button class="st-btn" type="button" data-do="browse">Browse…</button>' : "";
   const options = addOnly ? "" : `<h4>Work in</h4>${rows}<button class="st-opt${repo ? "" : " is-on"}" data-do="choose" data-path="">${ICON.everyone}<span><b>No project</b><small>Ask without a project</small></span></button>`;
-  const el = popover(anchor, `${options}<h4>Local Git folder</h4>
+  const el = popover(anchor, `${options}<h4>Local folder</h4>
     <input type="text" aria-label="Project folder" placeholder="~/Projects/name" spellcheck="false">
     <p class="st-bad" role="alert"></p><div class="st-prow"><button class="st-btn is-main" data-do="add">Use this folder</button>${browse}</div>`, {
     choose: (data) => setProject(data.path),
@@ -2438,7 +2491,8 @@ function projectPopover(anchor, addOnly = false) {
         if (openPop !== el || room !== S.room) return;
         S.projects = data.projects;
         closePop();
-        setProject(data.path || path);
+        if (addOnly) openAddedProject(data.path);
+        else setProject(data.path);
       }).catch((error) => {
         el.querySelector("[role=alert]").textContent = error.message;
         button.disabled = false;
@@ -2458,10 +2512,18 @@ function projectPopover(anchor, addOnly = false) {
 
 function setProject(path, confirmed = false) {
   if (S.busy) return;
-  if (S.room.kind !== "draft") openDraft({ repo: path });
+  if (S.room.kind !== "draft") {
+    keep("repo", path);
+    return openDraft({ repo: path });
+  }
   const draft = S.draft;
   const changed = path !== draft.repo;
   if (!settleLimits()) return;
+  if (changed && projectOf(path)?.git === false && (draft.flow || draft.text && !draft.answer)) {
+    // Keep an editable plan with its project, checks and limits.
+    keep("repo", path);
+    return openDraft({ repo: path });
+  }
   if (changed && !confirmed && draft.flow && (!draft.automatic || draft.flow.history?.length)) {
     const commands = draft.flow.spec.nodes.filter((n) => n.command).map((n) => n.command);
     sheet("Change project?", projectName(projectOf(path), path),
@@ -3083,7 +3145,7 @@ root.addEventListener("click", (event) => {
     return arrange(button.dataset.style, true);
   }
   if (action === "select-project") return setProject(button.dataset.path);
-  if (action === "add-project") return projectPopover(button, true);
+  if (action === "add-project") return hasNativePicker() ? openNativeProject() : projectPopover(button, true);
   if (action === "edit-checks") return editChecks(button);
   if (action === "cancel-edit") return cancelEdit();
   if (action === "edit-request" || action === "revise") {
@@ -3172,15 +3234,7 @@ root.addEventListener("click", (event) => {
   }
   else if (action === "mode") chooseMode(button.dataset.mode);
   else if (action === "prepare") prepareFlow(button.dataset.name, button.closest(".st-sheet"));
-  else if (action === "browse-sheet-repo") {
-    pickNativeFolder().then((folder) => {
-      const repoField = $("sheet")?.querySelector("[name=repo]");
-      if (folder && repoField) {
-        repoField.value = folder;
-        repoField.dispatchEvent(new Event("change", { bubbles: true }));
-      }
-    });
-  }
+  else if (action === "browse-sheet-repo") openNativeProject();
   else if (action === "add-step") addStepPopover(button);
   else if (action === "undo-flow") undoFlowEdit();
   else if (action === "role-clear") resolveRoleAction(button.dataset.step, "clear");
@@ -3529,6 +3583,11 @@ async function boot() {
     pollEvents();
   }, 700);
   setInterval(refreshLists, 30000);
+  if (hasNativePicker()) {
+    window.addEventListener("stage-open-folder", (event) => openNativeProject(event.detail));
+    // Finder can launch the app with a folder before the page has loaded.
+    window.webkit.messageHandlers.native.postMessage({ command: "ready" }).catch(() => {});
+  }
 }
 
 boot();

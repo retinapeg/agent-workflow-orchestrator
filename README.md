@@ -39,8 +39,11 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
 `git rev-parse --short=8 HEAD` after restarting.
 
 - **Stage opens in conversation.** Choose a project in the left sidebar or enter a local
-  Git folder. The native app also has a folder picker. Use the bottom prompt for a question
-  or a change. Enter submits, Shift+Enter adds a line and the expand button gives more room.
+  folder path. On macOS, **Projects +** or **File → Open Folder…** (⌘O) opens the folder
+  picker. You can also drop a folder on the window or Dock icon. Ordinary folders support
+  read-only questions. Changes and project workflows need a Git checkout with a commit.
+  Use the bottom prompt for a question or a change. Enter submits, Shift+Enter adds a line
+  and the expand button gives more room.
   Search history to reopen runs. Unsent drafts stay in this window only. Use the
   three-dot menu and **Discard draft** to remove the current draft.
 - **Review before starting.** Sending a request checks it locally. A project question gets
@@ -91,7 +94,9 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   shown explicitly rather than as `$0`) open directly as Stage sheets (`#queue`, `#usage`).
   `/classic` remains as a tested compatibility route serving Stage under the same script policy.
 - The application runs the checkout it was installed from, with that shell's `PATH`. Run
-  `team app --install` again after moving the checkout or changing your shell setup.
+  `team app --install` again after moving the checkout, changing the native window or
+  changing your shell setup. Save any unsent text before quitting. After an update, quit
+  the old app fully and reopen it from the Dock so its server runs the new revision.
 
 ## The commands
 

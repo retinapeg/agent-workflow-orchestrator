@@ -2,7 +2,7 @@
 // obstructed approval or clipped action must fail this exercise.
 import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { launch, sleep } from "./cdp.mjs";
 
@@ -129,7 +129,13 @@ try {
   await press("apply");
   await visible(action("start"));
   await shot("manual-check");
+  // Adding another project keeps the existing plan in its own draft.
   await folderNamed("project");
+  await visible(".chat-welcome");
+  await press("open-draft");
+  await visible(action("start"));
+  assert.ok((await text(".chat-plan")).includes("not-for-the-calendar-project"));
+  await click('.chat-project[data-path$="/project"]');
   if (await shown(action("reset-project"))) await press("reset-project");
   await visible(action("start"));
   const plan = await text(".chat-plan");
@@ -443,6 +449,31 @@ try {
   assert.notEqual(await approval(), prior);
   await shot("stale");
   assert.equal(calls(), 8);
+  // Browser fallback for the native folder picker. An ordinary directory stays ordinary.
+  const plain = "Desktop/Notes & experiments";
+  mkdirSync(join(folder, plain), {recursive:true});
+  await press("new");
+  await replace(prompt, "Unsent in other");
+  await folderNamed(plain);
+  await has(".chat-welcome", "read-only");
+  await click('.chat-draft[title^="Unsent in other"]');
+  assert.equal(await page.eval(item(prompt) + ".value"), "Unsent in other");
+  await press("new");
+  await click('.chat-project[data-path$="/Notes & experiments"]');
+  await has(".chat-welcome", "read-only");
+  await page.send("Page.reload", {ignoreCache:true});
+  await has(".chat-welcome", "read-only");
+  await submit("Fix a bug in main.py.");
+  await has(main, "Git project");
+  assert.ok(!await shown(action("start")));
+  await shot("folder-protection");
+  await submit("Explain the files in this folder.");
+  await has(".chat-plan", "Read-only question");
+  await has(".chat-plan", "Notes & experiments");
+  await visible(action("start"));
+  await shot("folder-question");
+  assert.equal(calls(), 8);
+  assert.deepEqual(readdirSync(join(folder, plain)), []);
   // Chromium logs a network error for the expected refusal of the stale POST.
   assert.ok(page.errors().length <= 1 && page.errors().every((e) => /Failed to load resource.*400/.test(e)), q(page.errors()));
   console.log("Chrome passed conversation, approval, repair, steering, pause, resume, review rejection, acceptance, history, Stop, edits, Advanced and stale approval.");

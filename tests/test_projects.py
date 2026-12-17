@@ -34,15 +34,34 @@ def test_add_lists_the_repository_whichever_folder_inside_it_was_chosen(
 
 
 def test_add_explains_what_is_wrong_with_a_folder(tmp_path: Path) -> None:
-    (tmp_path / "plain").mkdir()
+    (tmp_path / "plain.txt").write_text("file")
     for folder, words in [
         ("", "choose"),
         (str(tmp_path / "missing"), "not found"),
-        (str(tmp_path / "plain"), "not a Git repository"),
+        (str(tmp_path / "plain.txt"), "not found"),
     ]:
         with pytest.raises(ArenaError, match=words):
             projects.add(tmp_path / "runs", folder)
     assert projects.load(tmp_path / "runs") == []
+
+
+def test_add_ordinary_desktop_folder_without_touching_it(tmp_path: Path) -> None:
+    root = tmp_path / "runs"
+    folder = tmp_path / "Desktop" / "Notes & experiments"
+    folder.mkdir(parents=True)
+    example = folder / "Untracked.md"
+    example.write_text("unchanged")
+    alias = tmp_path / "alias"
+    alias.symlink_to(folder, target_is_directory=True)
+    added = projects.add(root, str(alias))
+    assert added["path"] == str(folder.resolve()) and added["name"] == folder.name
+    assert projects.add(root, str(folder)) == added
+    [item] = projects.listing(root, [])
+    assert item["exists"] and not item["git"] and item["saved"]
+    projects.remember(root, str(folder), {"checks": ["tests=anything"]})
+    assert projects.settings_for(root, folder) == {}
+    projects.remove(root, added["path"])
+    assert list(folder.iterdir()) == [example] and example.read_text() == "unchanged"
 
 
 def test_listing_joins_saved_projects_with_past_builds_and_asks_git(

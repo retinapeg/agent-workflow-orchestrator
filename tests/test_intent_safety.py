@@ -1951,3 +1951,45 @@ def test_recheck_blocks_conflicts_on_queue_resume_live_edits_and_repeated_repair
     assert outcome["state"] == "failed"
     assert "repeated objective conflict" in outcome["reason"]
     assert len([s for s in records if s.agent_id.startswith("solve-")]) == 2
+
+
+def test_plain_folder_keeps_read_only_questions_and_never_detaches_for_edits(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "history"
+    folder = tmp_path / "Desktop" / "Documents"
+    folder.mkdir(parents=True)
+    projects.add(root, str(folder))
+    body = {
+        "room": {"kind": "draft"},
+        "conversational": True,
+        "models": CHAT_MODELS,
+        "draft": {"repo": str(folder), "repo_explicit": True},
+    }
+    response = intent.resolve(root, {**body, "text": "Explain the files in this folder."})
+    assert response["answer"] and response["cwd"] == str(folder)
+    proposal = recipe.propose(root, {**response, "models": CHAT_MODELS})
+    draft = {**body["draft"], "text": response["text"], "proposal": proposal}
+    blocked = intent.resolve(root, {**body, "draft": draft, "text": "At most 2 calls."})
+    assert blocked["intent"] == "clarify" and not blocked["mutate_draft"]
+    assert "Git" in blocked["question"]
+    with pytest.raises(ArenaError, match="Git project"):
+        intent.enrich_checked_workflow({"spec": {"repo": str(folder)}})
+    for mode in ("flow", "build"):
+        with pytest.raises(ArenaError, match="Git project"):
+            intent.verify_bound_request({"mode": mode, "repo": str(folder), "text": "Fix main.py"})
+    with pytest.raises(ArenaError, match="Git project"):
+        recipe.prepare_workflow(
+            root,
+            {
+                "name": "engineering",
+                "repo": str(folder),
+                "checks": ["test=true"],
+                "models": CHAT_MODELS,
+            },
+        )
+    for text in ("Fix a bug in main.py.", "Add a file called main.py. Limit this to two calls."):
+        blocked = intent.resolve(root, {**body, "text": text})
+        assert blocked["intent"] == "clarify" and not blocked["mutate_draft"]
+        assert "Git" in blocked["question"] and "read" in blocked["question"]
+    assert not list(folder.iterdir())

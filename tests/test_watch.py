@@ -297,8 +297,13 @@ def test_projects_can_be_added_listed_and_taken_off(
     [project] = body["projects"]
     assert (project["saved"], project["git"], project["branch"]) == (True, True, "main")
     assert call(f"{server}/api/projects")[1]["projects"] == body["projects"]
-    status, body = post(f"{server}/api/projects", {"action": "add", "path": str(repo.parent)}, PAGE)
-    assert status == 400 and "not a Git repository" in body["error"]
+    desktop = tmp_path_factory.mktemp("Desktop folder")
+    status, body = post(f"{server}/api/projects", {"action": "add", "path": str(desktop)}, PAGE)
+    assert status == 200 and body["path"] == str(desktop.resolve())
+    plain = next(p for p in body["projects"] if p["path"] == body["path"])
+    assert plain["exists"] and not plain["git"]
+    status, body = post(f"{server}/api/projects", {"action": "remove", "path": plain["path"]}, PAGE)
+    assert status == 200 and body["projects"] == [project] and not list(desktop.iterdir())
     status, body = post(
         f"{server}/api/projects", {"action": "remove", "path": project["path"]}, PAGE
     )

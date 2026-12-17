@@ -133,6 +133,8 @@ def command(root: Path, body: dict[str, Any], request: Path) -> list[str]:
         argv += ["--parallel", str(_int(body, "parallel", 3, 1, 16))]
         folder = _text(body, "cwd")
         if folder:
+            if not body.get("revision"):
+                raise ArenaError("Stale start request: preview the question and folder again.")
             if not Path(folder).expanduser().is_dir():
                 raise ArenaError(f"folder not found: {folder}")
             argv += ["--cwd", str(Path(folder).expanduser())]
@@ -242,8 +244,15 @@ def prepare(root: Path, body: dict[str, Any]) -> tuple[list[str], Path]:
     if spec or body.get("mode") == "build":
         digest = approval(spec or text, validated["repo_head"], validated["destination"])
         argv += ["--approved", digest]
-    elif validated["mode"] == "ask" and validated.get("continuation_digest"):
-        content = [text, validated["continuation_digest"]]
+    elif validated["mode"] == "ask" and (
+        validated.get("cwd") or validated.get("continuation_digest")
+    ):
+        content = [
+            text,
+            validated.get("continuation_digest"),
+            _words(body, "agents"),
+            _text(body, "effort"),
+        ]
         argv += ["--approved", approval(content, validated["repo_head"], validated["destination"])]
     inbox.mkdir(parents=True, exist_ok=True)
     request.write_text(text + "\n", encoding="utf-8")

@@ -45,11 +45,11 @@ export function projectName(project, repo) {
 export function sidebarHTML({ projects, runs, room, draft, selectedRepo, parked = new Map() }, when) {
   const projectRows = projects.map((project) => {
     const current = project.path === selectedRepo;
-    const available = project.exists !== false && project.git !== false;
-    const label = available ? project.branch : "Unavailable";
+    const available = project.exists !== false;
+    const label = !available ? "Unavailable" : project.git === false ? "Read-only" : project.branch;
     return `<button class="chat-nav chat-project${current ? " is-here" : ""}" data-do="select-project"
       data-path="${esc(project.path)}" title="${esc(project.path)}"${available ? "" : " disabled"}>
-      ${ICON.folder}<span>${esc(project.name)}</span>${current || !available ? `<small>${esc(label)}</small>` : ""}</button>`;
+      ${ICON.folder}<span>${esc(project.name)}</span>${current || !available || project.git === false ? `<small>${esc(label)}</small>` : ""}</button>`;
   });
   const history = runs.filter((r) => !r.archived);
   // Continued questions have their own run logs. Show the latest turn in the
@@ -97,17 +97,19 @@ export function stageLabel(title) {
 
 export function welcomeHTML(draft, project) {
   const chosen = Boolean(draft.repo);
-  const lines = draft.proposal?.checks?.lines || [];
+  const readOnly = project?.exists && project.git === false;
+  const lines = readOnly ? [] : draft.proposal?.checks?.lines || [];
   const detected = lines.length ? `<details class="chat-discovery"><summary>${ICON.flask}${plural(lines.length, "test command")} ${esc(draft.proposal.checks.source)}${ICON.chevron}</summary>${lines.map((line) => `<code>${esc(line)}</code>`).join("")}</details>` : "";
-  const status = draft.checking ? "Checking this project…" : !chosen ? "" : !lines.length ?
+  const status = draft.checking ? "Checking this project…" : !chosen || readOnly ? "" : !lines.length ?
     "You can supply a test command with your request." : "";
-  const sub = chosen ? "Ask about the code or describe a change. Review the plan before it runs."
+  const sub = readOnly ? "Ask read-only questions about this folder. Code changes need a Git project."
+    : chosen ? "Ask about the code or describe a change. Review the plan before it runs."
     : "Choose a project to work on code, or ask a question without one.";
   return `<div class="chat-welcome">
     <div class="chat-symbol">${stageMark}</div>
     <h1>What would you like to work on?</h1>
     <p>${sub}</p>
-    <button class="chat-choose" data-do="project" title="${esc(draft.repo || "Choose a local Git repository")}">
+    <button class="chat-choose" data-do="project" title="${esc(draft.repo || "Choose a local folder")}">
       ${ICON.folder}<span>${esc(projectName(project, draft.repo))}</span>${project?.branch ? `<small>${ICON.branch}${esc(project.branch)}</small>` : ""}${ICON.chevron}</button>
     ${detected}${draft.error ? `<p class="st-bad">${esc(draft.error)}</p>` : status ? `<p class="chat-muted">${esc(status)}</p>` : ""}
     ${project?.changes ? `<p class="chat-warning">${plural(project.changes, "uncommitted change")} excluded from builds.</p>` : ""}

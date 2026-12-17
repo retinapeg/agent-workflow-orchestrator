@@ -1,11 +1,13 @@
 # Agent Workflow Orchestrator handoff
 
-## Start here · 16 December 2026
+## Start here · 17 December 2026
 
 **Canonical checkout.** Use `~/Projects/agent-workflow-orchestrator` and its own `.venv`.
-Launch with `.venv/bin/team watch --port 8790` or open the installed macOS application.
-Confirm the Stage header matches `git rev-parse --short=8 HEAD`. The launcher follows the
-checked-out branch. Stop or finish active work before switching.
+Open **Agent Workflow Orchestrator** from the Dock or Spotlight. The native window owns its
+own loopback server. A running instance can keep the old Python code across a checkout
+or install. Preserve unsent drafts before quitting it. Rebuild native changes with
+`.venv/bin/team app --install --dock`. After relaunch, compare the Stage header and that
+window’s `/api/version` with Git HEAD. Stop or finish active work before switching branches.
 
 **Release path.** Develop on `testing`, verify the candidate on `staging` and promote that
 exact commit to stable `main`. These are the only permanent GitHub branches. Use temporary
@@ -22,10 +24,17 @@ the headless Chrome journey with local stand-ins. The browser exercised a failed
 steering, Pause, Resume, independent review and acceptance. The destination matched the
 reviewed commit and passed four tests. A separate change passed the same tests but
 failed review. Stage showed the blocking finding and withheld acceptance. An offscreen
-WebKit check reached the approval screen without launching work. Recheck the installed
-window and native picker before release. No live providers or release branches were used.
-The offline gates passed with 548 Python tests, 20 skipped live tests, 60 JavaScript tests
-under both discovery commands, the Advanced browser journey and crash recovery.
+WebKit check reached the approval screen without launching work.
+
+**Native folder selection.** Projects +, ⌘O, Finder drops and the Dock use the same
+project selection. Opening a different project parks a populated draft. Ordinary folders
+support read-only questions. Stage never initializes Git. Edits still require a committed
+checkout. The native window test used a disposable profile and a real Desktop folder.
+It covered the picker, cancellation, a file URL drag, cold folder launch, restoring a draft
+and switching to Advanced and back. Chrome exercised the typed path fallback, read-only
+approval and blocked edit. The offline gates passed with 554 Python tests, 20 skipped
+live tests, 61 JavaScript tests under both discovery commands, the Advanced browser
+journey and crash recovery. No provider calls, promotions or pushes were made.
 
 **Consolidation.** The integration base is `7d67be53`. The interrupted Stage work was
 superseded. The former control ledger, mobile interface, ring experiments and autonomous

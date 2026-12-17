@@ -35,6 +35,7 @@ from typing import Any
 from . import registry, watch
 from .errors import ArenaError
 from .runs import DEFAULT_RUN_ROOT
+from .version import implementation_stamp
 
 APP_NAME = "Agent Workflow Orchestrator"
 BUNDLE_ID = "local.agent-workflow-orchestrator"
@@ -237,17 +238,52 @@ def _bundle_id(bundle: Path) -> str | None:
 def install(python: str, folder: Path, log: Path, *, native: bool = True) -> Path:
     """Build the application in ``folder``, replacing a copy this command made earlier."""
     bundle = folder / f"{APP_NAME}.app"
-    if bundle.exists():
-        if _bundle_id(bundle) != BUNDLE_ID:  # never delete something this command did not make
+
+    def installed_copy() -> tuple[int, int] | None:
+        if bundle.is_symlink() or (bundle.exists() and _bundle_id(bundle) != BUNDLE_ID):
             raise ArenaError(f"{bundle} exists and is not this application; move it away first")
-        shutil.rmtree(bundle)
+        if not bundle.exists():
+            return None
+        info = bundle.stat()
+        return info.st_dev, info.st_ino
+
+    original = installed_copy()
+    folder.mkdir(parents=True, exist_ok=True)
+    # Build and sign before moving the installed app. A failed rebuild must
+    # never replace a working native window with a browser launcher.
+    with tempfile.TemporaryDirectory(dir=folder, prefix=".stage-install-") as scratch:
+        candidate = Path(scratch) / bundle.name
+        _build_bundle(candidate, python, log, native)
+        if installed_copy() != original:
+            raise ArenaError("The installed application changed during the build. Try again.")
+        if native and is_native(bundle) and not is_native(candidate):
+            raise ArenaError("Could not rebuild the native app. The installed copy is unchanged.")
+        if original is None:
+            candidate.rename(bundle)
+            return bundle
+        # Keep the previous copy outside automatic cleanup until the swap succeeds.
+        backup = Path(tempfile.mkdtemp(dir=folder, prefix=".stage-previous-"))
+        previous = backup / "previous"
+        try:
+            bundle.rename(previous)
+            candidate.rename(bundle)
+        except BaseException:
+            if previous.exists() and not bundle.exists():
+                previous.rename(bundle)
+            raise
+        finally:
+            if not previous.exists():
+                backup.rmdir()
+        shutil.rmtree(backup)
+    return bundle
+
+
+def _build_bundle(bundle: Path, python: str, log: Path, native: bool) -> None:
     macos, extras = bundle / "Contents" / "MacOS", bundle / "Contents" / "Resources"
     macos.mkdir(parents=True)
     extras.mkdir()
     program = macos / EXECUTABLE
     plist = bundle / "Contents" / "Info.plist"
-    # Marked as ours before anything slow happens, so an interrupted install can be run again.
-    plist.write_bytes(plistlib.dumps({"CFBundleIdentifier": BUNDLE_ID}))
     info: dict[str, Any] = {
         "CFBundleName": APP_NAME,
         "CFBundleDisplayName": APP_NAME,
@@ -263,6 +299,16 @@ def install(python: str, folder: Path, log: Path, *, native: bool = True) -> Pat
     }
     folders = shell_path()
     if native and build_window(program):
+        info["StageRevision"] = implementation_stamp()["revision"]
+        info["CFBundleDocumentTypes"] = [
+            {
+                "CFBundleTypeName": "Project Folder",
+                "CFBundleTypeRole": "Viewer",
+                "LSItemContentTypes": ["public.folder"],
+                "LSHandlerRank": "Alternate",
+            }
+        ]
+        info["NSDesktopFolderUsageDescription"] = "Open your selected Desktop project folder."
         backend = extras / "backend"
         backend.write_text(launcher(python, log, "app --serve", folders), encoding="utf-8")
         backend.chmod(0o755)
@@ -274,7 +320,6 @@ def install(python: str, folder: Path, log: Path, *, native: bool = True) -> Pat
         info["LSUIElement"] = True  # the visible thing is the browser window, not this helper
     plist.write_bytes(plistlib.dumps(info))
     _quietly(["codesign", "--force", "--sign", "-", str(bundle)])  # ad hoc; tidy, not required
-    return bundle
 
 
 def is_native(bundle: Path) -> bool:

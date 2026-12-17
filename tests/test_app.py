@@ -51,6 +51,55 @@ def test_install_replaces_its_own_bundle_and_nothing_else(tmp_path: Path) -> Non
         app.install("/usr/bin/python3", folder, log, native=False)
 
 
+def test_failed_rebuild_preserves_installed_native_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = tmp_path / f"{app.APP_NAME}.app"
+    contents = bundle / "Contents"
+    (contents / "Resources").mkdir(parents=True)
+    (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": app.BUNDLE_ID}))
+    previous = contents / "Resources" / "backend"
+    previous.write_text("previous")
+    monkeypatch.setattr(app, "build_window", lambda program: False)
+    with pytest.raises(ArenaError, match="native"):
+        app.install(sys.executable, tmp_path, tmp_path / "app.log")
+    assert previous.read_text() == "previous"
+
+
+def test_install_keeps_a_different_app_that_appears_during_compilation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle = tmp_path / f"{app.APP_NAME}.app"
+
+    def collision(*args: object) -> None:
+        bundle.mkdir()
+        (bundle / "private").write_text("untouched")
+
+    monkeypatch.setattr(app, "_build_bundle", collision)
+    with pytest.raises(ArenaError, match="not this application"):
+        app.install(sys.executable, tmp_path, tmp_path / "app.log")
+    assert (bundle / "private").read_text() == "untouched"
+
+
+def test_install_restores_the_previous_bundle_on_a_failed_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = tmp_path / "app.log"
+    bundle = app.install(sys.executable, tmp_path, log, native=False)
+    (bundle / "previous").write_text("intact")
+    rename = Path.rename
+
+    def fail_candidate(path: Path, dest: Path) -> Path:
+        if path.name == bundle.name and path != bundle:
+            raise OSError("failed swap")
+        return rename(path, dest)
+
+    monkeypatch.setattr(Path, "rename", fail_candidate)
+    with pytest.raises(OSError, match="failed swap"):
+        app.install(sys.executable, tmp_path, log, native=False)
+    assert (bundle / "previous").read_text() == "intact"
+
+
 def test_serve_gives_the_window_its_own_server_even_when_the_page_is_already_up(
     tmp_path: Path,
 ) -> None:
@@ -106,6 +155,15 @@ def test_install_builds_a_real_window_with_an_icon(tmp_path: Path) -> None:
     info = info_of(bundle)
     assert "LSUIElement" not in info  # a normal application: Dock icon, menu bar, window
     assert info["CFBundleIconFile"] == "AppIcon"
+    assert info["CFBundleDocumentTypes"] == [
+        {
+            "CFBundleTypeName": "Project Folder",
+            "CFBundleTypeRole": "Viewer",
+            "LSItemContentTypes": ["public.folder"],
+            "LSHandlerRank": "Alternate",
+        }
+    ]
+    assert info["StageRevision"] == app.implementation_stamp()["revision"]
     assert (bundle / "Contents" / "Resources" / "AppIcon.icns").stat().st_size > 10_000
 
 
