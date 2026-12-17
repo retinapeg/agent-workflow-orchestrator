@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import signal
@@ -47,11 +48,14 @@ def idle(root: Path, seconds: int) -> bool:
 
 
 class Batch:
-    def __init__(self, folder: Path, data: dict[str, Any]) -> None:
+    def __init__(
+        self, folder: Path, data: dict[str, Any], *, keys: dict[str, str] | None = None
+    ) -> None:
         self.folder = folder
         self.root = folder.parents[2]
         self.data = data
         self.plan = data["plan"]
+        self.keys = keys or {}
         self.rows: list[dict[str, Any]] = data["trials"]
         self.deadline = time.monotonic() + self.plan["expires"] - time.time()
         self.stop_reason = ""
@@ -110,6 +114,7 @@ class Batch:
             if seconds and not idle(self.root, seconds):
                 self.idle_lost = True
                 raise IdleLost("Idle condition lost before dispatch.")
+            self.guard()
             provider = event["provider"]
             arm = row["arm"]
             expected = (
@@ -128,6 +133,9 @@ class Batch:
             calls.append(
                 {
                     "provider": provider,
+                    "billing": self.plan["billing"][provider]
+                    if self.plan["mode"] == "live"
+                    else "simulated",
                     "model": event["model"],
                     "effort": event["effort"],
                     "access": event["access"],
@@ -144,7 +152,7 @@ class Batch:
                 r"connection (?:refused|reset)|network is unreachable|service unavailable",
                 error,
             ):
-                self.environment = "Subscription, quota or service unavailable."
+                self.environment = "Authentication, quota or service unavailable. Check billing."
             elif (
                 self.plan["mode"] == "live"
                 and "timed out" not in error
@@ -193,7 +201,13 @@ class Batch:
                 min(time.monotonic() + 60, self.deadline),
                 scenario,
                 self.guard,
-                partial(live.subscription, expected=self.plan["executables"])
+                partial(
+                    live.authenticate,
+                    expected=self.plan["executables"],
+                    billing=self.plan["billing"],
+                    keys=self.keys,
+                    guard=self.guard,
+                )
                 if self.plan["mode"] == "live"
                 else None,
                 stop=self.folder,
@@ -232,9 +246,20 @@ class Batch:
                     due = time.time() + plan["interval_minutes"] * 60
                     if plan["mode"] == "live":
                         plans.verify(plan)
-                        for client in ("claude", "codex"):
-                            self.check_budget(plans.MAX_GROUP)
-                            live.check_login(client, plan["executables"])
+                        self.check_budget(plans.MAX_GROUP)
+                        checks = live.preflight(
+                            plan["billing"], self.keys, plan["executables"], self.guard
+                        )
+                        self.guard()
+                        self.save(preflight=checks)
+                        if not checks["ok"]:
+                            raise EnvironmentFailure(
+                                " ".join(
+                                    result["message"]
+                                    for result in checks["providers"].values()
+                                    if not result["ok"]
+                                )
+                            )
                 for repeat in range(plan["repeats"]):
                     self.check_budget(plans.MAX_GROUP)
                     # Counterbalance first/last positions. All arms get the same fixture fault.
@@ -299,10 +324,17 @@ def main(folder: Path, fd: int, *, child: bool = False) -> None:
         or (plan["mode"] == "live" and os.environ.get("EVAL_LIVE_APPROVAL", "") != digest)
     ):
         raise ArenaError("No matching approval.")
+    if plan["mode"] == "live":
+        live.validate_billing(plan.get("billing"))
     signal.signal(signal.SIGTERM, lambda *_: runs.request_stop(folder))
     if child:
         with (folder / "claimed").open("x"):
-            Batch(folder, data).run()
+            keys = {}
+            if plan["mode"] == "live" and "api" in plan["billing"].values():
+                payload = sys.stdin.buffer.read(4097)
+                if payload:
+                    keys = json.loads(payload)
+            Batch(folder, data, keys=keys).run()
         return
     # Keep the lease outside the executor. A crash cannot leave a separately
     # sessioned model running without an owner. The supervisor never redispatches.

@@ -260,7 +260,21 @@ def execute(
         nonlocal wrote, reviews, repairs, blocked, provider_failure
         kind = event["kind"]
         if kind in ("agent_started", "agent_finished"):
-            record(event)
+            if bounds.live and kind == "agent_started":
+                # The ordinary engine signals intent before the isolated login check.
+                # Reserve exactly once after authentication and before spawning the CLI.
+                if bounds.before_launch or bounds.failure:
+                    raise EnvironmentFailure(bounds.failure or "Concurrent evaluation launch.")
+                bounds.before_launch = lambda: record(event)
+            elif bounds.live and bounds.before_launch:
+                # No reservation was made. Do not overwrite a previous charge.
+                bounds.guard()
+                if bounds.launch_error:
+                    raise bounds.launch_error
+                bounds.failure = bounds.failure or "Unable to prepare an authenticated dispatch."
+                return
+            else:
+                record(event)
             if kind == "agent_started":
                 if event.get("access") == "write":
                     repairs += int(wrote > 0)
@@ -337,6 +351,8 @@ def execute(
         tip = build.git(work, "rev-parse", "HEAD").strip()
     elapsed = time.monotonic() - started
     bounds.guard()
+    if bounds.launch_error:
+        raise bounds.launch_error
     if bounds.failure:
         raise EnvironmentFailure(bounds.failure)
     result_row: dict[str, Any] = {

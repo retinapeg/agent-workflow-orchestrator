@@ -8,10 +8,10 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Sequence
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..coderun import SANDBOX_EXEC, sandbox_profile
 from ..errors import ArenaError
@@ -20,6 +20,9 @@ from ..process import ProcessResult
 from ..runs import stoppable
 from . import fixtures
 from .suite import Case, Task
+
+if TYPE_CHECKING:
+    from .live import Client
 
 PYTHON = str(Path(sys.executable).resolve())
 SYSTEM_PATH = f"{Path(PYTHON).parent}:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -78,7 +81,10 @@ def profile(
     # dyld needs shared cache files on macOS before the interpreter even starts.
     # Block user data, temporary siblings, and the harness explicitly, then only
     # reopen this trial's own checkout, its runtime and empty scratch.
-    result += "(deny signal)"
+    result += '(deny signal)(deny process-exec (literal "/usr/bin/security"))'
+    result += '(deny mach-lookup (global-name-regex #"^com[.]apple[.]securityd"))'
+    # Tool subprocesses must not inspect client or host process environments.
+    result += '(deny sysctl-read (sysctl-name-regex #"^kern[.]procargs"))'
     for denied in (
         *PRIVATE_ROOTS,
         Path.home(),
@@ -95,10 +101,22 @@ def profile(
         result += f"(allow file-read* (subpath {json.dumps(str(path))}))"
     for parent in {p for path in [*roots, *live_reads] for p in path.parents}:
         result += f"(allow file-read-metadata (literal {json.dumps(str(parent))}))"
+    if live_reads:
+        # Exclude the client's auth state, settings and logs from its shell tools.
+        for state in (".claude", ".claude.json", ".codex"):
+            path_rule = f"(subpath {json.dumps(str(scratch / state))})"
+            result += f"(deny file-read* file-write* {path_rule})"
+            result += f"(allow file-read* file-write* (require-all {path_rule} {client}))"
     for secret in live_reads[1:]:
         auth = f"(literal {json.dumps(str(secret))})"
         result += f"(deny file-read* file-write* {auth})"
-        result += f"(allow file-read* (require-all {auth} {client}))"
+        if secret == Path.home() / "Library/Keychains/login.keychain-db":
+            # The native CLI invokes security directly. Neither Claude's built-in
+            # file tools nor a shell can read the database or launch the helper.
+            result += f'(allow process-exec (require-all (literal "/usr/bin/security") {client}))'
+            result += f'(allow file-read* (require-all {auth} (process-path "/usr/bin/security")))'
+        else:
+            result += f"(allow file-read* (require-all {auth} {client}))"
     result += f"(deny file-write* (subpath {json.dumps(str(cwd / '.git'))}))"
     if git_dir:
         result += f"(deny file-write* (subpath {json.dumps(str(git_dir))}))"
@@ -128,11 +146,13 @@ class Boundary:
     deadline: float
     scenario: int
     guard: Callable[[], None]
-    live: Callable[[str, Path], tuple[str, dict[str, str], tuple[Path, ...]]] | None = None
+    live: Callable[[str, Path], tuple[Client, str]] | None = None
     timeout: bool = False
     failure: str = ""
     stop: Path | None = None
     batch_deadline: float = float("inf")
+    before_launch: Callable[[], None] | None = None
+    launch_error: ArenaError | None = None
 
 
 @dataclass(frozen=True)
@@ -149,10 +169,11 @@ class Runner(Tracked):
             b.timeout = True
             raise ArenaError("Trial deadline reached.")
         agent = argv[0] in ("claude", "codex")
-        with tempfile.TemporaryDirectory(dir=b.repo.parent) as box:
+        with tempfile.TemporaryDirectory(dir=b.repo.parent) as box, ExitStack() as session:
             scratch = Path(box)
             env = environment(scratch)
             live_reads: tuple[Path, ...] = ()
+            secret = ""
             write = False
             if agent:
                 write = (
@@ -162,18 +183,26 @@ class Runner(Tracked):
                 )
                 if b.live:
                     try:
-                        exe, extras, live_reads = b.live(argv[0], scratch)
-                        if not live_reads or not Path(exe).is_absolute():
+                        client, _ = b.live(argv[0], scratch)
+                        live_reads = client.reads
+                        if (
+                            not live_reads
+                            or not client.executable.is_absolute()
+                            or client.name != argv[0]
+                        ):
                             raise EnvironmentFailure("Live CLI identity is missing.")
+                        env, options, opts["pass_fds"] = session.enter_context(
+                            client.channel(status=False)
+                        )
+                        cmd = [str(client.executable), *options, *argv[1:]]
+                        secret = client.key
                     except Exception as exc:
                         b.failure = (
                             str(exc)
                             if isinstance(exc, EnvironmentFailure)
-                            else "Subscription preflight failed."
+                            else "Client authentication preflight failed."
                         )
                         raise EnvironmentFailure(b.failure) from exc
-                    env.update(extras)
-                    cmd = [exe, *argv[1:]]
                 else:
                     cmd = [PYTHON, "-ISB", "-c", fixtures.PROGRAM]
                     opts["stdin_text"] = fixtures.message(
@@ -202,6 +231,24 @@ class Runner(Tracked):
                 b.timeout = True
                 raise ArenaError("Trial deadline reached during preflight.")
             with stoppable(b.stop, self) if b.stop else nullcontext():
+                if agent and b.live:
+                    if not b.before_launch or b.failure:
+                        raise EnvironmentFailure(
+                            b.failure or "Missing live dispatch authorization."
+                        )
+                    try:
+                        b.before_launch()
+                    except ArenaError as exc:
+                        b.launch_error = exc
+                        raise
+                    b.before_launch = None
+                    b.guard()
+                    if time.monotonic() >= b.deadline:
+                        b.timeout = True
+                        raise ArenaError("Trial deadline reached before dispatch.")
+                # A client diagnostic can echo a credential across chunk boundaries.
+                # Check the bounded output before handing it to any parser or event log.
+                feed = opts.pop("on_output", None) if secret else None
                 done = super().run(
                     [SANDBOX_EXEC, "-p", rules, *cmd],
                     cwd=cwd,
@@ -209,6 +256,20 @@ class Runner(Tracked):
                     **opts,
                 )
             b.guard()
+            if secret:
+                if (
+                    done.stdout_truncated
+                    or done.stderr_truncated
+                    or secret in done.stdout
+                    or secret in done.stderr
+                ):
+                    b.failure = (
+                        "API client output withheld. Check output size and credential handling."
+                    )
+                    raise EnvironmentFailure(b.failure)
+                if feed:
+                    feed("stdout", done.stdout.encode())
+                    feed("stderr", done.stderr.encode())
         if done.timed_out:
             b.timeout = True
         if done.stderr.startswith("sandbox-exec:"):

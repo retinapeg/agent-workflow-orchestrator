@@ -22,6 +22,7 @@ from .conftest import git
 
 MAC = pytest.mark.skipif(sys.platform != "darwin", reason="Requires the macOS test boundary")
 pytestmark = pytest.mark.usefixtures("offline_cli")
+SUBSCRIPTIONS = {"claude": "subscription", "codex": "subscription"}
 
 
 @pytest.fixture
@@ -229,6 +230,7 @@ def test_no_next_dispatch_after_budget_stop_or_unreliable_model_evidence(
 ) -> None:
     # Only the ledger listener runs. No external program or credential access.
     plan["mode"] = "live"
+    plan["billing"] = SUBSCRIPTIONS
     job = batch(tmp_path, plan)
     job.rows.append({"group": 0, "arm": "orchestrator", "dispatches": [], "status": "running"})
     job.record(start_event())
@@ -279,9 +281,20 @@ def test_usage_and_intervals_preserve_unknowns() -> None:
 def test_subscription_preflight_is_positive_and_specific() -> None:
     assert live._subscription_status("codex", "", "Logged in using ChatGPT\n")
     assert not live._subscription_status("codex", "Logged in using API key", "")
-    status = {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"}
+    status = {
+        "loggedIn": True,
+        "authMethod": "claude.ai",
+        "subscriptionType": "max",
+        "apiProvider": "firstParty",
+    }
     assert live._subscription_status("claude", json.dumps(status), "")
-    for change in ({"loggedIn": False}, {"authMethod": "api_key"}, {"apiKeySource": "other"}):
+    for change in (
+        {"loggedIn": False},
+        {"authMethod": "api_key"},
+        {"apiKeySource": "other"},
+        {"apiProvider": "other"},
+        {"apiProvider": None},
+    ):
         assert not live._subscription_status("claude", json.dumps({**status, **change}), "")
     assert not live._subscription_status("claude", "unknown", "")
 
@@ -294,7 +307,7 @@ def test_preview_does_not_execute_and_live_needs_one_exact_bounded_approval(
     stamp = {**plans.harness(), "dirty": False, "revision": "a" * 40}
     monkeypatch.setattr(plans, "harness", lambda: stamp)
     monkeypatch.setattr(plans, "prices", lambda mode: fixtures.PRICES)
-    options = dict(plans.DEFAULTS, **fixtures.MODELS, effort="medium")
+    options = dict(plans.DEFAULTS, **fixtures.MODELS, effort="medium", billing=SUBSCRIPTIONS)
     with pytest.raises(ArenaError, match="offline comparison"):
         store.preview_live(tmp_path, options)
     monkeypatch.setattr(store, "_proof", lambda *args: None)
@@ -448,9 +461,10 @@ def test_agent_clock_is_reset_after_baseline_and_enforced_before_cli(
     )
     assert result["passed"]
 
-    def slow_login(name: str, home: Path) -> tuple[str, dict[str, str], tuple[Path, ...]]:
+    def slow_login(name: str, home: Path) -> tuple[live.Client, str]:
         bounds.deadline = 0
-        return "/bin/false", {}, (Path("/bin/false"),)
+        exe = Path("/bin/false")
+        return live.Client(name, "subscription", exe, home, (exe,), ""), ""
 
     bounds.live = slow_login
     monkeypatch.setattr("agent_arena.flow.Tracked.run", lambda *a, **kw: pytest.fail("late launch"))
@@ -587,8 +601,9 @@ def test_idle_schedule_rotates_after_idle_and_interval_with_bounded_wall_time(
 
 
 @MAC
-def test_pinned_subscription_entry_points_with_scripted_executables_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plan: dict[str, Any]
+@pytest.mark.parametrize("mode", ["subscription", "api"])
+def test_pinned_billing_entry_points_with_scripted_executables_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plan: dict[str, Any], mode: str
 ) -> None:
     """Exercise auth parsers and real argv. Never open the user's home or a real CLI."""
     import shutil
@@ -600,21 +615,49 @@ def test_pinned_subscription_entry_points_with_scripted_executables_only(
     (home / ".codex").mkdir(parents=True)
     auth = home / ".codex/auth.json"
     auth.write_text("{}")
+    keychain = home / "Library/Keychains/login.keychain-db"
+    keychain.parent.mkdir(parents=True)
+    keychain.write_text("synthetic")
     tools = tmp_path / "test-clients"
     tools.mkdir()
+    billing = dict.fromkeys(live.CLIENTS, mode)
+    keys = {n: "synthetic-api-" + n for n in live.CLIENTS} if mode == "api" else {}
     task = suite.task("cursor-page", plan["panel"][1]["seed"])
     for name in ("claude", "codex"):
         path = tools / name
         setup = f"""#!{PYTHON} -ISB
 import sys,os,json
-assert not any(k.endswith('_KEY') for k in os.environ)
+from pathlib import Path
+assert not any(k.endswith('_KEY') and k!='CODEX_API_KEY' for k in os.environ)
 name={name!r}
+api={mode == "api"!r}
 args=sys.argv[1:]
+if not (api and name=='codex' and 'exec' in args):
+    assert 'CODEX_API_KEY' not in os.environ
+if name=='claude':
+    assert (Path.home() / 'Library/Keychains/login.keychain-db').is_symlink()!=api
+    assert os.environ['CLAUDE_CODE_SUBPROCESS_ENV_SCRUB']=='1'
+    if api:
+        fd=int(os.environ['CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR'])
+        assert os.read(fd,512)==b'synthetic-api-claude'
+else:
+    # A shebang interpreter is deliberately not the privileged native client.
+    try: (Path(os.environ['CODEX_HOME']) / 'auth.json').read_bytes()
+    except PermissionError: pass
+    except FileNotFoundError: assert api and 'exec' in args
+    else: raise AssertionError("script interpreter read account credentials")
+    assert not Path(os.environ['CODEX_HOME']).is_relative_to(os.environ['TMPDIR'])
+    method='api' if api else 'chatgpt'
+    assert args[:4]==['-c','cli_auth_credentials_store="file"',
+                      '-c','forced_login_method="'+method+'"']
+    args=args[4:]
 if name=='claude' and args==['auth','status','--json']:
-    print(json.dumps(dict(loggedIn=True,authMethod="claude.ai",subscriptionType="max")))
+    info=(dict(authMethod='api_key',apiKeySource='ANTHROPIC_API_KEY') if api
+          else dict(authMethod='claude.ai',subscriptionType='max'))
+    print(json.dumps(dict(loggedIn=True,apiProvider='firstParty',**info)))
     sys.exit()
 if name=='codex' and args==['login','status']:
-    print("Logged in using ChatGPT")
+    print("API key configured - test***key" if api else "Logged in using ChatGPT")
     sys.exit()
 prompt=sys.stdin.read()
 assert 'Approved paths:' in prompt and '--model' in args
@@ -625,6 +668,9 @@ if name=='claude':
 else:
     assert '--ephemeral' in args and '--ignore-user-config' in args
     assert 'sandbox_workspace_write.network_access=false' in args
+    if api:
+        assert os.environ['CODEX_API_KEY']=='synthetic-api-codex'
+        assert 'shell_environment_policy.inherit="none"' in args
 review='read-only' in args
 req=dict(provider=name,model=args[args.index('--model')+1],prompt=prompt,
          edits={{}} if review else {fixtures.PATCHES[task.key]!r},review=review)
@@ -646,12 +692,12 @@ req=dict(provider=name,model=args[args.index('--model')+1],prompt=prompt,
             time.monotonic() + 60,
             0,
             lambda: None,
-            live=partial(live.subscription, expected=expected),
+            live=partial(live.authenticate, expected=expected, billing=billing, keys=keys),
         )
         events = []
         result = trial.execute(
             b,
-            {**plan, "mode": "live"},
+            {**plan, "mode": "live", "billing": billing},
             arm,
             plan["panel"][1]["base"],
             fixtures.PRICES,
@@ -660,25 +706,29 @@ req=dict(provider=name,model=args[args.index('--model')+1],prompt=prompt,
         )
         assert result["passed"], [e.get("error") for e in events if not e.get("ok")]
         assert result["reviews"] == int(arm == "orchestrator")
+        assert all(key not in json.dumps(events) for key in keys.values())
     assert auth.read_text() == "{}"
+    assert keychain.read_text() == "synthetic"
     (tools / "codex").write_text("exit 1")
     with pytest.raises(EnvironmentFailure, match="changed"):
-        live.subscription("codex", tmp_path, expected=expected)
+        live.authenticate("codex", tmp_path, expected=expected, billing=SUBSCRIPTIONS, keys={})
 
 
 def test_both_subscription_preflights_required_before_any_debit(
     plan: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     plan["mode"] = "live"
+    plan["billing"] = SUBSCRIPTIONS
     monkeypatch.setattr(plans, "verify", lambda p: fixtures.PRICES)
     seen = []
 
-    def check(name: str, expected: dict[str, str]) -> None:
+    def check(name: str, *args: Any, **kwargs: Any) -> tuple[None, str]:
         seen.append(name)
         if name == "codex":
             raise EnvironmentFailure("Synthetic second-client failure")
+        return None, "Signed in"
 
-    monkeypatch.setattr(live, "check_login", check)
+    monkeypatch.setattr(live, "authenticate", check)
     monkeypatch.setattr(trial, "execute", lambda *_: pytest.fail("unexpected dispatch"))
     job = batch(tmp_path, plan)
     job.run()

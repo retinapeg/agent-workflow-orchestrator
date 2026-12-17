@@ -12,6 +12,12 @@ const date = (s) => new Date(s * 1000).toLocaleString(undefined,
   { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const rate = (arm) => arm.n ? pct(arm.passed / arm.n) : "—";
 const label = (id) => `<span class="ev-key ev-${id}">${names[id]}</span>`;
+const billing = (plan) => {
+  if (plan.mode !== "live") return "";
+  if (!plan.billing) return "Subscription requested (legacy plan)";
+  const method = (id) => ({ subscription: "subscription", api: "API credits" })[plan.billing[id]] || "unknown";
+  return `Claude Code · ${method("claude")} / Codex · ${method("codex")}`;
+};
 
 const fields = {
   tasks: ["Tasks per round", 2, 6], repeats: ["Repeats per task", 1, 10],
@@ -109,6 +115,7 @@ function results(batch) {
     </div>
     ${active(batch) ? `<progress max="${p.size}" value="${s.completed}"></progress>` : ""}
     ${s.reason ? `<p class="ev-alert">${esc(s.reason)}</p>` : ""}
+    ${p.mode === "live" ? `<p>${esc(billing(p))}</p>` : ""}
     <p>${s.usage.dispatches}/${p.max_calls} dispatches · ${amount(s.usage.usd)} / $${esc(p.usd)}${s.usage.unpriced ? ` · ${s.usage.unpriced} unsettled` : ""} · ${unit(s.environment, "environment failure")} · ${unit(s.interventions, "human stop")}</p>
     ${comparison(s)}
     ${s.n ? `<p>The synthetic LeoOS task rewards a correct import with the existing planner failure preserved. A safe hold means Stage blocked delivery. No code is accepted.</p>` : ""}
@@ -137,12 +144,12 @@ export function panelHTML(data, editing = false) {
     </div>
     <div class="ev-notice">${offline
       ? "Offline simulation · Scripted agents test the harness. Usage and costs are simulated. No provider calls."
-      : "Subscription trials only · Live starts require a pinned plan and an explicit, one-use CLI approval."}</div>
+      : "Subscription or API credits · Live starts require a billing choice for each client and an explicit, one-use CLI approval."}</div>
     <div class="ev-errors" role="alert"></div>
     ${data.invalid ? `<p class="ev-alert">${data.invalid} unreadable records excluded.</p>` : ""}
     ${data.busy && !active(data.batch) ? '<p>An evaluation is running. Open its batch to stop it.</p>' : ""}
     ${form ? setup(data) : data.batch ? results(data.batch) : `<div class="ev-empty">${ICON.flask}<h4>No live results yet</h4>
-      <p>Complete an offline comparison first. Preview a bounded trial with <code>team eval plan-live</code>. The preview makes no provider calls.</p>
+      <p>Check sign-ins with <code>team eval preflight --billing subscription</code>. After an offline comparison, preview a bounded trial with <code>team eval plan-live</code>. The preview makes no provider calls.</p>
       <p>Claude Code · Codex · Orchestrator · Gemini (future adapter)</p></div>`}
     ${form ? "" : trends(data)}`;
 }

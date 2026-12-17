@@ -22,12 +22,24 @@ The 36-trial exercise produced 12 complete groups, caught the synthetic planner 
 and exercised Stage checkpoint recovery. Chrome exercised rotation, details, draft
 preservation, Stop and restart in a private home. Run
 `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/evals.py` to repeat it.
-Offline checks passed with 634 Python tests, 20 opt-in live skips and 65 JavaScript
-tests under both discovery commands. Offscreen WebKit rendered the sheet after the
-test finished its paused animations. A macOS idle run deferred setup and stopped at
-its wall limit. With a controlled idle signal, both scheduled rounds completed.
-Live execution requires a separate one-use CLI approval. Sign-in, model reporting and
-subscription usage remain unverified. Gemini has no runtime. Keep offline results separate.
+Offscreen WebKit rendered the sheet after the test finished its paused animations.
+A macOS idle run deferred setup and stopped at its wall limit. With a controlled
+idle signal, both scheduled rounds completed.
+
+**Evaluation sign-in.** Run `.venv/bin/team eval preflight --billing subscription`.
+The installed clients confirmed subscription sign-in under the same temporary-home
+rules as the writer with networking denied. Claude needs its macOS keychain helper.
+Codex needs its file login and a separate temporary directory. The API path passed
+local client selection with synthetic keys and mocked model listings. Real API
+access, model reporting and live costs are unverified. The failed pre-dispatch
+panel reproduced offline with the same inputs. Live preview retains that panel.
+Use explicit billing flags on `plan-live` and a fresh one-use approval before
+spending. See [authentication and limits](docs/EVALS.md). Gemini has no runtime.
+
+Offline verification passed with 656 Python tests, 20 opt-in live skips and 66
+JavaScript tests under both discovery commands. The workflow, engineering recovery,
+conversation and Evals checks passed. WebKit displayed the original failed batch
+with its legacy subscription label and zero completed trials.
 
 **Daily use on testing.** Stage opens to a conversation with projects and run history
 on the left. Advanced shares its prompt, proposal, execution and approval checks. Drafts

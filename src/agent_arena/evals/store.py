@@ -17,7 +17,7 @@ from .. import runs
 from ..errors import ArenaError
 from ..events import being_written
 from ..pricing import ENV_VAR
-from . import plans, report
+from . import live, plans, report
 from .isolation import SYSTEM_PATH
 
 OPEN = ("starting", "waiting", "running")
@@ -114,15 +114,37 @@ def stop(root: Path, mode: str, key: str) -> None:
     runs.request_stop(folder)
 
 
-def _rotation(root: Path, mode: str) -> int:
+def _progress(root: Path, mode: str) -> tuple[int, dict[str, Any] | None]:
+    """Keep the seed of a panel blocked before spending. A pending debit counts."""
     index = 0
+    unstarted: dict[int, dict[str, Any]] = {}
     for folder in _history(root, mode):
         try:
-            index += int(_read(folder)["plan"]["rounds"])
+            data = _read(folder)
+            plan = data["plan"]
+            start = int(plan["rotation"])
+            if (
+                data.get("state") in (*OPEN, "environment", "interrupted")
+                and isinstance(data.get("trials"), list)
+                and all(
+                    isinstance(row, dict)
+                    and row.get("status") in ("environment", "running", "interrupted")
+                    and row.get("dispatches") == []
+                    for row in data["trials"]
+                )
+            ):
+                if mode == "live":
+                    unstarted.setdefault(start, plan)
+            else:
+                index = max(index, start + int(plan["rounds"]))
         except INVALID_RECORD:
             # Preserve the unreadable record. It cannot provide approval evidence.
             continue
-    return index
+    return index, unstarted.get(index)
+
+
+def _rotation(root: Path, mode: str) -> int:
+    return _progress(root, mode)[0]
 
 
 def _proof(root: Path, plan: dict[str, Any]) -> None:
@@ -145,7 +167,7 @@ def _proof(root: Path, plan: dict[str, Any]) -> None:
 
 
 def preview_live(root: Path, options: dict[str, Any]) -> dict[str, Any]:
-    plan = plans.prepare(options, "live", _rotation(root, "live"))
+    plan = plans.prepare(options, "live", *_progress(root, "live"))
     _proof(root, plan)
     pending = root / "_evals" / "proposals"
     pending.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -155,7 +177,7 @@ def preview_live(root: Path, options: dict[str, Any]) -> dict[str, Any]:
     return {
         "plan": plan,
         "approval": plans.digest(plan),
-        "warning": "Live subscription use. Single use within 15 minutes. "
+        "warning": "Live billing as selected for each client. Single use within 15 minutes. "
         "USD is an API-equivalent stop threshold. A running CLI can exceed it.",
     }
 
@@ -173,13 +195,14 @@ def approve_live(root: Path, key: str, approval: str) -> str:
         or time.time() >= plan["expires"]
     ):
         raise ArenaError("The explicit live approval is missing, stale or does not match.")
+    live.validate_billing(plan.get("billing"))
     _proof(root, plan)
     plans.verify(plan)
     return _launch(root, plan, approval)
 
 
 def start_offline(root: Path, options: dict[str, Any]) -> str:
-    return _launch(root, plans.prepare(options, "offline", _rotation(root, "offline")), "")
+    return _launch(root, plans.prepare(options, "offline", *_progress(root, "offline")), "")
 
 
 def _launch(root: Path, plan: dict[str, Any], approval: str) -> str:
@@ -193,10 +216,16 @@ def _launch(root: Path, plan: dict[str, Any], approval: str) -> str:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ArenaError("Another evaluation is already active.") from exc
-        if folder.exists() or plan["rotation"] != _rotation(root, mode):
+        rotation, previous = _progress(root, mode)
+        if (
+            folder.exists()
+            or plan["rotation"] != rotation
+            or plan.get("previous_plan") != (plans.digest(previous) if previous else None)
+        ):
             raise ArenaError("Plan already consumed or rotation changed.")
         if mode == "live" and not hmac.compare_digest(approval, plans.digest(plan)):
             raise ArenaError("Explicit live approval required.")
+        keys = live.selected_keys(plan["billing"]) if mode == "live" else {}
         folder.mkdir(mode=0o700)
         lock.truncate(0)
         lock.write(key)
@@ -211,7 +240,7 @@ def _launch(root: Path, plan: dict[str, Any], approval: str) -> str:
         }
         save(folder, data)
         # Start with no provider keys, CLI state overrides, PYTHONPATH, Git hooks or user
-        # config. Only the authenticated CLI may use its own subscription login.
+        # config. Only the child worker can read the selected keys from stdin.
         env = {
             "HOME": str(Path.home()),
             "PATH": SYSTEM_PATH,
@@ -232,23 +261,24 @@ def _launch(root: Path, plan: dict[str, Any], approval: str) -> str:
                 env[ENV_VAR] = str(Path(os.environ[ENV_VAR]).expanduser().resolve())
         # The inherited descriptor keeps the exclusive lock without a launch race.
         try:
-            subprocess.Popen(
-                [
-                    sys.executable,
-                    "-I",
-                    "-m",
-                    "agent_arena.evals.worker",
-                    str(folder),
-                    str(lock.fileno()),
-                ],
-                cwd=folder,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                pass_fds=(lock.fileno(),),
-            )
+            with live.pipe(json.dumps(keys).encode() if keys else b"") as source:
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-I",
+                        "-m",
+                        "agent_arena.evals.worker",
+                        str(folder),
+                        str(lock.fileno()),
+                    ],
+                    cwd=folder,
+                    env=env,
+                    stdin=source,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    pass_fds=(lock.fileno(),),
+                )
         except OSError:
             data.update(state="environment", reason="Worker launch failed.", ended=time.time())
             save(folder, data)

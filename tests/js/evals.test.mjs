@@ -30,6 +30,16 @@ test("show measured sample sizes and uncertainty without pricing missing evidenc
   assert.doesNotMatch(stopped,/0%|0\/0/);
 });
 
+test("live history shows the approved billing choices and labels older plans", () => {
+  const plan = { mode:"live", id:"example", rounds:1, panel:[], harness:{}, models:{} };
+  const stats = { usage:{}, version:"abc", n:0 };
+  const render = () => panelHTML({mode:"live",batch:{trials:[],plan,stats},history:[]});
+  assert.match(render(), /Subscription requested \(legacy plan\)/);
+  plan.billing = { claude:"subscription", codex:"api" };
+  assert.match(render(), /Claude Code · subscription \/ Codex · API credits/);
+  assert.doesNotMatch(render(), /Subscription trials only|<form|type="submit"/);
+});
+
 test("evidence path and diagnostic text are inert in the evaluation sheet", () => {
   const untrusted = '<img src=x onerror="alert()">';
   const plan = {id:"test",rounds:1,panel:[],harness:{},models:{}};

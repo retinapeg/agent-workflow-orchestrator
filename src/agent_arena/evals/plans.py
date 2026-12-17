@@ -60,7 +60,8 @@ def _validate(options: dict[str, Any], mode: str) -> None:
         raise ArenaError("Choose offline or live evaluations.")
     names = set(DEFAULTS)
     if mode == "live":
-        names.update(("claude", "codex", "effort"))
+        names.update(("claude", "codex", "effort", "billing"))
+        live.validate_billing(options.get("billing"))
         for name in ("claude", "codex"):
             model = options.get(name)
             if (
@@ -114,8 +115,18 @@ def harness() -> dict[str, Any]:
     }
 
 
-def prepare(options: dict[str, Any], mode: str, rotation: int) -> dict[str, Any]:
+def prepare(
+    options: dict[str, Any], mode: str, rotation: int, previous: dict[str, Any] | None = None
+) -> dict[str, Any]:
     _validate(options, mode)
+    if previous and any(options[k] != previous[k] for k in ("tasks", "rounds", "repeats")):
+        if mode == "live":
+            raise ArenaError(
+                "Resume the unstarted panel with "
+                f"--tasks {previous['tasks']} --repeats {previous['repeats']} "
+                f"--rounds {previous['rounds']}."
+            )
+        previous = None
     stamp = harness()
     table = prices(mode)
     models = dict(fixtures.MODELS)
@@ -128,7 +139,11 @@ def prepare(options: dict[str, Any], mode: str, rotation: int) -> dict[str, Any]
     panel = []
     commits: dict[str, str] = {}
     for index in range(options["rounds"]):
-        seed = secrets.randbits(32)
+        seed = (
+            previous["panel"][index * previous["tasks"]]["seed"]
+            if previous
+            else secrets.randbits(32)
+        )
         for key in suite.selection(rotation + index, options["tasks"]):
             t = suite.task(key, seed)
             public = hashlib.sha256(json.dumps(t.files, sort_keys=True).encode()).hexdigest()
@@ -148,6 +163,8 @@ def prepare(options: dict[str, Any], mode: str, rotation: int) -> dict[str, Any]
                     "base": commits[public],
                 }
             )
+    if previous and panel != previous["panel"]:
+        raise ArenaError("The unstarted panel cannot be reproduced exactly. Check its inputs.")
     created = time.time()
     size = len(panel) * options["repeats"] * len(trial.ARMS)
     return {
@@ -157,6 +174,7 @@ def prepare(options: dict[str, Any], mode: str, rotation: int) -> dict[str, Any]
         "created": created,
         "expires": created + 60 * options["minutes"],
         "rotation": rotation,
+        "previous_plan": digest(previous) if previous else None,
         "panel": panel,
         "size": size,
         "harness": stamp,
@@ -172,11 +190,13 @@ def prepare(options: dict[str, Any], mode: str, rotation: int) -> dict[str, Any]
 
 
 def verify(plan: dict[str, Any]) -> PriceTable:
+    if plan["mode"] == "live":
+        live.validate_billing(plan.get("billing"))
     table = prices(plan["mode"])
     if (
         plan["harness"] != harness()
         or plan["price_table"] != {"version": table.version, "sha256": table.sha256}
         or (plan["mode"] == "live" and plan["executables"] != live.binaries())
     ):
-        raise EnvironmentFailure("Harness, prices or subscription executable changed.")
+        raise EnvironmentFailure("Harness, prices or client executable changed.")
     return table

@@ -115,7 +115,7 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
 | `team app` | The application. `--install` builds it. |
 | `team watch` | The same page as a browser tab. |
 | `team worker` | Works through the page's queue. The page starts this itself. |
-| `team eval` | Run offline comparisons, inspect results, stop work or preview a bounded subscription trial. |
+| `team eval` | Run offline comparisons, inspect results, stop work, check authentication with `preflight` or preview a bounded subscription or API-credit trial. |
 
 Each agent is written `provider:model`:
 

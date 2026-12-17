@@ -3,14 +3,14 @@
 Open **Evals** beside Queue and Usage. The sheet starts **offline** comparisons only.
 The scripted agents introduce known good and faulty changes to test the harness. Their
 scores, token counts and prices are simulated. Timings measure local execution. Use Live
-to view separately approved subscription trials. Gemini has no active adapter.
+to view separately approved subscription or API-credit trials. Gemini has no active adapter.
 
 ## Run the offline protocol
 
 ```sh
 env -u TEAM_LIVE .venv/bin/team eval offline --tasks 6 --repeats 2 --max-calls 60 --seconds 90 --minutes 10 --usd 6 --wait
 .venv/bin/team eval show --mode offline
-env -u TEAM_LIVE .venv/bin/python -m pytest -q tests/test_evals.py
+env -u TEAM_LIVE .venv/bin/python -m pytest -q tests/test_evals.py tests/test_eval_auth.py
 env -u TEAM_LIVE .venv/bin/python tools/stagecheck/evals.py
 ```
 
@@ -93,6 +93,47 @@ The controls cannot cap provider-internal requests or subscription tokens. Stop,
 expiry, quota, changed inputs, missing model or charge evidence, and infrastructure
 failures block further starts. An interrupted worker never replays a pending charge.
 
+## Check authentication without running a trial
+
+Choose one command. The first checks both existing subscription logins. The second
+checks API credits for both providers. The third shows an explicit mixed choice.
+
+```sh
+.venv/bin/team eval preflight --billing subscription
+.venv/bin/team eval preflight --billing api
+.venv/bin/team eval preflight --claude-billing subscription --codex-billing api
+```
+
+The command checks both clients independently, reports only fixed status messages,
+and exits nonzero if either fails. It creates no batch, approval or dispatch.
+Use the same billing flags on `plan-live`. Every live plan requires an explicit
+choice. A failed check stops execution. Switching billing requires a new proposal
+and approval. These choices apply to the standalone clients and their roles in Stage.
+
+- **Subscription** checks local sign-in with networking denied. Claude Code gets an
+  isolated home with a link to the macOS login keychain. Only the system credential
+  helper launched by the pinned client can read that file. Codex gets a read-only link
+  to its file login and a separate temporary directory. No user configuration, prior
+  sessions or API key environment is passed through. Check `claude auth status` and
+  `codex login status` outside the evaluation if needed. Unlock the login keychain for
+  Claude and use a ChatGPT file login for Codex. See the
+  [Claude Code](https://code.claude.com/docs/en/authentication) and
+  [Codex](https://developers.openai.com/codex/auth) authentication guides.
+- **API credits** requires the selected provider's key in the calling environment
+  at preflight and approval. Use `ANTHROPIC_API_KEY` for Claude Code and
+  `OPENAI_API_KEY` for Codex. Never put keys in a prompt, command arguments or a
+  plan. The clients have no subscription mount in this mode. After local selection,
+  the preflight sends an authenticated HTTPS GET to the provider's model list
+  ([Anthropic](https://platform.claude.com/docs/en/api/models/list),
+  [OpenAI](https://developers.openai.com/api/reference/resources/models/methods/list)).
+  It follows no redirects and requests no generated tokens. Restricted keys need
+  permission to list models. The worker receives selected keys through a pipe.
+  Claude reads a private descriptor. For [Codex exec](https://developers.openai.com/codex/noninteractive)
+  only the selected client receives `CODEX_API_KEY`, with shell inheritance disabled.
+
+Neither check proves available quota, a credit balance, inference entitlement for
+a particular model or actual billing. No model is called to test those properties.
+
 ## Live approval
 
 A completed offline run on the same committed harness is required. Use
@@ -101,10 +142,15 @@ shared effort, task count, repeats, wall minutes, seconds per trial, maximum dis
 and API-equivalent USD threshold. This preview hashes installed executables and reads
 local pricing without invoking the clients. Check the proposed panel and budget.
 
-Only `team eval approve-live ID --approve-live FULL_PLAN_SHA256` authorizes subscription
-use. The plan is single-use and expires for approval after 15 minutes or at the wall
+Only `team eval approve-live ID --approve-live FULL_PLAN_SHA256` authorizes the specified
+billing methods. The plan is single-use and expires for approval after 15 minutes or at the wall
 deadline, whichever comes first. Neither `TEAM_LIVE` nor the Stage HTTP API authorizes
-a live evaluation. The worker starts with a clean environment, uses CLI sign-in checks
-and accepts no API credentials. Live client sign-in, model reporting, CLI compatibility
-and usage remain unverified until a separately authorized trial. Missing or mismatched
-evidence can stop a batch before a comparison is available.
+a live evaluation. Older records remain readable. Preview a fresh plan for an old
+approval that lacks explicit billing.
+
+Each round checks both providers. The worker checks the chosen local login again in
+each disposable client home before reserving a dispatch. Infrastructure failure before
+the first reservation retains the live panel, including seeds, task order, prompts,
+acceptance digests and starting commits. Keep the same task, repeat and round counts
+when previewing again. A pending or attempted dispatch consumes the rotation even if
+the reported cost is zero. There is no automatic retry.

@@ -76,6 +76,7 @@ def matched(plan: Row, group: int, rows: list[Row]) -> bool:
             if (
                 c.get("pending", True)
                 or c["provider"] != provider
+                or ("billing" in plan and c.get("billing") != plan["billing"].get(provider))
                 or c["model"] != plan["models"][provider]
                 or c["effort"] != plan["effort"]
                 or (
@@ -117,6 +118,7 @@ def summary(data: Row) -> Row:
     return {
         "id": plan["id"],
         "mode": plan["mode"],
+        "billing": plan.get("billing"),
         "state": data["state"],
         "reason": data["reason"],
         "created": plan["created"],
