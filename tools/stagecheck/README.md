@@ -1,5 +1,11 @@
 # Looking at the stage without the real window
 
+Run `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/evals.py .venv/eval-shots`
+for the offline Evals journey. It uses a fresh Stage home and an isolated Chrome profile,
+compares two panels, checks the synthetic scope violation and checkpoint recovery, switches
+to empty live history and stops an idle schedule. It verifies the draft, local records and
+server restart. The screenshot directory is optional.
+
 These tools exercise the page separately when native window automation is unavailable.
 Report which interface was exercised. None of these tools is part of the application.
 

@@ -19,6 +19,7 @@ time without affecting a run or the queue.
                                     branches) against where it began
     GET  /api/inbox?run=            what has been said to that run while it works
     GET  /api/queue                 the runs lined up to start one after another
+    GET  /api/evals                 one mode's local comparison history and selected results
     GET  /api/projects              the repositories builds work in
     GET  /api/models                providers this machine can reach, the models its tools
                                     really list, and what does not work yet
@@ -33,6 +34,7 @@ time without affecting a run or the queue.
     POST /api/tell                  say something to a build that is working: a note for a
                                     builder, its effort, model or reviewer, or stop that one
     POST /api/queue                 add to, reorder, hold or clear the queue
+    POST /api/evals                 start an offline comparison or stop an active comparison
     POST /api/projects              put a project on the list, or take one off it
     POST /api/open                  show a run's or a project's folder in the file manager
     GET  /api/workflows             the workflows that can be started by name: the tool's, yours
@@ -76,6 +78,7 @@ from . import context as shared
 from .agents import PROVIDERS
 from .build import EFFORTS, MAX_NOTE_CHARS, is_test, parse_agent
 from .errors import ArenaError
+from .evals import store as evals
 from .events import being_written
 from .history import History
 from .runs import (
@@ -93,7 +96,7 @@ from .version import implementation_stamp
 
 DEFAULT_PORT = 8765
 APP_ID = "agent-workflow-orchestrator"
-API_VERSION = 4  # raised when the page needs something an older server cannot give
+API_VERSION = 5  # raised when the page needs something an older server cannot give
 MAX_CHUNK_BYTES = 2_000_000  # per poll; the page asks again straight away if there is more
 STOP_HEADER = "X-Team-Watch"
 MAX_BODY_BYTES = 300_000
@@ -116,6 +119,8 @@ STAGE_FILES = {
     "graph.mjs": _SCRIPT,
     "layout.mjs": _SCRIPT,
     "panels.mjs": _SCRIPT,
+    "evals.mjs": _SCRIPT,
+    "evals.css": "text/css; charset=utf-8",
     "people.mjs": _SCRIPT,
     "view.mjs": _SCRIPT,
 }
@@ -562,6 +567,12 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
                     self._json({"entries": read_inbox(resolve_run(root, run_name))})
                 elif url.path == "/api/queue":
                     self._json(jobs.snapshot(root, history))
+                elif url.path == "/api/evals":
+                    self._json(
+                        evals.snapshot(
+                            root, query.get("mode", ["offline"])[0], query.get("id", [""])[0]
+                        )
+                    )
                 elif url.path == "/api/projects":
                     self._json({"projects": projects.listing(root, history.runs())})
                 elif url.path == "/api/workflows":
@@ -593,7 +604,7 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
             # this page's own script can start, stop or change anything.
             posts = {"/api/stop", "/api/start", "/api/queue", "/api/projects", "/api/open"}
             posts |= {"/api/propose", "/api/preflight", "/api/accept", "/api/tell", "/api/intent"}
-            posts |= {"/api/session", "/api/models/refresh", "/api/pause"}
+            posts |= {"/api/session", "/api/models/refresh", "/api/pause", "/api/evals"}
             posts |= {"/api/workflows/prepare", "/api/workflows", "/api/flow/check", "/api/resume"}
             if url.path not in posts or self.headers.get(STOP_HEADER) != "1":
                 self._json({"error": "not allowed"}, HTTPStatus.FORBIDDEN)
@@ -686,6 +697,21 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
                 elif url.path == "/api/queue":
                     queue_action(self._body())
                     self._json(jobs.snapshot(root, history))
+                elif url.path == "/api/evals":
+                    request = self._body()
+                    if (
+                        set(request) == {"action", "options"}
+                        and request["action"] == "offline"
+                        and isinstance(request["options"], dict)
+                    ):
+                        if version != implementation_stamp():
+                            raise ArenaError("Restart Stage to evaluate the current revision.")
+                        self._json({"id": evals.start_offline(root, request["options"])})
+                    elif set(request) == {"action", "mode", "id"} and request["action"] == "stop":
+                        evals.stop(root, str(request["mode"]), str(request["id"]))
+                        self._json({"stop_requested": True})
+                    else:
+                        raise ArenaError("Only offline evaluations can start from Stage.")
                 elif url.path == "/api/projects":
                     chosen = project_action(self._body())
                     self._json({"projects": projects.listing(root, history.runs()), "path": chosen})

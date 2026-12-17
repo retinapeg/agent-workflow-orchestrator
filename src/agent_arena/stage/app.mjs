@@ -7,6 +7,7 @@ import { contextUsage, createRun, draftRun, feedAll, flatNodes, graphOf, transcr
 import { canApprove, limitSummary, projectName, promptHTML, proposalHTML, sidebarHTML, stageLabel, stageMark, startedRun, stateLabel, welcomeHTML } from "./conversation.mjs";
 import { askHTML, canAccept, canContinue, resultHTML, timelineHTML, usageLabel } from "./timeline.mjs";
 import { queueSheetHTML, summarizeQueue, terminalDiffHTML, usageSheetHTML } from "./panels.mjs";
+import { mountEvals } from "./evals.mjs";
 import { EFFORTS, effortName, money, person, plural, seconds } from "./people.mjs";
 import { ICON, Stage, avatar, esc } from "./view.mjs";
 import {
@@ -1579,7 +1580,8 @@ function paintStrip() {
   const info = summarizeQueue(S.queue);
   const badge = info.held ? " · held" : info.active ? ` · ${info.active}` : "";
   updateHTML($("footer"), `<button class="chat-nav" data-do="open-queue" title="${esc(info.status)}">${ICON.queue}Queue${badge}</button>
-    <button class="chat-nav" data-do="open-usage">${ICON.usage}Usage</button>`);
+    <button class="chat-nav" data-do="open-usage">${ICON.usage}Usage</button>
+    <button class="chat-nav" data-do="open-evals">${ICON.flask}Evals</button>`);
   $("histbtn").setAttribute("aria-expanded", String(S.hist.open));
 }
 
@@ -2279,6 +2281,12 @@ async function runQueueAction(body) {
   }
 }
 
+function showEvals() {
+  sheet("Evals", "Coding comparisons · stored locally", '<section class="ev"></section>');
+  S.activeSheet = "evals";
+  mountEvals($("sheet").querySelector(".ev"), api);
+}
+
 function showUsage(days = S.usageDays, reset = true) {
   S.usageDays = Number(days) || 0;
   keep("usageDays", String(S.usageDays));
@@ -2307,6 +2315,7 @@ async function showAnswer(node) {
 
 // Said plainly in the app itself: what has been asked for and is not here yet.
 const NOT_ON_STAGE = [
+  ["Starting live evaluations", "Evals runs offline comparisons. A live trial requires a separate, one-use approval from team eval. Gemini is a future adapter."],
   ["Saving unsent drafts across restarts", "Drafts stay in this window. Reloading or closing it clears unsent messages. Started runs remain in your history."],
   ["Freezing an active call", "Pause waits for active workflow steps, including their nested work, to finish. Stop cancels active work. Resuming a stopped step can repeat it. Direct runs and older workers have no checkpoint pause."],
   ["Interrupting an agent in the middle of a round", "What you tell a builder or workflow is received before the next agent step, not mid-call. Stopping a take or run is immediate."],
@@ -3229,6 +3238,7 @@ root.addEventListener("click", (event) => {
     } else enqueue();
   } else if (action === "open-queue") showQueue();
   else if (action === "open-usage") showUsage(S.usageDays);
+  else if (action === "open-evals") showEvals();
   else if (action === "queue-act") runQueueAction({ action: button.dataset.qact });
   else if (action === "queue-move") runQueueAction({ action: "move", id: button.dataset.id, steps: Number(button.dataset.steps) });
   else if (action === "queue-remove") runQueueAction({ action: "remove", id: button.dataset.id });
@@ -3359,7 +3369,7 @@ root.addEventListener("click", (event) => {
       (current.text || current.flow || current.turns.length || $("input").value.trim()) ?
       '<button data-do="discard">Discard draft…</button>' : "";
     const again = here && !isLive() ? '<button data-do="again">Use this request again</button>' : "";
-    popover(button, `<div class="st-menu">${again}${discard}${effort}${session}${folder}${projFolder}${context}<button data-do="queue">Queue${esc(qBadge)}…</button><button data-do="usage">Usage & totals…</button>${models}<button data-do="notyet">What does not work yet</button></div>`, {
+    popover(button, `<div class="st-menu">${again}${discard}${effort}${session}${folder}${projFolder}${context}<button data-do="queue">Queue${esc(qBadge)}…</button><button data-do="usage">Usage & totals…</button><button data-do="evals">Evals…</button>${models}<button data-do="notyet">What does not work yet</button></div>`, {
       again: () => againFrom(here.name),
       discard: () => {
         popover(button, `<b>Discard this draft?</b>
@@ -3388,6 +3398,7 @@ root.addEventListener("click", (event) => {
       "proj-folder": () => api("/api/open", { project: repo }).catch((error) => hint(error.message, true)),
       queue: () => showQueue(),
       usage: () => showUsage(S.usageDays),
+      evals: () => showEvals(),
       notyet: () => showNotYet(),
       models: () => showModels(),
     });
@@ -3545,6 +3556,10 @@ function openFromHash() {
   }
   if (wanted === "usage") {
     showUsage(S.usageDays);
+    return true;
+  }
+  if (wanted === "evals") {
+    showEvals();
     return true;
   }
   if (wanted === "models") {

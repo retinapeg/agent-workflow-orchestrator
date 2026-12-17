@@ -14,6 +14,21 @@ exact commit to stable `main`. These are the only permanent GitHub branches. Use
 local worktrees for isolation. Obtain explicit permission for any permanent feature branch
 and follow [AGENTS.md](AGENTS.md) for publication and offline verification.
 
+**Coding evaluations on testing.** Open Evals beside Queue and Usage. Read
+[the protocol](docs/EVALS.md), then `evals/plans.py`, `worker.py`, `trial.py` and
+`isolation.py` under `src/agent_arena/`. Reproduce the scripted comparison with
+`env -u TEAM_LIVE .venv/bin/team eval offline --tasks 6 --repeats 2 --max-calls 60 --wait`.
+The 36-trial exercise produced 12 complete groups, caught the synthetic planner change
+and exercised Stage checkpoint recovery. Chrome exercised rotation, details, draft
+preservation, Stop and restart in a private home. Run
+`env -u TEAM_LIVE .venv/bin/python tools/stagecheck/evals.py` to repeat it.
+Offline checks passed with 634 Python tests, 20 opt-in live skips and 65 JavaScript
+tests under both discovery commands. Offscreen WebKit rendered the sheet after the
+test finished its paused animations. A macOS idle run deferred setup and stopped at
+its wall limit. With a controlled idle signal, both scheduled rounds completed.
+Live execution requires a separate one-use CLI approval. Sign-in, model reporting and
+subscription usage remain unverified. Gemini has no runtime. Keep offline results separate.
+
 **Daily use on testing.** Stage opens to a conversation with projects and run history
 on the left. Advanced shares its prompt, proposal, execution and approval checks. Drafts
 and unsent text are temporary. Discarding a draft requires confirmation. Completed work

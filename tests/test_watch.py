@@ -151,6 +151,28 @@ def post(url: str, body: Any, headers: dict[str, str] | None = None) -> Any:
 PAGE = {"X-Team-Watch": "1"}
 
 
+def test_evaluation_api_never_starts_live_or_accepts_arbitrary_inputs(
+    server: str, offline_cli: None
+) -> None:
+    url = server + "/api/evals"
+    code, dashboard = call(url)
+    assert code == 200 and dashboard["history"] == [] and dashboard["mode"] == "offline"
+    assert not dashboard["gemini"]["available"]
+    assert call(url + "?mode=live")[1]["history"] == []
+    assert call(url + "?mode=all")[0] == 400
+    assert call(url + "?id=../queue")[0] == 400
+    body = {"action": "offline", "options": dashboard["defaults"]}
+    assert post(url, body)[0] == 403
+    for invalid in (
+        {"action": "live", "options": dashboard["defaults"]},
+        {**body, "mode": "live"},
+        {**body, "options": {**dashboard["defaults"], "repo": "/tmp"}},
+        {"action": "stop", "mode": "offline", "id": ".."},
+    ):
+        assert post(url, invalid, PAGE)[0] == 400
+    assert call(url)[1]["history"] == []
+
+
 def test_plan_reports_agents_and_calls_for_a_shape(server: str) -> None:
     status, body = call(f"{server}/api/plan?layers=1,3&models=scripted+scripted&code=0")
     assert status == 200

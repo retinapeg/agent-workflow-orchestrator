@@ -92,6 +92,9 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
 - **Queue** (**Add to queue**, hold/start, reorder, cancel waiting, clear finished) and
   **Usage** (`Today`, `7d`, `30d`, `All`, daily charts and per-model totals with unknown costs
   shown explicitly rather than as `$0`) open directly as Stage sheets (`#queue`, `#usage`).
+- **Evals** (`#evals`) compares isolated coding trials. Start an offline batch, schedule
+  finite idle rounds, inspect trial evidence or stop a batch. Live history is separate.
+  See [evaluation protocol and limits](docs/EVALS.md).
   `/classic` remains as a tested compatibility route serving Stage under the same script policy.
 - The application runs the checkout it was installed from, with that shell's `PATH`. Run
   `team app --install` again after moving the checkout, changing the native window or
@@ -112,6 +115,7 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
 | `team app` | The application. `--install` builds it. |
 | `team watch` | The same page as a browser tab. |
 | `team worker` | Works through the page's queue. The page starts this itself. |
+| `team eval` | Run offline comparisons, inspect results, stop work or preview a bounded subscription trial. |
 
 Each agent is written `provider:model`:
 
@@ -245,7 +249,8 @@ told the run while it worked; an empty file called `STOP` stops it.
 
 Workflow checkpoints are in `state.json` and a short report is in `summary.md`. The run
 root also holds `_models.json` for local discovery and explicit checks, `_workflows/`
-for saved graphs and `_context/` for project records.
+for saved graphs and `_context/` for project records. Evaluation summaries and per-trial
+measurements live separately under `_evals/offline/` and `_evals/live/`.
 
 ## What is in the box
 

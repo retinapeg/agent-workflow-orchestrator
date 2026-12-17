@@ -469,6 +469,7 @@ class Engine:
         saved: dict[str, Any] | None = None,
         supervisor_pid: int | None = None,
         recovering: bool = False,
+        runner_factory: Callable[[Ledger], Tracked] | None = None,
     ) -> None:
         self.flow, self.run_dir, self.log, self.prices = flow, run_dir, log, prices
         self.pid, self.recovering = supervisor_pid or os.getpid(), recovering
@@ -561,7 +562,10 @@ class Engine:
         self.ledger = Ledger(run_dir / CHILDREN_FILE)
         seats = (*flow.lanes, MERGED)
         self.halts = {lane: threading.Event() for lane in seats}
-        self.runners = {lane: Tracked(ledger=self.ledger) for lane in (TRUNK, *seats)}
+        self.runners = {
+            lane: runner_factory(self.ledger) if runner_factory else Tracked(ledger=self.ledger)
+            for lane in (TRUNK, *seats)
+        }
         self.crew = Crew(members=tuple(self.runners.values()), stops=tuple(self.halts.values()))
         # What the project has learned, for whichever agent needs it next (see context.py).
         self.store: shared.Store | None = None
@@ -3157,6 +3161,7 @@ def execute(
     saved: dict[str, Any] | None = None,
     supervisor_pid: int | None = None,
     recover_owner: int | None = None,
+    runner_factory: Callable[[Ledger], Tracked] | None = None,
 ) -> dict[str, Any]:
     """Run the workflow in ``run_dir`` (new, or one being carried on) to its end."""
     intent.assert_no_workflow_conflicts(flow.spec, flow.task)
@@ -3187,6 +3192,7 @@ def execute(
                 saved=saved,
                 supervisor_pid=supervisor_pid,
                 recovering=recover_owner is not None,
+                runner_factory=runner_factory,
             )
             return engine.run()
 

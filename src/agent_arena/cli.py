@@ -16,6 +16,7 @@ from . import jobs as jobs_command
 from . import swarm as swarm_command
 from . import watch as watch_command
 from .errors import ArenaError
+from .evals import cli as eval_command
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -72,6 +73,8 @@ def _parser() -> argparse.ArgumentParser:
         "worker", help="work through the page's queue; the page starts this itself"
     )
     jobs_command.add_arguments(worker)
+    evaluation = commands.add_parser("eval", help="compare coding agents on isolated tasks")
+    eval_command.add_arguments(evaluation)
     return parser
 
 
@@ -99,6 +102,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return app_command.run(args)
         if args.command == "worker":
             return jobs_command.run(args)
+        if args.command == "eval":
+            return eval_command.run(args)
         raise ArenaError(f"unknown command: {args.command}")
     except (ArenaError, OSError, UnicodeError, json.JSONDecodeError) as exc:
         print(f"team: error: {exc}", file=sys.stderr)
