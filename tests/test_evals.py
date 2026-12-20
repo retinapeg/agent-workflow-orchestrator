@@ -750,9 +750,11 @@ def test_corrupt_history_is_kept_but_does_not_count(tmp_path: Path, plan: dict[s
 
 
 @MAC
+@pytest.mark.parametrize("poll_first", [False, True])
 def test_stop_cancels_an_active_sandboxed_session(
-    tmp_path: Path, plan: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, plan: dict[str, Any], monkeypatch: pytest.MonkeyPatch, poll_first: bool
 ) -> None:
+    import threading
     from concurrent.futures import ThreadPoolExecutor
 
     from agent_arena.evals.isolation import Runner
@@ -767,6 +769,20 @@ def test_stop_cancels_an_active_sandboxed_session(
     )
     bounds = Boundary(task, repo, time.monotonic() + 35, 0, job.guard, stop=job.folder)
     runner = Runner(bounds=bounds)
+    if poll_first:
+        # The worker may see cancellation before the watcher signals the child.
+        # Exercise that order with the real process and both cleanup paths.
+        poll = threading.Event()
+        terminate = Runner._terminate_group
+
+        def order(self: Runner, process: Any) -> str | None:
+            if threading.current_thread().name == "stop-watcher":
+                poll.wait(1)
+            else:
+                poll.set()
+            return terminate(self, process)
+
+        monkeypatch.setattr(Runner, "_terminate_group", order)
     with ThreadPoolExecutor() as pool:
         child = pool.submit(
             runner.run,
@@ -784,6 +800,24 @@ def test_stop_cancels_an_active_sandboxed_session(
         with pytest.raises(worker.Halt, match="operator"):
             child.result(timeout=6)
     assert not runner.active_count()
+
+
+def test_stop_cannot_hide_an_unconfirmed_shutdown(
+    tmp_path: Path, plan: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_arena.process import ProcessTerminationError
+
+    job = batch(tmp_path, plan)
+
+    def interrupted(*args: Any) -> None:
+        runs.request_stop(job.folder)
+        raise ProcessTerminationError("private diagnostic")
+
+    monkeypatch.setattr(job, "run_one", interrupted)
+    job.run()
+    saved = store._read(job.folder)
+    assert saved["state"] == "environment" and saved["interventions"] == 1
+    assert "shutdown" in saved["reason"] and "private diagnostic" not in saved["reason"]
 
 
 def test_round_rechecks_idle_before_starting_a_model(

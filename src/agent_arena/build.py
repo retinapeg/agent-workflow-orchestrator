@@ -74,10 +74,27 @@ from .runs import (
 )
 from .swarm import CheckResult, CheckSpec, parse_check
 from .verdicts import read_verdict
-from .verification import Observation, compare, environment_issue, native_counts, snapshot
+from .verification import (
+    Observation,
+    compare,
+    environment_issue,
+    native_counts,
+    native_totals,
+    snapshot,
+)
 
 WRITERS = ("claude", "codex")  # the providers that can edit files
 CHECK_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "VIRTUAL_ENV")
+# Precedence is shared by discovery, protected files and the check sandbox.
+PYTEST_FILES = (
+    "pytest.toml",
+    ".pytest.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "pyproject.toml",
+    "tox.ini",
+    "setup.cfg",
+)
 MAX_FEEDBACK_CHARS = 6000
 MAX_DIFF_CHARS = 60_000
 MAX_NOTE_CHARS = 4000
@@ -240,6 +257,9 @@ class Crew(ProcessRunner):
 
     members: tuple[ProcessRunner, ...] = ()
     stops: tuple[threading.Event, ...] = ()  # each builder's own "stop", set before it is killed
+
+    def active_count(self) -> int:
+        return super().active_count() + sum(member.active_count() for member in self.members)
 
     def cancel_all(self) -> None:
         failures = []
@@ -477,28 +497,27 @@ def _test_file(path: str, checks: tuple[CheckSpec, ...], *, added: bool = False)
             return True
         if tool in {"make", "gmake"} and file.name in {"Makefile", "GNUmakefile", "makefile"}:
             return True
-        runner = _python_runner(check.argv)
-        # A src layout on PYTHONPATH also participates in Python's startup hooks.
-        if (
-            runner
-            and len(folded.parts) > 1
-            and folded.parts[0] == "src"
-            and folded.parts[1].partition(".")[0] in {"sitecustomize", "usercustomize"}
-        ):
+        entry = _python_entry(check.argv)
+        # Either source layout on PYTHONPATH can supply Python startup hooks.
+        parts = folded.parts[1:] if folded.parts[:1] == ("src",) else folded.parts
+        if entry and parts and parts[0].partition(".")[0] in {"sitecustomize", "usercustomize"}:
             return True
+        if entry and entry[0]:
+            module_path = entry[0].casefold().replace(".", "/")
+            if str(folded) in {
+                prefix + module_path + suffix
+                for prefix in ("", "src/")
+                for suffix in (".py", "/__main__.py")
+            }:
+                return True
+        runner = _python_runner(check.argv)
         pytest = runner == "pytest" or "pytest" in args or "-mpytest" in args
         unittest = runner == "unittest" or "unittest" in args or "-munittest" in args
         if pytest and (
             folded.name
             in {
                 "conftest.py",
-                "pytest.ini",
-                ".pytest.ini",
-                "pytest.toml",
-                ".pytest.toml",
-                "setup.cfg",
-                "pyproject.toml",
-                "tox.ini",
+                *PYTEST_FILES,
                 "team_check_loopback.py",
                 "team_check_loopback.pyc",
                 "pytest.py",
@@ -610,26 +629,43 @@ def is_test(name: str, argv: Sequence[str]) -> bool:
     return name != "untested" and bool(argv) and Path(argv[0]).name != "true"
 
 
+def _python_entry(argv: Sequence[str]) -> tuple[str, bool] | None:
+    """Direct Python command, its module (empty for scripts/inline), and PYTHONPATH use."""
+    if not argv:
+        return None
+    tool = Path(argv[0]).name.casefold()
+    if tool in {"pytest", "py.test", "unittest"}:
+        return tool, True
+    if not re.fullmatch(r"python[0-9.]*", tool):
+        return None
+    use_env = True
+    args = iter(argv[1:])
+    for flag in args:
+        if not flag.startswith("-") or flag in {"-", "--"}:
+            break
+        if flag == "--check-hash-based-pycs":
+            next(args, None)
+            continue
+        option = re.fullmatch(r"-([bBdEhiIOPqRsSuvVx]*)(?:([cmWX])(.*))?", flag, re.S)
+        if not option:
+            return "", False  # Do not assume an unknown option permits environment changes.
+        if "I" in option[1] or "E" in option[1]:
+            use_env = False
+        if option[2] == "m":
+            return option[3] or next(args, ""), use_env
+        if option[2] == "c":
+            break
+        if option[2] in {"W", "X"} and not option[3]:
+            next(args, None)
+    return "", use_env
+
+
 def _python_runner(argv: Sequence[str], *, require_env: bool = False) -> str:
     """Only direct runners or Python's module argument, never script arguments."""
-    if not argv:
+    entry = _python_entry(argv)
+    if not entry or (require_env and not entry[1]):
         return ""
-    tool = Path(argv[0]).name.casefold()
-    if re.fullmatch(r"python[0-9.]*", tool):
-        args = argv[1:]
-        while args:
-            flag = args[0]
-            if require_env and re.match(r"-[BEIOPsSu]*[EI]", flag):
-                return ""  # Python isolated/ignore-environment mode must stay intact.
-            if module := re.fullmatch(r"-[BEIOPsSu]*m(.*)", flag):
-                tool = module[1] or (args[1] if len(args) > 1 else "")
-                break
-            if flag in {"-W", "-X"}:
-                args = args[2:]
-            elif re.fullmatch(r"-(?:[BEIOPsSu]+|[WX].+)", flag):
-                args = args[1:]
-            else:
-                return ""
+    tool = entry[0]
     if tool in {"pytest", "py.test"}:
         return "pytest"
     return "unittest" if tool == "unittest" else ""
@@ -639,10 +675,26 @@ def _passes(runner: str, output: str) -> int:
     return native_counts(runner, output)[0]
 
 
-def _summary_runner(argv: Sequence[str]) -> str:
+def _summary_runner(argv: Sequence[str], place: Path | None = None) -> str:
+    if place and argv and Path(argv[0]).name in {"npm", "pnpm", "yarn"}:
+        # Keep the package manager and its hooks. Inspect only the committed
+        # test script for the direct Node runner, without evaluating it.
+        args = argv[1:]
+        if len(args) >= 2 and args[0] in {"--prefix", "--dir", "--cwd"}:
+            if not re.fullmatch(r"[\w-]+", args[1]) or (place / args[1]).is_symlink():
+                return ""
+            place, args = place / args[1], args[2:]
+        manifest = place / "package.json"
+        if args and args[0] == "test" and not manifest.is_symlink() and manifest.is_file():
+            try:
+                script = json.loads(manifest.read_text(encoding="utf-8"))["scripts"]["test"]
+                if isinstance(script, str) and _summary_runner(shlex.split(script)) == "node":
+                    return "node"
+            except (OSError, ValueError, KeyError, TypeError):
+                pass  # A malformed manifest is diagnosed by the approved command.
     if argv and Path(argv[0]).name == "node":
-        args = iter(argv[1:])
-        for arg in args:
+        flags = iter(argv[1:])
+        for arg in flags:
             if arg == "--test":
                 return "node"
             if arg in {
@@ -662,15 +714,20 @@ def _summary_runner(argv: Sequence[str]) -> str:
                 "--env-file",
                 "--env-file-if-exists",
             }:
-                next(args, None)
+                next(flags, None)
             elif not arg.startswith("--") or arg == "--":
                 break  # A script's arguments do not select the Node test runner.
     return _python_runner(argv)
 
 
 def has_test_evidence(argv: Sequence[str], event: dict[str, Any]) -> bool:
+    if event.get("evidence_lost") or event.get("repair_blocked"):
+        return False
     count = event.get("passed_tests")
-    return not _summary_runner(argv) or (type(count) is int and count > 0)
+    # A package script's manifest lives in the disposable verification tree.
+    # Its recorded native summary still needs a real pass during replay.
+    counted = "excluded_tests" in event or bool(_summary_runner(argv))
+    return not counted or (type(count) is int and count > 0)
 
 
 @contextlib.contextmanager
@@ -702,25 +759,52 @@ class BuildCheck(CheckResult):
 
 
 def _python_sources(check: CheckSpec, repo: Path, place: Path, env: dict[str, str]) -> str:
-    """Use the verified src layout. An editable .venv can still name the original src.
+    """Resolve imports from the checked tree, including scripts run in a subdirectory.
 
-    Prefer the clean tree ahead of site-packages. Deny reads of the original sources
-    too, including modules removed or renamed on the candidate. When checking Stage
-    itself its trusted socket plugin must remain readable.
+    Editable installs can still name the original source root via a .pth file.
+    Precedence alone is insufficient when a candidate deletes or renames a module.
     """
-    source = place.resolve() / "src"
-    if _python_runner(check.argv, require_env=True) and source.is_dir():
-        if source.is_symlink() or os.pathsep in str(source):
-            raise ArenaError("Cannot safely put this project's src directory on the test path.")
-        env["PYTHONPATH"] = str(source)
-    original = (repo / "src").resolve()
-    if original == source or not original.is_dir():
+    entry = _python_entry(check.argv)
+    if not entry:
         return ""
-    plugin = Path(__file__).resolve().with_name("_check")
-    return (
-        f"(deny file-read-data (require-all (subpath {json.dumps(str(original))})"
-        f" (require-not (subpath {json.dumps(str(plugin))}))))"
+    project, candidate = repo.resolve(), place.resolve()
+    source = candidate / "src"
+    if entry[1]:
+        if not source.is_dir():
+            source = candidate
+        if source.is_symlink() or os.pathsep in str(source):
+            raise ArenaError("Cannot safely put this project's sources on the test path.")
+        env["PYTHONPATH"] = str(source)
+    if project == candidate:
+        return ""
+    # Keep the project interpreter, worktree metadata and trusted socket plugin
+    # readable. The disposable checkout and scratch can also be under the project.
+    keep = [
+        project / ".venv",
+        project / ".git",
+        Path(__file__).resolve().with_name("_check"),
+        candidate,
+    ]
+    if env.get("TMPDIR"):
+        keep.append(Path(env["TMPDIR"]).resolve())
+    exceptions = "".join(
+        f"(require-not (subpath {json.dumps(str(path))}))"
+        for path in keep
+        if path.is_relative_to(project)
     )
+    return f"(deny file-read-data (require-all (subpath {json.dumps(str(project))}){exceptions}))"
+
+
+def _pytest_boundary(place: Path) -> str:
+    """Pytest searches ancestors, including a host project containing the run folder."""
+    # Make only those external discovery files absent. EPERM would abort discovery.
+    # Keep every tracked setting, command option and conftest inside the checkout.
+    files = "".join(
+        f"(literal {json.dumps(str(parent / name))})"
+        for parent in place.resolve().parents
+        for name in (*PYTEST_FILES, "setup.py", "conftest.py")
+    )
+    return f"(deny file-read* file-test-existence (with errno ENOENT) {files})"
 
 
 def _observe(
@@ -741,15 +825,18 @@ def _observe(
     try:
         with contextlib.ExitStack() as stack:
             place = stack.enter_context(verification_tree(worktree, revision))
+            summary = _summary_runner(check.argv, place)
             scratch = stack.enter_context(
                 _check_scratch(worktree, "baseline" if baseline else tool)
             )
             env = sanitized_environment(CHECK_ENV, {"TMPDIR": str(scratch)})
-            source_rule = _python_sources(check, repo or worktree, place, env) if tool else ""
+            source_rule = _python_sources(check, repo or worktree, place, env)
             fds: tuple[int, ...] = ()
             if sandbox:
                 if not Path(SANDBOX_EXEC).is_file():
                     raise ArenaError("The macOS check sandbox is unavailable.")
+                if tool == "pytest":
+                    source_rule += _pytest_boundary(place)
                 argv = [
                     SANDBOX_EXEC,
                     "-p",
@@ -770,7 +857,7 @@ def _observe(
     except (ArenaError, OSError) as exc:
         return Observation("FAIL", f"{type(exc).__name__}: {exc}", "", blocked="check setup failed")
     output = (done.stdout + ("\n" + done.stderr if done.stderr.strip() else "")).strip()
-    passed, blocked, excluded = 0, "", None
+    passed, blocked, excluded, failed = 0, "", None, 0
     status = "PASS" if done.ok else "FAIL"
     last = output.splitlines()[-1][:300] if output else ""
     detail = last if done.ok else f"exit {done.exit_code}: {last}"
@@ -785,7 +872,7 @@ def _observe(
         output,
     ):
         blocked = "test command missing or not executable"
-    elif done.ok and (summary := _summary_runner(check.argv)):
+    elif done.ok and summary:
         passed, excluded = native_counts(
             summary, done.stderr if summary == "unittest" else done.stdout
         )
@@ -796,6 +883,10 @@ def _observe(
         blocked = "check invocation or test discovery failed"
     elif not done.ok and (not tool or not sandbox):
         blocked = environment_issue(output)
+    if status == "FAIL" and not blocked and summary and done.exit_code == 1:
+        counts = native_totals(summary, done.stderr if summary == "unittest" else done.stdout)
+        if counts and counts.failed:
+            passed, excluded, failed = counts.passed, counts.excluded, counts.failed
     return Observation(
         status,
         detail,
@@ -805,6 +896,7 @@ def _observe(
         broker.connections if broker and broker.ready else None,
         done.stdout_truncated or done.stderr_truncated,
         excluded,
+        failed,
     )
 
 
@@ -1410,9 +1502,10 @@ def run_build(
                 ],
             )
     finally:
-        # The branches keep the work; the worktree directories are only scaffolding.
-        for _, worktree, _ in attempts:
-            git(repo, "worktree", "remove", "--force", str(worktree), check=False)
+        # Do not discard a checkout a writer may still own after failed cleanup.
+        if not runner.active_count():
+            for _, worktree, _ in attempts:
+                git(repo, "worktree", "remove", "--force", str(worktree), check=False)
     return result
 
 

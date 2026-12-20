@@ -14,6 +14,7 @@ from agent_arena.verification import (
     compare,
     environment_issue,
     native_counts,
+    native_totals,
     snapshot,
 )
 
@@ -216,6 +217,42 @@ def test_unsupported_or_incomplete_summary_does_not_establish_exclusions() -> No
     assert native_counts("wrapper", "1 passed, 2 skipped in 0.01s") == (0, None)
     assert native_counts("pytest", "1 passed, 2 skipped") == (0, None)
     assert native_counts("unittest", "Ran 2 tests in 0.1s\nOK (expected failures=1)") == (1, 0)
+
+
+@pytest.mark.parametrize(
+    ("tool", "summary"),
+    [
+        ("unittest", "Ran 4 tests in 0.1s\nFAILED (failures=1, errors=1, skipped=1)"),
+        ("pytest", "1 failed, 1 passed, 1 skipped, 1 error in 0.1s"),
+        (
+            "node",
+            "# tests 4\n# suites 0\n# pass 1\n# fail 2\n# cancelled 0\n"
+            "# skipped 1\n# todo 0\n# duration_ms 4",
+        ),
+    ],
+)
+def test_red_summary_contributes_only_baseline_counts(tool: str, summary: str) -> None:
+    counts = native_totals(tool, summary)
+    assert counts and (counts.passed, counts.failed, counts.excluded) == (1, 2, 1)
+    assert native_counts(tool, summary) == (0, None)
+    baseline = Observation("FAIL", summary, summary, 1, excluded=1, failed=2)
+    for passes, excluded, lost in ((1, 3, True), (2, 2, True), (3, 1, False), (3, 2, False)):
+        after = Observation("PASS", "", "", passes, excluded=excluded)
+        result = compare(tool, after, "base", snapshot(tool, baseline))
+        assert bool(result.get("evidence_lost")) is lost
+
+
+def test_all_chained_node_summaries_need_passes() -> None:
+    report = (
+        "# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n"
+        "# skipped 0\n# todo 0\n# duration_ms 4\n"
+    )
+    empty = report.replace("pass 1", "pass 0").replace("skipped 0", "skipped 1")
+    assert native_counts("node", report + report) == (2, 0)
+    assert native_counts("node", report + empty) == (0, None)
+    cancelled = report.replace("pass 1", "pass 0").replace("cancelled 0", "cancelled 1")
+    assert native_counts("node", report + cancelled + report) == (0, None)
+    assert native_counts("node", report + empty.split("# todo")[0] + report) == (0, None)
 
 
 def green(tool: str, summary: str) -> Observation:

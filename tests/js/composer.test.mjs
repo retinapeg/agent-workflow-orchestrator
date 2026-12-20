@@ -43,6 +43,16 @@ test("build a draft from scratch with a conditional return, then rename both end
   assert.equal(delivery.id, "deliver");
 });
 
+test("grouped gate routes distinguish the next suite from the repair decision", () => {
+  const spec = engineer();
+  addStep(spec, "check", "", "tests");
+  spec.check_all = true;
+  const nodes = composerGraph(spec).columns.flat();
+  const routes = (id) => nodes.find((n) => n.id === "step:" + id).routes.map((r) => r.text);
+  assert.deepEqual(routes("tests"), ["Next test → check", "After checks, fail → build · max 3"]);
+  assert.deepEqual(routes("check"), ["All pass → review"]);
+});
+
 test("insert a gate without changing the template's failure loops, remove it without guessing a bypass", () => {
   const spec = engineer();
   const before = spec.edges.filter((edge) => edge.max).map((edge) => ({ ...edge }));

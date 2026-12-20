@@ -83,6 +83,47 @@ def events(result: dict[str, Any]) -> list[dict[str, Any]]:
     return list(read_events(Path(result["run_dir"]) / "events.jsonl"))
 
 
+def lose_writer_probe(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Let the real child exit, then simulate losing its last group probe."""
+    original = checks.ProcessRunner._stop_owned_group
+    owned: list[int] = []
+
+    def unconfirmed(runner: checks.ProcessRunner, process: Any, state: Any) -> str | None:
+        result = original(runner, process, state)
+        if "workspace-write" in process.args:
+            owned.append(process.pid)
+            raise PermissionError("cannot confirm cleanup")
+        return result
+
+    monkeypatch.setattr(checks.ProcessRunner, "_stop_owned_group", unconfirmed)
+    return owned
+
+
+def test_build_retains_the_checkout_after_losing_the_writer_probe(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_ON_SECOND_TRY)
+    owned = lose_writer_probe(monkeypatch)
+    root = tmp_path / "runs"
+    code = cli.main(
+        [
+            "build",
+            "Write the right answer.",
+            "--repo",
+            str(repo),
+            "--check",
+            f"answer={CHECK}",
+            "--out",
+            str(root),
+            "--json",
+        ]
+    )
+    assert code == 2 and "unconfirmed" in capsys.readouterr().err
+    assert len(owned) == 1
+    assert [f.read_text() for f in root.glob("*/work/answer.txt")] == ["wrong"]
+    assert not (repo / "answer.txt").exists()
+
+
 def test_failing_check_goes_back_to_the_agent_until_it_passes(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:

@@ -158,6 +158,12 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
   const spec = request?.spec || draft.flow?.spec;
   const ask = request?.mode === "ask";
   const builds = request?.mode === "build" || spec?.nodes.some((n) => n.kind === "build");
+  const builder = spec?.nodes.find((node) => node.kind === "build");
+  const writers = builder?.models?.length ? builder.models : split(builder?.model || request?.agent);
+  const reviewers = spec ? spec.nodes.filter((n) => n.kind === "review").map((n) => n.model)
+    : split(request?.review);
+  const lacksReview = builds && !reviewers.some((r) => r &&
+    writers.some((w) => w.split(":")[0] !== r.split(":")[0]));
   const diagnostic = checksOnly(spec);
   const needsRepo = builds || diagnostic;
   const title = ask ? request.continue ? "Continue this conversation" : "Read-only question"
@@ -201,6 +207,7 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
   return `<article class="chat-plan">
     ${stageLabel(title)}
     ${note ? `<p>${esc(note)}</p>` : ""}
+    ${lacksReview ? '<p class="chat-warning">You can inspect the changes. Acceptance requires a review from a different provider.</p>' : ""}
     ${python ? '<p class="chat-warning">Workers may run Python.</p>' : ""}
     ${spec?.sandbox_checks === false && commands.length ? '<p class="chat-warning">These commands will run outside the sandbox.</p>' : ""}
     ${draft.turns?.length > 1 || (draft.turns?.length && draft.turns[0].text !== draft.text) ? `<details class="chat-request"><summary>Request to approve</summary><pre>${esc(draft.text)}</pre></details>` : ""}
@@ -209,6 +216,7 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
     ${rows.length ? `<dl class="chat-roles">${rows.map(([role, who]) => `<div><dt>${esc(role)}</dt><dd>${who}</dd></div>`).join("")}</dl>` : ""}
     ${commandEditor ? `<div class="chat-section"><strong>Checks</strong>${source && source !== "none" ? `<small>${esc(source)}</small>` : ""}
       <button class="chat-link" data-do="edit-checks">${needCommand || !checks ? "Add command" : "Edit"}</button></div>${checks}` : ""}
+    ${spec?.check_all ? '<p class="chat-meta">All suites run on the same commit before a repair decision.</p>' : ""}
     ${protect.length ? `<p class="chat-meta">Protected · ${esc(Array.isArray(protect) ? protect.join(", ") : protect)}</p>` : ""}
     ${caps ? `<div class="chat-section"><strong>Limits</strong>${limitsButton}</div><p>${esc(caps)}</p>` : ""}
     ${extra ? `<p class="chat-meta">${esc(extra)}</p>` : ""}

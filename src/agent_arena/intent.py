@@ -20,7 +20,6 @@ from .build import destination
 from .errors import ArenaError
 from .history import History
 from .runs import EVENTS_FILE
-from .swarm import parse_check
 from .workflow import GATES, Node
 
 _STOPWORDS = frozenset(
@@ -1319,14 +1318,9 @@ def draft_to_flow_spec(draft: dict[str, Any], models: list[str]) -> dict[str, An
             edges.append({"from": "plan", "to": "build"})
         prev = "build"
         check_ids: list[str] = []
-        for idx, line in enumerate(raw_checks):
-            cname, _, cmd = line.partition("=")
-            cid = (
-                re.sub(r"[^a-z0-9_-]+", "-", cname.strip().lower()).strip("-") or f"tests-{idx + 1}"
-            )
-            if not cid[0].isalpha():
-                cid = f"check-{cid}"
-            nodes.append({"id": cid, "kind": "check", "command": cmd.strip() or line})
+        for step in workflows.check_nodes(raw_checks):
+            cid = step["id"]
+            nodes.append(step)
             edges.append(
                 {"from": prev, "to": cid, **({"when": "pass"} if prev in check_ids else {})}
             )
@@ -1350,6 +1344,7 @@ def draft_to_flow_spec(draft: dict[str, Any], models: list[str]) -> dict[str, An
         return {
             "name": "Engineering",
             "task": text,
+            **({"check_all": True} if len(check_ids) > 1 else {}),
             **({"repo": repo} if repo else {}),
             **({"protect": protect} if protect else {}),
             "nodes": nodes,
@@ -1721,26 +1716,6 @@ def _modify_workflow(
 # --------------------------------------------------------------------------- 4. Engineering
 
 
-def _check_nodes(checks: list[str]) -> list[dict[str, str]]:
-    """Give every approved command a stable, unique workflow step."""
-    used = {"plan", "build", "merge", "review", "deliver", "run", "all", "trunk", "m"}
-    nodes = []
-    for line in checks:
-        parsed = parse_check(line)
-        name = re.sub(r"[^a-z0-9_-]+", "-", parsed.name.lower()).strip("-") or "tests"
-        if not name[0].isalpha() or re.fullmatch(r"b[0-9]+", name):
-            name = f"check-{name}"
-        step = name[:32]
-        number = 2
-        while step in used:
-            suffix = f"-{number}"
-            step = name[: 32 - len(suffix)] + suffix
-            number += 1
-        used.add(step)
-        nodes.append({"id": step, "kind": "check", "command": line.partition("=")[2].strip()})
-    return nodes
-
-
 def _checks_proposal(root: Path, text: str, repo: str, settings: dict[str, Any]) -> dict[str, Any]:
     """Use ordinary revision-bound workflows for diagnostics, without a writer."""
     from . import recipe
@@ -1755,15 +1730,16 @@ def _checks_proposal(root: Path, text: str, repo: str, settings: dict[str, Any])
         settings = {**settings, "checks": _plan_checks(existing)}
         minutes = _as_dict(existing.get("limits")).get("minutes", minutes)
     checks, source = recipe._checks_for(root, top, settings) if top else ([], "none")
-    if (
-        checks
-        and re.search(r"\bpytest\b", text, re.I)
-        and not any(re.search(r"\bpytest\b", line.partition("=")[2]) for line in checks)
-    ):
-        raise controls.Clarify(
-            "The configured checks do not include pytest. Run all project checks instead?"
-        )
-    nodes = _check_nodes(checks) or [{"id": "tests", "kind": "check", "command": ""}]
+    if checks and re.search(r"\bpytest\b", text, re.I):
+        command = checks[0].partition("=")[2]
+        quiet = bool(re.search(r"\bpytest\s+-q\b", text, re.I))
+        if len(checks) != 1 or not re.search(
+            r"(?:^|[\s/])pytest" + (r"\s+-q" if quiet else r"(?:\s+-q)?") + "$", command
+        ):
+            raise controls.Clarify(
+                "The configured checks differ from this pytest request. Run all project checks?"
+            )
+    nodes = workflows.check_nodes(checks) or [{"id": "tests", "kind": "check", "command": ""}]
     spec: dict[str, Any] = {
         "name": "Project checks",
         "task": text,
@@ -1957,7 +1933,7 @@ def _engineering_proposal(
     # Integrated whole-project test gate(s).
     check_ids: list[str] = []
     # Missing commands become empty, unlaunchable fields after graph validation below.
-    for step in _check_nodes(checks or ["tests=true"]):
+    for step in workflows.check_nodes(checks or ["tests=true"]):
         cid = step["id"]
         nodes.append(step)
         edges.append({"from": prev, "to": cid, **({"when": "pass"} if prev in check_ids else {})})
@@ -2368,6 +2344,7 @@ def _failure_plan(
             models,
             settings={"checks": lines},
         )
+        plan["checks"]["source"] = "from the failed checks"
         note = "The tests ran without agents. This new task can edit code and use model calls."
     else:
         raise controls.Clarify(unavailable)

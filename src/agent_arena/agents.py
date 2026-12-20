@@ -35,7 +35,7 @@ from typing import Any, Literal
 from .errors import ArenaError
 from .events import EventLog
 from .pricing import PriceTable, price_calls
-from .process import ProcessRunner, sanitized_environment
+from .process import ProcessRunner, ProcessTerminationError, sanitized_environment
 from .replies import unique_fields
 from .streams import parse_claude_stream, parse_codex_stream
 
@@ -202,6 +202,11 @@ def run_agent(
         try:
             handler = _HANDLERS[spec.provider]
             outcome = handler(spec, log, runner or ProcessRunner(), client, stop)
+        except ProcessTerminationError:
+            # A possibly active writer is an ownership failure. Never retry it
+            # as a provider error or turn it into a successful stop.
+            log.emit(spec.agent_id, "error", message="Could not confirm agent shutdown.")
+            raise
         except Exception as exc:  # noqa: BLE001 - one agent's failure must not take down a swarm
             outcome = _Outcome(error=f"{type(exc).__name__}: {exc}")
         if stop.is_set():

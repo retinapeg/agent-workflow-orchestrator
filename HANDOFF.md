@@ -37,9 +37,10 @@ PR merge action. Ordinary folders support read-only questions.
 ## Verification and recovery
 
 On macOS, approved checks run on the base before dispatch. Direct pytest uses private
-temporary storage and bounded loopback TCP with external networking denied. Keep checks
-self-contained. Commit fixtures, wrappers and custom tests at the base and include them
-in `protect`. A shared failure still blocks acceptance. Review the complete diff.
+temporary storage and bounded loopback TCP with external networking denied. It ignores
+configuration above the checkout. Commit fixtures, wrappers and custom tests at the
+base and include them in `protect`. A shared failure still blocks acceptance. Review
+the complete diff.
 New grouped engineering plans evaluate the series before taking a repair edge.
 Environment or baseline blockers take precedence. A failed or empty writer cannot
 win a race or start a review. Preserve the isolated branch for inspection.
@@ -56,9 +57,12 @@ review-only marker when discovering tests. Treat the run folder and local Git
 configuration as trusted. Avoid other writers while applying a result.
 
 For diagnostics use `team flow --resume RUN --verify-only` on macOS. It compares clean
-copies without dispatch or acceptance. Preserve the original checkpoint. Ordinary
+copies without dispatch or acceptance and preserves the checkpoint. It replays the whole
+group if all commands are direct pytest or unittest. Missing baseline evidence cannot pass. Ordinary
 Resume can spend remaining calls. Unknown charges block dollar-limited runs. Pause lets
 active steps finish. A held queue resumes separately. Stop cancels active work.
+If worker shutdown is unconfirmed, check the process ledger and preserve the worktree
+before manual recovery. The supervisor checks for strays without replacing that worker.
 
 **Reproduce the offline engineering run.** From this checkout run
 `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/engineering.py`. Add
@@ -75,18 +79,26 @@ Run `env -u TEAM_LIVE .venv/bin/team eval offline --tasks 6 --repeats 2 --max-ca
 for the scripted comparison. Follow [the protocol](docs/EVALS.md) for explicit billing,
 preflight and one-use approval. Keep live results separate. Gemini has no runtime.
 
-**Engineering checkpoint (20 December 2026).** Python passed 809 with 20 live skips,
-and both Node commands passed 73. Chrome exercised both test-only outcomes, the local
-failure preview and approval after a branch switch. Workflow, restart and supervised
-replacement exercises passed offline. Follow up on grouped verification-only recovery,
-editable installs in smoke scripts and native Node evidence through npm. No live dispatch.
+**Engineering checkpoint (20 December 2026).** Ruff and mypy passed. Python passed
+855 with 20 live skips. Both Node commands passed the same 77 tests. Chrome replayed
+the startup and merge requests in a disposable Git project. A diagnostic found 23
+failures and 211 passes. After separate approval the candidate and accepted branch
+passed 234 Python cases including HTTP on loopback, plus one Node test. A separate
+scripted reviewer compared 800 years and checked scope. No live dispatch.
+
+The complete suite exposed a race during Stop. Both cancellation orders now pass.
+Tests also cover lost shutdown confirmation, stale defaults and grouped diagnostic
+replay. The workflow, conversation, forced restart and Evals exercises passed.
+Earlier Chrome timeouts passed on rerun with unchanged deadlines. A short supervised
+run reused the committed build after interruption and completed both gates.
+Real provider reliability and cost still need a separately authorised task.
+
+## Historical evidence
 
 **Cleanup verification (20 December 2026).** Ruff and mypy passed, Python passed 697
 with 20 live skips, and both Node commands passed 71. Workflow, recovery, conversation
 and Evals exercises passed with stand-ins. The first Chrome run timed out after Resume.
 The unchanged timeout passed on rerun. Native window and live providers were untested.
-
-## Historical evidence
 
 **Consolidation.** The integration base is `7d67be53`. The interrupted Stage work was
 superseded. The former control ledger, mobile interface, ring experiments and autonomous

@@ -60,7 +60,11 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   commands, then approve. Each runs in a fresh sandbox on that commit, even if an earlier
   suite fails. There are no model calls or file edits in your checkout. **Preview a fix**
   opens a separate engineering proposal for ordinary failures. It needs a new approval.
-  Resolve environment problems before trying a repair.
+  Resolve environment problems before trying a repair. If Stage cannot infer commands
+  for every detected suite, use **Add command** and enter one `name=command` per line.
+  A new suite can invalidate a saved default. Stage adds compatible commands to the
+  preview or asks you to confirm the full set if they conflict. Check custom wrappers
+  and monorepos explicitly. Discovery cannot infer every layout.
 - **Refine the plan.** Send a follow-up to add requirements. Use **Edit request** to
   replace the request and **Cancel edit** to leave it as it was. Check the full text
   under **Request to approve**. Ask “What are the limits?” for a local answer. If the
@@ -70,6 +74,8 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   reviews. Steering notes reach the next eligible agent step. **Pause** finishes active
   workflow steps and saves a checkpoint. **Stop** cancels active work. **Resume** is
   available on eligible workflow checkpoints. A paused queued run also holds the queue.
+  If shutdown cannot be confirmed, inspect the retained checkout before resuming.
+  Overnight supervision will not automatically replace that writer.
 - **Review the result.** Open **View changes** and **Summary**. **Accept changes**
   applies the verified commit to the clean original local branch. Ask about a completed
   check to open its exact failure output without calling a model. A failed review
@@ -163,9 +169,12 @@ the Stage APIs offline. The [reproduction guide](HANDOFF.md) covers the forced w
 interruption and how to retain the disposable project. On your own project, commit
 the original tests before launch. Add custom harnesses and fixtures to `protect`.
 Leave the standard summary enabled for direct pytest, unittest and Node test commands.
-At least one test must pass. If fewer pass and more are skipped or deselected than on
-a passing baseline, verification stops for investigation. Builders must leave assistant
-instructions and configuration unchanged.
+At least one test must pass. Stage also reads Node's standard summaries through
+direct `node --test` package scripts. If a green result runs fewer tests than the
+baseline and skips or deselects more, verification stops. This includes tests that
+previously failed. Counts alone cannot establish that each case ran or that a custom
+wrapper did the right work. Keep the independent review and inspect the diff.
+Builders must leave assistant instructions and configuration unchanged.
 
 ## Workflows
 
@@ -214,6 +223,11 @@ on clean copies of the original commit. Use repeatable commands. This adds a tes
 and counts against the workflow time limit. The baseline is recorded separately and
 never satisfies a candidate gate. Without the macOS sandbox, the harness reports that
 the isolated baseline is unavailable and does not duplicate unsandboxed commands.
+Direct Python checks use sources in the verified checkout, including flat and
+`src` layouts. The sandbox blocks fallback to the original project sources through
+editable installs. The original `.venv` can still supply installed dependencies.
+Keep pytest configuration and fixtures inside the project. Direct sandboxed pytest
+ignores parent configuration and hooks that could silently filter the suite.
 
 Known setup, permission and resource problems stop work for diagnosis. For direct pytest
 and unittest, complete summaries distinguish failures on both revisions from new failures
@@ -225,12 +239,13 @@ the required results on the same candidate before deciding on repair. A blocked 
 prevents an automatic repair even when another suite reveals a regression. Inspect both.
 An empty change or a failed writer cannot advance to paid review or acceptance.
 
-Use `--verify-only` to diagnose a failed workflow with one candidate stopped at a direct
-sandboxed Python test. It checks the saved command, original project and candidate,
-then tests both commits in a disposable local clone. The test command must still be
-trusted. The run, spending ledger and approvals stay unchanged. Ordinary **Resume**
-reruns the required gate and can dispatch the remaining agents. A call limit is the
-total for the run, including calls already made.
+Use `team flow --resume RUN --verify-only` on macOS for one candidate stopped at
+a sandboxed pytest or unittest gate. For a grouped plan, every command must be a
+supported direct runner. Stage validates the saved commands, journal, limits and
+Git refs before testing both commits in a disposable local clone. A missing baseline
+cannot produce a passing comparison. Only replay commands you trust. The run,
+spending ledger and approvals stay unchanged. Ordinary **Resume** reruns the required
+checks and may dispatch agents within the remaining limits.
 
 A swarm step with `"layers": [1, 2, 4]` has one lead, two sub-leads and four leaves under
 `"protocol": "divide"` (the default). With `"protocol": "independent"`, researchers answer the

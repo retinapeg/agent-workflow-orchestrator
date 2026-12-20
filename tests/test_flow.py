@@ -25,7 +25,7 @@ from agent_arena.events import read_events
 from agent_arena.history import History
 from agent_arena.runs import post, request_pause, request_stop
 
-from .test_build import install_scope_reviewer
+from .test_build import install_scope_reviewer, lose_writer_probe
 
 PY = sys.executable
 FAKE_CODEX = '''#!{python}
@@ -521,6 +521,29 @@ def build_spec(repo: Path, **build: Any) -> dict[str, Any]:
             {"from": "review", "to": "build", "when": "refused", "max": 2},
         ],
     }
+
+
+def test_unconfirmed_writer_shutdown_preserves_ledger_and_checkout(
+    tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_arena.process import ProcessTerminationError
+
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+    owned = lose_writer_probe(monkeypatch)
+    folder = tmp_path / "run"
+    folder.mkdir()
+    base = sh(repo, "rev-parse", "HEAD").strip()
+    with pytest.raises(ProcessTerminationError, match="unconfirmed"):
+        flow.execute(flow.validate(build_spec(repo)), folder, repo=repo, base=base)
+    assert len(owned) == 1
+    ledger = folder / flow.CHILDREN_FILE
+    assert list(json.loads(ledger.read_text())) == [str(owned[0])]
+    assert (folder / "b1/work/answer.txt").read_text() == "right"
+    assert not (repo / "answer.txt").exists()
+    assert not any(e["kind"] == "run_finished" for e in read_events(folder / "events.jsonl"))
+    # A new owner must resolve this record before its first dispatch.
+    flow.Ledger(ledger).stop_strays()
+    assert json.loads(ledger.read_text()) == {}
 
 
 def reviewed_spec(repo: Path, tmp_path: Path) -> dict[str, Any]:
@@ -1243,6 +1266,7 @@ def test_the_tools_own_workflows_name_parts_and_each_part_goes_to_a_model_that_i
     spec = named["parallel"]["spec"]
     checks = ["tests=python3 -m pytest -q", "Lint it=ruff check ."]
     made = flow.validate({**workflows.fill(spec, both, checks), "task": "t", "repo": "."})
+    assert made.check_group == ("tests", "lint-it")
     assert [node.id for node in made.nodes.values()] == [
         "plan",
         "build",
@@ -2040,11 +2064,15 @@ def test_blocked_test_does_not_spend_a_repair_and_resume_keeps_candidate(
 ) -> None:
     """An external fixture becomes available after a failure. No agent changes its tests."""
     ready = tmp_path / "fixture-ready"
+    unavailable = tmp_path / "missing-baseline"
     ready.touch()
     (repo / "pytest.ini").write_text("[pytest]\n")
     (repo / "tests/test_it.py").write_text(
         "from pathlib import Path\n"
         "def test_access():\n"
+        f"    if Path({str(unavailable)!r}).exists() and not Path('answer.txt').exists():\n"
+        "        import pytest\n"
+        "        pytest.skip('missing baseline fixture')\n"
         f"    if not Path({str(ready)!r}).exists():\n"
         "        raise PermissionError(1, 'Operation not permitted')\n"
     )
@@ -2104,6 +2132,11 @@ def test_blocked_test_does_not_spend_a_repair_and_resume_keeps_candidate(
             assert evidence["diagnostic_only"] and evidence["sandboxed"]
             assert evidence["status"] == evidence["baseline"]["status"] == "PASS"
             assert evidence["passed_tests"] == 1
+            unavailable.touch()
+            assert cli.main(command) == 1
+            evidence = json.loads(capsys.readouterr().out)
+            assert evidence["status"] == evidence["baseline"]["status"] == "UNKNOWN"
+            unavailable.unlink()
             sh(repo, "update-ref", f"refs/heads/{branch}", base, tip)
             assert cli.main(command) == 2
             assert "moved" in capsys.readouterr().err
@@ -2485,6 +2518,8 @@ else:
         assert len(checked) == 2 and result["gates"]["review"] == "not run"
         original = next(e for e in checked if e["step"] == "second")
         assert original["repair_blocked"] and original["existing"]
+        summary = History(tmp_path / "runs").runs()[0]
+        assert bool(summary.get("baseline_failure")) == (case == "no_change")
         if case != "no_change":
             regression = next(e for e in checked if e["step"] == "app")
             assert regression["new"] and regression["baseline"]["status"] == "PASS"
@@ -2493,3 +2528,182 @@ else:
         code, resumed = resume(tmp_path, capsys, result["run_dir"])
         assert code == 1 and resumed["calls"] == 1 and not resumed["ok"]
         assert [e["step"] for e in events(resumed) if e["kind"] == "check"] == names * 2
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="sandboxed macOS verification")
+@pytest.mark.parametrize("mixed", [False, True])
+def test_verify_only_requires_and_rechecks_the_entire_approved_group(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, mixed: bool
+) -> None:
+    """The saved failure can precede a pass. No member may be dropped or substituted."""
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+    ready = [tmp_path / "ready-one", tmp_path / "ready-two"]
+    unavailable = tmp_path / "unavailable-on-baseline"
+    ready[1].touch()
+    for index, marker in enumerate(ready):
+        (repo / f"tests/test_{index}.py").write_text(
+            "from pathlib import Path\nimport pytest\n"
+            "def test_fixture():\n"
+            f"    if not Path('answer.txt').exists() and Path({str(unavailable)!r}).exists():\n"
+            "        pytest.skip('baseline fixture unavailable')\n"
+            f"    assert Path({str(marker)!r}).is_file()\n"
+        )
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "Two external fixtures")
+    checks = [f"suite{i}={PY} -m pytest -q tests/test_{i}.py" for i in range(2)]
+    if mixed:
+        checks[1] = "suite1=test -f README.md"
+    proposal = intent.resolve(
+        tmp_path / "runs",
+        {
+            "conversational": True,
+            "models": ["codex:fixture", "claude:fixture"],
+            "draft": {"repo": str(repo), "checks": checks},
+            "text": "Fix the answer in answer.txt. Allow one repair and zero retries.",
+        },
+    )
+    code, result = go(tmp_path, capsys, proposal["spec"])
+    assert code == 1 and result["calls"] == 1
+    folder = Path(result["run_dir"])
+    history = folder / "events.jsonl"
+    checkpoint = folder / flow.STATE_FILE
+    journal, frozen = history.read_bytes(), checkpoint.read_bytes()
+    walker = json.loads(frozen)["walkers"]["b1"]
+    assert walker["cursor"] == "suite0" and walker["gates"] == {"suite0": "fail", "suite1": "pass"}
+    trees = sh(repo, "worktree", "list", "--porcelain")
+    command = ["flow", "--resume", str(folder), "--verify-only", "--json"]
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Unverified commands and agents must not run")
+
+    for attr in ("missing", "execute", "run_agent"):
+        monkeypatch.setattr(flow, attr, forbidden)
+    with monkeypatch.context() as patch:
+        patch.setattr(flow, "run_build_checks", forbidden)
+        if mixed:
+            assert cli.main(command) == 2
+            assert "pytest and unittest" in capsys.readouterr().err
+            assert history.read_bytes() == journal and checkpoint.read_bytes() == frozen
+            return
+        for changed in (
+            {"status": "FAIL"},
+            {"passed_tests": 0},
+            {"command": "python3 -m pytest -q"},
+            {"revision": "0" * 40},
+            {"visit": 2},
+            {"sandboxed": False},
+            {"kind": "note"},
+        ):
+            records = [json.loads(line) for line in journal.splitlines()]
+            sibling = next(e for e in records if e["kind"] == "check" and e["step"] == "suite1")
+            sibling.update(changed)
+            history.write_text("".join(json.dumps(event) + "\n" for event in records))
+            assert cli.main(command) == 2
+            assert "evidence" in capsys.readouterr().err
+        history.write_bytes(journal)
+
+    for expected in (["FAIL", "PASS"], ["PASS", "FAIL"], ["PASS", "PASS"]):
+        for status, marker in zip(expected, ready, strict=True):
+            if status == "PASS":
+                marker.touch()
+            else:
+                marker.unlink(missing_ok=True)
+        assert cli.main(command) == int("FAIL" in expected)
+        evidence = json.loads(capsys.readouterr().out)
+        assert evidence["agent_calls"] == 0 and evidence["diagnostic_only"]
+        assert evidence["revision"] == walker["tip"]
+        assert evidence["status"] == ("FAIL" if "FAIL" in expected else "PASS")
+        assert [item["name"] for item in evidence["checks"]] == ["suite0", "suite1"]
+        assert [item["status"] for item in evidence["checks"]] == expected
+        assert [item["baseline"]["status"] for item in evidence["checks"]] == expected
+        assert history.read_bytes() == journal and checkpoint.read_bytes() == frozen
+        assert sh(repo, "worktree", "list", "--porcelain") == trees
+        with pytest.raises(ArenaError):
+            delivery.recorded(folder)
+
+    unavailable.touch()
+    assert cli.main(command) == 1
+    evidence = json.loads(capsys.readouterr().out)
+    assert evidence["status"] == "UNKNOWN"
+    assert all(item["baseline"]["status"] == "UNKNOWN" for item in evidence["checks"])
+    assert history.read_bytes() == journal and checkpoint.read_bytes() == frozen
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="sandboxed macOS verification")
+@pytest.mark.parametrize("cut", ["paused", "started", "checked", "finished"])
+def test_grouped_diagnostic_replays_a_resumed_visit_without_relaxing_evidence(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, cut: str
+) -> None:
+    """A new limit changes no approved command. Crashes can bracket the durable result."""
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+    (repo / "tests/test_later.py").write_text("def test_later(): assert False\n")
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "Existing failure")
+    spec = build_spec(repo)
+    spec["check_all"] = True
+    spec["nodes"][2]["command"] = f"{PY} -m pytest -q tests/test_it.py"
+    spec["nodes"].insert(
+        3, {"id": "later", "kind": "check", "command": f"{PY} -m pytest -q tests/test_later.py"}
+    )
+    spec["edges"][2]["from"] = "later"
+    spec["edges"].extend(
+        [
+            {"from": "tests", "to": "later", "when": "pass"},
+            {"from": "later", "to": "build", "when": "fail", "max": 3},
+        ]
+    )
+    folder = tmp_path / "runs" / "resume-checks"
+    folder.mkdir(parents=True)
+    base = sh(repo, "rev-parse", "HEAD").strip()
+
+    def interrupt(event: dict[str, Any]) -> None:
+        if cut == "paused" and event["kind"] == "step_finished" and event["step"] == "tests":
+            request_pause(folder)
+        if event.get("step") == "later" and (
+            (cut == "started" and event["kind"] == "step_started")
+            or (cut == "checked" and event["kind"] == "check")
+            or (cut == "finished" and event["kind"] == "step_finished")
+        ):
+            raise RuntimeError("interrupted check")
+
+    if cut == "paused":
+        held = flow.execute(flow.validate(spec), folder, repo=repo, base=base, listener=interrupt)
+        assert held["paused"]
+    else:
+        with pytest.raises(RuntimeError, match="interrupted check"):
+            flow.execute(flow.validate(spec), folder, repo=repo, base=base, listener=interrupt)
+    extra = ["--limit", "calls=9"] if cut == "paused" else []
+    code, result = resume(tmp_path, capsys, str(folder), *extra)
+    assert code == 1 and result["calls"] == 2
+    assert [e["step"] for e in events(result) if e["kind"] == "check"] == ["tests", "later"]
+    path = folder / "events.jsonl"
+    journal = path.read_bytes()
+    frozen = (folder / flow.STATE_FILE).read_bytes()
+    command = ["flow", "--resume", str(folder), "--verify-only", "--json"]
+    assert cli.main(command) == 1
+    checked = json.loads(capsys.readouterr().out)
+    assert [item["status"] for item in checked["checks"]] == ["PASS", "FAIL"]
+    assert checked["agent_calls"] == 0
+    assert path.read_bytes() == journal and (folder / flow.STATE_FILE).read_bytes() == frozen
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Inconsistent recovery evidence reached execution")
+
+    monkeypatch.setattr(flow, "run_build_checks", forbidden)
+    for change in ("limits", "actor", "prefix", "objective", "missing"):
+        records = [json.loads(line) for line in journal.splitlines()]
+        resumed = next(e for e in records if e["kind"] == "run_resumed")
+        if change == "limits":
+            resumed["limits"]["calls"] += 1
+        elif change == "actor":
+            resumed["agent"] = "builder"
+        elif change == "prefix":
+            next(e for e in records if e["kind"] == "check")["revision"] = "0" * 40
+        elif change == "objective":
+            records[0]["spec"]["task"] = "Unapproved"
+        else:
+            del resumed["limits"]
+        path.write_text("".join(json.dumps(event) + "\n" for event in records))
+        assert cli.main(command) == 2
+        assert "evidence" in capsys.readouterr().err
+    path.write_bytes(journal)

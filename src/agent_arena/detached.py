@@ -22,11 +22,13 @@ from . import flow
 from .awake import IdleSleepAssertion
 from .errors import ArenaError
 from .events import RUN, read_events
+from .process import ProcessTerminationError
 from .runs import DEFAULT_RUN_ROOT, EVENTS_FILE, new_run_dir, pause_requested, stop_requested
 from .workflow import validate
 
 RESTARTS = 2
 CRASH = 70  # distinct from every ordinary flow exit, including failed gates
+UNCONFIRMED = 71  # reap owned groups, but never redispatch the affected writer
 INTERRUPTS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
 
 
@@ -133,6 +135,9 @@ def supervise(folder: Path, argv: list[str], deadline: float) -> int:
                     except subprocess.TimeoutExpired:
                         child.kill()
                         code = child.wait()
+            if code == UNCONFIRMED:
+                _interrupted(folder, child.pid, deadline)
+                return 2
             if code >= 0 and code != CRASH:
                 return code
             if not _interrupted(folder, child.pid, deadline) or stopping or -code in INTERRUPTS:
@@ -186,6 +191,9 @@ def main(argv: list[str]) -> int:
         if deadline <= time.time():
             raise ArenaError("time limit reached. Raise the minutes limit to carry on")
         return supervise(folder or new_run_dir(root, "flow").resolve(), argv, deadline)
+    except ProcessTerminationError as exc:
+        print(f"team: error: {exc}", file=sys.stderr)
+        return UNCONFIRMED
     except (ArenaError, OSError, ValueError) as exc:
         print(f"team: error: {exc}", file=sys.stderr)
         return 2

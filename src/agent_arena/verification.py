@@ -17,55 +17,85 @@ class Observation:
     connections: int | None = None
     truncated: bool = False
     excluded: int | None = None
+    failed: int = 0
 
 
-def native_counts(runner: str, output: str) -> tuple[int, int | None]:
-    """Confirmed passes and explicit skips/deselections from direct runner summaries."""
+@dataclass(frozen=True)
+class TestTotals:
+    passed: int
+    excluded: int
+    failed: int
+
+
+def native_totals(runner: str, output: str) -> TestTotals | None:
+    """Read complete runner summaries, including a red baseline's executed tests."""
     text = re.sub(r"\x1b\[[0-9;]*m", "", output).strip()
     if runner == "node":
-        # The native spec and TAP reporters use the same totals.
+        # A package script may chain several Node invocations. Every suite
+        # must contribute a real execution. Do not let an empty one disappear.
         counts = re.findall(
             r"^(?:ℹ|#) tests (\d{1,9})\n(?:ℹ|#) suites \d+\n(?:ℹ|#) pass (\d{1,9})\n"
-            r"(?:ℹ|#) fail 0\n(?:ℹ|#) cancelled 0\n(?:ℹ|#) skipped (\d{1,9})\n"
-            r"(?:ℹ|#) todo \d+\n(?:ℹ|#) duration_ms [\d.]+$",
+            r"(?:ℹ|#) fail (\d{1,9})\n(?:ℹ|#) cancelled (\d{1,9})\n(?:ℹ|#) skipped (\d{1,9})\n"
+            r"(?:ℹ|#) todo (\d{1,9})\n(?:ℹ|#) duration_ms [\d.]+$",
             text,
             re.M,
         )
-        if len(counts) != 1:
-            return 0, None
-        total, passed, skipped = map(int, counts[0])
-        return (passed, skipped) if passed <= total else (0, None)
+        if not counts or len(counts) != len(re.findall(r"^(?:ℹ|#) tests \d+$", text, re.M)):
+            return None
+        passed = skipped = failed = 0
+        for row in counts:
+            total, ok, red, cancelled, omit, todo = map(int, row)
+            if cancelled or total != ok + red + omit + todo or (len(counts) > 1 and ok + red == 0):
+                return None
+            passed += ok
+            skipped += omit
+            failed += red
+        return TestTotals(passed, skipped, failed)
     if runner == "unittest":
-        match = re.search(r"^Ran (\d{1,9}) tests? in [\d.]+s\s+OK(?: \(([^)]*)\))?\Z", text, re.M)
+        match = re.search(
+            r"^Ran (\d{1,9}) tests? in [\d.]+s\s+(OK|FAILED)(?: \(([^)]*)\))?\Z", text, re.M
+        )
         if not match:
-            return 0, None
-        passed, skipped = int(match[1]), 0
-        for item in match[2].split(", ") if match[2] else []:
-            skip = re.fullmatch(r"(skipped|expected failures)=(\d{1,9})", item)
-            if not skip:
-                return 0, None
-            passed -= int(skip[2])
-            if skip[1] == "skipped":
-                skipped += int(skip[2])
-        return max(0, passed), skipped
+            return None
+        passed, skipped, failed = int(match[1]), 0, 0
+        for item in match[3].split(", ") if match[3] else []:
+            count = re.fullmatch(r"(skipped|expected failures|failures|errors)=(\d{1,9})", item)
+            if not count:
+                return None
+            passed -= int(count[2])
+            if count[1] == "skipped":
+                skipped += int(count[2])
+            elif count[1] in {"failures", "errors"}:
+                failed += int(count[2])
+        if passed < 0 or bool(failed) != (match[2] == "FAILED"):
+            return None
+        return TestTotals(passed, skipped, failed)
     if runner != "pytest":
-        return 0, None
+        return None
     tail = text.rpartition("\n")[2].strip("= ")
     summary = re.fullmatch(r"(.+) in [\d.]+s(?: \([\d:]+\))?", tail)
     if not summary:
-        return 0, None
-    passed = skipped = 0
+        return None
+    passed = skipped = failed = 0
     for item in summary[1].split(", "):
         outcome = re.fullmatch(
-            r"(\d{1,9}) (passed|skipped|xfailed|xpassed|deselected|warnings?)", item
+            r"(\d{1,9}) (passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?)", item
         )
         if not outcome:
-            return 0, None
+            return None
         if outcome[2] == "passed":
             passed += int(outcome[1])
         elif outcome[2] in {"skipped", "deselected"}:
             skipped += int(outcome[1])
-    return passed, skipped
+        elif outcome[2] in {"failed", "error", "errors"}:
+            failed += int(outcome[1])
+    return TestTotals(passed, skipped, failed)
+
+
+def native_counts(runner: str, output: str) -> tuple[int, int | None]:
+    """Only a summary without failures can confirm positive gate evidence."""
+    counts = native_totals(runner, output)
+    return (counts.passed, counts.excluded) if counts and not counts.failed else (0, None)
 
 
 def _failed_tests(tool: str, check: Observation) -> dict[str, str] | None:
@@ -155,9 +185,10 @@ def snapshot(tool: str, check: Observation) -> dict[str, Any]:
         "blocked": check.blocked,
         "issue": environment_issue(check.output) if check.status == "FAIL" else "",
         "failures": failures,
+        **({"failed_tests": check.failed} if check.failed else {}),
         **(
             {"passed_tests": check.passed, "excluded_tests": check.excluded}
-            if check.status == "PASS" and check.excluded is not None
+            if check.excluded is not None
             else {}
         ),
         "missing": list(_missing_import(check.output) or ())
@@ -171,6 +202,8 @@ def compare(
 ) -> dict[str, Any]:
     """Explain baseline overlap without blessing red tests or claiming causation."""
     info: dict[str, Any] = {}
+    if current.excluded is not None:
+        info["excluded_tests"] = current.excluded
     blocked = current.blocked
     issue = environment_issue(current.output) if current.status == "FAIL" else ""
     if issue in {"test runner could not start", "a host resource was exhausted"}:
@@ -184,15 +217,18 @@ def compare(
             "revision": base,
             "status": "UNKNOWN" if original["blocked"] else original["status"],
             "detail": original["detail"],
-            **{k: original[k] for k in ("passed_tests", "excluded_tests") if k in original},
+            **{
+                k: original[k]
+                for k in ("passed_tests", "excluded_tests", "failed_tests")
+                if k in original
+            },
             **({"blocked": original["blocked"]} if original["blocked"] else {}),
         }
-        if current.excluded is not None:
-            info["excluded_tests"] = current.excluded
         prior_passes, prior_exclusions = (
             original.get("passed_tests"),
             original.get("excluded_tests"),
         )
+        prior_failures = original.get("failed_tests", 0)
         before, after = original["failures"], _failed_tests(tool, current)
         shared = False
         if original["blocked"]:
@@ -200,21 +236,23 @@ def compare(
             if current.status == "FAIL":
                 blocked = blocked or summary
         elif (
-            original["status"] == current.status == "PASS"
+            current.status == "PASS"
+            and type(prior_failures) is int
             and type(prior_passes) is int
             and type(prior_exclusions) is int
             and current.excluded is not None
-            and current.passed < prior_passes
+            and current.passed < prior_passes + prior_failures
             and current.excluded > prior_exclusions
         ):
             # Regrouping cases or adding an optional test alone is inconclusive.
             # Report the lost evidence without guessing which test or code caused it.
             summary = (
-                f"unverified · passes fell from {prior_passes} to {current.passed}, "
+                f"unverified · previously {prior_passes} passed and {prior_failures} failed, "
+                f"now {current.passed} passed, "
                 f"skipped or deselected rose from {prior_exclusions} to {current.excluded}"
             )
             info["evidence_lost"] = True
-            blocked = "fewer tests passed and more were skipped or deselected. Check test discovery"
+            blocked = "fewer tests ran and more were skipped or deselected. Check test discovery"
         elif before is not None and after is not None:
             common = before.keys() & after.keys()
             changed = {k for k in common if before[k] and after[k] and before[k] != after[k]}

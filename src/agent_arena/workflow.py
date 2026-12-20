@@ -710,6 +710,14 @@ def validate(spec: object) -> Flow:
         group = [n.id for n in nodes.values() if n.kind == "check"]
         if not fork or not group:
             raise ArenaError("check_all needs a build and test commands.")
+        repairs = {
+            tuple((e.target, bounds[e.key]) for e in edges if e.source == name and e.when == "fail")
+            for name in group
+        }
+        if len(repairs) != 1 or any(
+            nodes[target].kind != "build" for route in repairs for target, _ in route
+        ):
+            raise ArenaError("Grouped checks must use the same repair steps and limits.")
         for source, target in zip(group, group[1:], strict=False):
             forward = [e for e in edges if e.source == source and e.when == "pass"]
             incoming = [e for e in edges if e.target == target]

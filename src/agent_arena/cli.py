@@ -17,6 +17,7 @@ from . import swarm as swarm_command
 from . import watch as watch_command
 from .errors import ArenaError
 from .evals import cli as eval_command
+from .process import ProcessTerminationError
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -105,7 +106,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "eval":
             return eval_command.run(args)
         raise ArenaError(f"unknown command: {args.command}")
-    except (ArenaError, OSError, UnicodeError, json.JSONDecodeError) as exc:
+    except (
+        ArenaError,
+        ProcessTerminationError,
+        OSError,
+        UnicodeError,
+        json.JSONDecodeError,
+    ) as exc:
         print(f"team: error: {exc}", file=sys.stderr)
         return 2
 

@@ -445,6 +445,61 @@ def test_nested_app_uses_only_known_commands(
     assert recipe.detect_checks(repo) == [*original, "javascript=npm test --silent"]
 
 
+@pytest.mark.parametrize("app", ["backend", "server"])
+def test_nested_python_suite_cannot_fall_through_to_only_frontend(
+    tmp_path: Path, app: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "frontend").mkdir()
+    (tmp_path / "frontend/package.json").write_text('{"scripts":{"test":"vitest"}}')
+    frontend = "npm --prefix frontend test --silent"
+    assert recipe.detect_checks(tmp_path) == [f"tests={frontend}"]
+    service = tmp_path / app
+    (service / "tests").mkdir(parents=True)
+    (service / "tests/test_api.py").write_text("def test_api(): assert True")
+    (service / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]')
+    assert recipe.detect_checks(tmp_path) == []
+    saved = {"checks": [f"tests={frontend}"]}
+    lines, source = recipe._checks_for(tmp_path, tmp_path, {}, saved)
+    assert not lines and "Python" in source
+    assert recipe._checks_for(tmp_path, tmp_path, saved) == (saved["checks"], "your command")
+    monkeypatch.setattr(recipe, "can_import", lambda python, module: True)
+    assert recipe.detect_checks(tmp_path) == []  # root pytest ignores the app's settings
+    supplied = ["python=make test-api", f"frontend={frontend}"]
+    assert recipe._checks_for(tmp_path, tmp_path, {"checks": supplied}) == (
+        supplied,
+        "your command",
+    )
+    (service / "pyproject.toml").write_text('[project]\nname = "api"')
+    assert recipe.detect_checks(tmp_path) == []  # independent Python package
+    (service / "pyproject.toml").unlink()
+    checks = ["tests=python3 -m pytest -q", f"javascript-frontend={frontend}"]
+    assert recipe.detect_checks(tmp_path) == checks  # ordinary recursive discovery
+
+
+def test_root_suite_must_cover_nested_python_tests(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = repo / "backend/tests"
+    service.mkdir(parents=True)
+    (service / "test_api.py").write_text("def test_api(): assert True")
+    assert recipe.detect_checks(repo) == []  # unittest discover -s tests is incomplete
+    monkeypatch.setattr(recipe, "can_import", lambda python, module: True)
+    (repo / "pytest.ini").write_text("[pytest]\ntestpaths = tests")
+    assert recipe.detect_checks(repo) == []
+    for default in ("python3 -m pytest -q", "python3 -m unittest discover -s tests -q"):
+        stale = {"checks": [f"tests={default}"]}
+        assert not recipe._checks_for(repo, repo, {}, stale)[0]
+    wrapper = {"checks": ["all=make check"]}
+    assert recipe._checks_for(repo, repo, {}, wrapper)[0] == wrapper["checks"]
+    (repo / "package.json").write_text('{"scripts":{"test":"node --test"}}')
+    assert not recipe._checks_for(repo, repo, {}, {"checks": ["tests=npm test --silent"]})[0]
+    (repo / "package.json").unlink()
+    (repo / "pytest.ini").write_text("[pytest]\ntestpaths = backend/tests")
+    assert recipe.detect_checks(repo) == []
+    (repo / "pytest.ini").write_text("[pytest]\ntestpaths = tests backend/tests")
+    assert recipe.detect_checks(repo) == ["tests=python3 -m pytest -q"]
+
+
 def test_ambiguous_nested_app_requires_explicit_commands(repo: Path) -> None:
     app = repo / "ui"
     app.mkdir()
@@ -452,3 +507,60 @@ def test_ambiguous_nested_app_requires_explicit_commands(repo: Path) -> None:
     for lockfile in ("yarn.lock", "pnpm-lock.yaml"):
         (app / lockfile).touch()
     assert recipe.detect_checks(repo) == []
+
+
+@pytest.mark.parametrize("initial", ["make", "node", "python"])
+def test_saved_default_cannot_hide_an_ambiguous_new_suite(
+    tmp_path: Path, initial: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(recipe, "can_import", lambda python, module: True)
+    if initial == "make":
+        (repo / "Makefile").write_text("test:\n\t./scripts/smoke\n")
+    elif initial == "node":
+        (repo / "package.json").write_text('{"scripts":{"test":"node --test"}}')
+    else:
+        (repo / "test_api.py").write_text("def test_api(): pass")
+    saved = {"checks": recipe.detect_checks(repo)}
+    assert len(saved["checks"]) == 1
+    if initial == "make":
+        (repo / "backend").mkdir()
+        (repo / "backend/pyproject.toml").write_text('[project]\nname = "service"')
+        (repo / "backend/test_api.py").write_text("def test_api(): pass")
+    elif initial == "node":
+        # Adding a suite with no available interpreter must block a partial suggestion.
+        monkeypatch.setattr(recipe, "can_import", lambda python, module: False)
+        (repo / "test_api.py").write_text("def test_api(): pass")
+    else:
+        (repo / "ui").mkdir()
+        (repo / "ui/package.json").write_text('{"scripts":{"test":"vitest"}}')
+        (repo / "ui/pnpm-lock.yaml").touch()
+        (repo / "ui/yarn.lock").touch()
+    assert not recipe.detect_checks(repo)
+    assert not recipe._checks_for(tmp_path, repo, {}, saved)[0]
+    assert recipe._checks_for(tmp_path, repo, saved, saved) == (saved["checks"], "your command")
+
+
+def test_changing_a_package_manager_cannot_hide_an_additional_language(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text('{"scripts":{"test":"node --test"}}')
+    saved = {"checks": recipe.detect_checks(tmp_path)}
+    (tmp_path / "pnpm-lock.yaml").touch()
+    (tmp_path / "go.mod").touch()
+    assert recipe.detect_checks(tmp_path) == ["tests=pnpm test", "go=go test ./..."]
+    assert not recipe._checks_for(tmp_path, tmp_path, {}, saved)[0]
+    assert saved["checks"] == ["tests=npm test --silent"]
+
+
+def test_first_saved_suite_stays_included_when_another_becomes_the_default(
+    tmp_path: Path, repo: Path
+) -> None:
+    (repo / "package.json").write_text('{"scripts":{"test":"node --test"}}')
+    remembered = ["tests=npm test --silent"]
+    saved = {"checks": remembered}
+    selected, source = recipe._checks_for(tmp_path, repo, {}, saved)
+    assert "newly discovered" in source
+    assert selected[0] == remembered[0]
+    assert len({line.partition("=")[0] for line in selected}) == len(selected) == 2
+    assert "python" in selected[1]
+    assert recipe._checks_for(tmp_path, repo, saved, saved) == (remembered, "your command")

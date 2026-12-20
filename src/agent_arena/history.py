@@ -97,7 +97,8 @@ class Summary:
         self._baseline_counts: dict[tuple[str, str], int] = {}
         self._scope_lanes: set[str] = set()
         self._changed = False
-        self._repeated: tuple[str, int] | None = None
+        self._grouped = False
+        self._repeated: tuple[str, str, int] | None = None
         self.checks: dict[str, str] = {}
         self.preview = ""
         self.calls = 0
@@ -147,6 +148,18 @@ class Summary:
                 )
             elif kind == "check":
                 self.checks[str(event.get("name"))] = str(event.get("status"))
+                step = str(event.get("step") or event.get("name"))
+                # A later passing suite in the same group does not clear the
+                # earlier failure. A retry or a different revision does.
+                if (
+                    self._grouped
+                    and self._repeated
+                    and step != self._repeated[0]
+                    and event.get("status") == "PASS"
+                    and event.get("revision") == self.base
+                    and self._scope_lanes == {str(event.get("lane") or "")}
+                ):
+                    return
                 self._repeated = None
                 baseline = event.get("baseline")
                 if (
@@ -159,9 +172,9 @@ class Summary:
                     and event.get("repair_blocked")
                     and not any(event.get(k) for k in ("new", "changed", "cleared", "environment"))
                 ):
-                    key = str(event.get("step") or event.get("name")), str(event.get("command"))
+                    key = step, str(event.get("command"))
                     count = self._baseline_counts.get(key, 0)
-                    self._repeated = str(event.get("detail") or ""), count
+                    self._repeated = step, str(event.get("detail") or ""), count
             elif kind == "run_finished":
                 self.ended = event
             return
@@ -178,6 +191,8 @@ class Summary:
             self._finished(agent, event)
 
     def _started(self, event: dict[str, Any]) -> None:
+        spec = event.get("spec")
+        self._grouped = isinstance(spec, dict) and spec.get("check_all") is True
         self.mode = str(event.get("mode") or self.mode)
         self.started = str(event.get("time") or "") or None
         pid = event.get("pid")
@@ -316,7 +331,7 @@ class Summary:
             and len(self._scope_lanes) == 1
             and not ended.get("revision")
         ):
-            detail, count = self._repeated
+            _, detail, count = self._repeated
             if detail and detail in str(ended.get("reason") or ""):
                 target = f"{self._source} ({self.base[:8]})" if self._source else self.base[:8]
                 tests = (

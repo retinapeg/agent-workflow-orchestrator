@@ -55,6 +55,9 @@ def test_run_tests_is_a_zero_call_proposal_pinned_to_the_checkout(
         "Test it out and see what fails.",
         "Please run the project checks without making changes.",
         "Run tests and report back.",
+        "Run tests and tell me what failed.",
+        "Run tests on this branch.",
+        "Run the tests for me.",
         "Run all tests on the current branch.",
         "Run tests for this project.",
         "Run all tests without using any agents.",
@@ -76,6 +79,10 @@ def test_run_tests_is_a_zero_call_proposal_pinned_to_the_checkout(
     for text in ("Explain how to run the tests.", "Do not run the tests.", "How do tests work?"):
         assert ask(root, project, text)["answer"] is True
     assert ask(root, project, "Run tests and fix any failures.")["intent"] == "engineering"
+    for text in ("Run the unit tests only", "Run pytest -k payments", "Run pytest -q"):
+        assert ask(root, project, text, checks=["unit=make test"])["intent"] == "clarify"
+    specific = ask(root, project, "Run pytest -q", checks=["tests=python3 -m pytest -q"])
+    assert specific["intent"] == "checks" and specific["spec"]["limits"]["calls"] == 0
     assert ask(root, project, "Test it.")["intent"] == "clarify"
     assert ask(root, tmp_path, "Run the tests.")["intent"] == "clarify"
 
@@ -135,6 +142,19 @@ def test_checks_only_cannot_silently_gain_an_agent_or_disable_sandbox(
         workflow.validate(changed)
     with pytest.raises(ArenaError, match="test command"):
         workflow.validate({**spec, "nodes": [{"id": "tests", "kind": "check", "command": "true"}]})
+
+
+def test_grouped_checks_cannot_grant_each_other_permission_to_repair(
+    tmp_path: Path, project: Path
+) -> None:
+    spec = ask(tmp_path, project, "Fix the demo.", checks=["a=pytest", "b=node --test"])["spec"]
+    assert spec["check_all"] is True
+    for edge in (None, {"from": "b", "to": "build", "when": "fail", "max": 1}):
+        changed = [e for e in spec["edges"] if not (e["from"] == "b" and e["when"] == "fail")]
+        if edge:
+            changed.append(edge)
+        with pytest.raises(ArenaError, match="same repair"):
+            workflow.validate({**spec, "edges": changed})
 
 
 def reopen(root: Path, name: str, action: str) -> dict[str, Any]:
@@ -350,3 +370,77 @@ def test_green_exit_with_increased_skips_fails_the_recorded_gate(
     assert result.blocked and result.status == "FAIL"
     event = next(e for e in read_events(tmp_path / "events.jsonl") if e["kind"] == "check")
     assert event["evidence_lost"] and event["status"] == "FAIL"
+    assert not build.has_test_evidence(test.argv, event)
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("npm"), reason="sandboxed npm")
+@pytest.mark.parametrize("folder", ["", "web"])
+def test_node_via_npm_still_needs_a_pass(project: Path, folder: str) -> None:
+    area = project / folder
+    area.mkdir(exist_ok=True)
+    (area / "package.json").write_text('{"scripts":{"test":"node --test"}}')
+    args = ("--prefix", folder) if folder else ()
+    spec = build.CheckSpec("unit", ("npm", *args, "test", "--silent"))
+    for test, expected in [
+        ("", 0),
+        ('test.skip("disabled",()=>{})', 0),
+        ('test("works",()=>{})', 1),
+    ]:
+        if test:
+            (area / "one.test.mjs").write_text('import {test} from "node:test";\n' + test)
+        git(project, "add", "-A")
+        git(project, "commit", "-qm", "Test fixture")
+        base = git(project, "rev-parse", "HEAD")
+        seen = build._observe(spec, project, build.ProcessRunner(), True, base, 30)
+        assert seen.passed == expected and (seen.status == "PASS") == bool(expected), seen
+        evidence = build.compare("", seen, base, None)
+        assert not build.has_test_evidence(spec.argv, evidence)
+        if expected:
+            assert build.has_test_evidence(spec.argv, {**evidence, "passed_tests": expected})
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS check sandbox")
+def test_skipping_23_failing_tests_is_not_a_fix(tmp_path: Path, project: Path) -> None:
+    """Real, immutable pytest checks and three revisions of the same synthetic app."""
+    test = build.CheckSpec("tests", (sys.executable, "-m", "pytest", "-q", "test_app.py"))
+    (project / "test_app.py").write_text(
+        "import pytest\n"
+        "@pytest.mark.parametrize('i',range(211))\n"
+        "def test_healthy(i): assert i >= 0\n"
+        "@pytest.mark.parametrize('i',range(23))\n"
+        "def test_feature(i): assert pytest.importorskip('feature').enabled\n"
+    )
+    feature = project / "feature.py"
+    feature.write_text("enabled = False\n")
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "Feature fails")
+    base = git(project, "rev-parse", "HEAD")
+    runner = build.ProcessRunner()
+    with EventLog(tmp_path / "checks.jsonl") as log:
+        baseline = build.capture_baseline(
+            [test], project, base, runner, log, sandbox=True, timeout=30, repo=project
+        )
+        assert len(baseline["tests"]["failures"]) == 23
+        job = build.BuildJob(
+            project, "Fix the feature", ("codex", "fixture"), (test,), baseline=baseline
+        )
+        for attempt, fixed in enumerate((False, True), start=1):
+            if fixed:
+                feature.write_text("enabled = True\n")
+            else:
+                feature.unlink()
+            git(project, "add", "-A")
+            git(project, "commit", "-qm", "Attempt")
+            revision = git(project, "rev-parse", "HEAD")
+            [(result, _)] = build.run_build_checks(
+                job, project, log, runner, attempt, revision=revision, base=base
+            )
+            assert (result.status == "PASS") is fixed
+            if fixed:
+                assert len(result.evidence["cleared"]) == 20  # bounded sample
+                assert result.evidence["passed_tests"] == 234
+            else:
+                assert result.evidence["evidence_lost"] and result.blocked
+                assert result.evidence["passed_tests"] == 211
+                assert result.evidence["excluded_tests"] == 23
+                assert "cleared" not in result.evidence

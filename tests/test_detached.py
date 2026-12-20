@@ -267,6 +267,33 @@ def test_manual_and_automatic_resume_check_the_claim_before_writing_the_log(tmp_
     assert detached._checkpoint(tmp_path) == saved
 
 
+def test_unconfirmed_shutdown_reaps_strays_without_a_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import MagicMock
+
+    from agent_arena.process import ProcessTerminationError
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise ProcessTerminationError("unconfirmed")
+
+    monkeypatch.setattr(flow, "run", fail)
+    code = detached.main(["--worker", str(tmp_path), "flow.json"])
+    assert code > 0 and code != detached.CRASH
+    child = MagicMock(pid=123)
+    child.__enter__.return_value = child
+    child.wait.return_value = code
+    launch = MagicMock(return_value=child)
+    reap = MagicMock(return_value=True)  # ordinarily eligible for replacement
+    monkeypatch.setattr(detached.subprocess, "Popen", launch)
+    monkeypatch.setattr(detached, "_interrupted", reap)
+    monkeypatch.setattr(awake.IdleSleepAssertion, "update", lambda _: None)
+    deadline = time.time() + 60
+    assert detached.supervise(tmp_path, ["flow.json"], deadline) == 2
+    reap.assert_called_once_with(tmp_path, 123, deadline)
+    launch.assert_called_once()
+
+
 def test_deadline_stops_and_reaps_a_stuck_worker_then_releases_the_assertion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

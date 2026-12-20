@@ -159,7 +159,10 @@ export function composerGraph(spec, shape) {
     const routes = [];
     for (const edge of spec.edges.filter((one) => one.from === step.id)) {
       const fails = failure(edge);
-      const word = gate(step) ? (fails ? "Fail" : "Pass") : "Next";
+      const grouped = spec.check_all && step.kind === "check";
+      const word = grouped ? (fails ? "After checks, fail" :
+        spec.nodes.some((n) => n.id === edge.to && n.kind === "check") ? "Next test" : "All pass") :
+        gate(step) ? (fails ? "Fail" : "Pass") : "Next";
       const max = edge.max ?? shape?.bounds?.[`${edge.from}>${edge.to}:${fails ? "fail" : "pass"}`];
       routes.push({ fails, text: `${word} → ${edge.to}${max ? " · max " + max : ""}` });
       links.push({ from: id, to: "step:" + edge.to, kind: fails ? "fail" : "flow" });

@@ -12,13 +12,14 @@ export async function launch({ profile, port = 9333, width = 1280, height = 860,
     // A blank test profile needs no OS credentials or background services.
     "--use-mock-keychain", "--disable-background-networking", "--disable-component-update", "--disable-sync",
     "--hide-scrollbars", `--window-size=${width},${height}`, "about:blank"], { stdio: "ignore" });
+  const closed = new Promise((resolve) => chrome.once("close", resolve));
   let targets = [];
   for (let attempt = 0; attempt < 60 && !targets.length; attempt += 1) {
     try { targets = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).filter((t) => t.type === "page"); }
     catch (error) { /* not up yet */ }
     if (!targets.length) await sleep(200);
   }
-  if (!targets.length) { chrome.kill(); throw new Error("Chrome did not start"); }
+  if (!targets.length) { chrome.kill(); await closed; throw new Error("Chrome did not start"); }
   const socket = new WebSocket(targets[0].webSocketDebuggerUrl);
   await new Promise((done, fail) => { socket.addEventListener("open", done); socket.addEventListener("error", fail); });
   let next = 0;
@@ -55,6 +56,16 @@ export async function launch({ profile, port = 9333, width = 1280, height = 860,
         .map((e) => e.params.exceptionDetails?.exception?.description || e.params.entry?.text
           || JSON.stringify(e.params.args?.map((a) => a.value ?? a.description)));
     },
-    async close() { try { await send("Browser.close"); } catch (error) { /* already gone */ } chrome.kill(); },
+    async close() {
+      // Chrome still writes its profile after acknowledging Browser.close.
+      // Let it finish before Python removes the disposable directory.
+      const stop = setTimeout(() => chrome.kill("SIGKILL"), 5000);
+      try {
+        if (socket.readyState === WebSocket.OPEN) await Promise.race([send("Browser.close"), closed]);
+      } finally {
+        await closed;
+        clearTimeout(stop);
+      }
+    },
   };
 }

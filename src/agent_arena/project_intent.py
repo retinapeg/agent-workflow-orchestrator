@@ -57,6 +57,7 @@ NO_WRITES = re.compile(
     r"(?:please|instead|review|inspection|analysis|question|audit))"
     r"|(?:^|in |use |stay in )read[- ]only mode"
     r"|(?:no|without) (?:any )?(?:code |file )?(?:changes|edits|modifications|writes)"
+    r"|(?:no|without) (?:doing )?(?:any )?coding"
     r"|(?:change|edit|fix|modify) nothing"
     r"|(?:plan|advice|analysis) only|only (?:plan|advise|explain)(?=$|[.,;:!?])"
     r"|(?:^|[.,;!] |but )(?:just|only) (?:explain how|show me how|tell me how)"
@@ -68,7 +69,7 @@ NO_WRITES = re.compile(
     r"|(?:edit(?:ing)?|chang(?:e|ing)|writ(?:e|ing)|modify(?:ing)?|touch(?:ing)?|"
     r"alter(?:ing)?|implement(?:ing)?|fix(?:ing)?)"
     r"\s+(?:to )?(?:(?:any|the|my|this|our) )?(?:source )?"
-    r"(?:files?|code(?:base)?|anything|it|source|repo(?:sitory)?|project|disk)))\b"
+    r"(?:files?|code(?:base)?|anything|a thing|it|source|repo(?:sitory)?|project|disk)))\b"
 )
 _CHANGE = re.compile(
     r"^(?:add|build|change|create|delete|edit|extend|fix|implement|integrate|make|migrate|"
@@ -132,10 +133,23 @@ def checks_only(text: str) -> bool:
     if not command:
         return False
     tail = words[command.end() :].strip(" .,!?;")
-    tail = re.sub(r"^(?:on the current branch|for this project)\b", "", tail).strip(" .,")
+    if tail == "only" and re.search(r"\b(unit|integration) tests", command[0]):
+        raise controls.Clarify(
+            "Run all project checks? You can edit the commands before approval to select one suite."
+        )
+    if command[0].endswith("pytest") and tail.startswith("-"):
+        if tail == "-q":
+            return True
+        raise controls.Clarify(
+            "Run the configured tests? You can enter exact pytest options before approval."
+        )
+    tail = re.sub(r"^(?:on (?:the current|this) branch|for this project|for me)\b", "", tail).strip(
+        " .,"
+    )
     return not tail or bool(
         re.fullmatch(
-            r"(?:and )?(?:see what fails|report (?:the )?(?:failures|results|back|what failed)"
+            r"(?:and )?(?:see what fails|tell me what (?:failed|fails)"
+            r"|report (?:the )?(?:failures|results|back|what failed)"
             r"|please|now|without (?:using )?(?:any )?(?:agents?|models?))",
             tail,
         )
@@ -171,7 +185,7 @@ def repository_action(text: str) -> bool:
         return False
     if any(_REPOSITORY_ACTION.match(request) for request in requests) or re.search(
         r"\b(?:on|from) (?:the )?(?:branch [\w./-]+|main|master|staging|develop|"
-        r"[\w.-]+/[\w./-]+|(?!(?:current|same|checked-out) )[\w./-]+ branch)"
+        r"[\w.-]+/[\w./-]+|(?!(?:this|current|same|checked-out) )[\w./-]+ branch)"
         r"(?=$|[.,;!?]| (?:then|and|before|after|please|now|with)\b)",
         text.lower(),
     ):

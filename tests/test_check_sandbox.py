@@ -27,6 +27,37 @@ def job(project: Path, *options: str) -> build.BuildJob:
 
 
 @darwin
+@pytest.mark.parametrize("options", [(), ("-I",)])
+def test_parent_configuration_cannot_hide_failing_tests(
+    tmp_path: Path, options: tuple[str, ...]
+) -> None:
+    # A custom run folder may live inside an unrelated project. Keep its
+    # discovery flags, hooks and cache out of our approved test command.
+    parent = tmp_path / "other project"
+    place = parent / "runs" / "sample" / "verification"
+    tests = place / "contract"
+    tests.mkdir(parents=True)
+    (parent / "pytest.ini").write_text("[pytest]\naddopts = -k keep\n")
+    (tests / "test_pair.py").write_text(
+        "def test_keep(): pass\ndef test_required(): assert False\n"
+    )
+    check = job(place, *options).checks[0]
+    observed = build._observe(check, place, ProcessRunner(), True, "", 20)
+    assert observed.status == "FAIL" and not observed.blocked, observed
+    assert (observed.passed, observed.failed, observed.excluded) == (1, 1, 0)
+    assert "test_required" in observed.output and "PytestCacheWarning" not in observed.output
+
+    # Project-local settings and hooks must still be read.
+    (parent / "conftest.py").write_text("raise AssertionError('unrelated hook')\n")
+    (place / "pytest.ini").write_text("[pytest]\ntestpaths = contract\n")
+    (place / "test_excluded.py").write_text("def test_excluded(): assert False\n")
+    (place / "conftest.py").write_text("import pytest\n@pytest.fixture\ndef expected(): return 1\n")
+    (tests / "test_local.py").write_text("def test_local(expected): assert expected == 1\n")
+    observed = build._observe(check, place, ProcessRunner(), True, "", 20)
+    assert (observed.passed, observed.failed, observed.excluded) == (2, 1, 0)
+
+
+@darwin
 def test_real_loopback_and_private_tmp_without_broader_access(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -245,7 +276,7 @@ def test_broker_denies_another_checks_port_and_tears_down_after_interruption() -
 
 
 @darwin
-@pytest.mark.parametrize("runner", ["pytest", "unittest"])
+@pytest.mark.parametrize("runner", ["pytest", "unittest", "module", "inline", "script"])
 def test_editable_venv_tests_the_checked_src_tree_even_after_a_rename(
     tmp_path: Path, runner: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -273,6 +304,22 @@ class App(unittest.TestCase):
         self.assertNotIn("PYTEST_PLUGINS", os.environ)
         self.assertEqual(widget_fixture.value, 7)
 """)
+    smoke = """
+import os
+import socket
+import widget_fixture
+assert "TEAM_CHECK_FD" not in os.environ and "PYTEST_PLUGINS" not in os.environ
+with socket.socket() as server:
+    try:
+        server.bind(("127.0.0.1", 0))
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("non-pytest command received loopback access")
+assert widget_fixture.value == 7, f"{widget_fixture.value} != 7"
+"""
+    (src / "smoke_fixture.py").write_text(smoke)
+    (repo / "smoke.py").write_text(smoke)
     module = src / "widget_fixture.py"
     module.write_text("value = 7\n")
     git(repo, "add", ".")
@@ -291,7 +338,12 @@ class App(unittest.TestCase):
     venv.EnvBuilder(symlinks=True).create(env)
     site = next(env.glob("lib/python*/site-packages"))
     (site / "fixture.pth").write_text(f"{src}\n{Path(pytest.__file__).parents[1]}\n")
-    command = (str(env / "bin" / "python"), "-m", runner, "-q")
+    args = {
+        "module": ("-m", "smoke_fixture"),
+        "inline": ("-c", smoke),
+        "script": ("smoke.py",),
+    }.get(runner, ("-m", runner, "-q"))
+    command = (str(env / "bin" / "python"), *args)
     check = build.CheckSpec("tests", command)
     home = tmp_path / "private"
     monkeypatch.setenv("HOME", str(home))
@@ -311,6 +363,47 @@ class App(unittest.TestCase):
         assert result.evidence["baseline"]["status"] == "PASS"
     assert not work.with_name("verification").exists()
     assert module.read_text() == "value = 7\n"
+
+
+@darwin
+def test_flat_editable_install_cannot_supply_a_missing_module_or_shadow_a_script_import(
+    tmp_path: Path,
+) -> None:
+    import venv
+
+    project = tmp_path / "original project"
+    candidate = tmp_path / "candidate"
+    env = project / ".venv"
+    venv.EnvBuilder(symlinks=True).create(env)
+    site = next(env.glob("lib/python*/site-packages"))
+    (site / "editable.pth").write_text(f"{project}\n")
+    (project / "widget_fixture.py").write_text("value = 7\n")
+    (candidate / "tools").mkdir(parents=True)
+    (candidate / "tools/smoke.py").write_text("""
+import sys
+from pathlib import Path
+import widget_fixture
+assert Path(sys.path[0]) == Path.cwd() / "tools"
+assert widget_fixture.value == 8, widget_fixture.__file__
+""")
+
+    def check(*args: str) -> tuple[str, str]:
+        spec = build.CheckSpec("smoke", (str(env / "bin/python"), *args))
+        seen = build._observe(spec, candidate, ProcessRunner(), True, "", 10, project)
+        return seen.status, seen.output
+
+    isolated = "import os; assert 'PYTHONPATH' not in os.environ; import widget_fixture"
+    for args in (
+        ("-m", "widget_fixture"),
+        ("-c", "import widget_fixture"),
+        ("-I", "-c", isolated),
+        ("-E", "-c", isolated),
+    ):
+        status, output = check(*args)
+        assert status == "FAIL" and "widget_fixture" in output, output
+    (candidate / "widget_fixture.py").write_text("value = 8\n")
+    status, output = check("tools/smoke.py")
+    assert status == "PASS", output
 
 
 @darwin
@@ -346,9 +439,36 @@ def test_missing_test_executables_block_before_building(
     assert bool(build.baseline_blocker(records)) == blocked, records
 
 
-@pytest.mark.parametrize("runner", ["pytest", "unittest"])
-def test_adding_src_to_the_test_path_cannot_change_interpreter_startup(runner: str) -> None:
-    checks = (build.CheckSpec("tests", (sys.executable, "-m", runner, "-q")),)
+@pytest.mark.parametrize(
+    "args", [("-m", "pytest"), ("-m", "unittest"), ("-m", "app"), ("-c", "pass"), ("smoke.py",)]
+)
+def test_adding_src_to_the_test_path_cannot_change_interpreter_startup(
+    args: tuple[str, ...],
+) -> None:
+    checks = (build.CheckSpec("tests", (sys.executable, *args)),)
     for name in ("src/sitecustomize.py", "SRC/USERCUSTOMIZE.PYC", "src/usercustomize/__init__.py"):
         assert build._test_file(name, checks, added=True)
+        assert build._test_file(name.partition("/")[2], checks, added=True)
     assert not build._test_file("src/app/sitecustomize.py", checks, added=True)
+
+
+@pytest.mark.parametrize("args", [("-m", "app.smoke"), ("-Bmapp.smoke",)])
+def test_named_smoke_entry_is_protected_without_freezing_its_imports(args: tuple[str, ...]) -> None:
+    checks = (build.CheckSpec("smoke", (sys.executable, *args)),)
+    for base in ("", "src/"):
+        for entry in ("app/smoke.py", "app/smoke/__main__.py"):
+            assert build._test_file(base + entry, checks)
+        assert not build._test_file(base + "app/core.py", checks)
+    assert not build._test_file(
+        "src/app/smoke.py",
+        (build.CheckSpec("smoke", (sys.executable, "script.py", "-m", "app.smoke")),),
+    )
+
+
+@pytest.mark.parametrize("flag", ["-I", "-E", "-BE", "-Is"])
+def test_isolated_smoke_command_does_not_inherit_candidate_path(tmp_path: Path, flag: str) -> None:
+    (tmp_path / "src").mkdir()
+    command = build.CheckSpec("smoke", (sys.executable, flag, "-c", "pass"))
+    env: dict[str, str] = {}
+    build._python_sources(command, tmp_path, tmp_path, env)
+    assert "PYTHONPATH" not in env

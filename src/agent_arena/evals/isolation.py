@@ -230,7 +230,7 @@ class Runner(Tracked):
             if time.monotonic() >= b.deadline:
                 b.timeout = True
                 raise ArenaError("Trial deadline reached during preflight.")
-            with stoppable(b.stop, self) if b.stop else nullcontext():
+            with stoppable(b.stop, self) if b.stop else nullcontext() as stopped:
                 if agent and b.live:
                     if not b.before_launch or b.failure:
                         raise EnvironmentFailure(
@@ -249,12 +249,21 @@ class Runner(Tracked):
                 # A client diagnostic can echo a credential across chunk boundaries.
                 # Check the bounded output before handing it to any parser or event log.
                 feed = opts.pop("on_output", None) if secret else None
-                done = super().run(
-                    [SANDBOX_EXEC, "-p", rules, *cmd],
-                    cwd=cwd,
-                    timeout_seconds=max(0.01, min(timeout_seconds, b.deadline - time.monotonic())),
-                    **opts,
-                )
+                try:
+                    done = super().run(
+                        [SANDBOX_EXEC, "-p", rules, *cmd],
+                        cwd=cwd,
+                        timeout_seconds=max(
+                            0.01, min(timeout_seconds, b.deadline - time.monotonic())
+                        ),
+                        **opts,
+                    )
+                except InterruptedError:
+                    # Polling can see cancellation before the watcher signals the child.
+                    # Report the same operator stop whichever thread finishes first.
+                    if stopped and stopped.is_set():
+                        b.guard()
+                    raise
             b.guard()
             if secret:
                 if (

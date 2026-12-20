@@ -92,6 +92,9 @@ divided equally across planned trials. A final dispatch can overshoot that thres
 The controls cannot cap provider-internal requests or subscription tokens. Stop,
 expiry, quota, changed inputs, missing model or charge evidence, and infrastructure
 failures block further starts. An interrupted worker never replays a pending charge.
+If Stage cannot confirm worker shutdown, it records an environment failure even
+when Stop was requested. The supervisor checks the process ledger for remaining
+children. Confirm cleanup before starting another comparison.
 
 ## Check authentication without running a trial
 

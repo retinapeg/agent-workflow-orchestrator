@@ -18,6 +18,7 @@ from typing import Any
 from .. import agents, flow, jobs, runs
 from ..errors import ArenaError
 from ..events import being_written
+from ..process import ProcessTerminationError
 from . import live, plans, report, store, suite, trial
 from .isolation import Boundary, EnvironmentFailure
 
@@ -236,6 +237,7 @@ class Batch:
 
     def run(self) -> None:
         state, reason = "completed", ""
+        shutdown_unconfirmed = False
         try:
             group = 0
             plan = self.plan
@@ -288,13 +290,20 @@ class Batch:
             state, reason = "stopped", str(exc)
         except EnvironmentFailure as exc:
             state, reason = "environment", str(exc)
+        except ProcessTerminationError:
+            shutdown_unconfirmed = True
+            state = "environment"
+            reason = (
+                "Could not confirm worker shutdown. Check for remaining processes before retrying."
+            )
         except Exception as exc:
             # Never publish a subprocess stderr, request or transcript in the dashboard.
             state = "environment"
             reason = f"Evaluation infrastructure failed ({type(exc).__name__})."
         if runs.stop_requested(self.folder):
             self.data["interventions"] = 1
-            state, reason = "stopped", "Stopped by operator."
+            if not shutdown_unconfirmed:
+                state, reason = "stopped", "Stopped by operator."
         if self.rows and self.rows[-1]["status"] == "running":
             self.rows[-1].update(
                 status=state,

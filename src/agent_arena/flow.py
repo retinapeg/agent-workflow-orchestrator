@@ -177,6 +177,7 @@ from .workflow import (
     Edge,
     Flow,
     Node,
+    _limits,
     _reach,
     budget_issue,
     describe,
@@ -385,7 +386,12 @@ class Tracked(ProcessRunner):
         finally:
             for pid in seen:
                 if self.ledger is not None:
-                    self.ledger.drop(pid)
+                    # Unconfirmed groups still belong to us. Resume must check
+                    # their identities and stop them before reusing the checkout.
+                    with self._active_lock:
+                        gone = pid not in self._active
+                    if gone:
+                        self.ledger.drop(pid)
 
 
 # --------------------------------------------------------------------------- the run
@@ -1294,7 +1300,7 @@ class Engine:
 
     def _tidy(self) -> None:
         """The branches keep the work; the checkouts were only scaffolding."""
-        if self.repo is None:
+        if self.repo is None or self.crew.active_count():
             return
         for lane in (TRUNK, *self.flow.lanes, MERGED):
             git(self.repo, "worktree", "remove", "--force", str(self._dir(lane)), check=False)
@@ -3096,7 +3102,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     mode.add_argument(
         "--verify-only",
         action="store_true",
-        help="with --resume, repeat a failed sandboxed Python suite on the saved candidate "
+        help="with --resume, repeat the failed Python check or group on the saved candidate "
         "and baseline in a disposable copy. No agents, changes to history or acceptance.",
     )
     parser.add_argument("--out", help=f"run directory root (default {DEFAULT_RUN_ROOT})")
@@ -3301,11 +3307,29 @@ def execute(
             return engine.run()
 
 
-def _require_failed_check(folder: Path, saved: dict[str, Any], lane: str, node: Node) -> None:
+def _require_failed_check(
+    folder: Path, saved: dict[str, Any], lane: str, checks: tuple[Node, ...]
+) -> None:
     """A partial or mismatched journal cannot authorize a diagnostic command."""
     walker = saved["walkers"][lane]
-    visit, revision = walker["visits"].get(node.id), walker["tip"]
+    visit, revision = walker["visits"].get(walker["cursor"]), walker["tip"]
     error = ArenaError("Missing or inconsistent saved verification evidence.")
+    if (
+        type(visit) is not int
+        or visit < 1
+        or any(
+            walker["visits"].get(node.id) != visit
+            or walker["judged"].get(node.id) != revision
+            or walker["gates"].get(node.id) not in ("pass", "fail")
+            for node in checks
+        )
+    ):
+        raise error
+    # Every member, including a pass after the failed cursor, needs its own
+    # start, sandboxed result and matching finish in the approved order.
+    members = tuple(node.id for node in checks)
+    limits: object = None
+    index = 0
     phase = ""
     last: dict[str, Any] = {}
     with (folder / EVENTS_FILE).open(encoding="utf-8") as journal:
@@ -3319,21 +3343,61 @@ def _require_failed_check(folder: Path, saved: dict[str, Any], lane: str, node: 
             ):
                 raise error
             kind = event.get("kind")
-            if seq == 1 and (
-                event.get("agent") != RUN
-                or kind != "run_started"
-                or event.get("mode") != "flow"
-                or any(
-                    event.get(k) != saved.get(k) for k in ("repo", "base", "destination", "spec")
-                )
-            ):
+            if seq == 1:
+                initial = event.get("spec")
+                if (
+                    kind != "run_started"
+                    or event.get("mode") != "flow"
+                    or any(event.get(k) != saved.get(k) for k in ("repo", "base", "destination"))
+                    or not isinstance(initial, dict)
+                    or {**initial, "limits": saved["spec"]["limits"]} != saved["spec"]
+                ):
+                    raise error
+                limits = initial.get("limits")
+            elif kind == "run_started":
                 raise error
-            if kind == "run_resumed":
-                phase = ""
-            if event.get("lane") == lane and kind in {"step_started", "check", "step_finished"}:
-                if event.get("step") != node.id or event.get("visit") != visit:
+            elif kind == "run_resumed":
+                limits = event.get("limits")
+                again = event.get("again")
+                if not isinstance(again, list) or not all(isinstance(key, str) for key in again):
+                    raise error
+                # A crash can also occur after the final verdict was saved,
+                # before run_finished. That failed lane is listed but not retried.
+                if (lane in again and index < len(checks)) or (
+                    last.get("kind") == "run_finished"
+                    and not (last.get("paused") is True and 0 < index < len(checks) and not phase)
+                ):
+                    index, phase = 0, ""
+                elif phase == "started":
+                    # A crash before the durable result restarts only that command.
+                    # A recorded result is replayed directly into step_finished.
                     phase = ""
-                elif event.get("agent") != RUN or event.get("revision") != revision:
+            if seq == 1 or kind == "run_resumed":
+                # Only limits can change on resume. Require complete, canonical
+                # values and match the final effective set to the checkpoint.
+                try:
+                    valid = _limits(limits)[1] == limits
+                except ArenaError as exc:
+                    raise error from exc
+                if event.get("agent") != RUN or not valid:
+                    raise error
+            if event.get("lane") == lane and kind in ("step_started", "check", "step_finished"):
+                if index == len(checks):
+                    raise error
+                node = checks[index]
+                passed = walker["gates"][node.id] == "pass"
+                if event.get("step") != node.id or event.get("visit") != visit:
+                    if (
+                        index
+                        or phase
+                        or (event.get("visit") == visit and event.get("step") in members)
+                    ):
+                        raise error
+                elif (
+                    event.get("agent") != RUN
+                    or event.get("revision") != revision
+                    or type(event.get("visit")) is not int
+                ):
                     raise error
                 elif kind == "step_started" and event.get("type") == "check" and not phase:
                     phase = "started"
@@ -3341,7 +3405,9 @@ def _require_failed_check(folder: Path, saved: dict[str, Any], lane: str, node: 
                     kind == "check"
                     and phase == "started"
                     and event.get("sandboxed") is True
-                    and event.get("status") == "FAIL"
+                    and event.get("status") == ("PASS" if passed else "FAIL")
+                    and (not passed or has_test_evidence(node.command, event))
+                    and type(event.get("round")) is int
                     and event.get("command") == shlex.join(node.command)
                     and event.get("name") == f"{lane}.{node.id}"
                     and event.get("round") == visit
@@ -3351,14 +3417,16 @@ def _require_failed_check(folder: Path, saved: dict[str, Any], lane: str, node: 
                     kind == "step_finished"
                     and phase == "checked"
                     and event.get("type") == "check"
-                    and event.get("outcome") in {"error", "fail"}
+                    and event.get("outcome") in (("pass",) if passed else ("error", "fail"))
                 ):
-                    phase = "failed"
+                    index += 1
+                    phase = ""
                 else:
                     raise error
             last = event
     if (
-        phase != "failed"
+        index != len(checks)
+        or limits != saved["spec"]["limits"]
         or last.get("agent") != RUN
         or last.get("kind") != "run_finished"
         or last.get("state") != "failed"
@@ -3400,9 +3468,12 @@ def _verify_only(folder: Path, saved: dict[str, Any], flow: Flow) -> dict[str, A
         node = flow.nodes[walker["cursor"]]
         repo, base = Path(saved["repo"]), saved["base"]
         revision, branch = walker["tip"], walker["branch"]
-        command = shlex.join(node.command)
-        if not _python_runner(node.command):
-            raise ArenaError("Verification-only supports direct pytest and unittest commands.")
+        checks = tuple(flow.nodes[key] for key in flow.check_group) or (node,)
+        if not all(_python_runner(check.command) for check in checks):
+            raise ArenaError(
+                "Verification-only supports direct pytest and unittest commands. "
+                "Every check in a group must be supported."
+            )
         error = ArenaError("Missing or inconsistent saved verification evidence.")
         if (
             not repo.is_absolute()
@@ -3412,7 +3483,7 @@ def _verify_only(folder: Path, saved: dict[str, Any], flow: Flow) -> dict[str, A
             or walker["gates"].get(node.id) != "fail"
         ):
             raise error
-        _require_failed_check(folder, saved, lane, node)
+        _require_failed_check(folder, saved, lane, checks)
 
         def require_refs() -> None:
             if (
@@ -3448,34 +3519,54 @@ def _verify_only(folder: Path, saved: dict[str, Any], flow: Flow) -> dict[str, A
                 or protected_changes(replica, base, flow.protect, flow.checks, revision)
             ):
                 raise error
-            job = BuildJob(
-                repo=repo,
-                task="",
-                agent=("scripted", "unused"),
-                checks=(CheckSpec(node.id, node.command),),
-                check_timeout=node.timeout or TIMEOUTS["check"],
-            )
-            result, _ = run_build_checks(
-                job,
-                replica,
-                None,
-                ProcessRunner(),
-                0,
-                revision=revision,
-                base=base,
-                compare_passing=True,
-            )[0]
+            reports = []
+            for check in checks:
+                job = BuildJob(
+                    repo=repo,
+                    task="",
+                    agent=("scripted", "unused"),
+                    checks=(CheckSpec(check.id, check.command),),
+                    check_timeout=check.timeout or TIMEOUTS["check"],
+                )
+                result, _ = run_build_checks(
+                    job,
+                    replica,
+                    None,
+                    ProcessRunner(),
+                    0,
+                    revision=revision,
+                    base=base,
+                    compare_passing=True,
+                )[0]
+                evidence = result.evidence
+                status = result.status
+                if status == "PASS" and (
+                    not has_test_evidence(check.command, evidence)
+                    or evidence.get("baseline", {}).get("status") not in ("PASS", "FAIL")
+                    or evidence.get("baseline", {}).get("revision") != base
+                ):
+                    status = "UNKNOWN"
+                reports.append(
+                    {
+                        **({"name": check.id} if flow.check_group else {}),
+                        "command": shlex.join(check.command),
+                        "status": status,
+                        "detail": result.detail,
+                        **evidence,
+                    }
+                )
         require_refs()
-        return dict(
-            status=result.status,
-            detail=result.detail,
-            revision=revision,
-            command=command,
-            **result.evidence,
-            sandboxed=True,
-            agent_calls=0,
-            diagnostic_only=True,
-        )
+        diagnostic = dict(revision=revision, sandboxed=True, agent_calls=0, diagnostic_only=True)
+        if not flow.check_group:
+            return {**reports[0], **diagnostic}
+        statuses = {report["status"] for report in reports}
+        overall = "PASS" if statuses == {"PASS"} else "UNKNOWN"
+        return {
+            **diagnostic,
+            "status": "FAIL" if "FAIL" in statuses else overall,
+            "detail": "\n".join(f"{r['name']} {r['status']} · {r['detail']}" for r in reports),
+            "checks": reports,
+        }
 
 
 def report(result: dict[str, Any], out: TextIO) -> None:

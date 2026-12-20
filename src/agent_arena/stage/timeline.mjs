@@ -26,7 +26,7 @@ const brief = (text) => String(text || "").replace(/\s+/g, " ").trim().slice(0, 
 const rev = (sha) => String(sha || "").slice(0, 8);
 const elapsed = (value) => Number(value) < 1 ? "<1 s" : seconds(value);
 const stepName = (name) => String(name || "").replace(/^b\d+\./, "").replace(/[_-]+/g, " ")
-  .replace(/^./, (s) => s.toUpperCase());
+  .replace(/^./, (s) => s.toUpperCase()).replace(/^Javascript\b/, "JavaScript");
 
 export function currentChange(run, change) {
   return Boolean(run.end?.ok && !run.end.stopped && run.end.revision &&
@@ -134,6 +134,22 @@ function entry(status, title, line = "", more = "", key = "") {
     <i>${icon}</i><div><strong>${esc(title)}</strong>${line ? `<p>${esc(line)}</p>` : ""}${more}</div></div>`;
 }
 
+function noteEntry(note) {
+  if (note.kind === "error") return entry("fail", note.message);
+  if (note.what === "baseline" && note.status === "PASS" && note.passed_tests > 0 && !note.blocked) {
+    const title = join(["Before building", stepName(note.name), plural(note.passed_tests, "test") + " passed",
+      note.excluded_tests > 0 && `${note.excluded_tests} excluded`]);
+    return entry("note", title, join([note.command, rev(note.revision)]), details("Test details", note.detail), note.seq);
+  }
+  if (note.what === "scope" && Array.isArray(note.paths) && note.paths.length) {
+    const paths = note.paths.map((path) => /[\r\n\t]/.test(path) ? JSON.stringify(path) : path);
+    const title = join([plural(paths.length, "file") + " changed", rev(note.revision)]);
+    return paths.length === 1 ? entry("note", title, paths[0], "", note.seq)
+      : entry("note", title, "", details("Changed files", paths.join("\n")), note.seq);
+  }
+  return entry("note", note.message);
+}
+
 function checkEntry(check, diagnostic) {
   const pass = check.status === "PASS";
   if (pass && /^(?:b\d+\.)?untested$/.test(check.name) && check.command === "true") {
@@ -147,7 +163,9 @@ function checkEntry(check, diagnostic) {
   const same = check.revision && check.revision === check.baseline?.revision;
   const comparison = same ? check.comparison?.replace(/^Against [a-f0-9]+ · /i, "")
     .replace(/failed on both revisions$/, "failed again") : check.comparison;
-  const line = join([check.command, rev(check.revision), same && "Same commit as baseline", comparison]);
+  const summary = diagnostic && !pass && check.detail?.split(" · Check blocked.")[0];
+  const line = join([check.command, rev(check.revision), same && "Same commit as baseline", comparison,
+    summary && brief(summary)]);
   const issue = !pass && check.feedback?.split("\n").find((s) =>
     /^\s*(?:[\w.]+(?:Error|Exception):|E\s+(?:assert|[\w.]+Error)|FAILED\s+\S+::)/.test(s));
   const reason = check.repairBlocked ? (diagnostic ? check.repairBlocked :
@@ -278,7 +296,7 @@ export function timelineHTML(run, said, live) {
   const diagnostic = checksOnly(run.meta?.spec);
   for (const check of run.checks) add(check, checkEntry(check, diagnostic));
   for (const note of run.notes) {
-    if (note.message && !reported.has(note)) add(note, entry(note.kind === "error" ? "fail" : "note", note.message));
+    if (note.message && !reported.has(note)) add(note, noteEntry(note));
   }
   for (const note of said.filter((n) => n.kind === "note")) {
     const receipts = [...run.receipts].filter(([key]) => key.startsWith(note.id + "|")).map(([,value]) => value);

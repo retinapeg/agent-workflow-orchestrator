@@ -22,6 +22,7 @@ from typing import Any
 
 from .ask import load_prices
 from .errors import ArenaError
+from .swarm import parse_check
 from .workflow import budget_issue, shape, validate
 
 WRITERS = ("claude", "codex")  # the providers that can change files (as in build.py)
@@ -134,6 +135,27 @@ def fill(
     return out
 
 
+def check_nodes(checks: list[str], *, reserved: set[str] | None = None) -> list[dict[str, str]]:
+    """Give every approved command a stable, unique workflow step."""
+    used = {"plan", "build", "merge", "review", "deliver", "run", "all", "trunk", "m"}
+    used.update(reserved or ())
+    nodes = []
+    for line in checks:
+        parsed = parse_check(line)
+        name = re.sub(r"[^a-z0-9_-]+", "-", parsed.name.lower()).strip("-") or "tests"
+        if not name[0].isalpha() or re.fullmatch(r"b[0-9]+", name):
+            name = f"check-{name}"
+        step = name[:32]
+        number = 2
+        while step in used:
+            suffix = f"-{number}"
+            step = name[: 32 - len(suffix)] + suffix
+            number += 1
+        used.add(step)
+        nodes.append({"id": step, "kind": "check", "command": line.partition("=")[2].strip()})
+    return nodes
+
+
 def _spread(spec: dict[str, Any], node: dict[str, Any], checks: list[str]) -> None:
     """Put the project's check commands where the ``$checks`` step stands."""
     nodes, edges = spec["nodes"], spec.setdefault("edges", [])
@@ -148,21 +170,15 @@ def _spread(spec: dict[str, Any], node: dict[str, Any], checks: list[str]) -> No
         if after:
             spec["edges"] += [{**edge, "to": after} for edge in into]
         return
-    names = []
-    for index, line in enumerate(checks):
-        name, _, command = line.partition("=")
-        step = re.sub(r"[^a-z0-9_-]+", "-", name.strip().lower()).strip("-") or "check"
-        step = step if step[0].isalpha() else f"check-{step}"
-        if index == 0:
-            step = here  # the first keeps the place, and the name, the workflow gave it
-        elif step in names or any(n.get("id") == step for n in nodes):
-            step = f"{step}-{index + 1}"
-        names.append(step)
-        made = {**node, "id": step, "command": command.strip() or line.strip()}
-        if index == 0:
-            node.update(made)
-        else:
-            nodes.insert(nodes.index(node) + index, made)
+    if len(checks) > 1 and sum(n.get("kind") == "check" for n in nodes) == 1:
+        spec["check_all"] = True
+    # Retain the name referenced by the incoming edges. Reserve every
+    # existing node id when naming additional checks.
+    made = check_nodes(checks, reserved={n["id"] for n in nodes})
+    made[0]["id"] = here
+    names = [item["id"] for item in made]
+    position = nodes.index(node)
+    nodes[position : position + 1] = [{**node, **item} for item in made]
     last = names[-1]
     for edge in passes:
         edge["from"] = last

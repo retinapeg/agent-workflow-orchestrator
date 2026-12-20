@@ -58,6 +58,24 @@ test("approval names the checked branch even when sidebar metadata is stale", ()
   assert.doesNotMatch(html, /stale/);
 });
 
+test("proposal describes grouped checks and warns when independent acceptance is unavailable", () => {
+  const spec = {check_all:true,nodes:[
+    {kind:"build",model:"codex:x"},
+    {kind:"check",id:"python",command:"pytest"},
+    {kind:"check",id:"js",command:"node --test"},
+  ]};
+  const html = () => plan({mode:"flow",spec});
+  assert.match(html(), /All suites run on the same commit/);
+  assert.match(html(), /Acceptance requires a review from a different provider/);
+  spec.nodes.push({kind:"review",model:"codex:y"});
+  assert.match(html(), /different provider/);
+  spec.nodes.push({kind:"review",model:"claude:x"});
+  assert.doesNotMatch(html(), /different provider/);
+  const checks = plan({mode:"flow",spec:{nodes:spec.nodes.slice(1,3),limits:{calls:0,minutes:5}}});
+  assert.match(checks, /No model calls/);
+  assert.doesNotMatch(checks, /different provider|repair decision/);
+});
+
 test("show commands, access, limits and protection even outside a standard build", () => {
   const html = plan({mode:"flow",spec:{
     sandbox_checks:false, protect:["test/*"], limits:{minutes:12,calls:7,parallel:2,retries:0},
@@ -177,6 +195,16 @@ test("a diagnostic offers a fresh proposal only for complete, isolated test fail
   assert.doesNotMatch(passed,/preview-fix|View answer|Accept changes|Cost unknown/);
 });
 
+test("a diagnostic shows the recorded failure summary before opening the log", () => {
+  const spec = {nodes:[{kind:"check",id:"tests",command:"pytest"}]};
+  const run = fold(start("flow",{spec}),
+    event("check",{step:"tests",name:"tests",command:"pytest",status:"FAIL",
+      detail:"exit 1: 23 failed, 211 passed in 0.8s <tag>",feedback:"E assert False"}));
+  const visible = timelineHTML(run,[],false).split("<details")[0];
+  assert.match(visible,/23 failed, 211 passed/);
+  assert.doesNotMatch(visible,/<tag>/);
+});
+
 test("changed files are attributed only to the corresponding visit and lane", () => {
   const visit = (lane, visit, paths) => {
     const s = {step:"build",type:"build",lane,visit};
@@ -190,6 +218,25 @@ test("changed files are attributed only to the corresponding visit and lane", ()
   assert.match(html,/Take 2 · No files changed/);
   assert.doesNotMatch(html,/Revised the change/);
   assert.match(html,/No further changes/);
+});
+
+test("baseline and scope notes show test counts and real files in place of raw runner output", () => {
+  const revision = "e".repeat(40);
+  const run = fold(start("flow"),
+    event("note",{what:"baseline",name:"javascript",status:"PASS",revision,passed_tests:1,
+      excluded_tests:2,command:"node --test",detail:"ℹ duration_ms 55",message:"Before building · javascript · ℹ duration_ms 55"}),
+    event("note",{what:"baseline",name:"api",status:"FAIL",revision,passed_tests:211,message:"Before building · api · 23 failed, 211 passed"}),
+    event("note",{what:"scope",revision,paths:["<app>.py"],message:'Changed in eeeeeeee · ["<app>.py"]'}),
+    event("note",{what:"scope",revision,paths:["two.py","three.py"],message:"raw list"}));
+  const html = timelineHTML(run,[],false);
+  assert.match(html,/Before building · JavaScript · 1 test passed · 2 excluded/);
+  assert.match(html,/node --test/);
+  assert.match(html,/23 failed, 211 passed/);
+  assert.match(html,/1 file changed · eeeeeeee/);
+  assert.match(html,/&#60;app&#62;\.py/);
+  assert.match(html,/2 files changed · eeeeeeee/);
+  assert.match(html,/two\.py\nthree\.py/);
+  assert.doesNotMatch(html,/Changed in|<app>|raw list/);
 });
 
 test("unknown and interrupted costs are never displayed as free", () => {
