@@ -122,6 +122,10 @@ const roleNames = { plan: "Plan", build: "Implement", review: "Review", agent: "
   verify: "Verify", swarm: "Research", merge: "Merge", summary: "Summarise", deliver: "Deliver" };
 const names = (list) => list.filter(Boolean).map((id) => esc(person(id).name)).join(", ");
 const split = (text) => String(text || "").split(/[,\s]+/).filter(Boolean);
+function assigned(node) {
+  if (!node.models?.length) return [node.model];
+  return node.kind === "build" ? node.models.slice(0, node.takes || 1) : node.models;
+}
 function roleRows(spec, request) {
   if (!spec) {
     if (request?.mode === "ask") return [["Answer", names(split(request.agents))]];
@@ -132,7 +136,7 @@ function roleRows(spec, request) {
   const rows = [];
   for (const node of spec.nodes) {
     if (node.command !== undefined || node.kind === "deliver") continue;
-    let who = names(node.models?.length ? node.models : [node.model]);
+    let who = names(assigned(node));
     if (node.kind === "merge") who = "Combine the accepted changes";
     if (node.takes > 1) who += ` · ${plural(node.takes, node.split ? "part" : "attempt")}`;
     if (node.kind === "swarm") who += ` · ${node.protocol === "independent" ? "Independent reports and peer challenge" : "Lead and workers"}`;
@@ -159,11 +163,15 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
   const ask = request?.mode === "ask";
   const builds = request?.mode === "build" || spec?.nodes.some((n) => n.kind === "build");
   const builder = spec?.nodes.find((node) => node.kind === "build");
-  const writers = builder?.models?.length ? builder.models : split(builder?.model || request?.agent);
+  const writers = builder ? assigned(builder).filter(Boolean) : split(request?.agent);
+  const merged = builder?.split || spec?.nodes.some((n) => n.kind === "merge");
   const reviewers = spec ? spec.nodes.filter((n) => n.kind === "review").map((n) => n.model)
     : split(request?.review);
-  const lacksReview = builds && !reviewers.some((r) => r &&
-    writers.some((w) => w.split(":")[0] !== r.split(":")[0]));
+  const lacksReview = builds && !reviewers.some((reviewer) => {
+    if (!reviewer || !writers.length) return false;
+    const different = (writer) => writer.split(":")[0] !== reviewer.split(":")[0];
+    return merged ? writers.every(different) : writers.some(different);
+  });
   const diagnostic = checksOnly(spec);
   const needsRepo = builds || diagnostic;
   const title = ask ? request.continue ? "Continue this conversation" : "Read-only question"
@@ -202,7 +210,7 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
   const canRead = split(request?.agents).some((model) => /^(claude|codex)(:|$)/.test(model));
   const note = ask ? (canRead ? (request.cwd ? "Read-only tools start in this project." : "Read-only tools start in an empty folder.") + " No code changes." : "No file tools. No code changes.")
     : diagnostic ? "Run each command on a fresh copy of this commit. No agents or edits to your project."
-    : builds ? "Work starts from the last commit in an isolated checkout. You decide whether to accept it."
+    : builds ? "Work starts from the last commit in an isolated checkout." + (lacksReview ? "" : " You decide whether to accept it.")
     : writes ? "File edits are confined to a separate work folder." : "";
   return `<article class="chat-plan">
     ${stageLabel(title)}

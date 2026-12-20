@@ -30,6 +30,8 @@ approval checks. The shipping UI lives in `stage/`. Historical prototypes under
 
 **Routing limits.** “Get the demo working” proposes work. “Run the tests” proposes
 isolated checks without a writer. “How do I get the demo working?” stays read-only.
+For an automatic split with review, `controls.py` reserves a reviewer outside all
+merged parts. Competing attempts are judged individually. Explicit roles take priority.
 Recovery proposals need fresh approval. Startup smoke checks are temporary. Free text
 can be ambiguous, so inspect the checked objective, branch and commands. Stage has no
 PR merge action. Ordinary folders support read-only questions.
@@ -40,7 +42,10 @@ On macOS, approved checks run on the base before dispatch. Direct pytest uses pr
 temporary storage and bounded loopback TCP with external networking denied. It ignores
 configuration above the checkout. Commit fixtures, wrappers and custom tests at the
 base and include them in `protect`. A shared failure still blocks acceptance. Review
-the complete diff.
+the complete diff. When tracked test inputs differ from the commit or local settings
+could mask a suite, automatic discovery asks for the full command list. Explicit
+commands and saved custom wrappers remain available. The conversation checks new
+commits for additions before renewing approval of automatic plans.
 New grouped engineering plans evaluate the series before taking a repair edge.
 Environment or baseline blockers take precedence. A failed or empty writer cannot
 win a race or start a review. Preserve the isolated branch for inspection.
@@ -80,11 +85,17 @@ for the scripted comparison. Follow [the protocol](docs/EVALS.md) for explicit b
 preflight and one-use approval. Keep live results separate. Gemini has no runtime.
 
 **Engineering checkpoint (20 December 2026).** Ruff and mypy passed. Python passed
-855 with 20 live skips. Both Node commands passed the same 77 tests. Chrome replayed
+873 with 20 live skips. Both Node commands passed the same 81 tests. Chrome replayed
 the startup and merge requests in a disposable Git project. A diagnostic found 23
 failures and 211 passes. After separate approval the candidate and accepted branch
 passed 234 Python cases including HTTP on loopback, plus one Node test. A separate
 scripted reviewer compared 800 years and checked scope. No live dispatch.
+
+Independent review found two more ways a plan could fail. Local settings could hide
+committed tests, and a split build could leave no independent reviewer. Tests cover
+both, including acceptance of a reviewed two-part merge with stand-ins. Chrome kept
+new suites through reapproval and conversion from checks to a build. Pending input
+now disables approval immediately.
 
 The complete suite exposed a race during Stop. Both cancellation orders now pass.
 Tests also cover lost shutdown confirmation, stale defaults and grouped diagnostic

@@ -18,8 +18,10 @@ the evidence links to the exact failed check and review. A second change passes 
 and fails review. Acceptance must stay unavailable and the destination must still match
 the original accepted commit and pass its four tests. The exercise opens the Advanced inspector
 and model list, edits a draft in multiple turns and moves the second project to a new
-commit, then changes branch without moving the commit. Both stale approvals must fail
-without dispatch. The exercise also checks unapplied command edits, runs a passing and
+commit, then changes branch without moving the commit. Stale approvals must fail
+without dispatch. The exercise enters two checks together, adds suites while an automatic
+proposal is open and checks both reapproval and conversion to a build.
+It also checks unapplied command edits, runs a passing and
 a failing suite with zero calls, opens a new fix proposal and recovers just the local
 objective from a synthetic unchanged failure without altering its log. Omit the last
 argument to skip screenshots.

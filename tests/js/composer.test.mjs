@@ -9,6 +9,8 @@ import {
   composerGraph,
   connect,
   flowProposal,
+  includeProjectChecks,
+  refreshProjectChecks,
   inspector,
   limitsHTML,
   moveStepPosition,
@@ -51,6 +53,51 @@ test("grouped gate routes distinguish the next suite from the repair decision", 
   const routes = (id) => nodes.find((n) => n.id === "step:" + id).routes.map((r) => r.text);
   assert.deepEqual(routes("tests"), ["Next test → check", "After checks, fail → build · max 3"]);
   assert.deepEqual(routes("check"), ["All pass → review"]);
+});
+
+test("several commands can fill a missing engineering check without losing the review or repair budget", () => {
+  const spec = engineer();
+  spec.nodes.find(n=>n.id==="tests").command = "";
+  const next = includeProjectChecks(spec, "unit=python3 -m pytest -q\nweb=node --test\n");
+  assert.equal(spec.nodes.length,5);
+  assert.equal(next.check_all,true);
+  assert.deepEqual(next.nodes.filter(n=>n.kind==="check").map(n=>[n.id,n.command]),
+    [["unit","python3 -m pytest -q"],["web","node --test"]]);
+  assert.deepEqual(next.edges.filter(e=>e.when==="fail").map(e=>[e.from,e.to,e.max]),
+    [["unit","build",3],["web","build",3]]);
+  assert.ok(next.edges.some(e=>e.from==="web"&&e.when==="pass"&&e.to==="review"));
+  assert.deepEqual(next.limits,spec.limits);
+  assert.throws(()=>includeProjectChecks(spec, "unit=python3 -m pytest\nweb="),/name=command/);
+  assert.throws(()=>includeProjectChecks(spec, "tests=cmd1\ntests=cmd2"),/unique/);
+  assert.equal(includeProjectChecks(spec,"git diff --check").nodes[2].command,"git diff --check");
+});
+
+test("extending check-only plans keeps both outcomes connected and never adds a writer", () => {
+  const spec = {nodes:[{id:"tests",kind:"check",command:""}], edges:[], limits:{calls:0}};
+  const first = includeProjectChecks(spec, "py=python3 -m pytest -k foo=bar\njs=node --test");
+  const full = includeProjectChecks(first,"go=go test ./...");
+  assert.equal(full.limits.calls,0);
+  assert.ok(full.nodes.every(n=>n.kind==="check"));
+  assert.equal(full.nodes[0].command,"python3 -m pytest -k foo=bar");
+  assert.deepEqual(full.edges.map(e=>[e.from,e.to,e.when]), [
+    ["py","js","pass"],["py","js","fail"],["js","go","pass"],["js","go","fail"]]);
+  assert.equal(full.check_all,undefined);
+});
+
+test("a new base can add suites without dropping existing commands or renaming user steps", () => {
+  const spec = engineer();
+  const test = spec.nodes.find(n=>n.kind==="check");
+  test.command = "npm test";
+  const current = {id:"javascript",command:"npm test"};
+  assert.equal(refreshProjectChecks(spec,[current]),spec);
+  const next = refreshProjectChecks(spec,[{id:"tests",command:"python3 -m pytest -q"},current]);
+  const checks = next.nodes.filter(n=>n.kind==="check");
+  assert.deepEqual(checks.map(n=>n.command),["npm test","python3 -m pytest -q"]);
+  assert.equal(new Set(checks.map(n=>n.id)).size,2);
+  assert.equal(checks[0].id,"tests");
+  assert.equal(next.check_all,true);
+  assert.throws(()=>refreshProjectChecks(spec, [{id:"tests",command:"pnpm test"}]),/test commands changed/);
+  assert.equal(spec.nodes.length,5);
 });
 
 test("insert a gate without changing the template's failure loops, remove it without guessing a bypass", () => {

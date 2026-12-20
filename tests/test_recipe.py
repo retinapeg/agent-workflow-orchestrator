@@ -564,3 +564,53 @@ def test_first_saved_suite_stays_included_when_another_becomes_the_default(
     assert len({line.partition("=")[0] for line in selected}) == len(selected) == 2
     assert "python" in selected[1]
     assert recipe._checks_for(tmp_path, repo, saved, saved) == (remembered, "your command")
+
+
+@pytest.mark.parametrize(
+    "overlay", ["package.json", "tests/loose.test.mjs", "pytest.ini", "tests/sub/__init__.py"]
+)
+def test_untracked_controls_do_not_hide_committed_tests(
+    tmp_path: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, overlay: str
+) -> None:
+    root = tmp_path / "runs"
+    if overlay == "pytest.ini":
+        monkeypatch.setattr(recipe, "can_import", lambda python, module: True)
+        (repo / "backend/tests").mkdir(parents=True)
+        (repo / "backend/tests/test_api.py").write_text("def test_api(): assert False")
+        (repo / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths=["tests"]')
+        content = "[pytest]\ntestpaths = tests backend/tests\n"
+    elif overlay.endswith("__init__.py"):
+        (repo / "tests/sub").mkdir()
+        (repo / "tests/sub/test_sub.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_sub(self): self.fail()"
+        )
+        content = ""
+    else:
+        (repo / "web").mkdir()
+        (repo / "web/package.json").write_text('{"scripts":{"test":"exit 1"}}')
+        monkeypatch.setattr(recipe.shutil, "which", lambda tool: tool)
+        content = (
+            '{"scripts":{"test":"node --test"}}'
+            if overlay == "package.json"
+            else 'import { test } from "node:test";'
+        )
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "Required nested suite")
+    (repo / ".git/info/exclude").write_text(f"/{overlay}\n")
+    (repo / overlay).write_text(content)
+    assert not git(repo, "status", "--porcelain")
+    assert recipe.detect_checks(repo)  # loose discovery alone would accept an incomplete suite
+    for saved in ({}, {"checks": ["tests=python3 -m pytest -q"]}):
+        checks, reason = recipe._checks_for(root, repo, {}, saved)
+        assert not checks and "commit" in reason
+    wrapper = {"checks": ["all=make ci"]}
+    assert recipe._checks_for(root, repo, {}, wrapper)[0] == wrapper["checks"]
+
+
+def test_saved_make_default_does_not_become_an_override_when_removed(repo: Path) -> None:
+    (repo / "Makefile").write_text("test:\n\tpython3 -m unittest discover -s tests\n")
+    git(repo, "add", "Makefile")
+    git(repo, "commit", "-qm", "Test wrapper")
+    (repo / "Makefile").unlink()
+    assert not recipe._checks_for(repo, repo, {}, {"checks": ["tests=make test"]})[0]
+    assert recipe._checks_for(repo, repo, {}, {"checks": ["unit=make ci"]})[0] == ["unit=make ci"]

@@ -76,6 +76,22 @@ test("proposal describes grouped checks and warns when independent acceptance is
   assert.doesNotMatch(checks, /different provider|repair decision/);
 });
 
+test("review must be independent of all merged writers, but only the winning competing take", () => {
+  const build = {kind:"build",model:"codex:x",models:["codex:x","claude:y"],takes:2,split:true};
+  const review = {kind:"review",model:"claude:z"};
+  const spec = {nodes:[build,{kind:"merge"},review]};
+  const html = () => plan({mode:"flow",spec});
+  assert.match(html(), /Acceptance requires a review from a different provider/);
+  assert.doesNotMatch(html(), /You decide whether to accept/);
+  build.models = ["codex:x","codex:y","claude:z"]; // only two assigned parts
+  assert.doesNotMatch(html(), /different provider/);
+  build.models = ["codex:x","claude:y"];
+  delete build.split;
+  assert.match(html(), /different provider/); // custom workflow still merges both takes
+  spec.nodes = [build,review];
+  assert.doesNotMatch(html(), /different provider/);
+});
+
 test("show commands, access, limits and protection even outside a standard build", () => {
   const html = plan({mode:"flow",spec:{
     sandbox_checks:false, protect:["test/*"], limits:{minutes:12,calls:7,parallel:2,retries:0},

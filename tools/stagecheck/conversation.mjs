@@ -125,9 +125,11 @@ try {
   await has(main, "Add a test command");
   assert.ok(!await shown(action("start")));
   await press("edit-checks");
-  await replace("[name=command]", "echo not-for-the-calendar-project");
+  await replace("[name=command]", "unit=echo not-for-the-calendar-project\nstyle=git diff --check");
   await press("apply");
   await visible(action("start"));
+  assert.equal(await page.eval("document.querySelectorAll('.chat-plan .chat-command').length"), 2);
+  await has(".chat-plan","git diff --check");
   await shot("manual-check");
   // Adding another project keeps the existing plan in its own draft.
   await folderNamed("project");
@@ -651,8 +653,44 @@ try {
   await shot("local-recovery");
   assert.equal(readFileSync(join(replay,"events.jsonl"),"utf8"),record);
   assert.equal(calls(),8);
+  // The approved checkout can advance while the user reads an automatic plan.
+  // If an extra suite appears, the new approval must include it without running anything.
+  await press("new");
+  await click('.chat-project[data-path$="/other"]');
+  await submit("Run the tests.");
+  await visible(action("start"));
+  await submit("Run the tests.");
+  await visible(action("start"));
+  const previousApproval = await approval();
+  const oldCommands = await text(".chat-plan");
+  assert.match(oldCommands,/unittest/);
+  assert.doesNotMatch(oldCommands,/npm/);
+  writeFileSync(join(another,"package.json"),JSON.stringify({scripts:{test:"node --test"}}));
+  execFileSync("git",["-C",another,"add","package.json"]);
+  execFileSync("git",["-C",another,"-c","user.name=Test","-c","user.email=test@localhost",
+    "commit","-qm","A frontend now also needs checking"]);
+  await press("start");
+  await has(".chat-plan","The project moved");
+  await visible(action("start"));
+  assert.notEqual(await approval(),previousApproval);
+  const revisedChecks = await text(".chat-plan");
+  for (const item of ["unittest","npm test --silent","No model calls"]) assert.ok(revisedChecks.includes(item),revisedChecks);
+  assert.equal(calls(),8);
+  await shot("new-suite");
+  // Converting this diagnostic to a build must retain the origin of those
+  // commands. The task needs a fresh approval, including the newest suite.
+  writeFileSync(join(another,"go.mod"),"module example.invalid/service\n");
+  execFileSync("git",["-C",another,"add","go.mod"]);
+  execFileSync("git",["-C",another,"-c","user.name=Test","-c","user.email=test@localhost",
+    "commit","-qm","An additional service"]);
+  await submit("Fix the demo.");
+  await has(".chat-plan","go test ./...");
+  await visible(action("start"));
+  for (const item of ["unittest","npm test --silent","Review","Implement"]) await has(".chat-plan",item);
+  assert.equal(calls(),8);
+  await shot("new-suite-build");
   // Chromium logs a network error for the expected refusal of the stale POST.
-  assert.ok(page.errors().length <= 2 && page.errors().every((e) => /Failed to load resource.*400/.test(e)), q(page.errors()));
+  assert.ok(page.errors().length <= 3 && page.errors().every((e) => /Failed to load resource.*400/.test(e)), q(page.errors()));
   console.log("Chrome passed conversation, approval, repair, steering, pause, resume, review rejection, acceptance, history, Stop, edits, Advanced and stale approval.");
 } catch (error) {
   await shot("failure");

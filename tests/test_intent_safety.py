@@ -264,6 +264,80 @@ def test_conversational_changes_propose_checked_work_or_ask_for_a_project(
     assert result["spec"]["limits"]["calls"] and result["spec"]["limits"]["minutes"]
 
 
+@pytest.mark.parametrize(
+    ("suffix", "writer", "reviewer"),
+    [
+        ("", "codex", "claude"),
+        ("Require independent review.", "codex", "claude"),
+        ("Require independent review from Codex.", "claude", "codex"),
+        ("Use Claude to build and Claude to review.", "claude", "claude"),
+    ],
+)
+def test_divided_work_reserves_the_reviewer_unless_explicitly_assigned(
+    tmp_path: Path, sample_repo: Path, suffix: str, writer: str, reviewer: str
+) -> None:
+    result = intent.resolve(
+        tmp_path,
+        {
+            "text": f"Implement X and split the work across two builders. {suffix}",
+            "conversational": True,
+            "draft": {"repo": str(sample_repo)},
+            "models": [*CHAT_MODELS, "claude:large"],
+        },
+    )
+    assert result["intent"] == "engineering"
+    _, build, merge, _, review, _ = result["spec"]["nodes"]
+    assert build["takes"] == 2 and build["split"] and merge["kind"] == "merge"
+    writers = build.get("models") or [build["model"]]
+    assert {model.partition(":")[0] for model in writers} == {writer}
+    assert review["model"] == f"{reviewer}:fixture"
+    assert bool(review.get("independent")) == ("independent" in suffix)
+    assert any("second look" in item for item in result["prerequisites"]) == (writer == reviewer)
+
+
+def test_only_automatic_divided_work_reserves_a_provider(tmp_path: Path, sample_repo: Path) -> None:
+    for request in (
+        "Implement X using two competing takes.",
+        "Implement X and split the work across two builders. No review.",
+        "Implement X and split the work between Claude and Codex.",
+    ):
+        result = intent.resolve(
+            tmp_path,
+            {
+                "text": request,
+                "conversational": True,
+                "draft": {"repo": str(sample_repo)},
+                "models": CHAT_MODELS,
+            },
+        )
+        nodes = result["spec"]["nodes"]
+        build = next(n for n in nodes if n["kind"] == "build")
+        assert build["takes"] == 2 and set(build["models"]) == set(CHAT_MODELS)
+        assert bool(build.get("split")) == ("split" in request)
+        assert any(n["kind"] == "review" for n in nodes) == ("No review" not in request)
+        assert any("second look" in s for s in result["prerequisites"]) == ("between" in request)
+
+
+@pytest.mark.parametrize("style", ["split the work across two builders", "use two competing takes"])
+def test_automatic_builds_price_only_assigned_models(
+    tmp_path: Path, sample_repo: Path, style: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENT_PRICING_FILE", str(Path(workflows.__file__).with_name("prices.toml")))
+    body = {
+        "text": f"Implement X and {style}. Limit to $2.",
+        "conversational": True,
+        "draft": {"repo": str(sample_repo)},
+        "models": ["codex:gpt-6.2-astra", "claude:fixture", "codex:gpt-6.2-sol", "codex:unpriced"],
+    }
+    decision = intent.resolve(tmp_path, body)
+    assert "budget_issue" not in decision["checked"]
+    body["draft"] = {"repo": str(sample_repo), "agent": ["codex:unpriced"]}
+    selected = intent.resolve(tmp_path, body)
+    assert "codex:unpriced" in selected["checked"]["budget_issue"]
+    body["draft"] = {"repo": str(sample_repo), "agent": body["models"][:2]}
+    assert intent.resolve(tmp_path, body)["intent"] == "clarify"
+
+
 @pytest.mark.parametrize("prefix", ["Use Claude Code to", "Ask Claude to", "Have Claude"])
 def test_project_outcome_preserves_provider_limits_and_read_only_folders(
     tmp_path: Path, sample_repo: Path, prefix: str

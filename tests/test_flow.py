@@ -922,6 +922,51 @@ name = "a.txt" if "a.txt" in part else "b.txt"
     assert states == {"b1": "merged", "b2": "merged", "m": "parked"}
 
 
+def test_automatic_split_can_accept_the_reviewed_merge(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        """
+if "## Your part" in prompt:
+    part = prompt.split("## Your part")[1]
+    name = "a.txt" if "a.txt" in part else "b.txt"
+    (work / name).write_text(name[0].upper())
+else:
+    reply = json.dumps({"parts": ["Write a.txt holding A", "Write b.txt holding B"]})
+""",
+    )
+    install_scope_reviewer(tmp_path)
+    (repo / "tests/test_it.py").write_text(
+        "from pathlib import Path\ndef test_both():\n"
+        "    assert Path('a.txt').read_text() + Path('b.txt').read_text() == 'AB'\n"
+    )
+    sh(repo, "commit", "-qam", "Require both parts")
+    plan = intent.resolve(
+        tmp_path / "runs",
+        {
+            "conversational": True,
+            "models": ["codex:fixture", "claude:fixture"],
+            "draft": {
+                "repo": str(repo),
+                "plan": "codex:fixture",
+                "checks": [f"tests={PY} -m pytest -q"],
+            },
+            "text": "Implement a.txt and b.txt. Split the work across two builders.",
+        },
+    )
+    assert plan["intent"] == "engineering"
+    code, result = go(tmp_path, capsys, plan["spec"])
+    assert code == 0 and result["winner"] == "m", result["reason"]
+    assert result["independent"] == {"m.review": True}
+    assert result["calls"] == 4
+    assert not (repo / "a.txt").exists() and not (repo / "b.txt").exists()
+    delivery.accept(Path(result["run_dir"]), result["revision"], ["a.txt", "b.txt"])
+    assert sh(repo, "rev-parse", "HEAD").strip() == result["revision"]
+    assert (repo / "a.txt").read_text() + (repo / "b.txt").read_text() == "AB"
+
+
 def test_individual_reviews_cannot_approve_a_subsequent_merge(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:

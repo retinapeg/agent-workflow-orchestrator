@@ -444,3 +444,53 @@ def test_skipping_23_failing_tests_is_not_a_fix(tmp_path: Path, project: Path) -
                 assert result.evidence["passed_tests"] == 211
                 assert result.evidence["excluded_tests"] == 23
                 assert "cleared" not in result.evidence
+
+
+@pytest.mark.parametrize("change", ["deleted", "staged", "edited", "renamed"])
+def test_local_edits_cannot_hide_a_committed_suite(
+    tmp_path: Path, project: Path, change: str
+) -> None:
+    root = tmp_path / "runs"
+    manifest = project / "web/package.json"
+    manifest.parent.mkdir()
+    manifest.write_text('{"scripts":{"test":"exit 1"}}')
+    git(project, "add", "web/package.json")
+    git(project, "commit", "-qm", "Required web test")
+    ready = ask(root, project, "Run the tests.")
+    checks = ready["checks"]["lines"]
+    assert len(checks) == 2 and "npm --prefix web test" in checks[1]
+    projects.remember(root, str(project), {"checks": checks[:1]})
+    if change == "deleted":
+        manifest.unlink()
+    elif change == "staged":
+        git(project, "rm", "-q", "web/package.json")
+    elif change == "renamed":
+        manifest.rename(project / "web/temporarily-hidden.json")
+    else:
+        manifest.write_text('{"scripts":{}}')
+    status = git(project, "status", "--porcelain")
+    for request in ("Run the tests.", "Fix the demo."):
+        plan = ask(root, project, request)
+        assert not plan["checks"]["lines"]
+        assert "commit" in plan["checks"]["source"]
+        assert not any(n.get("command") for n in plan["spec"]["nodes"] if n["kind"] == "check")
+        manual = ask(root, project, request, checks=checks)
+        assert manual["checks"]["lines"] == checks
+    assert git(project, "status", "--porcelain") == status
+    assert not (root / launch.INBOX).exists()
+    git(project, "restore", "--source=HEAD", "--staged", "--worktree", "web/package.json")
+    assert ask(root, project, "Run the tests.")["checks"]["lines"] == checks
+
+
+def test_dirty_app_source_does_not_block_isolated_check_discovery(
+    tmp_path: Path, project: Path
+) -> None:
+    source = project / "app.py"
+    source.write_text("VALUE = 1")
+    git(project, "add", "app.py")
+    git(project, "commit", "-qm", "Source only")
+    root = tmp_path / "runs"
+    clean = ask(root, project, "Run the tests.")
+    source.write_text("VALUE = 2")
+    assert ask(root, project, "Run the tests.")["checked"] == clean["checked"]
+    assert source.read_text() == "VALUE = 2"

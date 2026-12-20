@@ -1880,12 +1880,10 @@ def _engineering_proposal(
     reviewer = choices.roles.get("review") or next(
         (m for m in models if m.partition(":")[0] != builder.partition(":")[0]), builder
     )
-    same_provider_review = wants_review and reviewer.partition(":")[0] == builder.partition(":")[0]
-    if same_provider_review:
-        b_prov = builder.partition(":")[0]
-        missing_prereqs.append(
-            f"Both roles use {b_prov}. This review is a second look by the builder's provider."
-        )
+    builders = parts["builders"]
+    if wants_split and takes > 1:
+        builders = choices.split_builders(team_request, builders, reviewer if wants_review else "")
+        builder = builders[0]
 
     repairs = (
         choices.repairs
@@ -1917,7 +1915,8 @@ def _engineering_proposal(
     build_node: dict[str, Any] = {"id": "build", "kind": "build", "model": builder}
     if takes > 1:
         build_node["takes"] = takes
-        build_node["models"] = parts["builders"]
+        # Extra registry entries cannot receive a part and must not affect the cost preflight.
+        build_node["models"] = builders[:takes]
         if wants_split:
             build_node["split"] = True
     nodes.append(build_node)
@@ -1977,6 +1976,14 @@ def _engineering_proposal(
         },
     }
     choices.apply_roles(nodes, models)
+    if wants_review:
+        judge = next(n["model"] for n in nodes if n["kind"] == "review").partition(":")[0]
+        writers = build_node.get("models") or [build_node["model"]]
+        providers = {m.partition(":")[0] for m in writers}
+        if judge in providers and (wants_split or len(providers) == 1):
+            missing_prereqs.append(
+                f"Both roles use {judge}. This review is a second look by the builder's provider."
+            )
     if protect:
         spec["protect"] = protect
     for node in nodes:

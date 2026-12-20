@@ -61,10 +61,16 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   suite fails. There are no model calls or file edits in your checkout. **Preview a fix**
   opens a separate engineering proposal for ordinary failures. It needs a new approval.
   Resolve environment problems before trying a repair. If Stage cannot infer commands
-  for every detected suite, use **Add command** and enter one `name=command` per line.
-  A new suite can invalidate a saved default. Stage adds compatible commands to the
-  preview or asks you to confirm the full set if they conflict. Check custom wrappers
-  and monorepos explicitly. Discovery cannot infer every layout.
+  for every detected suite, use **Add command** and enter one command or several
+  `name=command` lines. Use short lowercase names like `unit` and `web`.
+  Changed test files or local settings that could hide a suite can block detection.
+  A new commit can add checks to an automatic preview. Inspect the new revision and
+  the full list before approving again. Stage preserves explicit commands and custom
+  wrappers. Check these and monorepos yourself. Discovery cannot infer every layout.
+- **Split a task.** Ask Stage to split the work across two builders. When another
+  provider can review, Stage keeps that provider out of the edits. If you explicitly
+  assign both providers to write the merged change, neither can independently approve
+  it. The preview warns when you will only be able to inspect the result.
 - **Refine the plan.** Send a follow-up to add requirements. Use **Edit request** to
   replace the request and **Cancel edit** to leave it as it was. Check the full text
   under **Request to approve**. Ask “What are the limits?” for a local answer. If the

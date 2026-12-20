@@ -19,6 +19,8 @@ import {
   composerGraph,
   connect,
   flowProposal,
+  includeProjectChecks,
+  refreshProjectChecks,
   inspector,
   limitsHTML,
   moveStepPosition,
@@ -128,11 +130,20 @@ let openPop = null;
 const editingChecks = () => Boolean(openPop?.hasAttribute("data-dirty-checks"));
 const canStart = () => !editingChecks() && canApprove(S, $("input").value);
 
+// Invalidate the visible approval immediately, even before the next animation frame.
+function updateApproval() {
+  const ready = canStart();
+  for (const button of root.querySelectorAll('[data-do="start"], [data-do="enqueue"]')) {
+    button.disabled = !ready || (button.dataset.do === "start" && button.dataset.revision !== S.draft.proposal.revision);
+  }
+  draw();
+}
+
 function closePop() {
   const refresh = editingChecks();
   if (openPop) openPop.remove();
   openPop = null;
-  if (refresh) draw();
+  if (refresh) updateApproval();
 }
 
 // A small panel attached to the thing it is about. Returns the panel; buttons inside carry
@@ -244,6 +255,7 @@ function blankDraft(from = {}) {
     turns: from.text ? [{text: from.text}] : [],
     repoCleared: false,
     checkSource: "",
+    checkHead: "",
     automatic: false,
     answer: Boolean(from.answer),
     continues: from.continues || "",
@@ -324,6 +336,24 @@ async function propose() {
       draft.checking = false;
       editFlow(proposal.request.spec, "engineering", "", { builtin: true });
       return;
+    }
+    // A validated graph on a newer commit can still contain obsolete defaults.
+    // Re-use zero-call discovery, keep edits and limits, then validate any added gates.
+    if (flow && draft.automatic === flow.mode && draft.checkHead && proposal.repo_head !== draft.checkHead) {
+      const fresh = await api("/api/intent", {
+        text: "Run the tests.", conversational: true, draft: { repo: draft.repo, repo_explicit: true },
+      });
+      if (mine !== proposing || draft !== S.draft) return;
+      if (!fresh.checked?.repo_head || fresh.checked.repo_head !== proposal.repo_head) {
+        throw new Error("The project changed. Check all required commands before approving.");
+      }
+      const extended = refreshProjectChecks(flow.spec, fresh.spec.nodes);
+      draft.checkHead = proposal.repo_head;
+      if (extended !== flow.spec) {
+        flow.spec = extended;
+        draft.checkSource = "Updated for the new commit";
+        return checkDraft();
+      }
     }
     draft.proposal = proposal;
     draft.error = "";
@@ -2371,7 +2401,7 @@ function watchCheckEdits(el) {
     const dirty = fields.some((field) => field.value !== field.defaultValue);
     if (editingChecks() === dirty) return;
     el.toggleAttribute("data-dirty-checks", dirty);
-    draw();
+    updateApproval();
   });
   fields[0].focus();
 }
@@ -2553,6 +2583,7 @@ function setProject(path, confirmed = false) {
   if (changed) {
     draft.checks = undefined;
     draft.checkSource = "";
+    draft.checkHead = "";
     draft.untested = false;
     draft.continues = "";
     draft.earlier = [];
@@ -2592,7 +2623,10 @@ function editChecks(anchor) {
     setView(true);
     return hint("Add a project test step and connect it to the workflow.");
   }
-  const fields = nodes.map((n) => `<label class="st-wfield">${esc(n.id)}
+  const filling = nodes.length === 1 && !nodes[0].command && draft.automatic === flow.mode;
+  const fields = filling ? `<label class="st-wfield">One command, or one name=command per line
+    <textarea class="st-field is-code" rows="3" name="command" spellcheck="false" placeholder="tests=python3 -m unittest discover -s tests"></textarea></label>
+    <p class="st-bad" role="alert"></p>` : nodes.map((n) => `<label class="st-wfield">${esc(n.id)}
     <input class="st-field" name="command" spellcheck="false" value="${esc(n.command)}" placeholder="python3 -m unittest discover -s tests"></label>`).join("");
   const el = popover(anchor, `<b>Test commands</b>${fields}<p>Each command runs separately. Review it before approval.</p>
     <div class="st-prow"><button class="st-btn is-main" data-do="apply">Apply</button><button class="st-btn" data-do="discard">Discard</button></div>`, {
@@ -2605,8 +2639,20 @@ function editChecks(anchor) {
           return "stay";
         }
       }
-      pushHistory(flow, S.selected);
-      nodes.forEach((node,i) => { node.command = fields[i].value.trim(); });
+      if (filling) {
+        try {
+          const next = includeProjectChecks(flow.spec, fields[0].value);
+          pushHistory(flow, S.selected);
+          flow.spec = next;
+        } catch (error) {
+          el.querySelector("[role=alert]").textContent = error.message;
+          return "stay";
+        }
+      } else {
+        pushHistory(flow, S.selected);
+        nodes.forEach((node,i) => { node.command = fields[i].value.trim(); });
+      }
+      draft.checkHead = "";
       draft.checkSource = "your command";
       if (S.intentCard?.kind === "engineering") S.intentCard = null;
       checkDraft();
@@ -2882,11 +2928,18 @@ async function submit(override = "", rediscover = false, fromFailure = "") {
       return;
     }
     if (decision.intent === "engineering" || decision.intent === "checks") {
+      // A follow-up can reuse the previous commands. Keep their discovery
+      // revision when repeating a diagnostic or turning it into a build.
+      const inherited = !fromFailure && draft.flow?.mode === "checks" && draft.checkHead &&
+        draft.repo === decision.repo && decision.checks?.source === "your command";
       draft.text = decision.spec.task || text;
       draft.repo = decision.repo || "";
       draft.repoExplicit = Boolean(decision.repo);
       draft.automatic = fromFailure ? false : decision.intent;
-      draft.checkSource = decision.checks?.source || "";
+      if (!inherited) {
+        draft.checkSource = decision.checks?.source || "";
+        draft.checkHead = !fromFailure && draft.checkSource !== "your command" ? decision.checked?.repo_head : "";
+      }
       S.intentCard = decision.intent === "engineering" && (!decision.repo || decision.prerequisites?.length && decision.checks?.lines?.length)
         ? { kind: "engineering", question: decision.question, prerequisites: decision.prerequisites, projects: decision.projects }
         : null;
@@ -3097,6 +3150,10 @@ $("insb").addEventListener("change", (event) => {
   else if (type === "number") target[name] = Number(value);
   else {
     target[name] = value;
+    if (name === "command") {
+      S.draft.checkHead = "";
+      S.draft.checkSource = "your command";
+    }
     if (name === "instructions" && spec.role_decisions?.[step.id]) spec.role_decisions[step.id] = "edited";
     if (name === "model" && target.effort && !effortsOf(value).some((one) => one.id === target.effort)) delete target.effort;
   }
@@ -3443,7 +3500,7 @@ function cancelEdit() {
 $("input").addEventListener("input", () => {
   hint("");
   paintSlash();
-  draw();
+  updateApproval();
 });
 $("input").addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {

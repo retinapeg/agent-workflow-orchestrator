@@ -115,6 +115,49 @@ export function checksOnly(spec) {
   return Boolean(spec?.nodes?.length && spec.nodes.every((node) => node.kind === "check"));
 }
 
+// Fill a missing project check or add suites to a generated plan. Preserve the
+// existing repair edges and make diagnostics continue even after a failed suite.
+export function includeProjectChecks(original, input) {
+  const spec = structuredClone(original);
+  const standalone = checksOnly(spec);
+  let tail = spec.nodes.filter((n) => n.kind === "check").at(-1);
+  const lines = input.trim().split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  for (const line of lines) {
+    const named = line.match(/^([a-z][a-z0-9_-]*)\s*=\s*(.*)$/);
+    if (named ? !named[2] : lines.length > 1) throw new Error("Write each line as name=command.");
+    if (tail.command) {
+      const next = addStep(spec, "check", "", tail.id);
+      if (standalone) spec.edges.push({ from: tail.id, to: next.id, when: "fail" });
+      else {
+        spec.check_all = true;
+        const repair = spec.edges.find((edge) => edge.from === tail.id && failure(edge));
+        if (repair) spec.edges.push({ ...repair, from: next.id });
+      }
+      tail = next;
+    }
+    if (named) renameStep(spec, tail, named[1]);
+    tail.command = named ? named[2] : line;
+  }
+  return spec;
+}
+
+export function refreshProjectChecks(spec, detected) {
+  const commands = spec.nodes.filter((n) => n.kind === "check").map((n) => n.command);
+  if (commands.some((cmd) => !detected.some((node) => node.command === cmd))) {
+    throw new Error("The project's test commands changed. Review and edit the checks or start a new plan.");
+  }
+  const extra = detected.filter((n) => !commands.includes(n.command));
+  if (!extra.length) return spec;
+  const taken = new Set(spec.nodes.map((node) => node.id));
+  const lines = extra.map(({id, command}) => {
+    let number = 0;
+    while (taken.has(id)) id = "suite" + ++number;
+    taken.add(id);
+    return id + "=" + command;
+  });
+  return includeProjectChecks(spec, lines.join("\n"));
+}
+
 export function flowProposal(checked, models, requireCheck = false) {
   const { spec, shape, needs_repo } = checked;
   const problems = [];

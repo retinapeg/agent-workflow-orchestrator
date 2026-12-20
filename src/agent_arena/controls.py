@@ -139,6 +139,26 @@ class Controls:
             default,
         )
 
+    def split_builders(self, text: str, writers: list[str], reviewer: str) -> list[str]:
+        """Reserve a reviewer outside the merged work, respecting named builders."""
+        pair = re.search(
+            rf"\b(?:split|divide)(?: (?:the )?(?:work|task))? (?:across|between) "
+            rf"({_PROVIDER}) and ({_PROVIDER})\b",
+            " ".join(text.replace("claude code", "claude").split()),
+        )
+        if pair:
+            chosen = []
+            for name in pair.groups():
+                model = next((m for m in writers if name in (m.lower(), m.partition(":")[0])), None)
+                if not model or self.roles.get("build", model) != model:
+                    raise Clarify(f"Cannot assign {name}. Which builders should share the work?")
+                chosen.append(model)
+            return chosen
+        if "build" in self.roles:
+            return [self.roles["build"]]
+        judge = reviewer.partition(":")[0]
+        return [m for m in writers if m.partition(":")[0] != judge] or writers
+
     def apply_roles(self, nodes: list[dict[str, Any]], models: list[str]) -> None:
         """An explicit role replaces all per-take and later model overrides for that role."""
         for node in nodes:

@@ -285,14 +285,51 @@ def _javascript_test_command(repo: Path, app: str = "") -> str | None:
 
 
 _FRONTENDS = ("web", "frontend", "client", "ui")
+_SERVICES = ("backend", "server")
+_TEST_INPUTS = (
+    "test*",
+    "*_test.py",
+    "*.test.*",
+    "*.spec.*",
+    "conftest.py",
+    *PYTEST_FILES,
+    "go.mod",
+    "Cargo.toml",
+    "Makefile",
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+)
+
+
+def _discovery_head(repo: Path) -> str | None:
+    """Only trust discovery when tracked test inputs match the run's base."""
+    if not (repo / ".git").exists():
+        return ""  # Local suggestions outside a repository have no commit to compare.
+    head = (projects.git_read(repo, "rev-parse", "--verify", "HEAD") or "").strip()
+    paths = [
+        *_TEST_INPUTS,
+        *(f"{app}/{name}" for app in (*_SERVICES, *_FRONTENDS) for name in _TEST_INPUTS),
+    ]
+    diff = ("diff", "--quiet", "--no-ext-diff", "--no-textconv", "--no-renames")
+    if not head or projects.git_read(repo, *diff, head, "--", *paths) is None:
+        return None
+
+    # Loose settings (including ignored files) can override committed pytest roots
+    # or make unittest recurse into a package absent in the fresh checkout.
+    overrides = [*PYTEST_FILES, ":(glob)test*/**/__init__.py"]
+    if any((repo / app / "package.json").is_file() for app in _FRONTENDS):
+        # A root JS command takes precedence over separate frontend suites.
+        overrides.extend(["package.json", ":(glob)*.test.*", ":(glob)test*/**/*.test.*"])
+    if projects.git_read(repo, "ls-files", "--others", "--", *overrides) != "":
+        return None
+    return head
 
 
 def _python_services(repo: Path) -> list[Path]:
-    return [
-        app
-        for app in (repo / "backend", repo / "server")
-        if not app.is_symlink() and app.is_dir() and has_python_tests(app)
-    ]
+    apps = (repo / name for name in _SERVICES)
+    return [app for app in apps if not app.is_symlink() and app.is_dir() and has_python_tests(app)]
 
 
 def detect_checks(repo: Path) -> list[str]:
@@ -437,11 +474,16 @@ def _checks_for(
     if saved is None:
         saved = projects.settings_for(root, repo)
     previous = _test_lines(saved.get("checks"))
-    found = _discover_checks(repo)
+    commands = {line.partition("=")[2] for line in previous}
+    if commands - (_default_commands(repo) | {"make test"}):
+        return previous, "as in the last build here"
+    head = _discovery_head(repo)
+    found = _discover_checks(repo) if head is not None else None
+    if head is None or _discovery_head(repo) != head:
+        return [], "Could not match the test files to the commit. Enter all required commands."
     if previous:
         # Settings have no origin flag. Only extend an exact subset of the current
         # defaults: custom wrappers may already run several suites.
-        commands = {line.partition("=")[2] for line in previous}
         current = {line.partition("=")[2] for line in found or []}
         if found and commands < current:
             # A JS-only project called its sole suite "tests". Adding Python
