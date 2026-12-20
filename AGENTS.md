@@ -100,12 +100,15 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
 |---|---|
 | `stage/app.mjs`, `stage/conversation.mjs`, `stage/timeline.mjs` | Stage controller, conversation, checked proposals and chronological execution evidence. |
 | `stage/composer.mjs`, `stage/panels.mjs` | Advanced workflow and limits editor with undo, Queue, Usage and Git diff panels. |
+| `stage/conversation.mjs`, `stage/timeline.mjs`, `stage/evals.mjs` | Conversation rendering, run timeline and evaluation panel. |
 | `stage/graph.mjs`, `stage/layout.mjs`, `stage/view.mjs`, `stage/people.mjs` | Fold `events.jsonl` into live graph state (including independent swarm challenges and mail), layout and canvas rendering. |
 | `watch.py` | Local `127.0.0.1` HTTP server, strict `STAGE_POLICY`, intent/proposal/queue/run APIs and live workflow mail (`tell_flow`). |
 | `intent.py`, `recipe.py`, `workflows.py`, `workflows/` | Zero-probe local intent routing, role-conflict detection, revision hashing, build/answer proposals and workflow templates. |
 | `workflow.py`, `launch.py`, `jobs.py`, `detached.py`, `awake.py` | Workflow schema and budget checks, revision-bound subprocess launch/resume, persistent queue worker and overnight supervision. |
 | `flow.py`, `verdicts.py`, `handoffs.py` | Graph execution engine, candidate-bound gate judging, rejection summaries, `sent`/`received`/`answered` mail and dependency handoffs. |
 | `swarm.py`, `build.py`, `ask.py` | Divided and `--protocol independent` swarms, isolated Git worktree builders with protected paths, and direct/continued Q&A. |
+| `verification.py`, `loopback.py`, `_check/` | Baseline comparison, environment diagnostics and sandboxed localhost integration tests. |
+| `evals/` | Isolated comparisons, authentication, budgets and local results. See [evaluation protocol](docs/EVALS.md). |
 | `agents.py`, `streams.py`, `pricing.py`, `coderun.py`, `process.py` | Single provider dispatch boundary, CLI/API stream parsers, list-price accounting and macOS sandboxed execution. |
 | `context.py`, `context_mcp.py`, `registry.py`, `catalog.py`, `version.py` | Selective shared project records and MCP server, zero-probe model discovery, explicit probe cache and server/worker source stamp. |
 | `events.py`, `runs.py`, `history.py`, `projects.py`, `sessions.py` | Contiguous `events.jsonl`, run locks/inbox/`STOP`, run summaries, recent repositories and pin/group metadata. |

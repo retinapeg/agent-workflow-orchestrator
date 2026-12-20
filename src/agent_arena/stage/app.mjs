@@ -6,7 +6,7 @@
 import { contextUsage, createRun, draftRun, feedAll, flatNodes, graphOf, transcript } from "./graph.mjs";
 import { canApprove, limitSummary, projectName, promptHTML, proposalHTML, sidebarHTML, stageLabel, stageMark, startedRun, stateLabel, welcomeHTML } from "./conversation.mjs";
 import { askHTML, canAccept, canContinue, currentChange, resultHTML, timelineHTML, usageLabel } from "./timeline.mjs";
-import { queueSheetHTML, summarizeQueue, terminalDiffHTML, usageSheetHTML } from "./panels.mjs";
+import { diffHTML, queueSheetHTML, summarizeQueue, terminalDiffHTML, usageSheetHTML } from "./panels.mjs";
 import { mountEvals } from "./evals.mjs";
 import { EFFORTS, effortName, money, person, plural, seconds } from "./people.mjs";
 import { ICON, Stage, avatar, esc } from "./view.mjs";
@@ -2192,53 +2192,6 @@ function takeOf(graph, seatId) {
 
 // ---------------------------------------------------------------- sheets
 
-function diffHTML(patch) {
-  const files = String(patch || "").split(/^diff --git /m).filter((part) => part.trim());
-  if (!files.length) return '<div class="st-empty">This branch has no changes yet.</div>';
-  const out = [];
-  for (const file of files) {
-    const lines = file.split("\n");
-    const plus = lines.find((line) => line.startsWith("+++ "));
-    const minus = lines.find((line) => line.startsWith("--- "));
-    let name = plus && plus !== "+++ /dev/null" ? plus.slice(6) : minus ? minus.slice(6) : lines[0].split(" ")[0].replace(/^a\//, "");
-    if (plus === "+++ /dev/null") name += " (removed)";
-    out.push(`<div class="st-fname">${esc(name)}</div><div class="st-code">`);
-    let oldLine = 0;
-    let newLine = 0;
-    let shown = 0;
-    let inside = false;
-    for (const line of lines) {
-      const hunk = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)/);
-      if (hunk) {
-        if (inside) out.push('<div class="st-hunk"></div>');
-        oldLine = Number(hunk[1]);
-        newLine = Number(hunk[2]);
-        inside = true;
-        continue;
-      }
-      if (!inside || line.startsWith("\\")) continue;
-      shown += 1;
-      if (shown > 600) continue;
-      const sign = line[0];
-      const text = esc(line.slice(1)) || " ";
-      if (sign === "+") {
-        out.push(`<div class="st-dl is-add"><span class="st-ln">${newLine}</span><span class="st-sg">+</span><span class="st-tx">${text}</span></div>`);
-        newLine += 1;
-      } else if (sign === "-") {
-        out.push(`<div class="st-dl is-del"><span class="st-ln">${oldLine}</span><span class="st-sg">−</span><span class="st-tx">${text}</span></div>`);
-        oldLine += 1;
-      } else {
-        out.push(`<div class="st-dl"><span class="st-ln">${newLine}</span><span class="st-sg"></span><span class="st-tx">${text}</span></div>`);
-        oldLine += 1;
-        newLine += 1;
-      }
-    }
-    if (shown > 600) out.push(`<div class="st-dl"><span class="st-ln"></span><span class="st-sg"></span><span class="st-tx st-dim">… ${shown - 600} more lines</span></div>`);
-    out.push("</div>");
-  }
-  return out.join("");
-}
-
 async function showChange(takeId) {
   const name = S.room.name;
   const group = findNode(S.graph, takeId);
@@ -3503,7 +3456,7 @@ document.addEventListener("keydown", (event) => {
   }
 });
 root.addEventListener("contextmenu", (event) => {
-  const pile = event.target.closest(".st-pile[data-name], .st-hrow[data-name]");
+  const pile = event.target.closest(".st-hrow[data-name]");
   if (!pile) return;
   event.preventDefault();
   sessionMenu(pile, pile.dataset.name);

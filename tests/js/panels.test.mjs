@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { computeUsage, queueSheetHTML, summarizeQueue, terminalDiffHTML, usageSheetHTML } from "../../src/agent_arena/stage/panels.mjs";
+import { computeUsage, diffHTML, queueSheetHTML, summarizeQueue, terminalDiffHTML, usageSheetHTML } from "../../src/agent_arena/stage/panels.mjs";
 
 test("queue summary and sheet expose hold, resume, reorder, cancel, open, and clear actions", () => {
   const heldQueue = {
@@ -102,4 +102,25 @@ test("terminalDiffHTML renders copyable diff and pinned acceptance commands", ()
   assert.match(html, /data-do="copy-cmd" data-cmd="git -C &#39;\/repo&#39; diff abc\.\.def"/);
   assert.match(html, /data-do="copy-cmd" data-cmd="team accept &#39;\/run&#39; --revision def"/);
   assert.doesNotMatch(terminalDiffHTML({ look: "git diff", accept: "" }), /Accept/);
+});
+
+test("change sheet escapes filenames and code and numbers each side of a patch", () => {
+  const html = diffHTML([
+    "diff --git a/<file> b/<file>", "--- a/<file>", "+++ b/<file>",
+    "@@ -3 +8 @@", "-old", "+<script>", "@@ -11 +16 @@", " context",
+  ].join("\n"));
+  assert.ok(html.includes("&#60;file&#62;"));
+  assert.ok(html.includes("&#60;script&#62;"));
+  assert.doesNotMatch(html, /<file>|<script>/);
+  assert.match(html, /is-del.*st-ln">3</);
+  assert.match(html, /is-add.*st-ln">8</);
+  assert.match(html, /st-hunk.*st-ln">16</);
+});
+
+test("change sheet distinguishes empty, deleted and truncated patches", () => {
+  assert.match(diffHTML(""), /no changes/);
+  const html = diffHTML("--- a/old\n+++ /dev/null\n@@ -1,601 +0,0 @@\n" + "-x\n".repeat(600) + "-hidden");
+  assert.match(html, /old \(removed\)/);
+  assert.match(html, /1 more lines/);
+  assert.doesNotMatch(html, /hidden/);
 });
