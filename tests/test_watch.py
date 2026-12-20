@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from agent_arena import cli, delivery, flow, jobs, watch
+from agent_arena import cli, delivery, flow, intent, jobs, watch
 from agent_arena.agents import STOPPED, AgentSpec, run_agents
 from agent_arena.build import destination
 from agent_arena.errors import ArenaError
@@ -151,6 +151,32 @@ def post(url: str, body: Any, headers: dict[str, str] | None = None) -> Any:
 PAGE = {"X-Team-Watch": "1"}
 
 
+def approved(request: dict[str, Any]) -> dict[str, Any]:
+    return {**request, "revision": intent.proposal_revision(request)}
+
+
+@pytest.mark.parametrize("endpoint", ["start", "queue"])
+def test_http_requires_the_approved_revision_before_launch_or_queue(
+    endpoint: str, server: str, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workers: list[Path] = []
+    monkeypatch.setattr(jobs, "ensure_worker", workers.append)
+    for request in (
+        {"mode": "flow", "text": "q", "spec": answer_flow("ok")},
+        {"mode": "ask", "text": "q", "agents": "scripted"},
+    ):
+        for unapproved in (
+            request,
+            {**request, "revision": ""},
+            {**approved(request), "text": "changed"},
+        ):
+            body = {"action": "add", "request": unapproved} if endpoint == "queue" else unapproved
+            status, reply = post(f"{server}/api/{endpoint}", body, PAGE)
+            assert status == 400 and "Stale start request" in reply["error"]
+    assert not workers and not (root / "_inbox").exists()
+    assert call(f"{server}/api/queue")[1]["items"] == []
+
+
 def test_evaluation_api_never_starts_live_or_accepts_arbitrary_inputs(
     server: str, offline_cli: None
 ) -> None:
@@ -187,7 +213,7 @@ def test_plan_reports_agents_and_calls_for_a_shape(server: str) -> None:
 def test_start_runs_a_swarm_that_then_appears_in_the_run_list(server: str, root: Path) -> None:
     before = {run["name"] for run in call(f"{server}/api/runs")[1]["runs"]}
     request = {"mode": "swarm", "text": "What is 2 + 2?", "layers": "1", "models": ["scripted"]}
-    status, body = post(f"{server}/api/start", request, PAGE)
+    status, body = post(f"{server}/api/start", approved(request), PAGE)
     assert (status, body["started"]) == (200, True)
     deadline = time.monotonic() + 20
     new: set[str] = set()
@@ -227,7 +253,7 @@ def wait_for(what: str, test: Any, seconds: float = 30) -> Any:
 
 def test_a_started_run_is_found_by_its_pid_and_its_answer_can_be_read(server: str) -> None:
     request = {"mode": "swarm", "text": "What is 2 + 2?", "layers": "1", "models": ["scripted"]}
-    status, started = post(f"{server}/api/start", request, PAGE)
+    status, started = post(f"{server}/api/start", approved(request), PAGE)
     assert status == 200 and isinstance(started["pid"], int)
 
     def finished() -> Any:
@@ -281,7 +307,9 @@ def test_queue_can_be_filled_held_and_run_from_the_page(server: str) -> None:
     assert post(f"{server}/api/queue", {"action": "hold"}, PAGE)[1]["held"] is True
     for text in ("first", "second"):
         status, queue = post(
-            f"{server}/api/queue", {"action": "add", "request": {**ask, "text": text}}, PAGE
+            f"{server}/api/queue",
+            {"action": "add", "request": approved({**ask, "text": text})},
+            PAGE,
         )
         assert status == 200
     assert [item["state"] for item in queue["items"]] == ["waiting", "waiting"]
@@ -378,7 +406,9 @@ def test_a_run_that_dies_before_it_starts_is_reported_with_its_reason(
         return {"started": True, "mode": "ask", "log": "crash.log", "pid": 999_999, "exit": 1}
 
     monkeypatch.setattr(watch.launch, "start", crash)
-    status, body = post(f"{server}/api/start", {"mode": "ask", "text": "q"}, PAGE)
+    status, body = post(
+        f"{server}/api/start", approved({"mode": "ask", "text": "q", "agents": "scripted"}), PAGE
+    )
     assert status == 400 and "Boom: it broke" in body["error"]
 
 
@@ -389,6 +419,7 @@ def test_an_objective_becomes_a_proposal_that_can_be_started_as_it_is(server: st
     )
     assert status == 200 and plan["ready"] and plan["kind"] == "ask"
     assert [stage["title"] for stage in plan["stages"]] == ["Answer"] and plan["calls"] == 1
+    assert plan["request"]["revision"] == plan["revision"]
     status, started = post(f"{server}/api/start", plan["request"], PAGE)  # accepted unchanged
     assert status == 200
 
@@ -623,6 +654,7 @@ def _record_build(
         log.emit(
             prefix + "round-1", "agent_started", access="write", provider="codex", model="fixture"
         )
+        log.emit(prefix + "round-1", "agent_finished", ok=True, error=None, text="edited")
         log.emit(
             "run",
             "check",
@@ -1151,7 +1183,7 @@ def test_a_workflow_is_started_from_the_page_and_one_out_of_budget_is_carried_on
     status, body = post(f"{server}/api/start", {**request, "spec": {"nodes": []}}, PAGE)
     assert status == 400 and "needs nodes" in body["error"]
     limited = {**spec, "limits": {"calls": 2}}
-    status, started = post(f"{server}/api/start", {**request, "spec": limited}, PAGE)
+    status, started = post(f"{server}/api/start", approved({**request, "spec": limited}), PAGE)
     assert status == 200 and started["mode"] == "flow"
     run = ended(server, started["pid"])
     assert (run["mode"], run["title"]) == ("flow", "What is 2 + 2?")
@@ -1175,7 +1207,9 @@ def test_a_workflow_is_started_from_the_page_and_one_out_of_budget_is_carried_on
 
 def test_a_workflow_can_wait_its_turn_in_the_queue(server: str) -> None:
     request = {"mode": "flow", "text": "q", "spec": answer_flow("FINAL ANSWER: 4")}
-    status, queue = post(f"{server}/api/queue", {"action": "add", "request": request}, PAGE)
+    status, queue = post(
+        f"{server}/api/queue", {"action": "add", "request": approved(request)}, PAGE
+    )
     assert status == 200 and queue["items"][0]["mode"] == "flow"
 
     def drained() -> Any:

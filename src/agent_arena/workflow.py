@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from .agents import PROVIDERS
-from .build import EFFORTS, WRITERS, parse_agent
+from .build import EFFORTS, WRITERS, is_test, parse_agent
 from .errors import ArenaError
 from .pricing import PriceTable
 from .swarm import CheckSpec, parse_layers
@@ -185,6 +185,18 @@ class Flow:
     @property
     def gates(self) -> tuple[str, ...]:
         return tuple(node.id for node in self.nodes.values() if node.kind in GATES)
+
+    @property
+    def checks_only(self) -> bool:
+        """Repository diagnostics have no writer, review or deliverable."""
+        return all(node.kind == "check" for node in self.nodes.values())
+
+    @property
+    def check_group(self) -> tuple[str, ...]:
+        """One ordered series judged together before any return to the builder."""
+        if not self.spec.get("check_all"):
+            return ()
+        return tuple(n.id for n in self.nodes.values() if n.kind == "check")
 
     @property
     def checks(self) -> tuple[CheckSpec, ...]:
@@ -404,14 +416,16 @@ def _node(raw: object) -> tuple[Node, dict[str, Any]]:
     return Node(id=node_id, kind=kind, **fields), out
 
 
-def _limits(raw: object) -> tuple[Limits, dict[str, Any]]:
+def _limits(raw: object, *, checks_only: bool = False) -> tuple[Limits, dict[str, Any]]:
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
         raise ArenaError("limits is an object such as {minutes: 60, calls: 30}")
     only_known(raw, set(LIMIT_RANGES) | {"usd"}, "limits")
     values: dict[str, Any] = {
-        name: _whole(raw[name], f"limits: {name}", low, high)
+        name: _whole(
+            raw[name], f"limits: {name}", 0 if checks_only and name == "calls" else low, high
+        )
         for name, (low, high) in LIMIT_RANGES.items()
         if name in raw
     }
@@ -422,6 +436,8 @@ def _limits(raw: object) -> tuple[Limits, dict[str, Any]]:
             raise ArenaError("limits: usd must be a number of dollars") from exc
         if not values["usd"].is_finite() or not values["usd"] > 0:
             raise ArenaError("limits: usd must be more than nothing")
+    if checks_only:
+        values.update(calls=0, retries=0, parallel=1)
     limits = Limits(**values)
     out = {name: getattr(limits, name) for name in LIMIT_RANGES}
     if limits.usd is not None:
@@ -471,6 +487,7 @@ def validate(spec: object) -> Flow:
             "limits",
             "protect",
             "sandbox_checks",
+            "check_all",
             "overnight",
             "context",
             "layout",
@@ -535,7 +552,8 @@ def validate(spec: object) -> Flow:
             raise ArenaError(f"there are two edges from {source} to {target} for the same outcome")
         edges.append(edge)
 
-    limits, limits_out = _limits(spec.get("limits"))
+    checks_only = all(node.kind == "check" for node in nodes.values())
+    limits, limits_out = _limits(spec.get("limits"), checks_only=checks_only)
     protect = spec.get("protect") or []
     if not isinstance(protect, list) or not all(isinstance(item, str) for item in protect):
         raise ArenaError("protect is a list of file patterns such as tests/*")
@@ -586,6 +604,21 @@ def validate(spec: object) -> Flow:
                     f"step {node.id} ({node.kind}) works in a repository, and this workflow "
                     "has none. Give it a repo, or use agent and verify for an answer"
                 )
+    elif checks_only:
+        if spec.get("sandbox_checks") is False:
+            raise ArenaError("Project checks require the sandbox.")
+        if not all(is_test(node.id, node.command) for node in nodes.values()):
+            raise ArenaError("Each project check needs a real test command.")
+        order = list(nodes)
+        required = {
+            (before, after, outcome)
+            for before, after in zip(order, order[1:], strict=False)
+            for outcome in ("pass", "fail")
+        }
+        if len(edges) != len(required) or any(
+            e.max is not None or (e.source, e.target, e.when) not in required for e in edges
+        ):
+            raise ArenaError("Each project check must continue to the next on both pass and fail.")
     elif not fork:
         for node in nodes.values():
             if node.kind in ("check", "review", "merge"):
@@ -671,6 +704,19 @@ def validate(spec: object) -> Flow:
         out["protect"] = list(protect)
     if spec.get("sandbox_checks") is False:
         out["sandbox_checks"] = False
+    if not isinstance(spec.get("check_all", False), bool):
+        raise ArenaError("check_all must be true or false")
+    if spec.get("check_all"):
+        group = [n.id for n in nodes.values() if n.kind == "check"]
+        if not fork or not group:
+            raise ArenaError("check_all needs a build and test commands.")
+        for source, target in zip(group, group[1:], strict=False):
+            forward = [e for e in edges if e.source == source and e.when == "pass"]
+            incoming = [e for e in edges if e.target == target]
+            if len(forward) != 1 or forward != incoming or bounds[forward[0].key] is not None:
+                raise ArenaError("Keep the required checks together in a single ordered series.")
+        if len(group) > 1:
+            out["check_all"] = True
     if "overnight" in spec and not isinstance(spec["overnight"], bool):
         raise ArenaError("overnight must be true or false")
     if spec.get("overnight"):

@@ -11,7 +11,15 @@ from pathlib import Path
 from typing import Any
 
 from .agents import AgentResult
-from .build import approved_paths, destination, diff_paths, git, has_test_evidence, is_test
+from .build import (
+    WriterEvidence,
+    approved_paths,
+    destination,
+    diff_paths,
+    git,
+    has_test_evidence,
+    is_test,
+)
 from .errors import ArenaError
 from .events import RUN, being_written, read_events
 from .runs import EVENTS_FILE
@@ -95,7 +103,7 @@ def recorded(folder: Path) -> Delivery:
     reviews = {}
     dispatched = {}
     answers = {}
-    writers: dict[str, set[str]] = {}
+    writers = WriterEvidence()
     missing = ArenaError("Missing or inconsistent verification evidence. Run the gates again.")
     for seq, event in enumerate(read_events(log), 1):
         if event.get("seq") != seq:
@@ -114,12 +122,10 @@ def recorded(folder: Path) -> Delivery:
             elif kind == "step_finished":
                 steps[event.get("lane"), event.get("step")] = event
         elif kind in ("agent_started", "agent_finished"):
+            writers.feed(event)
             key = (event.get("lane"), event.get("step")) if "step" in event else event["agent"]
             if kind == "agent_started":
                 dispatched[key] = event, assignments.get(key)
-                if event.get("access") == "write":
-                    lane_id = event.get("lane", event["agent"].partition("round-")[0].rstrip("."))
-                    writers.setdefault(lane_id, set()).add(event["provider"])
             else:
                 answers[key] = event
         elif kind == "review":
@@ -197,7 +203,12 @@ def recorded(folder: Path) -> Delivery:
     independent = False
 
     def separate_provider(lane: str, reviewer: str) -> bool:
-        authors = set().union(*writers.values()) if lane == "m" else writers.get(lane, set())
+        writers.require_success(None if lane == "m" else lane)
+        authors = (
+            set().union(*writers.providers.values())
+            if lane == "m"
+            else writers.providers.get(lane, set())
+        )
         return bool(authors) and reviewer not in authors and reviewer != "scripted"
 
     if start.get("mode") == "flow":

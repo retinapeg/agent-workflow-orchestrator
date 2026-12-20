@@ -155,7 +155,19 @@ def exercise(home: Path, shots: Path | None) -> None:
         for e in read_events(home / "runs" / s["run"] / "events.jsonl")
         if e.get("kind") in ("run_started", "run_resumed")
     ]
-    assert workers == [stamp] * 3, workers
+    assert workers == [stamp] * 5, workers
+    diagnostics = [s for s in states if not s["spent"]["calls"]]
+    assert sorted(s["ended"]["state"] for s in diagnostics) == ["failed", "passed"]
+    for diagnostic in diagnostics:
+        log = list(read_events(home / "runs" / diagnostic["run"] / "events.jsonl"))
+        assert not any(e["kind"] == "agent_started" for e in log)
+        checks = [e for e in log if e["kind"] == "check"]
+        assert len(checks) == 1 and checks[0]["sandboxed"]
+        assert checks[0]["revision"] == log[0]["base"]
+        if diagnostic["ended"]["state"] == "passed":
+            assert log[0]["spec"]["limits"]["minutes"] == 11
+            assert checks[0]["passed_tests"] == 4
+    states = [s for s in states if s["spent"]["calls"]]
     assert sorted(s["ended"]["state"] for s in states) == ["failed", "passed"]
     outcomes = {s["ended"]["state"]: s for s in states}
     state, rejected = outcomes["passed"], outcomes["failed"]

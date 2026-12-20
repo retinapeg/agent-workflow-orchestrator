@@ -196,9 +196,13 @@ def test_a_reviewer_can_send_passing_work_back_but_not_pass_failing_work(
     folder = Path(result["run_dir"])
     path = folder / "events.jsonl"
     evidence = path.read_bytes()
-    for bad in ("command", "review"):
+    for bad in ("command", "review", "failed writer"):
         rows = events(result)
-        if bad == "command":
+        if bad == "failed writer":
+            next(e for e in rows if e["kind"] == "agent_finished" and e["agent"] == "round-1")[
+                "ok"
+            ] = False
+        elif bad == "command":
             next(e for e in rows if e["kind"] == "check" and e["round"] == 2)["command"] = "true"
         else:
             next(e for e in rows if e["kind"] == "agent_finished" and e["agent"] == "review-2")[
@@ -1039,3 +1043,31 @@ def test_new_failure_still_gets_a_bounded_repair(
         assert "baseline" not in first
     assert second["status"] == "PASS" and second["revision"] != first["revision"]
     assert delivery.recorded(Path(result["run_dir"])).revision == second["revision"]
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_failed_writes_and_empty_changes_do_not_spend_a_review(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, partial: bool
+) -> None:
+    if partial:
+        install_codex(
+            tmp_path, monkeypatch, '(work / "answer.txt").write_text("right")\nsys.exit(7)'
+        )
+    else:
+        (repo / "answer.txt").write_text("right")
+        sh(repo, "add", "answer.txt")
+        sh(repo, "commit", "-qm", "already right")
+        install_codex(tmp_path, monkeypatch, 'reply = "Fixed everything"')
+    install_scope_reviewer(tmp_path)
+    code, result = build(repo, tmp_path, capsys, "--review", "claude")
+    assert code == 1 and not result["revision"]
+    assert [e["agent"] for e in events(result) if e["kind"] == "agent_started"] == ["round-1"]
+    if partial:
+        assert result["state"] == "agent_failed" and "exited with code 7" in result["reason"]
+        assert sh(repo, "show", f"{result['branch']}:answer.txt") == "right"
+        assert not (repo / "answer.txt").exists()
+    else:
+        assert result["checks"] == {"answer": "PASS"}
+        assert "changed no files" in result["reason"]
+    with pytest.raises(ArenaError):
+        delivery.recorded(Path(result["run_dir"]))

@@ -111,6 +111,10 @@ export function undoHistory(flow) {
   return restored;
 }
 
+export function checksOnly(spec) {
+  return Boolean(spec?.nodes?.length && spec.nodes.every((node) => node.kind === "check"));
+}
+
 export function flowProposal(checked, models, requireCheck = false) {
   const { spec, shape, needs_repo } = checked;
   const problems = [];
@@ -136,6 +140,7 @@ export function flowProposal(checked, models, requireCheck = false) {
     ready: !problems.length,
     ...(checked.revision ? { revision: checked.revision } : {}),
     ...(checked.repo_head ? { repo_head: checked.repo_head } : {}),
+    ...(checked.repo_branch ? { repo_branch: checked.repo_branch } : {}),
     ...(checked.conflicts ? { conflicts: checked.conflicts } : {}),
     ...(checked.ambiguous_roles ? { ambiguous_roles: checked.ambiguous_roles } : {}),
     request: { mode: "flow", spec, text: spec.task, repo: spec.repo || "" },
@@ -254,11 +259,13 @@ export const LIMITS = {
   usd: ["Spend in USD", 0.000001],
 };
 
-export function limitsHTML(limits, resume = false, context = "selective") {
+export function limitsHTML(limits, resume = false, context = "selective", diagnostics = false) {
   const inputs = Object.entries(LIMITS).map(([key, [title, min, max]]) => {
+    if (diagnostics && key !== "minutes") return "";
     const keepHint = resume && limits && limits[key] != null && limits[key] !== "" ? `Keep (${limits[key]})` : "Keep";
     return label(title, input(key, resume ? "" : limits[key], `type="number" min="${min}" ${max ? `max="${max}"` : 'step="any"'} placeholder="${resume ? keepHint : "Default"}"`));
   }).join("");
+  if (diagnostics) return `<div class="st-wlimits">${inputs}</div><p class="st-icap">These checks run without model calls.</p>`;
   const records = resume ? "" : label("Shared project records", select("context", context, [
     ["selective", "Select relevant records"], ["all", "Include all shareable records"], ["none", "Off for this run"],
   ]));
@@ -267,8 +274,9 @@ export function limitsHTML(limits, resume = false, context = "selective") {
 
 export function commitPendingLimits(flow, pending, hasBuild = false, selected = "") {
   if (!flow?.spec || !pending) return { ok: true, applied: false };
-  const next = {};
+  const next = checksOnly(flow.spec) ? { ...flow.spec.limits, calls: 0 } : {};
   for (const [key, [title, min, max]] of Object.entries(LIMITS)) {
+    if (checksOnly(flow.spec) && key !== "minutes") continue;
     const raw = String(pending.values?.[key] ?? "").trim();
     if (!raw) continue;
     const num = Number(raw);

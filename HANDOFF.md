@@ -19,7 +19,8 @@ approval checks. The shipping UI lives in `stage/`. Historical prototypes under
 
 | Change | Start here | Focused check under `tests/` |
 |---|---|---|
-| Prompt to proposal | `stage/app.mjs` submit → `watch.py` /api/intent → `intent.py` _resolve, _chat_action, _merge_request | `test_intent_safety.py` |
+| Prompt to proposal | `stage/app.mjs` submit → `watch.py` /api/intent → `intent.py` _resolve and `project_intent.py` action, repository_action | `test_intent_safety.py` |
+| Project checks and recovery | `recipe.py` detect_checks → `intent.py` _checks_proposal, _failure_plan → `workflow.py` validate → `flow.py` _route | `test_project_checks.py`, `test_flow.py` |
 | Draft, roles and limits | `stage/conversation.mjs` renders, `stage/composer.mjs` edits, `launch.py` checks the revision | `js/composer.test.mjs` |
 | History and execution | `stage/app.mjs` openRun → `stage/timeline.mjs`, `history.py`, `events.py` | `test_history.py`, `js/conversation.test.mjs` |
 | Changes, Queue and Usage | `stage/panels.mjs` diffHTML, terminalDiffHTML and sheet renderers | `js/panels.test.mjs` |
@@ -27,10 +28,11 @@ approval checks. The shipping UI lives in `stage/`. Historical prototypes under
 | Sandbox and baseline | `loopback.py`, `_check/team_check_loopback.py`, `verification.py` compare | `test_check_sandbox.py`, `test_verification.py` |
 | Evaluation | `stage/evals.mjs`, `evals/` plans → worker → trial → isolation | `test_evals.py`, `test_eval_auth.py` |
 
-**Routing limits.** “Get the demo working” proposes work. “How do I get the demo working?”
-stays read-only. Preview engineering plan recovers the original request from a matching
-answer. Some startup requests still route to Q&A and some merge phrasings miss the local
-guard. Stage has no PR merge action. Ordinary folders support read-only questions.
+**Routing limits.** “Get the demo working” proposes work. “Run the tests” proposes
+isolated checks without a writer. “How do I get the demo working?” stays read-only.
+Recovery proposals need fresh approval. Startup smoke checks are temporary. Free text
+can be ambiguous, so inspect the checked objective, branch and commands. Stage has no
+PR merge action. Ordinary folders support read-only questions.
 
 ## Verification and recovery
 
@@ -38,6 +40,9 @@ On macOS, approved checks run on the base before dispatch. Direct pytest uses pr
 temporary storage and bounded loopback TCP with external networking denied. Keep checks
 self-contained. Commit fixtures, wrappers and custom tests at the base and include them
 in `protect`. A shared failure still blocks acceptance. Review the complete diff.
+New grouped engineering plans evaluate the series before taking a repair edge.
+Environment or baseline blockers take precedence. A failed or empty writer cannot
+win a race or start a review. Preserve the isolated branch for inspection.
 
 **Acceptance.** Stage asks for confirmation of the full file list. The printed
 `team accept` command pins `--revision` and repeats `--approve-path` for each file.
@@ -69,6 +74,12 @@ See [browser exercises](tools/stagecheck/README.md) for conversation and Evals c
 Run `env -u TEAM_LIVE .venv/bin/team eval offline --tasks 6 --repeats 2 --max-calls 60 --wait`
 for the scripted comparison. Follow [the protocol](docs/EVALS.md) for explicit billing,
 preflight and one-use approval. Keep live results separate. Gemini has no runtime.
+
+**Engineering checkpoint (20 December 2026).** Python passed 809 with 20 live skips,
+and both Node commands passed 73. Chrome exercised both test-only outcomes, the local
+failure preview and approval after a branch switch. Workflow, restart and supervised
+replacement exercises passed offline. Follow up on grouped verification-only recovery,
+editable installs in smoke scripts and native Node evidence through npm. No live dispatch.
 
 **Cleanup verification (20 December 2026).** Ruff and mypy passed, Python passed 697
 with 20 live skips, and both Node commands passed 71. Workflow, recovery, conversation

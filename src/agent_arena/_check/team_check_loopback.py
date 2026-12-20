@@ -23,7 +23,9 @@ def _install() -> None:
     channel.settimeout(3)
     os.register_at_fork(after_in_child=channel.close)
     os.environ.pop("PYTEST_PLUGINS")
-    plugin_dir = os.environ.pop("PYTHONPATH")
+    plugin_dir, _, source = os.environ.pop("PYTHONPATH").partition(os.pathsep)
+    if source:
+        os.environ["PYTHONPATH"] = source
     if plugin_dir in sys.path:
         sys.path.remove(plugin_dir)
     lock = threading.Lock()

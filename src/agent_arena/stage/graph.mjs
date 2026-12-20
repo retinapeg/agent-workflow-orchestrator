@@ -139,6 +139,8 @@ export function feed(run, event) {
         feedback: event.feedback || "",
         passedTests: event.passed_tests,
         repairBlocked: String(event.repair_blocked || ""),
+        environment: event.environment,
+        sandboxed: event.sandboxed === true,
         comparison: String(event.comparison || ""),
         baseline: event.baseline,
         existingFailures: event.existing,

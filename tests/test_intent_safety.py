@@ -160,6 +160,25 @@ def _http_post(url: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         "Get the app running, do not write to disk.",
         "Get the app running, just show me how.",
         "Get this working, but only explain how for now.",
+        "How can I start the app and fix the startup errors?",
+        "Tell me how to launch this server locally.",
+        "Show me how to get the app running and fix any issues.",
+        "Start the app without making changes.",
+        "Get this working without touching source.",
+        "Get the app running without modifying it.",
+        "I need this app running, but don't change it.",
+        "Start this app. Do not alter any files.",
+        "Start the app in read-only mode.",
+        "Don't start the app. Review the logs.",
+        "Run the app by me before changing anything.",
+        "Run the numbers for the app.",
+        "Start the application process for a grant.",
+        "Review this app and recommend fixes.",
+        "Review this project and explain how to fix the tests.",
+        "Investigate the project and fix nothing.",
+        "I need the server running time.",
+        "Explain the start up sequence.",
+        "Spin up a list of demo ideas.",
     ],
 )
 def test_conversational_project_questions_never_propose_a_writer(
@@ -201,6 +220,27 @@ def test_conversational_project_questions_never_propose_a_writer(
         "I want this to work properly.",
         "I'd like to get a version of this up & running.",
         "Get the app working. Don't just tell me how.",
+        "Start the app.",
+        "Please launch this app locally.",
+        "Spin up the local demo.",
+        "Start up the server and verify it works.",
+        "Bring up the web app.",
+        "Bring this project up locally.",
+        "Can you get all this running?",
+        "Run the application on my Mac.",
+        "Run this project and fix whatever is broken.",
+        "Could you get the UI up and running?",
+        "Can you go until this is a working engineering harness?",
+        "Keep going until the app works.",
+        "Get all tests passing.",
+        "Get the test suite passing.",
+        "Fix the build on the current branch.",
+        "I want to see a working demo.",
+        "Investigate the startup failure and fix it.",
+        "Review the project, then fix any issues.",
+        "Audit the codebase and slim it down.",
+        "Find out what fails and repair the failures.",
+        "Run the tests and fix what fails.",
     ],
 )
 def test_conversational_changes_propose_checked_work_or_ask_for_a_project(
@@ -925,6 +965,23 @@ def test_merge_request_stops_before_a_builder_on_the_wrong_checkout(
         "Get the demo running. Merge all feature branches into main.",
         "Fix tests then merge staging into main if green.",
         "Do not change the API. Fix the app and merge all PRs.",
+        "Review the open PRs on GitHub, merge the ones that look good.",
+        "Please review and merge any safe PRs.",
+        "Merge all GitHub pull requests.",
+        "Merge feature/login into develop.",
+        "Merge PRs #1 and #2.",
+        "Fix the test and push to main.",
+        "Publish the branch and open a PR.",
+        "Get this app running on feature/login.",
+        "Fix the app on branch feature/login then run tests.",
+        "Fix this and push those changes to main.",
+        "Commit and push.",
+        "Please push changes to main and create a PR.",
+        "Open a pull request for the fix.",
+        "git push origin main",
+        "Run git merge staging",
+        "Push this to GitHub when ready.",
+        "Switch to main and fix the demo.",
     ):
         assert not intent.recoverable_request(
             dict(kind="run_started", agent="run", mode="ask", cwd=str(sample_repo), question=text)
@@ -966,6 +1023,14 @@ def test_merge_request_stops_before_a_builder_on_the_wrong_checkout(
         "Tell me how to review and merge PRs, do not edit code.",
         "Fix the parser and merge PR metadata by ID.",
         "Review the open pull requests without merging.",
+        "Fix git push handling in the CLI.",
+        "Implement push notifications.",
+        "Push the current value to the queue.",
+        "Switch to dark mode.",
+        "Explain how to push to main.",
+        "Fix the app. Do not push or open a PR.",
+        "Implement the merge of feature flags into the config.",
+        "Create a PR template.",
     ):
         reply = intent.resolve(root, {**body, "text": text})
         assert "Stage cannot merge" not in reply.get("question", "")
@@ -2044,6 +2109,10 @@ def test_approved_graph_and_branch_are_pinned_through_worker_start(
         with pytest.raises(ArenaError, match="Stale"):
             launch.prepare(tmp_path, {**request, "spec": altered})
     git(sample_repo, "checkout", "-qb", "other")
+    current = workflows.check(spec)
+    assert current["repo_head"] == checked["repo_head"]
+    assert current["repo_branch"] == "other" and checked["repo_branch"] == "main"
+    assert current["revision"] != checked["revision"]
     with pytest.raises(ArenaError, match="Stale|branch"):
         launch.prepare(tmp_path, queued)
     with pytest.raises(ArenaError, match="Stale|branch"):

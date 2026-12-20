@@ -54,11 +54,18 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
 - **Ask for an outcome.** “Get the demo working” proposes engineering work. “How do I
   get the demo working?” asks for advice. If an earlier request for a working project
   received a read-only answer, **Preview engineering plan** reopens your original request
-  for approval. The agent’s suggestions stay in the old conversation.
+  for approval. The agent’s suggestions stay in the old conversation. Smoke tests end
+  with the run. Stage does not host a persistent app server or merge GitHub branches or PRs.
+- **Check a project first.** Ask “Run the tests” on a committed Git project. Review the
+  commands, then approve. Each runs in a fresh sandbox on that commit, even if an earlier
+  suite fails. There are no model calls or file edits in your checkout. **Preview a fix**
+  opens a separate engineering proposal for ordinary failures. It needs a new approval.
+  Resolve environment problems before trying a repair.
 - **Refine the plan.** Send a follow-up to add requirements. Use **Edit request** to
   replace the request and **Cancel edit** to leave it as it was. Check the full text
   under **Request to approve**. Ask “What are the limits?” for a local answer. If the
-  project moves to a new commit, review the refreshed plan before approving again.
+  project moves to a new commit or switches branch, review the refreshed plan before
+  approving again. Apply or discard pending command edits first.
 - **Follow the work.** The timeline shows agent activity, test failures, repairs and
   reviews. Steering notes reach the next eligible agent step. **Pause** finishes active
   workflow steps and saves a checkpoint. **Stop** cancels active work. **Resume** is
@@ -68,6 +75,10 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   check to open its exact failure output without calling a model. A failed review
   shows the blocking finding even if the tests passed. A question with a saved
   session can continue after another approval.
+- **Recover an unchanged failure.** On eligible runs, **Preview local task** keeps the
+  original commands, roles, protections and limits. It separates a clear local goal from
+  merge instructions. Check the scope and limits before approving another run. This leaves
+  the original checkpoint intact. **Resume** continues the original run within its limits.
 - **Advanced** shows the same draft or run on the node graph. Switch back with
   **Conversation**. The native window (`macapp.swift`) and browser use the same local
   server. The record of executed work lives in run directories.
@@ -151,8 +162,10 @@ Run `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/engineering.py` to exerc
 the Stage APIs offline. The [reproduction guide](HANDOFF.md) covers the forced worker
 interruption and how to retain the disposable project. On your own project, commit
 the original tests before launch. Add custom harnesses and fixtures to `protect`.
-Leave the standard summary enabled for direct pytest and unittest commands. At least one
-test must pass. Builders must leave assistant instructions and configuration unchanged.
+Leave the standard summary enabled for direct pytest, unittest and Node test commands.
+At least one test must pass. If fewer pass and more are skipped or deselected than on
+a passing baseline, verification stops for investigation. Builders must leave assistant
+instructions and configuration unchanged.
 
 ## Workflows
 
@@ -207,7 +220,10 @@ and unittest, complete summaries distinguish failures on both revisions from new
 and changed diagnostics. If only pre-existing failures remain, automatic repair stops
 even when a different failure disappeared. With mixed results the builder sees separate lists.
 A new failure merits investigation within scope. One comparison cannot rule out flakiness.
-Every failing gate still blocks acceptance.
+Every failing gate still blocks acceptance. New multi-suite engineering plans collect
+the required results on the same candidate before deciding on repair. A blocked suite
+prevents an automatic repair even when another suite reveals a regression. Inspect both.
+An empty change or a failed writer cannot advance to paid review or acceptance.
 
 Use `--verify-only` to diagnose a failed workflow with one candidate stopped at a direct
 sandboxed Python test. It checks the saved command, original project and candidate,

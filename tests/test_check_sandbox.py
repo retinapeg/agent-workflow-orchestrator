@@ -137,11 +137,12 @@ def test_ipv6():
 def test_isolated_python_flags_stay_isolated(tmp_path: Path, flag: str) -> None:
     place = tmp_path / "work"
     place.mkdir()
+    (place / "src").mkdir()
     (place / "test_flags.py").write_text("""
 import os, socket, sys, pytest
 
 def test_flags():
-    assert sys.flags.ignore_environment
+    assert sys.flags.ignore_environment and "PYTHONPATH" not in os.environ
     assert "TEAM_CHECK_FD" not in os.environ and "PYTEST_PLUGINS" not in os.environ
     with socket.socket() as server, pytest.raises(PermissionError):
         server.bind(("127.0.0.1",0))
@@ -241,3 +242,113 @@ def test_broker_denies_another_checks_port_and_tears_down_after_interruption() -
     assert not broker.listeners and not broker.failed
     with socket.socket() as later:
         later.bind(("127.0.0.1", port))
+
+
+@darwin
+@pytest.mark.parametrize("runner", ["pytest", "unittest"])
+def test_editable_venv_tests_the_checked_src_tree_even_after_a_rename(
+    tmp_path: Path, runner: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An editable install must not silently load unchanged code from the user's checkout."""
+    import venv
+
+    from .conftest import git
+
+    repo = tmp_path / "project with spaces"
+    src = repo / "src"
+    src.mkdir(parents=True)
+    git(repo, "init", "-q")
+    (repo / "pytest.ini").write_text("[pytest]\n")
+    (repo / "test_app.py").write_text("""
+import os
+import unittest
+from pathlib import Path
+import widget_fixture
+
+class App(unittest.TestCase):
+    def test_widget(self):
+        self.assertEqual(Path(widget_fixture.__file__).parent, Path.cwd() / "src")
+        self.assertEqual(os.environ.get("PYTHONPATH"), str(Path.cwd() / "src"))
+        self.assertNotIn("TEAM_CHECK_FD", os.environ)
+        self.assertNotIn("PYTEST_PLUGINS", os.environ)
+        self.assertEqual(widget_fixture.value, 7)
+""")
+    module = src / "widget_fixture.py"
+    module.write_text("value = 7\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "original")
+    base = git(repo, "rev-parse", "HEAD")
+    module.write_text("value = 8\n")
+    git(repo, "commit", "-qam", "candidate")
+    changed = git(repo, "rev-parse", "HEAD")
+    git(repo, "mv", "src/widget_fixture.py", "src/renamed.py")
+    git(repo, "commit", "-qm", "moved module")
+    renamed = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "--detach", "-q", base)
+
+    # A local .pth models an editable install without pip, a network or third-party changes.
+    env = repo / ".venv"
+    venv.EnvBuilder(symlinks=True).create(env)
+    site = next(env.glob("lib/python*/site-packages"))
+    (site / "fixture.pth").write_text(f"{src}\n{Path(pytest.__file__).parents[1]}\n")
+    command = (str(env / "bin" / "python"), "-m", runner, "-q")
+    check = build.CheckSpec("tests", command)
+    home = tmp_path / "private"
+    monkeypatch.setenv("HOME", str(home))
+    work = home / ".team" / "runs" / "example" / "work"
+    git(repo, "worktree", "add", "--detach", "-q", str(work), base)
+    with EventLog(work.parent / "events.jsonl") as log:
+        baseline = build.capture_baseline(
+            [check], work, base, ProcessRunner(), log, sandbox=True, timeout=20, repo=repo
+        )
+    assert baseline["tests"]["status"] == "PASS", baseline
+    task = build.BuildJob(repo, "", ("scripted", "fixture"), (check,), baseline=baseline)
+    for revision, failure in ((changed, "8 != 7"), (renamed, "ModuleNotFoundError")):
+        ((result, output),) = build.run_build_checks(
+            task, work, None, ProcessRunner(), 1, revision=revision, base=base
+        )
+        assert result.status == "FAIL" and failure in output, output
+        assert result.evidence["baseline"]["status"] == "PASS"
+    assert not work.with_name("verification").exists()
+    assert module.read_text() == "value = 7\n"
+
+
+@darwin
+@pytest.mark.parametrize("runner", ["pytest", "unittest"])
+def test_missing_dependency_in_multiple_test_modules_stops_baseline(
+    tmp_path: Path, runner: str
+) -> None:
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    for module in ("api", "worker"):
+        (tmp_path / f"test_{module}.py").write_text("import missing_fixture_dependency\n")
+    check = build.CheckSpec("tests", (sys.executable, "-m", runner, "-q"))
+    with EventLog(tmp_path / "events.jsonl") as log:
+        records = build.capture_baseline(
+            [check], tmp_path, "", ProcessRunner(), log, sandbox=True, timeout=20, repo=tmp_path
+        )
+    assert "missing_fixture_dependency" in build.baseline_blocker(records), records
+
+
+@darwin
+@pytest.mark.parametrize(
+    ("command", "blocked"),
+    [("missing_fixture_tool", True), ("./no_execute_bit", True), ("exit 127", False)],
+)
+def test_missing_test_executables_block_before_building(
+    tmp_path: Path, command: str, blocked: bool
+) -> None:
+    (tmp_path / "no_execute_bit").write_text("#!/bin/sh\n")
+    check = build.CheckSpec("tests", ("/bin/sh", "-c", command))
+    with EventLog(tmp_path / "events.jsonl") as log:
+        records = build.capture_baseline(
+            [check], tmp_path, "", ProcessRunner(), log, sandbox=True, timeout=20, repo=tmp_path
+        )
+    assert bool(build.baseline_blocker(records)) == blocked, records
+
+
+@pytest.mark.parametrize("runner", ["pytest", "unittest"])
+def test_adding_src_to_the_test_path_cannot_change_interpreter_startup(runner: str) -> None:
+    checks = (build.CheckSpec("tests", (sys.executable, "-m", runner, "-q")),)
+    for name in ("src/sitecustomize.py", "SRC/USERCUSTOMIZE.PYC", "src/usercustomize/__init__.py"):
+        assert build._test_file(name, checks, added=True)
+    assert not build._test_file("src/app/sitecustomize.py", checks, added=True)

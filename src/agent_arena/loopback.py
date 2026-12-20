@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import os
 import socket
 import struct
 import threading
@@ -110,7 +111,9 @@ def pytest_loopback(env: dict[str, str]) -> Iterator[tuple[int, Loopback]]:
     with parent, child:
         env.update(
             TEAM_CHECK_FD=str(child.fileno()),
-            PYTHONPATH=str(Path(__file__).with_name("_check")),
+            PYTHONPATH=os.pathsep.join(
+                filter(None, (str(Path(__file__).with_name("_check")), env.get("PYTHONPATH")))
+            ),
             PYTEST_PLUGINS="team_check_loopback",
         )
         broker, stop = Loopback(), threading.Event()

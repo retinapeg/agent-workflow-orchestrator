@@ -21,9 +21,13 @@ Every one of those is a single ``team build`` (or, with no repository, ``team as
 from __future__ import annotations
 
 import ast
+import configparser
 import json
+import re
 import shlex
 import shutil
+import tomllib
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -122,7 +126,41 @@ def _test_folders(repo: Path) -> list[Path]:
     ]
 
 
-def _python_tests(repo: Path) -> list[str]:
+def _pytest_settings(repo: Path) -> tuple[bool, bool]:
+    """Detect pytest and quiet mode without executing project code or doubling -q."""
+    detected = False
+    dedicated = ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini")
+    for name in (*dedicated, "pyproject.toml", "tox.ini", "setup.cfg"):
+        file = repo / name
+        if file.is_symlink() or not file.is_file():
+            continue
+        try:
+            text = file.read_text(encoding="utf-8", errors="replace")
+            detected |= name in dedicated or "pytest" in text
+            if name.endswith(".toml"):
+                data = tomllib.loads(text)
+                if name == "pyproject.toml":
+                    data = data.get("tool", {})
+                section = data.get("pytest")
+                if section is not None:
+                    section = section.get("ini_options", section)
+            else:
+                ini = configparser.ConfigParser(interpolation=None)
+                ini.read_string(text)
+                key = "tool:pytest" if name == "setup.cfg" else "pytest"
+                section = ini[key] if ini.has_section(key) else None
+            if section is None and name not in dedicated:
+                continue
+            options = (section or {}).get("addopts", "")
+            args = shlex.split(options) if isinstance(options, str) else options
+            # pytest uses only the highest-priority configuration file.
+            return True, any(arg == "--quiet" or arg.startswith("-q") for arg in args)
+        except (OSError, ValueError, AttributeError, TypeError, configparser.Error):
+            continue
+    return detected, False
+
+
+def _python_tests(repo: Path, quiet: bool) -> list[str]:
     """How to run a Python project's tests with an interpreter that can actually do it.
 
     A build's checks run in a fresh checkout of the branch, where an untracked virtualenv does
@@ -133,7 +171,9 @@ def _python_tests(repo: Path) -> list[str]:
     interpreters = ([str(own)] if own.is_file() else []) + ["python3"]
     for python in interpreters:
         if can_import(python, "pytest"):
-            return [f"tests={shlex.quote(python)} -m pytest -q"]
+            # A second -q suppresses the summary required as evidence of passing tests.
+            flags = "" if quiet else " -q"
+            return [f"tests={shlex.quote(python)} -m pytest{flags}"]
     # No pytest anywhere: the standard library's runner will do if the tests are written for it.
     roots = _test_folders(repo)
     if len(roots) == 1 and not any(repo.glob("test_*.py")) and not any(repo.glob("*_test.py")):
@@ -144,7 +184,9 @@ def _python_tests(repo: Path) -> list[str]:
             return []  # unittest's default discovery would silently omit these tests
         files = list(root.rglob("test*.py"))
         if files and all(_unittest_suite(file, root) for file in files):
-            return [f"tests={shlex.quote(interpreters[0])} -m unittest discover -s {root.name} -q"]
+            for python in interpreters:
+                if shutil.which(python):
+                    return [f"tests={shlex.quote(python)} -m unittest discover -s {root.name} -q"]
     return []
 
 
@@ -155,42 +197,103 @@ def has_python_tests(repo: Path) -> bool:
     )
 
 
-def detect_checks(repo: Path) -> list[str]:
-    """Suggest commands from the project's files. Approval and actual checks come later."""
-    config = ""
-    for name in ("pyproject.toml", "setup.cfg", "tox.ini"):
-        try:
-            config += (repo / name).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-    python_tests = has_python_tests(repo)
-    if (repo / "pytest.ini").is_file() or (repo / "conftest.py").is_file() or "pytest" in config:
-        python_tests = True
-    if python_tests:
-        found = _python_tests(repo)
-        if found:
-            return found
+_NODE_TEST_IMPORT = re.compile(
+    r"""^[ \t]*(?:import\b[^;'"]*\bfrom\s*|(?:const|let|var)\b[^;'"]*=\s*require\(\s*)"""
+    r"""["']node:test["']""",
+    re.MULTILINE,
+)
+
+
+def _javascript_test_command(repo: Path, app: str = "") -> str | None:
+    """None means no evidence of a suite. An empty string means a command is needed."""
+    if app:
+        repo = repo / app
+        if repo.is_symlink() or not (repo / "package.json").is_file():
+            return None
+    manifest = repo / "package.json"
+    if manifest.is_symlink() or (manifest.exists() and not manifest.is_file()):
+        return ""
     try:
-        package = json.loads((repo / "package.json").read_text(encoding="utf-8"))
+        package = json.loads(manifest.read_text(encoding="utf-8"))
         scripts = package.get("scripts")
-    except (OSError, ValueError, AttributeError):
+    except FileNotFoundError:
         scripts = None
+    except (OSError, ValueError, AttributeError):
+        return ""
     script = scripts.get("test") if isinstance(scripts, dict) else None
+    if (scripts is not None and not isinstance(scripts, dict)) or (
+        script is not None and not isinstance(script, str)
+    ):
+        return ""
     if isinstance(script, str) and script.strip() and "no test specified" not in script.lower():
         # Never interpolate arbitrary manifest text into the suggested command.
         commands = {"npm": "npm test --silent", "pnpm": "pnpm test", "yarn": "yarn test"}
+        if app:
+            commands = {
+                "npm": f"npm --prefix {app} test --silent",
+                "pnpm": f"pnpm --dir {app} test",
+                "yarn": f"yarn --cwd {app} test",
+            }
         manager = str(package.get("packageManager") or "").partition("@")[0]
         if not manager:
             locks = {"npm": "package-lock.json", "pnpm": "pnpm-lock.yaml", "yarn": "yarn.lock"}
             present = [name for name, lock in locks.items() if (repo / lock).is_file()]
             if len(present) > 1:
-                return []
+                return ""
             manager = present[0] if present else "npm"
-        return [f"tests={commands[manager]}"] if manager in commands else []
-    if (repo / "go.mod").is_file():
-        return ["tests=go test ./..."]
-    if (repo / "Cargo.toml").is_file():
-        return ["tests=cargo test"]
+        return commands.get(manager, "")
+
+    # Without a script, a test filename alone cannot distinguish node:test from Jest or Vitest.
+    roots = _test_folders(repo)
+    files = chain(repo.glob("*.*"), *(folder.rglob("*.*") for folder in roots))
+    found = False
+    for file in files:
+        if not re.search(r"\.(?:test|spec)\.[cm]?[jt]sx?$", file.name):
+            continue
+        if (
+            file.is_symlink()
+            or not file.is_file()
+            or not file.name.endswith((".test.js", ".test.mjs", ".test.cjs"))
+        ):
+            return ""
+        try:
+            with file.open(encoding="utf-8", errors="replace") as handle:
+                if not _NODE_TEST_IMPORT.search(handle.read(8192)):
+                    return ""
+        except OSError:
+            return ""
+        found = True
+    if not found:
+        return None
+    return "node --test" if not app and shutil.which("node") else ""
+
+
+def detect_checks(repo: Path) -> list[str]:
+    """Suggest commands from the project's files. Approval and actual checks come later."""
+    configured, quiet = _pytest_settings(repo)
+    python_tests = configured or (repo / "conftest.py").is_file() or has_python_tests(repo)
+    checks = _python_tests(repo, quiet) if python_tests else []
+    if python_tests and not checks:
+        return []
+    javascript = _javascript_test_command(repo)
+    scripts = [("javascript", javascript)]
+    if javascript is None:
+        # A root test script can already run all workspaces. Never run it twice.
+        scripts = [
+            (f"javascript-{app}", _javascript_test_command(repo, app))
+            for app in ("web", "frontend", "client", "ui")
+        ]
+    for name, command in (
+        *scripts,
+        ("go", "go test ./..." if (repo / "go.mod").is_file() else None),
+        ("rust", "cargo test" if (repo / "Cargo.toml").is_file() else None),
+    ):
+        if command == "":
+            return []  # Never propose only the runnable subset of a detected mixed suite.
+        if command:
+            checks.append(f"{name if checks else 'tests'}={command}")
+    if checks:
+        return checks
     try:
         makefile = (repo / "Makefile").read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -268,9 +371,14 @@ def _checks_for(
     if saved is None:
         saved = projects.settings_for(root, repo)
     previous = _test_lines(saved.get("checks"))
-    if previous:
-        return previous, "as in the last build here"
     found = detect_checks(repo)
+    if previous:
+        # Settings have no origin flag. Only extend an exact subset of the current
+        # defaults: custom wrappers may already run several suites.
+        if set(previous) < set(found):
+            added = [line for line in found if line not in previous]
+            return [*previous, *added], "from the last build and newly discovered suites"
+        return previous, "as in the last build here"
     return found, "found in the project" if found else "none"
 
 
@@ -391,15 +499,9 @@ def _build(root: Path, body: dict[str, Any], text: str, models: list[str]) -> di
             "give a test command."
         )
     elif not checks and not untested:
-        python_tests = has_python_tests(repo)
-        why = (
-            "No Python test runner was detected. The tests cannot be run from here yet."
-            if python_tests
-            else "No test command was found for this project."
-        )
         problems.append(
-            f"{why} Give the command under Customize (written name=command), or choose to "
-            "rely on the review alone."
+            "Could not identify commands for all suites. The tests cannot be run from here yet. "
+            "Give each required command under Customize (written name=command)."
         )
     for check in checks:
         parse_check(check)
@@ -591,11 +693,8 @@ def propose(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         plan["request"]["effort"] = effort
     repo_str = str(plan.get("repo") or plan["request"].get("repo") or "")
     head = intent.repo_head_of(repo_str) if repo_str else ""
-    rev = intent.proposal_revision(plan["request"], head)
-    out = {**plan, "models": models, "ready": not plan["problems"], "revision": rev}
-    if head:
-        out["repo_head"] = head
-    return out
+    stamp = intent.proposal_stamp(plan["request"], head)
+    return {**plan, "models": models, "ready": not plan["problems"], **stamp}
 
 
 def try_checks(repo: str, checks: list[str]) -> list[dict[str, str]]:

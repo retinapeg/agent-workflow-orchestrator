@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from agent_arena import cli, delivery, flow
+from agent_arena import cli, delivery, flow, intent
 from agent_arena.errors import ArenaError
 from agent_arena.events import read_events
 from agent_arena.history import History
@@ -536,8 +536,9 @@ def reviewed_spec(repo: Path, tmp_path: Path) -> dict[str, Any]:
     return spec
 
 
+@pytest.mark.parametrize("legacy_failure", [False, True])
 def test_pause_keeps_the_committed_candidate_before_checks_and_does_not_rebuild(
-    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, legacy_failure: bool
 ) -> None:
     install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
     head = sh(repo, "rev-parse", "HEAD").strip()
@@ -562,7 +563,13 @@ def test_pause_keeps_the_committed_candidate_before_checks_and_does_not_rebuild(
     with pytest.raises(ArenaError):
         delivery.recorded(folder)
 
+    if legacy_failure:
+        mark_legacy_partial(result, "b1")
     code, done = resume(tmp_path, capsys, str(folder))
+    if legacy_failure:
+        assert code == 1 and done["calls"] == 2 and "partial output" in done["reason"]
+        assert not done["revision"] and not any(e["kind"] == "check" for e in events(done))
+        return
     assert code == 0 and done["calls"] == 3 and done["revision"] == lane["tip"]
     assert steps(done)[2:] == [
         ("tests", "b1", 1, "pass"),
@@ -689,6 +696,8 @@ def test_accept_needs_both_the_test_and_the_actual_review_of_the_winner(
         "different reviewer",
         "scope missing",
         "reviewer wrote the change",
+        "failed writer",
+        "unfinished writer",
         "stale",
         "lane",
     ):
@@ -704,6 +713,12 @@ def test_accept_needs_both_the_test_and_the_actual_review_of_the_winner(
             reviewed["text"] = '{"approved":true,"findings":["wrong result"]}'
         elif defect == "check":
             rows.remove(next(e for e in rows if e["kind"] == "check"))
+        elif defect in ("failed writer", "unfinished writer"):
+            writer = next(e for e in rows if e["kind"] == "agent_finished" and e["step"] == "build")
+            if defect == "failed writer":
+                writer["ok"] = False
+            else:
+                rows.remove(writer)
         elif defect == "missing check start":
             rows.remove(
                 next(e for e in rows if e["kind"] == "step_started" and e["step"] == "tests")
@@ -2203,3 +2218,278 @@ def test_recovered_blocked_check_cannot_turn_into_a_paid_repair(
     assert steps(result)[-1] == ("tests", "b1", 1, "error")
     assert len([e for e in events(result) if e["kind"] == "check"]) == 1
     assert not result["revision"]
+
+
+@pytest.mark.parametrize(
+    ("writer", "interrupted"), [("build", False), ("build", True), ("edit", True)]
+)
+def test_failed_writer_keeps_its_commit_without_passing_or_retrying(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+    writer: str,
+    interrupted: bool,
+) -> None:
+    spec = reviewed_spec(repo, tmp_path)
+    if writer == "edit":
+        spec["nodes"].insert(
+            2, {"id": "edit", "kind": "agent", "model": "codex", "access": "write"}
+        )
+        spec["edges"][1:2] = [{"from": "build", "to": "edit"}, {"from": "edit", "to": "tests"}]
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        f"""
+target = work / "answer.txt"
+if {writer == "build"!r} or target.exists():
+    target.write_text("right")
+    sys.exit(7)
+target.write_text("wrong")
+""",
+    )
+    if interrupted:
+        route = flow.Engine._route
+
+        def cut(self: flow.Engine, w: flow.Walker, node: flow.Node, *args: Any, **kw: Any) -> None:
+            if node.id == writer:
+                raise RuntimeError("interrupted after saving partial work")
+            route(self, w, node, *args, **kw)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(flow.Engine, "_route", cut)
+            with pytest.raises(RuntimeError, match="saving partial work"):
+                go(tmp_path, capsys, spec)
+        capsys.readouterr()
+        (folder,) = (tmp_path / "runs").glob("*-flow-*")
+        code, result = resume(tmp_path, capsys, str(folder))
+    else:
+        code, result = go(tmp_path, capsys, spec)
+    assert code == 1 and "exited with code 7" in result["reason"]
+    assert result["calls"] == (2 if writer == "build" else 3)
+    assert steps(result)[-1] == (writer, "b1", 1, "error")
+    assert result["gates"] == {"tests": "not run", "review": "not run"}
+    branch = result["lanes"][0]["branch"]
+    assert sh(repo, "show", f"{branch}:answer.txt") == "right"
+    assert not (repo / "answer.txt").exists()
+    with pytest.raises(ArenaError):
+        delivery.recorded(Path(result["run_dir"]))
+
+
+@pytest.mark.parametrize(("review", "failed"), [(True, False), (False, False), (True, True)])
+def test_empty_or_failed_take_cannot_win_or_spend_a_review(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+    review: bool,
+    failed: bool,
+) -> None:
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        f"""
+if work.parent.name == "b1":
+    if {failed!r}:
+        (work / "answer.txt").write_text("partial")
+        sys.exit(7)
+else:
+    # A retry is still allowed after an outright error without edits.
+    marker = Path({str(tmp_path / "second-try")!r})
+    if not marker.exists():
+        marker.touch()
+        sys.exit(7)
+    (work / "answer.txt").write_text("right")
+""",
+    )
+    spec = reviewed_spec(repo, tmp_path)
+    spec["nodes"][1]["takes"] = 2
+    spec["nodes"][2]["command"] = "test -f README.md"
+    if not review:
+        spec["nodes"].pop(3)
+        spec["edges"][2:] = [{"from": "tests", "to": "deliver", "when": "pass"}]
+    # Let the empty take finish first without depending on process start times.
+    advance = flow.Engine._advance
+    first_done = threading.Event()
+
+    def ordered(self: flow.Engine, w: flow.Walker) -> None:
+        if w.lane == "b2":
+            assert first_done.wait(15)
+        advance(self, w)
+        if w.lane == "b1":
+            first_done.set()
+
+    monkeypatch.setattr(flow.Engine, "_advance", ordered)
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 0 and result["winner"] == "b2"
+    if not failed:
+        assert ("tests", "b1", 1, "pass") in steps(result)
+    starts = [e["agent"] for e in events(result) if e["kind"] == "agent_started"]
+    assert "b1.review-1" not in starts and "b2.build-1.try2" in starts
+    assert sh(repo, "show", f"{result['branch']}:answer.txt") == "right"
+    if review:
+        assert delivery.recorded(Path(result["run_dir"])).revision == result["revision"]
+
+
+def mark_legacy_partial(result: dict[str, Any], lane: str) -> None:
+    """Simulate an older successful step whose writing CLI actually reported failure."""
+    rows = events(result)
+    writer = next(
+        e
+        for e in rows
+        if e.get("lane") == lane and e.get("step") == "build" and e["kind"] == "agent_finished"
+    )
+    writer.update(ok=False, error="partial output")
+    (Path(result["run_dir"]) / "events.jsonl").write_text(
+        "".join(json.dumps(e) + "\n" for e in rows)
+    )
+
+
+@pytest.mark.parametrize("after_merge", [False, True])
+def test_resume_rejects_partial_work_already_handed_on(
+    contract: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, after_merge: bool
+) -> None:
+    install_codex(tmp_path, monkeypatch, THREE_WORKERS)
+    folder = tmp_path / "runs" / "shared"
+    folder.mkdir(parents=True)
+    spec = flow.validate(contract_spec(contract, ["schema"]))
+    base = sh(contract, "rev-parse", "HEAD").strip()
+
+    def pause(event: dict[str, Any]) -> None:
+        merged = event["kind"] == "step_finished" and event.get("step") == "merge"
+        released = event.get("released") == "client"
+        if (after_merge and merged) or (not after_merge and released):
+            request_pause(folder)
+
+    result = flow.execute(spec, folder, repo=contract, base=base, listener=pause)
+    assert result["paused"]
+    lanes = {w["lane"]: w for w in result["lanes"]}
+    assert lanes["b2"]["based_on"] and ("m" in lanes) == after_merge
+    mark_legacy_partial(result, "b1")
+    before = steps(result)
+    code, done = resume(tmp_path, capsys, str(folder))
+    assert code == 1 and "partial output" in done["reason"]
+    assert done["calls"] == result["calls"] and steps(done) == before
+    assert not done["revision"] and sh(contract, "rev-parse", "HEAD").strip() == base
+
+
+@pytest.mark.parametrize("winner_failed", [False, True])
+def test_resume_checks_the_selected_writers_before_delivery(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, winner_failed: bool
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+    spec = reviewed_spec(repo, tmp_path)
+    spec["nodes"][1]["takes"] = 2
+    # Both writers finished before the winner was selected, irrespective of scheduling.
+    barrier = threading.Barrier(2)
+    build, join = flow.Engine._do_build, flow.Engine._join
+
+    def both(self: flow.Engine, *args: Any) -> tuple[str, str]:
+        result = build(self, *args)
+        barrier.wait(15)
+        return result
+
+    def pause(self: flow.Engine, trunk: flow.Walker) -> bool:
+        result = join(self, trunk)
+        if self.result.get("winner"):
+            request_pause(self.run_dir)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(flow.Engine, "_do_build", both)
+        patch.setattr(flow.Engine, "_join", pause)
+        _, result = go(tmp_path, capsys, spec)
+    winner = result["winner"]
+    assert result["paused"] and winner in ("b1", "b2")
+    loser = "b2" if winner == "b1" else "b1"
+    mark_legacy_partial(result, winner if winner_failed else loser)
+    before = steps(result)
+    code, done = resume(tmp_path, capsys, result["run_dir"])
+    assert done["calls"] == result["calls"]
+    if winner_failed:
+        assert code == 1 and "partial output" in done["reason"]
+        assert not done["revision"] and not done["winner"]
+        assert steps(done) == before
+    else:
+        assert code == 0 and done["winner"] == winner
+        assert delivery.recorded(Path(done["run_dir"])).revision == done["revision"]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="sandboxed macOS verification")
+@pytest.mark.parametrize("case", ["baseline_first", "baseline_last", "repair", "no_change"])
+def test_stage_runs_the_whole_approved_suite_before_deciding_on_repair(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, case: str
+) -> None:
+    """A pre-existing failure cannot conceal a later regression or trigger a scope change."""
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        'reply = "Done elsewhere"'
+        if case == "no_change"
+        else """
+if "Why the work came back" in prompt:
+    assert "test_app" in prompt and "test_second" in prompt
+    (work / "app.py").write_text("value = 1")
+else:
+    (work / "app.py").write_text("value = -1")
+""",
+    )
+    install_scope_reviewer(tmp_path)
+    (repo / "app.py").write_text("value = 0")
+    (repo / "tests/test_app.py").write_text(
+        "from app import value\ndef test_app(): assert value >= 0\n"
+    )
+    other = "assert value != -1" if case == "repair" else "assert False"
+    (repo / "tests/test_second.py").write_text(
+        f"def test_second():\n    from app import value\n    {other}\n"
+    )
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "Two required suites")
+    base = sh(repo, "rev-parse", "HEAD").strip()
+    checks = [f"{n}={PY} -m pytest -q tests/test_{n}.py" for n in ("app", "second")]
+    if case in {"baseline_first", "no_change"}:
+        checks.reverse()
+    proposal = intent.resolve(
+        tmp_path / "runs",
+        {
+            "conversational": True,
+            "models": ["codex:fixture", "claude:fixture"],
+            "draft": {"repo": str(repo), "checks": checks},
+            "text": "Fix the app in app.py. Allow one repair and zero retries.",
+        },
+    )
+    assert proposal["intent"] == "engineering"
+    code, result = go(tmp_path, capsys, proposal["spec"])
+    log = events(result)
+    before = [e for e in log if e.get("what") == "baseline"]
+    writers = [e for e in log if e["kind"] == "agent_started"]
+    assert len(before) == 2 and before[-1]["seq"] < writers[0]["seq"]
+    assert all(e["revision"] == base and e["sandboxed"] for e in before)
+    checked = [e for e in log if e["kind"] == "check"]
+    names = [line.partition("=")[0] for line in checks]
+    assert [e["step"] for e in checked[:2]] == names
+    assert checked[0]["revision"] == checked[1]["revision"]
+    assert sh(repo, "rev-parse", "HEAD").strip() == base
+    folder = Path(result["run_dir"])
+    if case == "repair":
+        assert code == 0 and result["calls"] == 3 and result["ok"]
+        assert checked[1]["seq"] < writers[1]["seq"]
+        assert [e["status"] for e in checked] == ["FAIL", "FAIL", "PASS", "PASS"]
+        assert all(e["revision"] == result["revision"] for e in checked[2:])
+        assert result["independent"] == {"b1.review": True}
+        delivery.accept(folder, result["revision"], ["app.py"])
+        assert sh(repo, "rev-parse", "HEAD").strip() == result["revision"]
+        assert (repo / "app.py").read_text() == "value = 1"
+    else:
+        assert code == 1 and not result["ok"] and result["calls"] == 1
+        assert len(checked) == 2 and result["gates"]["review"] == "not run"
+        original = next(e for e in checked if e["step"] == "second")
+        assert original["repair_blocked"] and original["existing"]
+        if case != "no_change":
+            regression = next(e for e in checked if e["step"] == "app")
+            assert regression["new"] and regression["baseline"]["status"] == "PASS"
+        with pytest.raises(ArenaError):
+            delivery.recorded(folder)
+        code, resumed = resume(tmp_path, capsys, result["run_dir"])
+        assert code == 1 and resumed["calls"] == 1 and not resumed["ok"]
+        assert [e["step"] for e in events(resumed) if e["kind"] == "check"] == names * 2

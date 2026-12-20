@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import shlex
+import sys
 from pathlib import Path
 
 import pytest
 
 from agent_arena import build
-from agent_arena.verification import Observation, compare, environment_issue, snapshot
+from agent_arena.verification import (
+    Observation,
+    compare,
+    environment_issue,
+    native_counts,
+    snapshot,
+)
 
 
 def failed(*names: str, error: str = "AssertionError", truncated: bool = False) -> Observation:
@@ -127,3 +135,136 @@ def test_one_intermittent_baseline_failure_clearing_does_not_order_an_unrelated_
     result = compare("pytest", failed("pin"), "base", failed("pin", "concurrency"))
     assert result["cleared"] == ["FAILED tests/test_app.py::test_concurrency"]
     assert "new" not in result and "already fail" in result["repair_blocked"]
+
+
+def test_shared_import_blocker_requires_collection_evidence_and_the_same_dependency() -> None:
+    def broken(*files: str) -> Observation:
+        rows = [
+            f"ERROR {name}.py - ModuleNotFoundError: No module named 'vendor'" for name in files
+        ]
+        return Observation("FAIL", "", "\n".join([*rows, f"{len(files)} errors in 0.2s"]))
+
+    original = snapshot("pytest", broken("api", "worker"))
+    info = compare("pytest", broken("worker", "api"), "base", original)
+    assert "could not import vendor" in info["repair_blocked"]
+    assert "repair_blocked" not in compare("pytest", broken("worker", "other"), "base", original)
+    runtime = failed("logic", error="ModuleNotFoundError: No module named 'vendor'")
+    assert not snapshot("pytest", runtime)["missing"]
+
+
+@pytest.mark.parametrize("tool", ["pytest", "unittest"])
+def test_multiple_collection_dependencies_block_only_when_preexisting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+    for name in ("first", "second"):
+        (tmp_path / f"test_{name}.py").write_text(f"import missing_{name}_fixture\n")
+    check = build.CheckSpec("tests", (sys.executable, "-m", tool, "-q"))
+    runner = build.ProcessRunner()
+    seen = build._observe(check, tmp_path, runner, sys.platform == "darwin", "", 10)
+    assert seen.status == "FAIL" and not seen.blocked
+    record = snapshot(tool, seen)
+    message = build.baseline_blocker({"tests": record})
+    assert "missing_first_fixture, missing_second_fixture" in message
+    assert "could not import" in compare(tool, seen, "base", record)["repair_blocked"]
+    changed = Observation("FAIL", "", seen.output.replace("missing_second_fixture", "our_change"))
+    assert "repair_blocked" not in compare(tool, changed, "base", record)
+
+    # The same output first seen on a changed candidate needs an actual repair.
+    baseline = dict(
+        snapshot(tool, Observation("PASS", "1 passed", "", 1)),
+        command=shlex.join(check.argv),
+        revision="a" * 40,
+    )
+    job = build.BuildJob(
+        tmp_path, "Fix app", ("codex", "fixture"), (check,), baseline={"tests": baseline}
+    )
+    monkeypatch.setattr(build, "_observe", lambda *args: seen)
+    ((result, _),) = build.run_build_checks(
+        job, tmp_path, None, runner, 1, revision="b" * 40, base="a" * 40
+    )
+    assert result.status == "FAIL" and not result.blocked
+
+
+def test_runtime_import_does_not_get_assigned_to_an_unrelated_collection_error() -> None:
+    rows = [
+        "ERROR tests/test_loader.py - ValueError: invalid configuration",
+        "FAILED tests/test_app.py::test_action - ModuleNotFoundError: No module named 'feature'",
+        "1 failed, 1 error in 0.2s",
+    ]
+    assert not snapshot("pytest", Observation("FAIL", "", "\n".join(rows)))["missing"]
+
+
+def test_collection_identity_preserves_pairs_even_when_module_sets_match() -> None:
+    def broken(**pairs: str) -> Observation:
+        rows = [
+            f"ERROR {name}.py - ModuleNotFoundError: No module named '{module}'"
+            for name, module in pairs.items()
+        ]
+        return Observation("FAIL", "", "\n".join(rows))
+
+    record = snapshot("pytest", broken(api="first", worker="second"))
+    assert snapshot("pytest", broken(worker="second", api="first")) == record
+    swapped = broken(worker="first", api="second")
+    assert "repair_blocked" not in compare("pytest", swapped, "base", record)
+    assert not snapshot("pytest", Observation("PASS", "", swapped.output))["missing"]
+    truncated = Observation("FAIL", "", swapped.output, truncated=True)
+    assert not snapshot("pytest", truncated)["missing"]
+
+
+def test_unsupported_or_incomplete_summary_does_not_establish_exclusions() -> None:
+    assert native_counts("wrapper", "1 passed, 2 skipped in 0.01s") == (0, None)
+    assert native_counts("pytest", "1 passed, 2 skipped") == (0, None)
+    assert native_counts("unittest", "Ran 2 tests in 0.1s\nOK (expected failures=1)") == (1, 0)
+
+
+def green(tool: str, summary: str) -> Observation:
+    passed, excluded = native_counts(tool, summary)
+    assert passed > 0
+    return Observation("PASS", summary, summary, passed, excluded=excluded)
+
+
+@pytest.mark.parametrize(
+    ("tool", "before", "after"),
+    [
+        ("pytest", "81 passed in 0.3s", "1 passed, 80 skipped in 0.2s"),
+        ("pytest", "81 passed in 0.3s", "1 passed, 80 deselected in 0.2s"),
+        ("unittest", "Ran 81 tests in 0.3s\nOK", "Ran 81 tests in 0.2s\nOK (skipped=80)"),
+        (
+            "node",
+            "# tests 81\n# suites 0\n# pass 81\n# fail 0"
+            "\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 3",
+            "ℹ tests 81\nℹ suites 0\nℹ pass 1\nℹ fail 0"
+            "\nℹ cancelled 0\nℹ skipped 80\nℹ todo 0\nℹ duration_ms 2",
+        ),
+    ],
+)
+def test_new_exclusions_with_lost_passes_leave_candidate_unverified(
+    tool: str, before: str, after: str
+) -> None:
+    record = snapshot(tool, green(tool, before))
+    assert record["passed_tests"] == 81 and record["excluded_tests"] == 0
+    current = green(tool, after)
+    info = compare(tool, current, "base", record)
+    assert info["evidence_lost"] and info["repair_blocked"]
+    assert info["baseline"]["passed_tests"] == 81 and info["excluded_tests"] == 80
+    assert "unverified" in info["comparison"] and "both passed" not in info["comparison"]
+
+    # Counts were not recorded in older checkpoints. Never infer them from free text.
+    del record["excluded_tests"]
+    assert "repair_blocked" not in compare(tool, current, "base", record)
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        "6 passed, 2 skipped in 0.2s",  # existing skips
+        "6 passed, 3 skipped in 0.2s",  # new optional test
+        "4 passed, 2 skipped in 0.2s",  # regrouped cases
+        "4 passed, 2 skipped, 2 xfailed, 2 warnings in 0.2s",
+    ],
+)
+def test_aggregate_counts_alone_do_not_prove_a_test_was_skipped(after: str) -> None:
+    before = green("pytest", "6 passed, 2 skipped in 0.3s")
+    info = compare("pytest", green("pytest", after), "base", before)
+    assert "evidence_lost" not in info and "repair_blocked" not in info

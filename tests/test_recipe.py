@@ -271,8 +271,12 @@ def test_test_prefix_directories_keep_pytest_and_block_incomplete_unittest(
     (repo / "tests").rename(repo / "unit")
     assert recipe.has_python_tests(repo)
     (repo / "package.json").write_text('{"scripts":{"test":"node --test"}}')
+    assert recipe.detect_checks(repo) == []  # npm alone would omit the Python suite
     monkeypatch.setattr(recipe, "can_import", lambda python, module: True)
-    assert recipe.detect_checks(repo) == ["tests=python3 -m pytest -q"]
+    assert recipe.detect_checks(repo) == [
+        "tests=python3 -m pytest -q",
+        "javascript=npm test --silent",
+    ]
 
 
 def test_unittest_fallback_must_not_miss_part_of_a_suite(repo: Path) -> None:
@@ -289,3 +293,162 @@ def test_unittest_fallback_must_not_miss_part_of_a_suite(repo: Path) -> None:
     assert recipe.detect_checks(repo) == []
     (nested / "__init__.py").touch()
     assert recipe.detect_checks(repo) == ["tests=python3 -m unittest discover -s tests -q"]
+
+
+def test_mixed_suites_reach_the_plan_without_overriding_approved_commands(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    js = repo / "tests/js"
+    js.mkdir()
+    (js / "example.test.mjs").write_text(
+        'import { test } from "node:test";\ntest("one", () => {});\n'
+    )
+    (repo / "Makefile").write_text("test:\n\tpython3 -m unittest && node --test\n")
+    monkeypatch.setattr(recipe.shutil, "which", lambda tool: "/bin/" + tool)
+    commands = ["tests=python3 -m unittest discover -s tests -q", "javascript=node --test"]
+    assert recipe.detect_checks(repo) == commands
+    request = {"name": "engineering", "repo": str(repo), "text": "Fix shop.py."}
+    root = tmp_path / "runs"
+    spec = recipe.prepare_workflow(root, request)["spec"]
+    assert [n["command"] for n in spec["nodes"] if n["kind"] == "check"] == [
+        line.split("=", 1)[1] for line in commands
+    ]
+    saved = {"checks": ["unit=make test", "e2e=make integration"], "protect": ["fixtures/*"]}
+    recipe.projects.remember(root, str(repo), saved)
+    assert recipe._project_settings(root, repo, {}) == (
+        saved["checks"],
+        "as in the last build here",
+        saved["protect"],
+    )
+    assert recipe._project_settings(root, repo, {"checks": ["all=make check"]}) == (
+        ["all=make check"],
+        "your command",
+        saved["protect"],
+    )
+
+
+def test_ambiguous_javascript_suite_cannot_leave_only_python_selected(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    js = repo / "tests"
+    (js / "one.test.mjs").write_text('import { test } from "node:test";')
+    (js / "two.test.js").write_text('test("requires a framework", () => {});')
+    assert recipe.detect_checks(repo) == []
+    (js / "two.test.js").write_text('const { test } = require("node:test");')
+    monkeypatch.setattr(recipe.shutil, "which", lambda tool: None if tool == "node" else tool)
+    assert recipe.detect_checks(repo) == []
+    (repo / "package.json").write_text('{"scripts":{"test":"vitest"}}')
+    (repo / "pnpm-lock.yaml").touch()
+    (repo / "yarn.lock").touch()
+    assert recipe.detect_checks(repo) == []
+
+
+def test_mixed_root_manifests_keep_every_language_check(tmp_path: Path) -> None:
+    (tmp_path / "go.mod").touch()
+    (tmp_path / "Cargo.toml").touch()
+    assert recipe.detect_checks(tmp_path) == ["tests=go test ./...", "rust=cargo test"]
+
+
+def test_unavailable_unittest_cannot_fall_through_to_a_manifest(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (repo / "package.json").write_text('{"scripts":{"test":"node --test"}}')
+    monkeypatch.setattr(recipe.shutil, "which", lambda tool: None)
+    assert recipe.detect_checks(repo) == []
+
+
+@pytest.mark.parametrize("manifest", ["{", '{"scripts":{"test":42}}'])
+def test_unreadable_javascript_manifest_needs_explicit_checks(repo: Path, manifest: str) -> None:
+    (repo / "package.json").write_text(manifest)
+    assert recipe.detect_checks(repo) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "config"),
+    [
+        ("pyproject.toml", '[tool.pytest.ini_options]\naddopts = "-q -ra"'),
+        ("pyproject.toml", '[tool.pytest]\naddopts = ["-ra", "--quiet"]'),
+        ("pytest.toml", '[pytest]\naddopts = ["-q"]'),
+        (".pytest.ini", "[pytest]\naddopts =\n    --quiet"),
+        ("setup.cfg", "[tool:pytest]\naddopts = -q"),
+        ("tox.ini", "[pytest]\naddopts = -q"),
+    ],
+)
+def test_project_quiet_options_are_not_doubled(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, name: str, config: str
+) -> None:
+    monkeypatch.setattr(recipe, "can_import", lambda python, module: True)
+    (repo / name).write_text(config)
+    assert recipe.detect_checks(repo) == ["tests=python3 -m pytest"]
+
+
+def test_quiet_pytest_still_produces_test_evidence(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import sys
+
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent), prepend=os.pathsep)
+    monkeypatch.setattr(recipe, "can_import", lambda python, module: True)
+    (repo / "pytest.ini").write_text("[pytest]\naddopts = -q\n")
+    git(repo, "add", "pytest.ini")
+    git(repo, "commit", "-qm", "configure pytest")
+    (result,) = recipe.try_checks(str(repo), recipe.detect_checks(repo))
+    assert result["status"] == "PASS", result
+
+
+def test_pytest_uses_active_settings_and_keeps_the_ordinary_command(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(recipe, "can_import", lambda python, module: True)
+    (repo / "pyproject.toml").write_text('[tool.pytest.ini_options]\naddopts = "-q"')
+    (repo / "pytest.ini").write_text("[pytest]\naddopts = -ra\n# -q")
+    assert recipe.detect_checks(repo) == ["tests=python3 -m pytest -q"]
+
+
+def test_saved_detected_tests_pick_up_a_new_suite_only_on_a_fresh_proposal(
+    repo: Path, tmp_path: Path
+) -> None:
+    root = tmp_path / "runs"
+    original = recipe.detect_checks(repo)
+    recipe.projects.remember(root, str(repo), {"checks": original})
+    (repo / "package.json").write_text('{"scripts":{"test":"node --test"}}')
+    plan = propose(tmp_path, text="Fix the discount.", repo=str(repo))
+    assert plan["checks"]["lines"] == [*original, "javascript=npm test --silent"]
+    assert "newly discovered" in plan["checks"]["source"]
+    assert recipe.projects.settings_for(root, repo)["checks"] == original
+    assert recipe._checks_for(root, repo, {"checks": original}) == (original, "your command")
+    for command in ("tests=make test", "tests=python3 -m pytest -x", "tests=npm run check"):
+        saved = {"checks": [command]}
+        assert recipe._checks_for(root, repo, {}, saved) == ([command], "as in the last build here")
+
+
+@pytest.mark.parametrize(
+    ("app", "manager", "expected"),
+    [
+        ("web", "npm", "npm --prefix web test --silent"),
+        ("frontend", "pnpm", "pnpm --dir frontend test"),
+        ("client", "yarn", "yarn --cwd client test"),
+    ],
+)
+def test_nested_app_uses_only_known_commands(
+    repo: Path, app: str, manager: str, expected: str
+) -> None:
+    original = recipe.detect_checks(repo)
+    (repo / app).mkdir()
+    (repo / app / "package.json").write_text(
+        '{"scripts":{"test":"touch marker"}, "packageManager":"' + manager + '@4"}'
+    )
+    assert recipe.detect_checks(repo) == [*original, f"javascript-{app}={expected}"]
+    assert not (repo / app / "marker").exists()
+    (repo / "package.json").write_text('{"scripts":{"test":"npm test --workspaces"}}')
+    assert recipe.detect_checks(repo) == [*original, "javascript=npm test --silent"]
+
+
+def test_ambiguous_nested_app_requires_explicit_commands(repo: Path) -> None:
+    app = repo / "ui"
+    app.mkdir()
+    (app / "package.json").write_text('{"scripts":{"test":"vitest"}}')
+    for lockfile in ("yarn.lock", "pnpm-lock.yaml"):
+        (app / lockfile).touch()
+    assert recipe.detect_checks(repo) == []

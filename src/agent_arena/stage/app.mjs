@@ -14,6 +14,7 @@ import {
   KINDS,
   LIMITS,
   addStep,
+  checksOnly,
   commitPendingLimits,
   composerGraph,
   connect,
@@ -124,9 +125,14 @@ function hint(text, bad = false) {
 }
 
 let openPop = null;
+const editingChecks = () => Boolean(openPop?.hasAttribute("data-dirty-checks"));
+const canStart = () => !editingChecks() && canApprove(S, $("input").value);
+
 function closePop() {
+  const refresh = editingChecks();
   if (openPop) openPop.remove();
   openPop = null;
+  if (refresh) draw();
 }
 
 // A small panel attached to the thing it is about. Returns the panel; buttons inside carry
@@ -468,11 +474,15 @@ async function launchError(draft, proposal, error) {
   if (S.draft !== draft || draft.proposal !== proposal) return;
   const next = await (draft.flow ? checkDraft() : propose());
   if (!next || S.draft !== draft) return;
-  if (next.repo_head && proposal.repo_head !== next.repo_head) {
+  if (next.repo_branch && proposal.repo_branch && proposal.repo_branch !== next.repo_branch) {
+    draft.rechecked = `The checkout changed from ${proposal.repo_branch} to ${next.repo_branch}. Review the branch and checks before approving.`;
+    refreshLists();
+  } else if (next.repo_head && proposal.repo_head !== next.repo_head) {
     draft.rechecked = `The project moved from ${proposal.repo_head?.slice(0, 8) || "an uncommitted project"} to ${next.repo_head.slice(0, 8)}. Review the new starting point before approving.`;
     refreshLists();
   }
   if (S.advanced) hint(draft.rechecked, true);
+  else draw();
 }
 
 async function start() {
@@ -487,7 +497,7 @@ async function start() {
     return;
   }
   const proposal = draft.proposal;
-  if (!canApprove(S, $("input").value)) return;
+  if (!canStart()) return;
   const rev = proposal.revision;
   const requestBody = {
     ...proposal.request,
@@ -540,7 +550,7 @@ async function enqueue() {
     return;
   }
   const proposal = draft.proposal;
-  if (!canApprove(S, $("input").value)) return;
+  if (!canStart()) return;
   const rev = proposal.revision;
   const requestBody = {
     ...proposal.request,
@@ -775,7 +785,7 @@ function editFlow(spec, mode, saved = "", { builtin = false, history = [] } = {}
   draft.earlier = [];
   draft.repo = spec.repo || draft.repo || "";
   if (spec.repo) draft.repoExplicit = true;
-  draft.flow = { spec, mode, saved, builtin, history, requireCheck: projectModes.includes(mode) };
+  draft.flow = { spec, mode, saved, builtin, history, requireCheck: projectModes.includes(mode) || mode === "checks" };
   draft.pendingLimits = null;
   draft.proposal = null;
   S.selected = "";
@@ -790,7 +800,7 @@ function checkDraft() {
   spec.task = draft.text;
   if (draft.repo) spec.repo = draft.repo;
   else delete spec.repo;
-  const needsRepo = draft.flow.requireCheck && !draft.repo && spec.nodes.some((node) => node.kind === "build");
+  const needsRepo = !draft.repo && (checksOnly(spec) || draft.flow.requireCheck && spec.nodes.some((node) => node.kind === "build"));
   const missing = spec.nodes.some((node) => node.kind === "check" && !node.command?.trim());
   if (!spec.nodes.length || needsRepo || missing) {
     proposing++;
@@ -1058,7 +1068,7 @@ function limitsPopover(anchor, resume = false) {
   const extra = resume ? "<p>Leave blanks to keep the current limits. Supply new totals to extend a budget.</p>" :
     `${protect}<label class="st-wtick"><input type="checkbox" name="overnight"${shownOvernight ? " checked" : ""}> Overnight supervision</label><p>Keep the Mac awake. Sleep interrupts work and shutdown ends the process.</p>`;
   const discardBtn = !resume ? `<button class="st-btn" data-do="discard"${pending?.dirty ? "" : " hidden"}>Discard</button>` : "";
-  const el = popover(anchor, `<b>${resume ? "Resume from checkpoint" : "Run limits"}</b>${limitsHTML(shownLimits, resume, shownContext)}${extra}
+  const el = popover(anchor, `<b>${resume ? "Resume from checkpoint" : "Run limits"}</b>${limitsHTML(shownLimits, resume, shownContext, checksOnly(spec))}${extra}
     <p class="st-bad" data-el="limerr" role="alert"></p>
     <div class="st-prow"><button class="st-btn is-main" data-do="apply">${resume ? "Resume" : "Apply"}</button>${discardBtn}</div>`, {
     apply: () => {
@@ -1422,7 +1432,7 @@ function paintConversation(graph) {
       html = earlierHTML(draft.earlier) + messagesHTML(local ? draft.turns.slice(0, -1) : draft.turns, local);
       if (draft.text && !draft.turns.length) html += promptHTML(draft.text);
       if (draft.text || draft.flow) {
-        const ready = canApprove(S, input);
+        const ready = canStart();
         html += proposalHTML(draft, project, { ready, input, busy: S.busy, resolving: S.resolving });
         status = ready ? "Proposal ready for approval." : draft.error || draft.proposal?.problems?.[0] || "";
       }
@@ -1524,7 +1534,7 @@ function paintBar(graph) {
     t2.innerHTML = `<button data-do="project">${ICON.folder}${esc(draft.repo ? (project ? project.name : draft.repo.split("/").pop()) : "No project: just answer")}${ICON.chevron}</button>`;
     read.innerHTML = proposal ? `up to <b>${proposal.calls}</b> ${draft.flow ? "" : "model "}${proposal.calls === 1 ? "call" : "calls"}` : "";
     const pendingLim = Boolean(draft.pendingLimits?.dirty);
-    const ready = canApprove(S, $("input").value);
+    const ready = canStart();
     const canUndo = Boolean(draft.flow?.history?.length);
     const edit = draft.flow ? `<button class="st-btn" data-do="add-step">${ICON.plus} Add step</button>
       ${canUndo ? '<button class="st-btn" data-do="undo-flow" title="Undo last graph edit">Undo</button>' : ""}
@@ -2354,13 +2364,26 @@ function roundsPopover(anchor) {
   }
 }
 
+// Keep the reviewed proposal unavailable until these commands are applied or discarded.
+function watchCheckEdits(el) {
+  const fields = [...el.querySelectorAll("input, textarea")];
+  el.addEventListener("input", () => {
+    const dirty = fields.some((field) => field.value !== field.defaultValue);
+    if (editingChecks() === dirty) return;
+    el.toggleAttribute("data-dirty-checks", dirty);
+    draw();
+  });
+  fields[0].focus();
+}
+
 function checksPopover(anchor) {
   const draft = S.draft;
   const lines = (draft.proposal.checks && draft.proposal.checks.lines) || [];
   const el = popover(
     anchor,
-    `<b>What must pass</b><p>One command for each line, written as name=command. It is run for the agents after every round; they cannot mark their own work as done.</p><textarea class="st-field is-code" rows="3" spellcheck="false" style="margin-top:8px">${esc(lines.join("\n"))}</textarea><div class="st-prow"><button class="st-btn is-main" data-do="save">Use these</button><button class="st-btn" data-do="try">Try them now</button></div><p class="st-icap" data-el="tried"></p>`,
+    `<b>What must pass</b><p>One command for each line, written as name=command. It is run for the agents after every round; they cannot mark their own work as done.</p><textarea class="st-field is-code" rows="3" spellcheck="false" style="margin-top:8px">${esc(lines.join("\n"))}</textarea><div class="st-prow"><button class="st-btn is-main" data-do="save">Use these</button><button class="st-btn" data-do="try">Try them now</button><button class="st-btn" data-do="discard">Discard</button></div><p class="st-icap" data-el="tried"></p>`,
     {
+      discard: () => null,
       save: () => {
         draft.checks = el.querySelector("textarea").value;
         draft.untested = false;
@@ -2381,19 +2404,21 @@ function checksPopover(anchor) {
     },
     true,
   );
+  watchCheckEdits(el);
 }
 
 // The menu, a Finder drop and Projects + all reach the same project API.
 // A delayed choice must never redirect a later conversation or change a plan under review.
 let folderTicket = 0;
 async function openNativeProject(path = "") {
+  if (editingChecks()) return hint("Apply or discard your test commands before changing project.", true);
   const sheet = $("sheet").firstChild;
   const field = sheet?.querySelector("[name=repo]");
   if (sheet && !field || S.busy || S.resolving) return hint("Finish the current action before opening a folder.");
   const ticket = ++folderTicket;
   const room = S.room, draft = S.draft, intent = intentTicket, plan = proposing;
   const current = () => ticket === folderTicket && room === S.room && draft === S.draft &&
-    intent === intentTicket && plan === proposing && !S.busy && !S.resolving && sheet === $("sheet").firstChild;
+    intent === intentTicket && plan === proposing && !editingChecks() && !S.busy && !S.resolving && sheet === $("sheet").firstChild;
   try {
     const folder = path || await pickNativeFolder();
     if (!folder || !current()) return;
@@ -2541,7 +2566,10 @@ function setProject(path, confirmed = false) {
     $("input").value = pending;
     hint("Project changed. Check this message before sending it again.");
   }
-  if (changed && draft.automatic === "engineering" && draft.text && !confirmed) {
+  if (changed && draft.automatic === "checks" && draft.text && !confirmed) {
+    draft.flow = null;
+    submit(draft.text, true);
+  } else if (changed && draft.automatic === "engineering" && draft.text && !confirmed) {
     if (draft.flow) {
       const { nodes, limits } = draft.flow.spec;
       const model = (kind) => nodes.find((n) => n.kind === kind)?.model || "";
@@ -2567,7 +2595,8 @@ function editChecks(anchor) {
   const fields = nodes.map((n) => `<label class="st-wfield">${esc(n.id)}
     <input class="st-field" name="command" spellcheck="false" value="${esc(n.command)}" placeholder="python3 -m unittest discover -s tests"></label>`).join("");
   const el = popover(anchor, `<b>Test commands</b>${fields}<p>Each command runs separately. Review it before approval.</p>
-    <div class="st-prow"><button class="st-btn is-main" data-do="apply">Apply</button></div>`, {
+    <div class="st-prow"><button class="st-btn is-main" data-do="apply">Apply</button><button class="st-btn" data-do="discard">Discard</button></div>`, {
+    discard: () => null,
     apply: () => {
       const fields = [...el.querySelectorAll("[name=command]")];
       for (const field of fields) {
@@ -2583,7 +2612,7 @@ function editChecks(anchor) {
       checkDraft();
     },
   }, true);
-  el.querySelector("input").focus();
+  watchCheckEdits(el);
 }
 
 function effortPopover(anchor) {
@@ -2723,7 +2752,7 @@ function openEvidenceLink(link) {
   } else go();
 }
 
-async function submit(override = "", rediscover = false) {
+async function submit(override = "", rediscover = false, fromFailure = "") {
   const input = $("input");
   const text = override || input.value.trim();
   const mode = sayMode();
@@ -2767,6 +2796,7 @@ async function submit(override = "", rediscover = false) {
   try {
     const decision = await api("/api/intent", {
       text,
+      ...(fromFailure ? { from_failure: fromFailure } : {}),
       conversational: rediscover || !S.advanced,
       room: currentRoom,
       selected_run: currentRoom.kind === "run" ? currentRoom.name : "",
@@ -2829,7 +2859,7 @@ async function submit(override = "", rediscover = false) {
     }
     const draft = S.draft;
     if (!rediscover) draft.editing = false;
-    draft.rechecked = "";
+    draft.rechecked = decision.rechecked || "";
 
     if (decision.intent === "create") {
       const prevHistory = draft.flow?.history || [];
@@ -2851,16 +2881,16 @@ async function submit(override = "", rediscover = false) {
       });
       return;
     }
-    if (decision.intent === "engineering") {
+    if (decision.intent === "engineering" || decision.intent === "checks") {
       draft.text = decision.spec.task || text;
       draft.repo = decision.repo || "";
       draft.repoExplicit = Boolean(decision.repo);
-      draft.automatic = "engineering";
+      draft.automatic = fromFailure ? false : decision.intent;
       draft.checkSource = decision.checks?.source || "";
-      S.intentCard = (!decision.repo || decision.prerequisites?.length && decision.checks?.lines?.length)
+      S.intentCard = decision.intent === "engineering" && (!decision.repo || decision.prerequisites?.length && decision.checks?.lines?.length)
         ? { kind: "engineering", question: decision.question, prerequisites: decision.prerequisites, projects: decision.projects }
         : null;
-      editFlow(decision.spec, "engineering", "", { builtin: true });
+      editFlow(decision.spec, decision.intent, "", { builtin: true });
       return;
     }
 
@@ -3081,6 +3111,17 @@ $("zoom").innerHTML = `<button data-do="zoom-out" aria-label="Zoom out">${ICON.m
 $("newbtn").insertAdjacentHTML("afterbegin", ICON.compose);
 $("thread").addEventListener("scroll", updateFollow);
 
+// Capture before the graph, composer or toolbar can act on the old commands.
+for (const type of ["pointerdown", "click", "contextmenu", "keydown", "submit"]) {
+  root.addEventListener(type, (event) => {
+    if (!editingChecks() || openPop.contains(event.target) || event.key === "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    hint("Apply your test commands or discard them with Escape.", true);
+    openPop.querySelector("input, textarea").focus();
+  }, true);
+}
+
 root.addEventListener("click", (event) => {
   const button = event.target.closest("[data-do]");
   const outside = openPop && !event.target.closest(".st-pop");
@@ -3145,6 +3186,14 @@ root.addEventListener("click", (event) => {
       if (text) submit(text, true);
     } else setProject(button.dataset.path, true);
     return;
+  }
+  if (action === "preview-local" || action === "preview-fix") {
+    const run = S.run;
+    if (S.room.kind !== "run" || button.dataset.run !== run?.name || run.end?.state !== "failed" ||
+        isLive() || S.resolving || S.busy || S.advanced) return;
+    if ($("input").value.trim()) return hint("Send or clear your follow-up before opening a new plan.");
+    const local = action === "preview-local";
+    return submit(local ? "Preview local task" : "Preview a fix", false, local ? "local" : "fix");
   }
   if (action === "plan-work") {
     const run = S.run;
@@ -3412,6 +3461,7 @@ function toggleStrip() {
 }
 
 document.addEventListener("keydown", (event) => {
+  if (editingChecks() && event.key !== "Escape") return;
   if ((event.metaKey || event.ctrlKey) && event.key === "\\") {
     event.preventDefault();
     toggleStrip();
@@ -3548,7 +3598,7 @@ function openFromHash() {
   return false;
 }
 
-window.addEventListener("hashchange", () => openFromHash());
+window.addEventListener("hashchange", () => !editingChecks() && openFromHash());
 
 async function boot() {
   const savedDays = keep("usageDays");

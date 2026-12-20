@@ -2,6 +2,7 @@
 // This module is deliberately pure. It cannot launch, validate or mutate a workflow.
 import { person, plural } from "./people.mjs";
 import { ICON, esc } from "./view.mjs";
+import { checksOnly } from "./composer.mjs";
 
 export const stageMark = `<svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
   <path d="M5 9l11 11L5 31"/><path d="M17 9l11 11-11 11" opacity=".56"/><path d="M27 31h8"/></svg>`;
@@ -21,7 +22,7 @@ export function canApprove(state, pendingText) {
   const project = draft?.repo || "";
   if (request?.mode === "ask" && (request.cwd || "") !== project) return false;
   if ([request?.repo, request?.spec?.repo].some((path) => path && path !== project)) return false;
-  if ((request?.mode === "build" || request?.spec?.nodes?.some((n) => n.kind === "build")) &&
+  if ((request?.mode === "build" || request?.spec?.nodes?.some((n) => n.kind === "build" || n.kind === "check")) &&
       (!project || !(request.repo || request.spec?.repo))) return false;
   return Boolean(proposal?.ready && proposal.revision && !draft.checking && !draft.error &&
     !draft.pendingLimits?.dirty && draft.text.trim() && proposal.request?.text === draft.text &&
@@ -145,6 +146,7 @@ function roleRows(spec, request) {
 
 export function limitSummary(limits) {
   if (!limits) return "";
+  if (limits.calls === 0) return `${limits.minutes} min · No model calls`;
   return [limits.minutes && `${limits.minutes} min`, limits.calls && plural(limits.calls, "call"),
     limits.parallel && `${limits.parallel} at once`,
     limits.usd != null && limits.usd !== "" ? `$${limits.usd} limit` : "No dollar limit"].filter(Boolean).join(" · ");
@@ -156,8 +158,10 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
   const spec = request?.spec || draft.flow?.spec;
   const ask = request?.mode === "ask";
   const builds = request?.mode === "build" || spec?.nodes.some((n) => n.kind === "build");
+  const diagnostic = checksOnly(spec);
+  const needsRepo = builds || diagnostic;
   const title = ask ? request.continue ? "Continue this conversation" : "Read-only question"
-    : builds ? "Proposed changes" : "Proposed workflow";
+    : diagnostic ? "Project checks" : builds ? "Proposed changes" : "Proposed workflow";
   const writes = spec?.nodes.some((n) => n.access === "write");
   const python = request?.mode === "swarm" && request.code || spec?.nodes.some((n) => n.kind === "swarm" && n.code);
   const protect = spec?.protect || request?.protect || [];
@@ -169,15 +173,15 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
     });
   const needCommand = commands.some(([, cmd]) => !cmd);
   const issue = draft.pendingLimits?.dirty ? "Apply or discard your changes in Limits first."
-    : !draft.repo && builds ? "Choose a Git project to check this plan."
-    : needCommand ? "Add a test command before you approve this change."
+    : !draft.repo && needsRepo ? "Choose a Git project to check this plan."
+    : needCommand ? "Add a test command before you approve this plan."
     : draft.error || proposal?.problems?.[0];
   const head = proposal?.repo_head?.slice(0, 8);
-  const projectInfo = [projectName(project, draft.repo), project?.branch, head].filter(Boolean).join(" · ");
+  const projectInfo = [projectName(project, draft.repo), proposal?.repo_branch || project?.branch, head].filter(Boolean).join(" · ");
   const limits = spec?.limits;
   const caps = limits ? limitSummary(limits) : proposal?.calls ? plural(proposal.calls, "call") + (request?.rounds ? ` · up to ${plural(request.rounds, "round")}` : "") : "";
   const loops = spec?.edges?.some((e) => e.when === "fail" || e.when === "refused");
-  const extra = limits ? [loops ? limits.cycles != null && `${plural(limits.cycles, "repair")} in total` : "No repair loop",
+  const extra = limits && !diagnostic ? [loops ? limits.cycles != null && `${plural(limits.cycles, "repair")} in total` : "No repair loop",
     limits.retries != null && plural(limits.retries, "provider retry", "provider retries"),
     spec.overnight ? "Overnight supervision" : ""].filter(Boolean).join(" · ") : "";
   const checking = draft.checking || resolving;
@@ -191,6 +195,7 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
   const limitsButton = spec ? `<button class="chat-link" data-do="limits">${draft.pendingLimits?.dirty ? "Pending limits" : "Edit limits"}</button>` : "";
   const canRead = split(request?.agents).some((model) => /^(claude|codex)(:|$)/.test(model));
   const note = ask ? (canRead ? (request.cwd ? "Read-only tools start in this project." : "Read-only tools start in an empty folder.") + " No code changes." : "No file tools. No code changes.")
+    : diagnostic ? "Run each command on a fresh copy of this commit. No agents or edits to your project."
     : builds ? "Work starts from the last commit in an isolated checkout. You decide whether to accept it."
     : writes ? "File edits are confined to a separate work folder." : "";
   return `<article class="chat-plan">
@@ -200,7 +205,7 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
     ${spec?.sandbox_checks === false && commands.length ? '<p class="chat-warning">These commands will run outside the sandbox.</p>' : ""}
     ${draft.turns?.length > 1 || (draft.turns?.length && draft.turns[0].text !== draft.text) ? `<details class="chat-request"><summary>Request to approve</summary><pre>${esc(draft.text)}</pre></details>` : ""}
     ${draft.repo ? `<button class="chat-repo" data-do="project" title="${esc(draft.repo)}">${ICON.folder}<span>${esc(projectInfo)}</span>${ICON.chevron}</button>` : ""}
-    ${project?.changes && builds ? `<p class="chat-warning">${plural(project.changes,"uncommitted change")} excluded. Acceptance requires a clean checkout.</p>` : ""}
+    ${project?.changes && needsRepo ? `<p class="chat-warning">${plural(project.changes,"uncommitted change")} excluded.${builds ? " Acceptance requires a clean checkout." : ""}</p>` : ""}
     ${rows.length ? `<dl class="chat-roles">${rows.map(([role, who]) => `<div><dt>${esc(role)}</dt><dd>${who}</dd></div>`).join("")}</dl>` : ""}
     ${commandEditor ? `<div class="chat-section"><strong>Checks</strong>${source && source !== "none" ? `<small>${esc(source)}</small>` : ""}
       <button class="chat-link" data-do="edit-checks">${needCommand || !checks ? "Add command" : "Edit"}</button></div>${checks}` : ""}
@@ -212,7 +217,7 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
     ${draft.rechecked ? `<p class="chat-warning">${esc(draft.rechecked)}</p>` : ""}
     ${message ? `<p class="${issue && !checking ? "chat-warning" : "chat-meta"}" role="status">${esc(message)}</p>` : ""}
     <div class="chat-actions">
-      ${!draft.repo && builds ? `<button class="st-btn is-main" data-do="project">${ICON.folder} Choose project</button>` : ""}
+      ${!draft.repo && needsRepo ? `<button class="st-btn is-main" data-do="project">${ICON.folder} Choose project</button>` : ""}
       ${draft.text && !draft.editing ? `<button class="st-btn" data-do="edit-request"${busy || input || resolving ? " disabled" : ""}>Edit request</button>` : ""}
       <button class="st-btn is-main" data-do="start" data-revision="${esc(proposal?.revision)}"${ready ? "" : " disabled"}>${busy === "start" ? "Starting…" : ask ? "Approve & send" : "Approve & run"}${ICON.arrow}</button>
     </div>

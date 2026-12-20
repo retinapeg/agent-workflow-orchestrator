@@ -451,6 +451,14 @@ try {
   await visible(action("start"));
   assert.notEqual(await approval(), prior);
   await shot("stale");
+  // Reusing a commit on another branch must invalidate the old approval too.
+  const moved = await approval();
+  execFileSync("git", ["-C", join(folder,"other"), "checkout", "-qb", "different"]);
+  await press("start");
+  await has(".chat-plan","The checkout changed from main to different");
+  await visible(action("start"));
+  assert.notEqual(await approval(), moved);
+  await shot("switched-branch");
   assert.equal(calls(), 8);
   // Browser fallback for the native folder picker. An ordinary directory stays ordinary.
   const plain = "Desktop/Notes & experiments";
@@ -544,6 +552,52 @@ try {
   assert.equal(localPlan,"Get the demo working");
   assert.equal(calls(),8);
   await shot("local-only");
+  // A real command runs without approvals for any agent or changes to the project.
+  await press("new");
+  await click('.chat-project[data-path$="/project"]');
+  await submit("Run the tests.");
+  await visible(action("start"));
+  await has(".chat-plan","No model calls");
+  await press("edit-checks");
+  await replace("[name=command]", "git diff --check");
+  assert.equal(await shown(action("start")),false);
+  await click(prompt);
+  assert.equal(await page.eval(item("[name=command]") + ".value"), "git diff --check");
+  await press("discard");
+  await visible(action("start"));
+  await submit("Set the time limit to 11 minutes.");
+  await has(".chat-plan","11 min");
+  await visible(action("start"));
+  await shot("checks-plan");
+  await press("start");
+  await has(".chat-result","Checks passed");
+  await has(".chat-result","4 tests passed");
+  assert.equal(await shown(action("keep")),false);
+  assert.equal(calls(),8);
+  await shot("checks-passed");
+
+  const another = join(folder,"other");
+  mkdirSync(join(another,"tests"));
+  writeFileSync(join(another,"tests","test_example.py"),
+    "import unittest\nclass KnownFailure(unittest.TestCase):\n    def test_math(self): self.assertEqual(2, 3)\n");
+  execFileSync("git", ["-C", another, "add", "tests"]);
+  execFileSync("git", ["-C", another, "-c", "user.name=Test", "-c",
+    "user.email=test@localhost", "commit", "-qm", "failing example"]);
+  await press("new");
+  await click('.chat-project[data-path$="/other"]');
+  await submit("Test it out and see what fails.");
+  await visible(action("start"));
+  await has(".chat-plan","No model calls");
+  await press("start");
+  await has(".chat-result","Checks failed");
+  await visible(action("preview-fix"));
+  await shot("checks-failed");
+  await press("preview-fix");
+  await has(".chat-plan","This new task can edit code");
+  await has(".chat-plan","different");
+  await visible(action("start"));
+  await shot("fix-plan");
+  assert.equal(calls(),8);
   // Replay an older no-op builder with more failures than fit in the example list.
   const unchanged = "unchanged-example";
   const replay = join(before.root,unchanged);
@@ -552,9 +606,12 @@ try {
   const build = {step:"build",type:"build",lane:"b1",visit:1};
   const failures = Object.fromEntries(Array.from({length:23},(_,i)=>["test_"+i,"assert"]));
   const detail = "23 failed, 211 passed";
-  const command = "python -m pytest";
+  const earlier = JSON.parse(readFileSync(join(before.root,workflow.replace(/^run\//,""),"events.jsonl"),"utf8").split("\n")[0]);
+  const task = "Get the demo running and get all branches merged into main and review and merge all PRs if safe.";
+  const spec = {...earlier.spec, task};
+  const command = spec.nodes.find(node=>node.kind==="check").command;
   const record = [
-    {kind:"run_started",mode:"flow",task:"Start the demo",repo:project,base,destination:{ref:"refs/heads/example"}},
+    {kind:"run_started",mode:"flow",task,spec,repo:project,base,destination:earlier.destination},
     {kind:"note",what:"baseline",name:"tests",command,status:"FAIL",revision:base,failures,message:"Before building · "+detail},
     {kind:"step_started",...build},
     {kind:"agent_started",...build,agent:"worker",provider:"codex",model:"fixture"},
@@ -571,7 +628,7 @@ try {
   await resize(860,851);
   await page.goto(url + "#" + unchanged);
   await page.send("Page.reload",{ignoreCache:true});
-  await has(".chat-result","23 tests already failed on example");
+  await has(".chat-result","23 tests already failed on main");
   await has(".chat-result","Review · not run");
   await has(".chat-result","saved commit");
   assert.doesNotMatch(await text(main),/Changed in|Updated the code|Changes accepted|Accept changes/);
@@ -580,10 +637,22 @@ try {
   await submit("What changed?");
   await has(".st-icard .st-icard-b","No files changed");
   await has(".st-icard .st-icard-b","Review did not run");
+  await replace(prompt,"Unsent follow-up");
+  await press("preview-local");
+  assert.equal(await page.eval(item(prompt) + ".value"),"Unsent follow-up");
+  await replace(prompt,"");
+  await press("preview-local");
+  await has(".chat-plan","The original checks already failed");
+  await has(".chat-plan",command);
+  await has(".chat-plan",base.slice(0,8));
+  await visible(action("start"));
+  assert.match(await text(main),/Get the demo running/);
+  assert.doesNotMatch(await text(main),/branches merged|merge all PRs/);
+  await shot("local-recovery");
   assert.equal(readFileSync(join(replay,"events.jsonl"),"utf8"),record);
   assert.equal(calls(),8);
   // Chromium logs a network error for the expected refusal of the stale POST.
-  assert.ok(page.errors().length <= 1 && page.errors().every((e) => /Failed to load resource.*400/.test(e)), q(page.errors()));
+  assert.ok(page.errors().length <= 2 && page.errors().every((e) => /Failed to load resource.*400/.test(e)), q(page.errors()));
   console.log("Chrome passed conversation, approval, repair, steering, pause, resume, review rejection, acceptance, history, Stop, edits, Advanced and stale approval.");
 } catch (error) {
   await shot("failure");

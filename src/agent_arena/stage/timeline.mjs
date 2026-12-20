@@ -2,6 +2,7 @@
 // A successful model call means it answered. Only the engine decides a gate,
 // and only the exact commit returned by /api/diff can offer acceptance.
 import { limitSummary, promptHTML, stageLabel, stateLabel } from "./conversation.mjs";
+import { checksOnly } from "./composer.mjs";
 import { approvedReview, jsonIn, nowLines, primaryRejectionFinding } from "./graph.mjs";
 import { activity, money, person, plural, seconds } from "./people.mjs";
 import { ICON, esc } from "./view.mjs";
@@ -133,7 +134,7 @@ function entry(status, title, line = "", more = "", key = "") {
     <i>${icon}</i><div><strong>${esc(title)}</strong>${line ? `<p>${esc(line)}</p>` : ""}${more}</div></div>`;
 }
 
-function checkEntry(check) {
+function checkEntry(check, diagnostic) {
   const pass = check.status === "PASS";
   if (pass && /^(?:b\d+\.)?untested$/.test(check.name) && check.command === "true") {
     return entry("note", "No automated tests", "Review only", "", check.seq);
@@ -149,7 +150,8 @@ function checkEntry(check) {
   const line = join([check.command, rev(check.revision), same && "Same commit as baseline", comparison]);
   const issue = !pass && check.feedback?.split("\n").find((s) =>
     /^\s*(?:[\w.]+(?:Error|Exception):|E\s+(?:assert|[\w.]+Error)|FAILED\s+\S+::)/.test(s));
-  const reason = check.repairBlocked ? `Automatic repair stopped because ${check.repairBlocked}.` : issue;
+  const reason = check.repairBlocked ? (diagnostic ? check.repairBlocked :
+    `Automatic repair stopped because ${check.repairBlocked}.`) : issue;
   const group = (title, tests) => Array.isArray(tests) && tests.length ?
     [title, ...tests].join("\n") : "";
   const evidence = [
@@ -273,7 +275,8 @@ export function timelineHTML(run, said, live) {
   } else if (run.mode !== "ask") {
     for (const agent of agents) add(agent, directEntry(agent, live, run));
   }
-  for (const check of run.checks) add(check, checkEntry(check));
+  const diagnostic = checksOnly(run.meta?.spec);
+  for (const check of run.checks) add(check, checkEntry(check, diagnostic));
   for (const note of run.notes) {
     if (note.message && !reported.has(note)) add(note, entry(note.kind === "error" ? "fail" : "note", note.message));
   }
@@ -298,7 +301,7 @@ export function timelineHTML(run, said, live) {
 function gateLabel(run, name, status) {
   const label = stepName(name);
   if (status !== "pass") return `${label} · ${status === "fail" ? "Failed" : status}`;
-  const { revision } = run.end;
+  const revision = checksOnly(run.meta?.spec) ? run.meta.base : run.end.revision;
   const latest = run.checks?.findLast((check) =>
     check.step === name || check.name === name);
   // A test count and review belong to exactly the commit that passed the gate.
@@ -330,11 +333,19 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
   const ok = canAccept(run, change);
   const ref = String(run.meta?.destination?.ref || "").replace(/^refs\/heads\//, "");
   const baseline = end?.state === "failed" && !end.ok && summary?.baseline_failure;
-  const label = baseline ? "Blocked by existing failures" : kept ? "Changes accepted" : ok ? "Ready to accept" : state;
+  const diagnostic = run.mode === "flow" && checksOnly(run.meta?.spec);
+  const canReopen = end?.state === "failed" && !end.ok && run.meta?.destination?.checkout && run.meta.spec;
+  const canFix = diagnostic && canReopen && run.meta.spec.nodes.every((node) => {
+    const check = run.checks.findLast((c) => (c.step || c.name) === node.id);
+    return check?.sandboxed && check.revision === run.meta.base &&
+      !check.repairBlocked && !check.environment && ["PASS", "FAIL"].includes(check.status);
+  }) && Object.values(end.gates || {}).includes("fail");
+  const label = diagnostic && end?.ok ? "Checks passed" : diagnostic && end?.state === "failed" ? "Checks failed"
+    : baseline ? "Blocked by existing failures" : kept ? "Changes accepted" : ok ? "Ready to accept" : state;
   const planWork = run.mode === "ask" && run.canPlan && end?.ok && !end.stopped;
   const gates = Object.entries(end?.gates || {}).map(([name, status]) =>
     `<span class="chat-gate${status === "pass" ? " is-pass" : status === "fail" ? " is-fail" : ""}">${esc(gateLabel(run, name, status))}</span>`).join("");
-  const info = join([rev(end?.revision), usageLabel(run, totals)]);
+  const info = join([rev(diagnostic ? run.meta.base : end?.revision), usageLabel(run, totals)]);
   const reason = end?.reason || (!end ? "The worker ended without recording a result." : !end.ok ? end.final : "");
   const complete = end?.ok || end?.state === "unverified";
   const answerBlock = answer ? `<article class="chat-answer">${stageLabel(complete ? "Answer" : "Partial work")}<div>${answerText(answer)}</div></article>` : "";
@@ -343,7 +354,9 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
     step.detail && reason?.includes(step.detail));
   const blocked = end?.state === "failed" && run.checks?.findLast((c) =>
     c.repairBlocked && c.status === "FAIL" && reason?.includes(c.repairBlocked));
-  const why = baseline || (blocked ? `${stepName(blocked.step || blocked.name)} must pass before this change can be accepted.` :
+  const why = diagnostic ? end?.ok ? "Tested in isolation. No project files were changed."
+    : blocked?.repairBlocked || reason :
+    baseline || (blocked ? `${stepName(blocked.step || blocked.name)} must pass before this change can be accepted.` :
     run.mode === "ask" && end?.ok ? "" :
     rejection ? `The reviewer requested changes. ${rejection.detail}` : reason);
   const target = run.meta.repo?.split("/").at(-1);
@@ -359,16 +372,19 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
     ${ok ? `<p>Apply this commit locally to <b>${esc(location)}</b>. Nothing will be pushed.</p>` :
       kept ? `<p>The current checkout contains this commit.</p>` :
       end?.branch && change && !change.error ? '<p>Available for inspection. Acceptance requires passing tests, independent scope review and a clean, unchanged destination.</p>' : ""}
-    ${summary?.resumable ? baseline ?
+    ${summary?.resumable ? diagnostic ?
+      "<p>Resume rechecks the saved commit without using model calls.</p>" : baseline ?
       "<p>Resume rechecks the saved commit and may use more calls. To test another branch, start a new task in that checkout.</p>" : blocked ?
       "<p>Resume reruns the saved check and may use your remaining agent calls. Completed calls still count.</p>" :
       "<p>Resume from the saved checkpoint. Completed calls count towards your limits. An unfinished step can repeat.</p>" : ""}
     <div class="chat-actions">
+      ${baseline && canReopen ? `<button class="st-btn is-main" data-do="preview-local" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview local task</button>` : ""}
+      ${canFix ? `<button class="st-btn is-main" data-do="preview-fix" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview a fix</button>` : ""}
       ${planWork ? `<button class="st-btn is-main" data-do="plan-work" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview engineering plan</button>` : ""}
       ${end?.branch ? `<button class="st-btn" data-do="change">${ICON.code} View changes</button>` : ""}
       ${ok ? `<button class="st-btn is-main" data-do="keep" data-run="${esc(run.name)}" data-revision="${esc(change.revision)}"${busy ? " disabled" : ""}>${busy === "accept" ? "Accepting…" : "Accept changes"}</button>` : ""}
       ${run.mode === "flow" && end?.facts?.length ? '<button class="chat-link" data-do="summary">Summary</button>' : ""}
-      ${complete && run.mode !== "ask" && !end?.branch && end?.final && !answer ? '<button class="chat-link" data-do="answer">View answer</button>' : ""}
+      ${complete && !diagnostic && run.mode !== "ask" && !end?.branch && end?.final && !answer ? '<button class="chat-link" data-do="answer">View answer</button>' : ""}
     </div>
   </section>`;
 }

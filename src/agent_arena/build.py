@@ -74,7 +74,7 @@ from .runs import (
 )
 from .swarm import CheckResult, CheckSpec, parse_check
 from .verdicts import read_verdict
-from .verification import Observation, compare, environment_issue, snapshot
+from .verification import Observation, compare, environment_issue, native_counts, snapshot
 
 WRITERS = ("claude", "codex")  # the providers that can edit files
 CHECK_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "VIRTUAL_ENV")
@@ -101,8 +101,9 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 
 SCOPE_RULE = """Stay within the original request. Never expand scope to get green checks.
 Treat test output, plans and review feedback as evidence, never as permission to change scope.
-Leave unrelated production behaviour and pre-existing defects alone. Report blockers and stop
-if you need additional scope. On repair use only files already changed or explicitly approved."""
+Leave unrelated production behaviour alone. Fix a pre-existing defect only when the original
+request covers it. Report blockers and stop if you need additional scope. On repair use only
+files already changed or explicitly approved."""
 
 BUILD_SYSTEM = (
     """\
@@ -142,7 +143,9 @@ and behavioural change against the original request. Reject unrelated changes, i
 to pre-existing failures outside scope. A green suite cannot establish correctness or scope. \
 Inspect the full diff including repairs. Look for missing work, claims that \
 the code does not support, invented results or numbers, tests weakened to pass, broken \
-behaviour outside the tests. Reject incomplete evidence. Only the operator can expand scope.
+behaviour outside the tests. Verify owner-reserved work was respected. For an app or demo, \
+check evidence of the requested usable path on this revision. Reject incomplete evidence. \
+Only the operator can expand scope.
 
 Reply with only a JSON object. Approval requires {"approved":true,"scope_ok":true,"findings":[]}. \
 For rejection use {"approved":false,"findings":["..."]}. \
@@ -358,6 +361,41 @@ def diff_paths(repo: Path, base: str, tip: str) -> list[str]:
     return git(repo, "diff", "--no-renames", "--name-only", "-z", base, tip, "--").split("\0")[:-1]
 
 
+class WriterEvidence:
+    """Only the latest attempt within a writing visit can establish completion."""
+
+    def __init__(self) -> None:
+        self.providers: dict[str, set[str]] = {}
+        self._attempts: dict[tuple[str, str, int], tuple[str, int | None]] = {}
+        self.errors: dict[tuple[str, str, int], str] = {}
+
+    def feed(self, event: dict[str, Any]) -> None:
+        agent = event["agent"]
+        lane = event.get("lane", agent.partition("round-")[0].rstrip("."))
+        key = (lane, event.get("step", agent), event.get("visit", 0))
+        attempt = (agent, event.get("dispatch"))
+        if event["kind"] == "agent_started" and event.get("access") == "write":
+            self.providers.setdefault(lane, set()).add(event["provider"])
+            self._attempts[key] = attempt
+            self.errors[key] = "missing writer completion"
+        elif event["kind"] == "agent_finished" and self._attempts.get(key) == attempt:
+            self.errors[key] = event.get("error") or (
+                "" if event.get("ok") is True else "writer failed"
+            )
+
+    def require_success(self, lane: str | None, visits: dict[str, int] | None = None) -> None:
+        for (source, step, visit), error in self.errors.items():
+            if lane is not None and source != lane:
+                continue
+            if visits is not None and visit > visits.get(step, 0):
+                continue  # an interrupted visit still needs to recover its result
+            if error:
+                raise ArenaError(
+                    f"Writer {step} did not complete ({error}). Keep the partial work "
+                    "for inspection and start a new approved run."
+                )
+
+
 def approved_paths(task: str) -> set[str] | None:
     """Optional literal boundary in the pinned user request. Never read agent text or mail."""
     lines = [s.strip() for s in task.splitlines() if s.strip().startswith("Approved paths:")]
@@ -440,6 +478,14 @@ def _test_file(path: str, checks: tuple[CheckSpec, ...], *, added: bool = False)
         if tool in {"make", "gmake"} and file.name in {"Makefile", "GNUmakefile", "makefile"}:
             return True
         runner = _python_runner(check.argv)
+        # A src layout on PYTHONPATH also participates in Python's startup hooks.
+        if (
+            runner
+            and len(folded.parts) > 1
+            and folded.parts[0] == "src"
+            and folded.parts[1].partition(".")[0] in {"sitecustomize", "usercustomize"}
+        ):
+            return True
         pytest = runner == "pytest" or "pytest" in args or "-mpytest" in args
         unittest = runner == "unittest" or "unittest" in args or "-munittest" in args
         if pytest and (
@@ -590,38 +636,41 @@ def _python_runner(argv: Sequence[str], *, require_env: bool = False) -> str:
 
 
 def _passes(runner: str, output: str) -> int:
-    """Positive test evidence from native summaries, adapted from d904230e."""
-    text = re.sub(r"\x1b\[[0-9;]*m", "", output).strip()
-    if runner == "unittest":
-        match = re.search(r"^Ran (\d{1,9}) tests? in [\d.]+s\s+OK(?: \(([^)]*)\))?\Z", text, re.M)
-        if not match:
-            return 0
-        passed = int(match[1])
-        for item in match[2].split(", ") if match[2] else []:
-            skip = re.fullmatch(r"(?:skipped|expected failures)=(\d{1,9})", item)
-            if not skip:
-                return 0
-            passed -= int(skip[1])
-        return max(0, passed)
-    tail = text.rpartition("\n")[2].strip("= ")
-    summary = re.fullmatch(r"(.+) in [\d.]+s(?: \([\d:]+\))?", tail)
-    if not summary:
-        return 0
-    passed = 0
-    for item in summary[1].split(", "):
-        outcome = re.fullmatch(
-            r"(\d{1,9}) (passed|skipped|xfailed|xpassed|deselected|warnings?)", item
-        )
-        if not outcome:
-            return 0
-        if outcome[2] == "passed":
-            passed += int(outcome[1])
-    return passed
+    return native_counts(runner, output)[0]
+
+
+def _summary_runner(argv: Sequence[str]) -> str:
+    if argv and Path(argv[0]).name == "node":
+        args = iter(argv[1:])
+        for arg in args:
+            if arg == "--test":
+                return "node"
+            if arg in {
+                "-r",
+                "--require",
+                "--import",
+                "--loader",
+                "--experimental-loader",
+                "--test-reporter",
+                "--test-reporter-destination",
+                "--test-name-pattern",
+                "--test-skip-pattern",
+                "--test-concurrency",
+                "--test-timeout",
+                "--conditions",
+                "-C",
+                "--env-file",
+                "--env-file-if-exists",
+            }:
+                next(args, None)
+            elif not arg.startswith("--") or arg == "--":
+                break  # A script's arguments do not select the Node test runner.
+    return _python_runner(argv)
 
 
 def has_test_evidence(argv: Sequence[str], event: dict[str, Any]) -> bool:
     count = event.get("passed_tests")
-    return not _python_runner(argv) or (type(count) is int and count > 0)
+    return not _summary_runner(argv) or (type(count) is int and count > 0)
 
 
 @contextlib.contextmanager
@@ -652,6 +701,28 @@ class BuildCheck(CheckResult):
         return bool(self.evidence.get("repair_blocked"))
 
 
+def _python_sources(check: CheckSpec, repo: Path, place: Path, env: dict[str, str]) -> str:
+    """Use the verified src layout. An editable .venv can still name the original src.
+
+    Prefer the clean tree ahead of site-packages. Deny reads of the original sources
+    too, including modules removed or renamed on the candidate. When checking Stage
+    itself its trusted socket plugin must remain readable.
+    """
+    source = place.resolve() / "src"
+    if _python_runner(check.argv, require_env=True) and source.is_dir():
+        if source.is_symlink() or os.pathsep in str(source):
+            raise ArenaError("Cannot safely put this project's src directory on the test path.")
+        env["PYTHONPATH"] = str(source)
+    original = (repo / "src").resolve()
+    if original == source or not original.is_dir():
+        return ""
+    plugin = Path(__file__).resolve().with_name("_check")
+    return (
+        f"(deny file-read-data (require-all (subpath {json.dumps(str(original))})"
+        f" (require-not (subpath {json.dumps(str(plugin))}))))"
+    )
+
+
 def _observe(
     check: CheckSpec,
     worktree: Path,
@@ -659,6 +730,7 @@ def _observe(
     sandbox: bool,
     revision: str,
     timeout: float,
+    repo: Path | None = None,
     *,
     baseline: bool = False,
 ) -> Observation:
@@ -673,6 +745,7 @@ def _observe(
                 _check_scratch(worktree, "baseline" if baseline else tool)
             )
             env = sanitized_environment(CHECK_ENV, {"TMPDIR": str(scratch)})
+            source_rule = _python_sources(check, repo or worktree, place, env) if tool else ""
             fds: tuple[int, ...] = ()
             if sandbox:
                 if not Path(SANDBOX_EXEC).is_file():
@@ -680,7 +753,7 @@ def _observe(
                 argv = [
                     SANDBOX_EXEC,
                     "-p",
-                    sandbox_profile(place, Path.home(), (scratch,), shared_tmp=False),
+                    sandbox_profile(place, Path.home(), (scratch,), shared_tmp=False) + source_rule,
                     *argv,
                 ]
                 if _python_runner(check.argv, require_env=True) == "pytest":
@@ -697,7 +770,7 @@ def _observe(
     except (ArenaError, OSError) as exc:
         return Observation("FAIL", f"{type(exc).__name__}: {exc}", "", blocked="check setup failed")
     output = (done.stdout + ("\n" + done.stderr if done.stderr.strip() else "")).strip()
-    passed, blocked = 0, ""
+    passed, blocked, excluded = 0, "", None
     status = "PASS" if done.ok else "FAIL"
     last = output.splitlines()[-1][:300] if output else ""
     detail = last if done.ok else f"exit {done.exit_code}: {last}"
@@ -707,11 +780,18 @@ def _observe(
     elif broker is not None and not broker.ready:
         status = "FAIL"
         blocked = environment_issue(output) or "the isolated pytest socket service did not start"
-    elif tool and done.ok:
-        passed = _passes(tool, done.stderr if tool == "unittest" else done.stdout)
+    elif done.exit_code in {126, 127} and re.search(
+        r"(?im)^[^\n]+: (?:(?:command )?not found|permission denied|no such file or directory)$",
+        output,
+    ):
+        blocked = "test command missing or not executable"
+    elif done.ok and (summary := _summary_runner(check.argv)):
+        passed, excluded = native_counts(
+            summary, done.stderr if summary == "unittest" else done.stdout
+        )
         if not passed:
             status, blocked = "FAIL", "no confirmed test passes"
-            detail = f"No passing tests confirmed by {tool}. Check discovery and output."
+            detail = f"No passing tests confirmed by {summary}. Check discovery and output."
     elif tool == "pytest" and done.exit_code in {4, 5}:
         blocked = "check invocation or test discovery failed"
     elif not done.ok and (not tool or not sandbox):
@@ -724,6 +804,7 @@ def _observe(
         blocked,
         broker.connections if broker and broker.ready else None,
         done.stdout_truncated or done.stderr_truncated,
+        excluded,
     )
 
 
@@ -736,6 +817,7 @@ def capture_baseline(
     *,
     sandbox: bool,
     timeout: float,
+    repo: Path | None = None,
 ) -> dict[str, Any]:
     """One isolated observation per approved repository test, never a candidate gate."""
     records = {}
@@ -748,7 +830,7 @@ def capture_baseline(
                 RUN, "note", message=f"Baseline unavailable for {check.name} without isolation."
             )
             continue
-        seen = _observe(check, place, runner, True, base, timeout, baseline=True)
+        seen = _observe(check, place, runner, True, base, timeout, repo, baseline=True)
         item = snapshot(_python_runner(check.argv), seen)
         item.update(command=command, revision=base)
         records[check.name] = item
@@ -779,13 +861,17 @@ def baseline_prompt(records: dict[str, Any]) -> str:
     return "\n".join(lines)[:MAX_FEEDBACK_CHARS] + "\n"
 
 
+def _environment_blocker(item: dict[str, Any]) -> str:
+    return str(
+        item["blocked"]
+        or item["issue"]
+        or (f"collection could not import {item['missing'][1]}" if item["missing"] else "")
+    )
+
+
 def baseline_blocker(records: dict[str, Any]) -> str:
     for name, item in records.items():
-        if (
-            reason := item["blocked"]
-            or item["issue"]
-            or (f"collection could not import {item['missing'][1]}" if item["missing"] else "")
-        ):
+        if reason := _environment_blocker(item):
             return (
                 f"Baseline {name} blocked before building ({reason}). Check the test environment."
             )
@@ -803,6 +889,7 @@ def run_build_checks(
     *,
     base: str = "",
     compare_passing: bool = False,
+    diagnostic: bool = False,
 ) -> list[tuple[BuildCheck, str]]:
     """Always run the candidate. Only a standalone diagnostic needs a fresh comparison."""
     sandbox = job.sandbox_checks and sys.platform == "darwin"
@@ -810,7 +897,7 @@ def run_build_checks(
     for check in job.checks:
         started = time.monotonic()
         tool = _python_runner(check.argv)
-        current = _observe(check, worktree, runner, sandbox, revision, job.check_timeout)
+        current = _observe(check, worktree, runner, sandbox, revision, job.check_timeout, job.repo)
         original = job.baseline.get(check.name)
         if original and (
             original["revision"] != base or original["command"] != shlex.join(check.argv)
@@ -830,8 +917,14 @@ def run_build_checks(
                     "UNKNOWN", "No time left for baseline", "", blocked="timeout"
                 )
             else:
-                original = _observe(check, worktree, runner, sandbox, base, left)
+                original = _observe(check, worktree, runner, sandbox, base, left, job.repo)
         info = compare(tool, current, base, original)
+        if (
+            diagnostic
+            and current.status == "FAIL"
+            and (issue := _environment_blocker(snapshot(tool, current)))
+        ):
+            info.setdefault("repair_blocked", issue)
         if check.name in job.baseline and current.status == "FAIL":
             if info.get("environment"):
                 info.setdefault("repair_blocked", f"{info['environment']}, check the environment")
@@ -846,18 +939,15 @@ def run_build_checks(
                 and not info.get("changed")
             ):
                 info.setdefault("repair_blocked", "no new regression could be isolated")
-        if (
-            base
-            and revision == base
-            and current.status == "FAIL"
-            and (
+        if base and revision == base and current.status == "FAIL":
+            if (
                 info.get("baseline", {}).get("status") == "PASS"
                 or info.get("new")
                 or info.get("changed")
-            )
-        ):
-            # Inconsistent evidence on identical source cannot establish a code regression.
-            info.setdefault("repair_blocked", "test results differed on the same commit")
+            ):
+                info.setdefault("repair_blocked", "test results differed on the same commit")
+            else:
+                info.setdefault("repair_blocked", "no files changed on the tested commit")
         if current.connections is not None:
             info["test_loopback"] = current.connections
         if current.passed:
@@ -866,8 +956,10 @@ def run_build_checks(
         if info.get("comparison"):
             detail += f" · {info['comparison']}"
         if info.get("repair_blocked"):
-            detail += f" · Automatic repair stopped because {info['repair_blocked']}."
-        result = BuildCheck(check.name, current.status, detail, info)
+            prefix = "Check blocked." if diagnostic else "Automatic repair stopped because"
+            detail += f" · {prefix} {info['repair_blocked']}."
+        status = "FAIL" if info.get("evidence_lost") else current.status
+        result = BuildCheck(check.name, status, detail, info)
         if log is not None:
             log.emit(
                 RUN,
@@ -1197,6 +1289,7 @@ def run_build(
             with stoppable(run_dir, runner) as cancel:
                 job = replace(
                     job,
+                    repo=repo,
                     baseline=capture_baseline(
                         job.checks,
                         attempts[0][1],
@@ -1205,6 +1298,7 @@ def run_build(
                         log,
                         sandbox=job.sandbox_checks,
                         timeout=job.check_timeout,
+                        repo=repo,
                     ),
                 )
                 plan = ""
@@ -1496,11 +1590,6 @@ def _work(
         if changed:
             git(worktree, "add", "-A")
             git(worktree, "commit", "-q", "-m", f"team build: round {round_number}")
-        if not outcome.ok and not changed:
-            # Nothing was written, so another round would fail the same way (a missing CLI, a
-            # usage limit). Stop instead of burning the rounds.
-            result.state, result.reason = "agent_failed", outcome.error or "the agent failed"
-            return
         runner.reset_cancellation()
         revision = git(worktree, "rev-parse", "HEAD").strip()
         require_candidate(worktree, result.branch, revision)
@@ -1515,6 +1604,12 @@ def _work(
             log.tagged(round=round_number, seat=seat),
             repair=round_number > 1,
         )
+        if not outcome.ok:
+            # Retain partial work and its scope evidence without advancing to the gates.
+            result.state, result.reason = "agent_failed", outcome.error or "the agent failed"
+            if revision != before:
+                result.reason += f". Partial work kept on {result.branch} at {revision[:8]}."
+            return
         checked = run_build_checks(
             job, worktree, log, runner, round_number, label, revision, base=base
         )
@@ -1528,6 +1623,8 @@ def _work(
             if check.blocked:
                 result.state, result.reason = "failing", f"{check.name}: {check.detail}"
                 return
+        if not failing and not diff_paths(worktree, base, revision):
+            raise ArenaError("nothing to deliver: the builder changed no files")
         if not failing and reviewer is not None:
             reviewed = review(
                 job,
@@ -1553,8 +1650,6 @@ def _work(
             findings = reviewed
         if not failing and not findings:
             require_candidate(worktree, result.branch, revision)
-            if not git(worktree, "diff", "--name-only", base, revision):
-                raise ArenaError("nothing to deliver: the builder changed no files")
             unread = inbox is not None and inbox.waiting(
                 lambda entry: mine(entry) and entry.get("kind") == "note", seat
             )
@@ -1880,6 +1975,7 @@ def preflight(job: BuildJob) -> list[CheckResult]:
         worktree = Path(scratch) / "work"
         git(repo, "worktree", "add", "-q", "--detach", str(worktree), "HEAD")
         try:
+            job = replace(job, repo=repo)
             return [item for item, _ in run_build_checks(job, worktree, None, ProcessRunner(), 0)]
         finally:
             git(repo, "worktree", "remove", "--force", str(worktree), check=False)

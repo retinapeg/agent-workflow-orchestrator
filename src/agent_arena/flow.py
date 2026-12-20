@@ -109,6 +109,7 @@ from .build import (
     WRITERS,
     BuildJob,
     Crew,
+    WriterEvidence,
     _python_runner,
     approval,
     approved_paths,
@@ -119,6 +120,7 @@ from .build import (
     changed_paths,
     check_scope,
     destination,
+    diff_paths,
     feedback,
     git,
     has_test_evidence,
@@ -414,6 +416,7 @@ class Walker:
     visits: dict[str, int] = field(default_factory=dict)
     taken: dict[str, int] = field(default_factory=dict)  # edge key -> times taken
     pending_edge: str = ""  # decided, but waiting for cycle allowance
+    check_failures: list[dict[str, str]] = field(default_factory=list)
     tip: str = ""  # last recorded candidate on this lane
     gates: dict[str, str] = field(default_factory=dict)  # gate -> how it last came out
     notes: list[str] = field(default_factory=list)
@@ -522,6 +525,7 @@ class Engine:
         self._first_checked: dict[str, str] = {}
         self._baseline_stop = ""
         self._commits: dict[str, dict[str, str]] = saved.get("commits", {})
+        self._writers = WriterEvidence()
         self._ending: dict[str, dict[str, Any]] = {}
         self._unpublished = saved.get("unpublished")
         # A dollar ceiling allows just one in-flight price. Otherwise several
@@ -611,6 +615,8 @@ class Engine:
         for event in read_events(self.log.path):
             kind = event["kind"]
             lane = event.get("lane")
+            if kind in ("agent_started", "agent_finished"):
+                self._writers.feed(event)
             if kind == "run_finished":
                 if event.get("state") in ("passed", "unverified"):
                     raise ArenaError("This run already finished. There is nothing to carry on.")
@@ -704,6 +710,17 @@ class Engine:
                 (self.run_dir / PAUSE_FILE).unlink(missing_ok=True)
             # Pausing keeps each cursor intact. Do not revive a failed or individually
             # stopped take merely because a different take was paused.
+            if flow.checks_only and self._manual_retry and not self._resume_pause:
+                # A diagnostic continues through failures. Its last command can
+                # pass, leaving no failed cursor for an explicit retry to pick up.
+                trunk = self.walkers[TRUNK]
+                if "fail" in trunk.gates.values() and trunk.status in ("done", "failed"):
+                    trunk.cursor, trunk.status = flow.start, "failed"
+                    trunk.gates.clear()
+                    trunk.judged.clear()
+                    trunk.taken.clear()
+                    trunk.feedback = ""
+                    self._checked.pop(TRUNK, None)
             retry = [
                 (lane, walker)
                 for lane, walker in self.walkers.items()
@@ -741,9 +758,27 @@ class Engine:
                     for edge in flow.edges:
                         if edge.source == at.id and edge.when == "fail":
                             walker.taken.pop(edge.key, None)
+                    if at.id in flow.check_group:
+                        walker.cursor = flow.check_group[0]
                 held = bool(walker.needs) and not walker.based_on  # it never got its checkout
                 walker.status = "waiting" if waits else "held" if held else "running"
                 walker.reason = ""
+            # Older runs could pass a writer after its CLI failed mid-edit. Preserve
+            # the branch without rechecking, reviewing or accepting that partial work.
+            for lane, walker in self.walkers.items():
+                # A merge requires every take, including work already handed to a
+                # dependent or the merged carrier. A contest needs only its winner.
+                required = flow.merge or self.result.get("winner") == lane
+                if not lane or (not required and walker.status not in ("running", "parked")):
+                    continue
+                try:
+                    self._writers.require_success(lane, walker.visits)
+                except ArenaError as exc:
+                    walker.status, walker.reason = "failed", str(exc)
+                    if required:
+                        trunk = self.walkers[TRUNK]
+                        trunk.status, trunk.reason = "failed", str(exc)
+                        self.result.update(winner="", branch="", revision="", files_changed=None)
             if any(
                 walker.status == "parked" and walker.cursor == flow.deliver and not flow.merge
                 for lane, walker in self.walkers.items()
@@ -827,6 +862,7 @@ class Engine:
                             self.log,
                             sandbox=self.flow.sandbox_checks,
                             timeout=self._timeout(self.flow.nodes[check.name]),
+                            repo=self.repo,
                         )
                     )
                 if self.cancel.is_set() or self._over(dispatch=False):
@@ -905,6 +941,18 @@ class Engine:
             node = self.flow.nodes[w.cursor]
             if w.lane == TRUNK and node.kind == "build":
                 self._fork(w, node)
+                break
+            # Still run required checks for an unchanged candidate. It cannot spend a
+            # review or signal that other takes should stop. A split part may be empty.
+            if (
+                w.lane != TRUNK
+                and node.kind in ("review", "deliver")
+                and not diff_paths(self._dir(w.lane), self.base, self._revision(w))
+            ):
+                w.status = "failed"
+                w.reason = (
+                    "there is nothing to deliver: the worker exited without changing any files"
+                )
                 break
             if w.lane != TRUNK and node.kind in ("merge", "deliver"):
                 w.status = "parked"
@@ -1499,7 +1547,7 @@ class Engine:
                 )
                 if (
                     w.branch
-                    and outcome == "pass"
+                    and outcome != "stopped"
                     and (node.kind == "build" or (node.kind == "agent" and node.access == "write"))
                 ):
                     place, tip = self._dir(w.lane), self._revision(w)
@@ -1512,6 +1560,8 @@ class Engine:
                         self.log.tagged(**tags),
                         repair=repair,
                     )
+                    if paths and outcome == "error":
+                        detail += f". Partial work kept on {w.branch} at {tip[:8]}."
                     if w.files:
                         beyond = [p for p in paths if not handoffs.overlap([p], w.files)]
                         if beyond:
@@ -1635,7 +1685,8 @@ class Engine:
         w.visits[node.id] = w.visits.get(node.id, 0) + 1
         now_rev = self._revision(w)
         bound_rev = candidate_rev or now_rev
-        if outcome == "error":
+        group = self.flow.check_group if node.kind == "check" else ()
+        if outcome == "error" and not group:
             w.status, w.reason = "failed", f"{node.id}: {detail}"
             if node.kind in GATES:
                 w.gates[node.id] = "fail"
@@ -1643,7 +1694,7 @@ class Engine:
             return
         if node.kind in GATES:
             w.judged[node.id] = bound_rev
-            if outcome == "pass" and candidate_rev and now_rev != candidate_rev:
+            if (outcome == "pass" or group) and candidate_rev and now_rev != candidate_rev:
                 w.gates[node.id] = "stale"
                 w.status = "failed"
                 w.reason = (
@@ -1651,8 +1702,40 @@ class Engine:
                     f"not the current candidate ({now_rev[:8]})"
                 )
                 return
-            w.gates[node.id] = outcome
-            if outcome == "fail":
+            w.gates[node.id] = "fail" if outcome == "error" else outcome
+            if group:
+                # This approved series has one forward path. Record each result
+                # against the same candidate, even if a prior suite was red.
+                index = group.index(node.id)
+                if any(w.judged.get(key) != bound_rev for key in group[:index]):
+                    w.status, w.reason = "failed", "The candidate changed between checks."
+                    return
+                if outcome != "pass":
+                    w.check_failures.append(
+                        {
+                            "id": node.id,
+                            "outcome": outcome,
+                            "detail": detail,
+                            "feedback": w.feedback,
+                        }
+                    )
+                if index + 1 < len(group):
+                    w.cursor = group[index + 1]
+                    return
+                if w.check_failures:
+                    # A blocked environment or unchanged baseline never becomes
+                    # repairable because a different suite reported a regression.
+                    failures, w.check_failures = w.check_failures, []
+                    first = next((f for f in failures if f["outcome"] == "error"), failures[0])
+                    w.cursor = first["id"]
+                    node = self.flow.nodes[w.cursor]
+                    w.feedback = "\n\n".join(f["feedback"] for f in failures)
+                    detail = "\n".join(f"{f['id']}: {f['detail']}" for f in failures)
+                    if first["outcome"] == "error":
+                        w.status, w.reason = "failed", detail
+                        return
+                    outcome = "fail"
+            if outcome == "fail" and node.kind != "check":
                 mismatch = bool(
                     re.search(
                         r"\b(instead of|wrong (?:task|objective|problem)|"
@@ -1729,6 +1812,15 @@ class Engine:
                 or (f"{spec.agent_id}.try{attempt + 1}" not in self._replies and self._over())
             ):
                 break
+            if (
+                spec.access == "write"
+                and w.branch
+                and (
+                    self._revision(w) != self._candidate_revs[w.lane]
+                    or changed_paths(self._dir(w.lane))
+                )
+            ):
+                break  # preserve the failed attempt before another writer can overwrite it
             if "timed out" in (result.error or ""):
                 break  # the same wait again would cost the same and likely end the same
             log.emit(RUN, "note", message=f"{spec.agent_id} failed ({result.error}); trying again.")
@@ -1950,7 +2042,7 @@ class Engine:
         )
         if changed and model_name(model) not in w.built_by:
             w.built_by.append(model_name(model))
-        if not result.ok and not changed:
+        if not result.ok:
             return "error", result.error or "the agent failed"
         if not result.text.strip() and not changed:
             return "error", "the agent exited without producing an answer or file change"
@@ -2065,13 +2157,12 @@ class Engine:
         if self._stopping(w):
             return "stopped", ""
         changed = self._commit(w, node, visit, model_name(model))
-        if not result.ok and not changed:
-            # Nothing was written, so going round again would fail the same way.
+        if (changed or result.ok) and model_name(model) not in w.built_by:
+            w.built_by.append(model_name(model))
+        if not result.ok:
             return "error", result.error or "the agent failed"
         w.builds += 1
         w.feedback = ""
-        if model_name(model) not in w.built_by:
-            w.built_by.append(model_name(model))
         return "pass", f"{changed} file(s) changed"
 
     def _committed_visit(
@@ -2093,6 +2184,8 @@ class Engine:
             w.built_by.append(committed["by"])
         w.warned = committed["warned"]
         self._last_output[w.lane] = committed["text"]
+        if error := self._writers.errors.get((w.lane, node.id, visit), "Missing writer completion"):
+            raise ArenaError(f"{error}. Partial work kept on {w.branch} at {w.tip[:8]}.")
         return committed
 
     def _commit(self, w: Walker, node: Node, visit: int, by: str) -> int:
@@ -2165,6 +2258,7 @@ class Engine:
         self, w: Walker, node: Node, visit: int, log: EventLog, place: Path, argv: tuple[str, ...]
     ) -> tuple[str, str]:
         """A command that must exit 0, run in the same sandbox as a build's checks."""
+        revision = self._candidate_revs[w.lane] if w.branch or self.flow.checks_only else ""
         previous = self._checked.pop(w.lane, None)
         if previous:
             if (
@@ -2172,7 +2266,7 @@ class Engine:
                 or previous["visit"] != visit
                 or previous["round"] != visit
                 or previous["command"] != shlex.join(argv)
-                or previous["revision"] != (self._candidate_revs[w.lane] if w.branch else "")
+                or previous["revision"] != revision
                 or previous["status"] not in ("PASS", "FAIL")
                 or (previous["status"] == "PASS" and not has_test_evidence(argv, previous))
             ):
@@ -2180,9 +2274,10 @@ class Engine:
             if previous["status"] == "PASS":
                 return "pass", previous["detail"]
             w.feedback = previous["feedback"]
-            return ("error" if previous.get("repair_blocked") else "fail"), previous["detail"]
+            blocked = previous.get("repair_blocked") and not self.flow.checks_only
+            return ("error" if blocked else "fail"), previous["detail"]
         job = BuildJob(
-            repo=place,
+            repo=self.repo or place,
             task="",
             agent=("codex", "default"),
             checks=(CheckSpec(node.id, argv),),
@@ -2198,8 +2293,9 @@ class Engine:
             self.runners[w.lane],
             visit,
             f"{w.lane}." if w.lane else "",
-            self._candidate_revs[w.lane] if w.branch else "",
+            revision,
             base=self.base if w.branch else "",
+            diagnostic=self.flow.checks_only,
         )
         if self._stopping(w):
             return "stopped", ""
@@ -2207,7 +2303,8 @@ class Engine:
         if result.status == "PASS":
             return "pass", result.detail
         w.feedback = feedback(checked, [])
-        return ("error" if result.blocked else "fail"), result.detail
+        # A diagnostic can still run the next independent check. It has no repair edge.
+        return ("error" if result.blocked and not self.flow.checks_only else "fail"), result.detail
 
     def _do_check(
         self, w: Walker, node: Node, visit: int, log: EventLog, model: Any, effort: str | None
@@ -2656,6 +2753,8 @@ class Engine:
 
     def _revision(self, w: Walker) -> str:
         """The version of the work a walk holds now: its branch's commit, or its answer."""
+        if self.flow.checks_only:
+            return self.base
         branch = w.branch or (str(self.result.get("branch") or "") if w.lane == TRUNK else "")
         if self.repo is not None and branch:
             return git(
@@ -2759,7 +2858,9 @@ class Engine:
         """What was delivered, what was verified and what is still wrong, from the record."""
         branch = str(self.result.get("branch") or "")
         trunk = self.walkers[TRUNK]
-        if branch:
+        if self.flow.checks_only:
+            delivered = f"test results for {self.base[:8]} (no edits)"
+        elif branch:
             files = self.result.get("files_changed")
             delivered = f"branch {branch}" + (
                 f" ({files} file(s) changed)" if files is not None else ""
@@ -2779,9 +2880,10 @@ class Engine:
         if state in ("failed", "stopped", "out of budget"):
             wrong.insert(0, reason)
         minutes, seconds = divmod(int(self._elapsed()), 60)
+        show_result = state in ("passed", "unverified") or branch or self.flow.checks_only
         return [
             f"State: {state} ({reason})",
-            f"Delivered: {delivered if state in ('passed', 'unverified') or branch else 'nothing'}",
+            f"Delivered: {delivered if show_result else 'nothing'}",
             f"Verified: {', '.join(verified) if verified else 'nothing'}",
             f"Still wrong: {'; '.join(dict.fromkeys(wrong)) if wrong else 'nothing known'}",
             f"Spent: {self.spent['calls']} agent call(s) · {format_usd(self._cost(), True)} · "
@@ -3119,6 +3221,8 @@ def missing(flow: Flow) -> list[str]:
     providers, its key). Found at the start, it costs nothing; found at the step, it costs
     every step before it.
     """
+    if flow.checks_only and sys.platform != "darwin":
+        return ["isolated project checks require the macOS sandbox"]
     wanted: dict[str, list[str]] = {}
     for node in flow.nodes.values():
         models = [node.model, *node.models, *node.workers, *(rule.model for rule in node.escalate)]
@@ -3345,7 +3449,7 @@ def _verify_only(folder: Path, saved: dict[str, Any], flow: Flow) -> dict[str, A
             ):
                 raise error
             job = BuildJob(
-                repo=replica,
+                repo=repo,
                 task="",
                 agent=("scripted", "unused"),
                 checks=(CheckSpec(node.id, node.command),),

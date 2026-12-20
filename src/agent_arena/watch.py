@@ -386,15 +386,21 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
                     root, repo, {"checks": checks, "protect": spec.get("protect", [])}
                 )
 
+    def require_revision(request: dict[str, Any]) -> str:
+        """HTTP requests must carry the preview revision. Launch verifies its exact value."""
+        revision = request.get("revision")
+        if not isinstance(revision, str) or not revision.strip():
+            launch.check(root, request)  # Preserve specific errors for malformed requests.
+            raise ArenaError("Stale start request: preview and approve the proposal first.")
+        return revision
+
     def start(body: dict[str, Any]) -> dict[str, Any]:
-        key = str(body.get("launch_key") or body.get("revision") or "").strip()
-        if key:
-            with start_lock:
-                if key in started_keys or key in inflight_keys:
-                    raise ArenaError(
-                        "Duplicate start refused: this proposal has already been started."
-                    )
-                inflight_keys.add(key)
+        revision = require_revision(body)
+        key = str(body.get("launch_key") or "").strip() or revision
+        with start_lock:
+            if key in started_keys or key in inflight_keys:
+                raise ArenaError("Duplicate start refused: this proposal has already been started.")
+            inflight_keys.add(key)
         try:
             asked = datetime.now(UTC).isoformat(timespec="milliseconds")
             reply = launch.start(root, body)
@@ -404,14 +410,12 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
                 raise ArenaError(tail or "the run stopped before it started; nothing was recorded")
             started(body)
         except Exception:
-            if key:
-                with start_lock:
-                    inflight_keys.discard(key)
-            raise
-        if key:
             with start_lock:
                 inflight_keys.discard(key)
-                started_keys.add(key)
+            raise
+        with start_lock:
+            inflight_keys.discard(key)
+            started_keys.add(key)
         return {**reply, "asked_at": asked}
 
     tried: dict[tuple[str, str, tuple[str, ...]], list[dict[str, str]]] = {}
@@ -432,6 +436,7 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
             request = body.get("request")
             if not isinstance(request, dict):
                 raise ArenaError("nothing to add")
+            require_revision(request)
             jobs.add(root, request)
             started(request)
             jobs.ensure_worker(root)
@@ -656,7 +661,13 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
                 elif url.path == "/api/intent":
                     self._json(intent.resolve(root, self._body()))
                 elif url.path == "/api/propose":
-                    self._json(recipe.propose(root, self._body()))
+                    proposal = recipe.propose(root, self._body())
+                    # The page also uses these fields to display the preview. Keep the
+                    # nested request ready to submit unchanged, from the same snapshot.
+                    for field in ("revision", "repo_head"):
+                        if proposal.get(field):
+                            proposal["request"][field] = proposal[field]
+                    self._json(proposal)
                 elif url.path == "/api/workflows/prepare":
                     self._json(recipe.prepare_workflow(root, self._body()))
                 elif url.path == "/api/flow/check":

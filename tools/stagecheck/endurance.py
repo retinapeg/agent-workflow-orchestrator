@@ -176,6 +176,8 @@ def exercise(home: Path, seconds: int) -> None:
             if empty["runs"] or Path(empty["root"]) != runs:
                 raise RuntimeError("a disposable empty run root is required")
             version = api(url, "version")
+            checked = api(url, "flow/check", payload)
+            payload.update({k: checked[k] for k in ("spec", "revision", "repo_head")})
             reply = api(url, "start", payload)
             supervisor = reply["pid"]
             ready = time.monotonic() + 15

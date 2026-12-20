@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from . import catalog, controls, events, projects, registry, workflows
+from . import catalog, controls, events, project_intent, projects, registry, workflows
 from .ask import folder_identity, format_usd
 from .build import destination
 from .errors import ArenaError
@@ -469,6 +469,16 @@ def proposal_revision(request: dict[str, Any], repo_head: str | None = None) -> 
     return _revision(canonical_proposal_payload(request, head))
 
 
+def proposal_stamp(request: dict[str, Any], head: str) -> dict[str, str]:
+    """Show the exact branch that contributes to the approved revision."""
+    payload = canonical_proposal_payload(request, head)
+    stamp = {"revision": _revision(payload)}
+    if head:
+        ref = _as_dict(payload["destination"]).get("ref", "")
+        stamp.update(repo_head=head, repo_branch=ref.removeprefix("refs/heads/") or "detached HEAD")
+    return stamp
+
+
 def bind_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
     """Attach ``revision`` (and ``repo_head`` when applicable) to ``proposal`` and ``request``."""
     request = proposal.get("request")
@@ -476,11 +486,11 @@ def bind_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
         return proposal
     repo = _project(request) or str(proposal.get("repo") or "").strip()
     head = repo_head_of(repo) if repo else ""
-    rev = proposal_revision(request, head)
-    bound_request = {**request, "revision": rev}
+    stamp = proposal_stamp(request, head)
+    bound_request = {**request, "revision": stamp["revision"]}
     if head:
         bound_request["repo_head"] = head
-    return {**proposal, "revision": rev, "repo_head": head, "request": bound_request}
+    return {**proposal, **stamp, "repo_head": head, "request": bound_request}
 
 
 def verify_bound_request(request: dict[str, Any]) -> dict[str, Any]:
@@ -535,21 +545,6 @@ _CREATE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_MODIFY_VERB_RE = re.compile(
-    r"\b("
-    r"(?:keep|preserve|retain|maintain)\s+the\s+(?:current\s+|existing\s+)?(?:objective|goal|task)"
-    r"|(?:remove|drop|delete|disable|eliminate|clear)\s+(?:the\s+|all\s+|any\s+)?(?:failure\s+)?"
-    r"(?:retr(?:y|ies)(?:\s+loop)?|return(?:\s+path|\s+edge|\s+loop)?|repair(?:\s+loop|\s+edge)?|loop(?:s|ing)?|"
-    r"review(?:er)?|plan(?:ner)?|summary|verify|verifier|merge)"
-    r"|(?:add|insert|include|append|attach|wire\s+in)\s+(?:a\s+|an\s+|another\s+|the\s+)?"
-    r"(?:review(?:er|\s+step|\s+gate)?|verif(?:y|ier|\s+gate)|plan(?:ner|\s+step)?|"
-    r"summary(?:\s+step)?|merge(?:\s+step)?|check(?:\s+step|\s+gate)?|lint(?:\s+check)?)"
-    r"|(?:change|switch|set|cap|limit|reduce|increase)\s+(?:the\s+)?"
-    r"(?:call\s+limit|calls|retries|rounds|cycles|minutes|hours|timeout|reviewer|builder|planner|takes)"
-    r")\b",
-    re.IGNORECASE,
-)
-
 _CONVERSATION_RE = re.compile(
     r"^\s*(?:"
     r"(?:why|how\s+come|what)\s+(?:did|was|were|is|went|made|caused)\s+"
@@ -578,82 +573,16 @@ _CONVERSATION_RE = re.compile(
     re.IGNORECASE,
 )
 
-_ENGINEERING_RE = re.compile(
-    r"\b("
-    r"(?:add|implement|write|update|fix|patch|refactor|wire|expose|support|change|modify|extend)\s+"
-    r"(?:a\s+|an\s+|the\s+)?"
-    r"(?:[a-z0-9_./-]+\.(?:py|mjs|js|ts|tsx|rs|go|swift|toml|json|css|html)\b|"
-    r"parser|cli|command|endpoint|route|module|function|class|method|handler|flag|option|"
-    r"adapter|schema|validator|serializer|cache|worker|queue|api|server|component|feature|bug)"
-    r"|^(?:please\s+)?(?:fix|repair|patch|implement|refactor)\s+\w+"
-    r"|(?:run|pass|add|write|update)\s+(?:the\s+)?(?:unit\s+|integration\s+)?tests?\s+and\s+review"
-    r"|allow\s+(?:one|1|two|2|\d+)\s+repairs?"
-    r")\b",
-    re.IGNORECASE,
-)
-
-_PURE_QUESTION_RE = re.compile(
-    r"^\s*(?:what|why|how|when|where|who|which|is|are|can|could|does|do|calculate|compute|solve|derive|prove)\b",
-    re.IGNORECASE,
-)
-
 _CODE_TARGET_RE = re.compile(
     r"(\b[a-z0-9_-]+\.(?:py|mjs|js|ts|rs|go|swift|toml|json|css|html)\b|"
     r"\b(?:repo|repository|branch|commit|cli|api|endpoint|module|function|class|refactor|pytest|unittest|ruff|mypy)\b)",
     re.IGNORECASE,
 )
 
-# A chat question in a project is an ask with read tools. Only an instruction to
-# change code should propose a writer. Graph commands and saved roles are handled
-# separately, before this default is consulted.
-_REQUEST_PREFIX = re.compile(
-    r"^(?:(?:please|actually,?|also|only|just|let's|lets|let us|(?:can|could|would|will) you|"
-    r"(?:(?:can|could) we|i (?:want|need) to|i'd like to)(?= get )|"
-    r"i(?:'d like| want| need) you to)\s+)+"
-)
-_NO_WRITES = re.compile(
-    r"\b(?:read[- ]only(?=$|[.,!?:;]|\s+"
-    r"(?:please|instead|review|inspection|analysis|question|audit))"
-    r"|(?:^|in |use |stay in )read[- ]only mode"
-    r"|(?:no|without) (?:any )?(?:code |file )?(?:changes|edits|modifications|writes)"
-    r"|(?:^|[.,;!] |but )(?:just|only) (?:explain how|show me how|tell me how)"
-    r"|(?:do not|don't|never) (?:change|modify|edit|write|touch|update)"
-    r"(?=$|[.,;:!?]| (?:yet|at all)\b)"
-    r"|(?:do not|don't) want (?:you )?to (?:modify|change|fix|edit|update|write)"
-    r"|(?:do not|don't|never|without)\s+(?:"
-    r"mak(?:e|ing)\s+(?:any )?(?:code |file )?(?:changes?|edits?)"
-    r"|(?:edit(?:ing)?|chang(?:e|ing)|writ(?:e|ing)|modify(?:ing)?|touch(?:ing)?)"
-    r"\s+(?:to )?(?:(?:any|the|my|this|our) )?(?:source )?"
-    r"(?:files?|code|anything|repo(?:sitory)?|project|disk)))\b"
-)
-_CHANGE = re.compile(
-    r"^(?:add|build|change|create|delete|edit|extend|fix|implement|integrate|make|migrate|"
-    r"modify|move|patch|refactor|remove|rename|repair|replace|rewrite|support|update|wire)\b"
-)
-# Users often specify the desired state instead of naming an edit. Keep "get"
-# narrow: fetching a list of running services is still a question.
-_PROJECT_TARGET = (
-    r"(?:(?:(?:the|this|that|our|my|a) )?(?:existing |current |local )?"
-    r"(?:app|application|demo|project|repo|codebase|server|service|site|tool|prototype|tests?)"
-    r"|this|that|it)"
-)
-_WORKING_STATE = r"(?:running|working|to (?:run|work|start)|use?able|functional)"
-_PROJECT_OUTCOME = re.compile(
-    r"^(?:get|i (?:need|want|would like)|i'd like) (?:me )?(?:"
-    r"(?:a |the )?(?:use?able|working|functional|runnable) "
-    rf"(?:version|app|demo|build|prototype|project)(?: of {_PROJECT_TARGET})?"
-    rf"(?: {_WORKING_STATE})?|(?:(?:a|the) version of )?{_PROJECT_TARGET} {_WORKING_STATE})"
-    r"(?=$|[.,;:!?]| (?:again|locally|properly|now|here|for|on|in|with|without|by|so|please|"
-    r"end[- ]to[- ]end)\b)"
-)
 _FOLLOW_THROUGH = re.compile(
     r"(?:(?:please|just) )?(?:go ahead(?: and do it)?|do it|handle it|take care of it)"
     r"(?: for me)?[.!]?",
     re.I,
-)
-_QUESTION = re.compile(
-    r"^(?:explain|describe|inspect|review|summari[sz]e|audit|suggest|propose|explore|"
-    r"show|tell|find|compare|analyse|analyze|list|outline|investigate|help me understand)\b"
 )
 _PROJECT_TOPIC = re.compile(
     r"\b(?:project|code|source|codebase|parser|file|tests?|server|app|widget|ui|handler|component"
@@ -665,68 +594,7 @@ _VAGUE_TARGET = re.compile(
 )
 
 
-def _requests(text: str) -> list[str]:
-    """Keep project idioms together and remove provider prefixes only for routing."""
-    words = " ".join(text.lower().replace("’", "'").split())
-    words = re.sub(r"\bup (?:and|&) running\b", "running", words)
-    requests = []
-    for clause in re.split(r"(?:[;,.!]\s+| (?:then|and|&) )(?:then |and )?", words):
-        request = _REQUEST_PREFIX.sub("", clause)
-        request = re.sub(
-            r"^(?:ask|use|have) (?:only )?(?:claude(?: code)?|codex)(?::\S+)? "
-            r"(?:only )?(?:to )?",
-            "",
-            request,
-        )
-        requests.append(request)
-    return requests
-
-
-_MERGE_ITEMS = (
-    r"(?:(?:all|of|the|my|our|these|other|open|approved|remote|local|remaining|feature) )*"
-    r"(?:branches|branch\b|pull requests?|pr'?s?|#\d+)\b"
-)
-_MERGE_END = r"(?=$|[.?!,;:]| (?:into|to|if|once|after|when|that|which|from|please|now|#?\d+)\b)"
-_REPO_MERGE = re.compile(
-    rf"^(?:merge {_MERGE_ITEMS}{_MERGE_END}|(?:get|have) {_MERGE_ITEMS} merged\b"
-    rf"|merge (?:[\w./-]+ )?(?:into|to) (?:main|master){_MERGE_END})"
-)
-
-
-def _merge_request(text: str) -> bool:
-    requests = _requests(text)
-    lead = requests[0]
-    if (_PURE_QUESTION_RE.match(lead) and not lead.startswith("do not ")) or re.match(
-        r"^(?:explain|show|tell|describe|outline|suggest|help me understand)\b", lead
-    ):
-        return False
-    return any(_REPO_MERGE.match(request) for request in requests)
-
-
-_MERGE_ONLY = re.compile(
-    rf"(?:merge {_MERGE_ITEMS}|(?:get|have) {_MERGE_ITEMS} merged)"
-    r"(?: (?:into|to) (?:main|master))?"
-    r"(?: if (?:they are |it is )?(?:approved|green|ok|okay|safe|ready)(?: to merge)?)?"
-)
-
-
-def _local_part(text: str) -> str:
-    """Only offer a verbatim local objective when the rest is entirely merge work."""
-    parts = re.split(
-        r"(?<=\b(?:running|working))(?:[.,;!]\s+|\s+(?:and|then)\s+)",
-        text,
-        maxsplit=1,
-        flags=re.I,
-    )
-    local = _requests(parts[0])
-    if len(parts) != 2 or len(local) != 1 or not _PROJECT_OUTCOME.fullmatch(local[0]):
-        return ""
-    rest = " ".join(parts[1].lower().replace("’", "'").split()).rstrip(".!?")
-    clauses = re.split(r"[;,.!] | and | then ", rest.replace("review and merge ", "merge "))
-    return parts[0] if all(_MERGE_ONLY.fullmatch(c) for c in clauses) else ""
-
-
-def _merge_limit(text: str, repo: str, *, fresh: bool = False) -> dict[str, Any]:
+def _repository_limit(text: str, repo: str, *, fresh: bool = False) -> dict[str, Any]:
     """Explain the actual target using local refs only. Never fetch or switch branches."""
     context = ""
     head = repo_head_of(repo)
@@ -744,7 +612,7 @@ def _merge_limit(text: str, repo: str, *, fresh: bool = False) -> dict[str, Any]
                 tip = projects.git_read(folder, "rev-parse", "--verify", f"refs/{ref}")
                 if tip and tip.strip() != head:
                     context += f"{label} is at {tip[:8]}. "
-        if fresh and (local := _local_part(text)):
+        if fresh and (local := project_intent.local_part(text)):
             choices.append(
                 {
                     "act": "preview-local",
@@ -753,7 +621,10 @@ def _merge_limit(text: str, repo: str, *, fresh: bool = False) -> dict[str, Any]
                     "path": repo,
                 }
             )
-    limit = "Stage cannot merge repository branches or GitHub pull requests. "
+    limit = (
+        "Stage cannot merge or switch repository branches, push changes, "
+        "or open or merge GitHub pull requests. "
+    )
     option = (
         "I can prepare and test the local part in an isolated checkout. Nothing has started."
         if choices
@@ -765,51 +636,6 @@ def _merge_limit(text: str, repo: str, *, fresh: bool = False) -> dict[str, Any]
         "question": context + limit + option,
         "choices": choices,
     }
-
-
-def _chat_goal(text: str) -> str:
-    """Recognise task clauses even when a provider or limit is named first."""
-    for request in _requests(text):
-        if _PURE_QUESTION_RE.match(request) and not request.startswith("do not "):
-            return request
-        if _MODIFY_VERB_RE.match(request) or controls.limit_edit(request):
-            continue
-        if (
-            _QUESTION.match(request)
-            and request != "review"
-            or (_CHANGE.match(request) and " " in request)
-            or _PROJECT_OUTCOME.match(request)
-        ):
-            return request
-    return ""
-
-
-def _chat_action(text: str, repo: str) -> str:
-    """Distinguish questions from requests for changes and preserve ambiguous draft edits."""
-    words = " ".join(text.lower().replace("’", "'").split())
-    lead = _REQUEST_PREFIX.sub("", words)
-    if _PURE_QUESTION_RE.match(lead) and not lead.startswith("do not "):
-        return "answer"
-    request = _chat_goal(text) or lead
-    if (
-        _NO_WRITES.search(words)
-        or _QUESTION.match(request)
-        or (_PURE_QUESTION_RE.match(request) and not request.startswith("do not "))
-        or re.match(
-            r"^(?:add \d+ (?:and|to) \d+|(?:create|make) (?:an? )?(?:list|summary|plan|outline))\b",
-            request,
-        )
-    ):
-        return "answer"
-    if _CHANGE.match(request) or _PROJECT_OUTCOME.match(request):
-        return "change"
-    if re.match(r"^(?:don't|do not|never)\s+(?:modify|change|fix|edit|update|write)\b", request):
-        return "answer"
-    if _ENGINEERING_RE.search(words) or (
-        repo and re.match(r"^(?:write|redesign|style|optimi[sz]e|clean up|improve)\b", request)
-    ):
-        return "change"
-    return ""
 
 
 def recoverable_request(start: dict[str, Any]) -> str:
@@ -827,9 +653,9 @@ def recoverable_request(start: dict[str, Any]) -> str:
         return ""
     text = question.strip()
     if (
-        _merge_request(text)
-        or not _PROJECT_OUTCOME.match(_chat_goal(text))
-        or _chat_action(text, cwd) != "change"
+        project_intent.repository_action(text)
+        or not project_intent.OUTCOME.match(project_intent.goal(text))
+        or project_intent.action(text, cwd) != "change"
     ):
         return ""
     return text
@@ -862,7 +688,7 @@ def _chat_answer(text: str, draft: dict[str, Any], models: list[str]) -> dict[st
     if (
         repo
         and not draft.get("repo_explicit")
-        and _PURE_QUESTION_RE.search(text)
+        and project_intent.PURE_QUESTION.search(text)
         and not _CODE_TARGET_RE.search(text)
         and not _PROJECT_TOPIC.search(text)
     ):
@@ -1895,6 +1721,83 @@ def _modify_workflow(
 # --------------------------------------------------------------------------- 4. Engineering
 
 
+def _check_nodes(checks: list[str]) -> list[dict[str, str]]:
+    """Give every approved command a stable, unique workflow step."""
+    used = {"plan", "build", "merge", "review", "deliver", "run", "all", "trunk", "m"}
+    nodes = []
+    for line in checks:
+        parsed = parse_check(line)
+        name = re.sub(r"[^a-z0-9_-]+", "-", parsed.name.lower()).strip("-") or "tests"
+        if not name[0].isalpha() or re.fullmatch(r"b[0-9]+", name):
+            name = f"check-{name}"
+        step = name[:32]
+        number = 2
+        while step in used:
+            suffix = f"-{number}"
+            step = name[: 32 - len(suffix)] + suffix
+            number += 1
+        used.add(step)
+        nodes.append({"id": step, "kind": "check", "command": line.partition("=")[2].strip()})
+    return nodes
+
+
+def _checks_proposal(root: Path, text: str, repo: str, settings: dict[str, Any]) -> dict[str, Any]:
+    """Use ordinary revision-bound workflows for diagnostics, without a writer."""
+    from . import recipe
+
+    top = projects.repository_root(Path(repo).expanduser()) if repo else None
+    if repo and top is None:
+        raise controls.Clarify("Choose a Git project with a commit to run isolated checks.")
+    current = _as_dict(settings.get("flow"))
+    existing = _as_dict(current.get("spec"))
+    minutes = 15
+    if current.get("mode") == "checks" and top and existing.get("repo") == str(top):
+        settings = {**settings, "checks": _plan_checks(existing)}
+        minutes = _as_dict(existing.get("limits")).get("minutes", minutes)
+    checks, source = recipe._checks_for(root, top, settings) if top else ([], "none")
+    if (
+        checks
+        and re.search(r"\bpytest\b", text, re.I)
+        and not any(re.search(r"\bpytest\b", line.partition("=")[2]) for line in checks)
+    ):
+        raise controls.Clarify(
+            "The configured checks do not include pytest. Run all project checks instead?"
+        )
+    nodes = _check_nodes(checks) or [{"id": "tests", "kind": "check", "command": ""}]
+    spec: dict[str, Any] = {
+        "name": "Project checks",
+        "task": text,
+        **({"repo": str(top)} if top else {}),
+        "limits": {"minutes": minutes, "parallel": 1, "calls": 0, "retries": 0},
+        "nodes": nodes,
+        "edges": [
+            {"from": before["id"], "to": after["id"], "when": outcome}
+            for before, after in zip(nodes, nodes[1:], strict=False)
+            for outcome in ("pass", "fail")
+        ],
+    }
+    checked = workflows.check(spec) if checks else {}
+    return {
+        "intent": "checks",
+        "mutate_draft": True,
+        "repo": str(top) if top else "",
+        "checks": {"lines": checks, "source": source},
+        "spec": checked.get("spec", spec),
+        "checked": checked,
+    }
+
+
+def _plan_checks(spec: dict[str, Any]) -> list[str]:
+    return [
+        f"{node['id']}={node['command']}"
+        for node in spec.get("nodes", [])
+        if isinstance(node, dict)
+        and node.get("kind") == "check"
+        and node.get("id")
+        and node.get("command")
+    ]
+
+
 def _engineering_proposal(
     root: Path,
     text: str,
@@ -1949,18 +1852,10 @@ def _engineering_proposal(
         from . import recipe as recipe_mod
 
         checks, checks_source, protect = recipe_mod._project_settings(root, top, settings)
-        for line in checks:
-            parse_check(line)
         if not checks:
-            has_py = recipe_mod.has_python_tests(top)
             missing_prereqs.append(
-                "Python test files exist, but no usable Python test runner was detected. "
-                "Supply a name=command test check."
-                if has_py
-                else (
-                    "No test command was discovered in this project. "
-                    "Supply a name=command test check."
-                )
+                "Could not identify commands for every test suite. "
+                "Supply all required checks as name=command."
             )
     else:
         if chosen_repo:
@@ -2060,17 +1955,11 @@ def _engineering_proposal(
         prev = "merge"
 
     # Integrated whole-project test gate(s).
-    check_lines = checks or ["tests="]
     check_ids: list[str] = []
-    for idx, line in enumerate(check_lines):
-        cname, _, cmd = line.partition("=")
-        cid = re.sub(r"[^a-z0-9_-]+", "-", cname.strip().lower()).strip("-") or "tests"
-        if not cid[0].isalpha():
-            cid = f"check-{cid}"
-        if cid in check_ids or cid in {"plan", "build", "merge", "review", "deliver"}:
-            cid = f"{cid}-{idx + 1}"
-        # Keep placeholder valid for workflows.check when no check command was discovered yet.
-        nodes.append({"id": cid, "kind": "check", "command": cmd.strip() or "true"})
+    # Missing commands become empty, unlaunchable fields after graph validation below.
+    for step in _check_nodes(checks or ["tests=true"]):
+        cid = step["id"]
+        nodes.append(step)
         edges.append({"from": prev, "to": cid, **({"when": "pass"} if prev in check_ids else {})})
         if repairs > 0 and not (wants_split and takes > 1):
             edges.append({"from": cid, "to": "build", "when": "fail", "max": repairs})
@@ -2097,6 +1986,7 @@ def _engineering_proposal(
     spec: dict[str, Any] = {
         "name": "Engineering",
         "task": task,
+        **({"check_all": True} if len(check_ids) > 1 else {}),
         **({"repo": resolved_repo} if resolved_repo else {}),
         "nodes": nodes,
         "edges": edges,
@@ -2345,7 +2235,19 @@ def _proposal_reply(draft: dict[str, Any], text: str) -> dict[str, Any] | None:
         return None
     limits = _as_dict(spec.get("limits"))
     bounds = []
-    calls = limits.get("calls") or plan.get("calls")
+    calls = limits.get("calls", plan.get("calls"))
+    if calls == 0 and _plan_checks(spec):
+        return {
+            "intent": "conversation",
+            "source": "proposal",
+            "mutate_draft": False,
+            "question": text,
+            "answer": (
+                "These checks use 0 calls and no model allowance. "
+                f"The time limit is {limits.get('minutes')} min."
+            ),
+            "links": [],
+        }
     if calls:
         bounds.append(f"up to {calls} call{'s' if str(calls) != '1' else ''}")
     if limits.get("minutes"):
@@ -2378,6 +2280,100 @@ def _refined_task(previous: str, text: str, append: bool) -> str:
     return text
 
 
+def _failure_plan(
+    root: Path, target: dict[str, Any], action: str, models: list[str]
+) -> dict[str, Any]:
+    """Offer new work from an unchanged failed run. Never continue or edit its checkpoint."""
+    unavailable = "That failure cannot be reopened safely. Start a new task in the project."
+    if target["mode"] != "flow" or target["state"] != "failed" or not target.get("finished"):
+        raise controls.Clarify(unavailable)
+    log = iter(events.read_events(root / target["name"] / EVENTS_FILE))
+    start = next(log, {})
+    spec = _as_dict(start.get("spec"))
+    path = (target.get("project") or {}).get("path")
+    base = start.get("base")
+    if (
+        start.get("kind") != "run_started"
+        or start.get("agent") != events.RUN
+        or start.get("mode") != "flow"
+        or not path
+        or path != start.get("repo")
+        or path != spec.get("repo")
+        or not base
+        or not start.get("task")
+        or start["task"] != spec.get("task")
+        or not spec.get("sandbox_checks", True)
+        or not spec.get("limits")
+        or not _plan_checks(spec)
+    ):
+        raise controls.Clarify(unavailable)
+    if repo_head_of(path) != base or destination(Path(path)) != start.get("destination"):
+        raise controls.Clarify(
+            "The project, branch or commit changed. Start a new task to use the current checkout."
+        )
+    checks = {}
+    for event in log:
+        if event.get("agent") != events.RUN:
+            continue
+        if event["kind"] == "run_resumed":
+            if action == "local" and event.get("limits") != spec["limits"]:
+                raise controls.Clarify(unavailable)
+        elif event["kind"] == "note" and event.get("state") == "applied":
+            raise controls.Clarify(unavailable)
+        elif event["kind"] == "check":
+            checks[event.get("step") or event.get("name")] = event
+    lines = _plan_checks(spec)
+    if action == "local" and target.get("baseline_failure"):
+        task = start["task"]
+        if project_intent.repository_action(task):
+            task = project_intent.local_part(task)
+        if not task or project_intent.action(task, path) != "change":
+            raise controls.Clarify(
+                "Describe the local change separately from any repository actions."
+            )
+        checked = workflows.check(spec, task=task)
+        plan = {
+            "intent": "engineering",
+            "mutate_draft": True,
+            "repo": path,
+            "checks": {"lines": lines, "source": "from the failed run"},
+            "spec": checked["spec"],
+            "checked": checked,
+        }
+        note = (
+            "The original checks already failed. Edit the goal if it should include those defects. "
+            "Only local work is included. The same limits apply to this new run."
+        )
+    elif action == "fix" and len(lines) == len(spec["nodes"]):
+        if (
+            set(checks) != {node["id"] for node in spec["nodes"]}
+            or not any(c.get("status") == "FAIL" for c in checks.values())
+            or any(
+                c.get("revision") != base
+                or not c.get("sandboxed")
+                or c.get("status") not in ("PASS", "FAIL")
+                or c.get("environment")
+                or c.get("repair_blocked")
+                for c in checks.values()
+            )
+        ):
+            raise controls.Clarify(
+                "Resolve the environment or rerun all checks before proposing a fix."
+            )
+        plan = _engineering_proposal(
+            root,
+            "Fix the underlying defects exposed by the failing project checks. "
+            "Keep the required tests intact and respect work reserved for the owner.",
+            path,
+            models,
+            settings={"checks": lines},
+        )
+        note = "The tests ran without agents. This new task can edit code and use model calls."
+    else:
+        raise controls.Clarify(unavailable)
+    return {**plan, "rechecked": note + " Review the plan before approval."}
+
+
 def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     text = str(body.get("text") or "").strip()
     if not text:
@@ -2390,24 +2386,52 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     models = _available_models(root, raw_models if isinstance(raw_models, list) else None)
     runs = History(root).runs()
     chat = body.get("conversational") is True
-    target_text = _REQUEST_PREFIX.sub("", text.lower().replace("’", "'")) if chat else text
+    target_text = (
+        project_intent.REQUEST_PREFIX.sub("", text.lower().replace("’", "'")) if chat else text
+    )
     vague = _VAGUE_TARGET.fullmatch(target_text)
     evidence = bool(_CONVERSATION_RE.search(text))
     diagnostic = is_diagnostic_request(text) and not (
-        chat and _PROJECT_OUTCOME.match(_chat_goal(text))
+        chat and project_intent.OUTCOME.match(project_intent.goal(text))
     )
     create_workflow = bool(_CREATE_RE.search(text)) and not (
         chat and re.search(r"\b(?:github actions|flow chart)\b", text, re.I)
     )
     if chat and selected_run and not any(r["name"] == selected_run for r in runs):
         raise controls.Clarify("That run is no longer available. Which conversation should I use?")
-    if chat and _merge_request(text):
+    if body.get("from_failure"):
+        if (
+            not chat
+            or room.get("kind") != "run"
+            or not selected_run
+            or room.get("name") != selected_run
+        ):
+            raise controls.Clarify("Select the original failed conversation.")
+        previous = next(r for r in runs if r["name"] == selected_run)
+        return _failure_plan(root, previous, str(body["from_failure"]), models)
+    if chat and project_intent.repository_action(text):
         project = str(draft.get("repo") or "")
         if selected_run:
             previous = next(r for r in runs if r["name"] == selected_run)
             project = str((previous.get("project") or {}).get("path") or "")
         fresh = not (selected_run or draft.get("text") or draft.get("flow"))
-        return _merge_limit(text, project, fresh=fresh)
+        return _repository_limit(text, project, fresh=fresh)
+
+    if chat and project_intent.checks_only(text):
+        if selected_run:
+            previous = next(r for r in runs if r["name"] == selected_run)
+            if previous["state"] == "running":
+                raise controls.Clarify("Wait for this run to finish or start a separate task.")
+            return _checks_proposal(root, text, (previous.get("project") or {}).get("path", ""), {})
+        if (
+            (draft.get("text") or draft.get("flow"))
+            and not draft.get("replace")
+            and _as_dict(draft.get("flow")).get("mode") != "checks"
+        ):
+            raise controls.Clarify(
+                "This plan is still open. Start a new conversation to run just the checks."
+            )
+        return _checks_proposal(root, text, str(draft.get("repo") or ""), draft)
 
     # 1. Viewing a finished run: default to local evidence conversation so an explanation request
     # never creates a new build draft or silently calls a model.
@@ -2421,11 +2445,13 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             if (
                 target["state"] == "done"
                 and target["mode"] == "ask"
-                and (follow_through or _PROJECT_OUTCOME.match(_chat_goal(text)))
+                and (follow_through or project_intent.OUTCOME.match(project_intent.goal(text)))
             ):
                 start = next(events.read_events(root / selected_run / EVENTS_FILE), {})
-                if follow_through and _merge_request(str(start.get("question") or "")):
-                    return _merge_limit(str(start["question"]), path)
+                if follow_through and project_intent.repository_action(
+                    str(start.get("question") or "")
+                ):
+                    return _repository_limit(str(start["question"]), path)
                 original = recoverable_request(start)
                 if original and (original == text or follow_through):
                     folder = Path(path)
@@ -2445,7 +2471,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
                 target["state"] != "running"
                 and not (evidence or create_workflow or diagnostic)
                 and not vague
-                and _chat_action(text, path) == "change"
+                and project_intent.action(text, path) == "change"
             ):
                 return _engineering_proposal(root, text, path, models)
         if (
@@ -2456,7 +2482,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
                 evidence
                 or target.get("mode") != "ask"
                 or "?" in text
-                or not _ENGINEERING_RE.search(text)
+                or not project_intent.ENGINEERING.search(text)
             )
         ):
             result = _answer_from_run(root, target, text)
@@ -2481,12 +2507,50 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         # A combined objective can start with a question and end with an edit.
         # Selecting its project should refresh checks, not reinterpret the first turn.
         if draft.get("rediscover") == "engineering":
-            if _NO_WRITES.search(text.lower().replace("’", "'")):
+            if project_intent.NO_WRITES.search(text.lower().replace("’", "'")):
                 raise controls.Clarify("The request excludes edits. Ask a read-only question?")
             return _engineering_proposal(root, text, repo, models, settings=draft)
         local = _proposal_reply(draft, text)
         if local:
             return local
+        current = _as_dict(draft.get("flow"))
+        if current.get("mode") == "checks" and not current.get("saved"):
+            action = project_intent.action(text, repo)
+            existing = _as_dict(current.get("spec"))
+            if re.fullmatch(
+                r"(?:(?:please )?(?:set|change|adjust|reduce|increase|limit) (?:the )?"
+                r"(?:time(?: limit)? |timeout |it )?(?:to )?)?\d+ (?:min(?:ute)?s?|hours?)[.!]?",
+                text,
+                re.I,
+            ):
+                limit = controls.parse(text, []).limits["minutes"]
+                limits = {**_as_dict(existing.get("limits")), "minutes": limit}
+                checked = workflows.check({**existing, "limits": limits})
+                return {
+                    "intent": "modify",
+                    "mutate_draft": True,
+                    "before_spec": existing,
+                    "spec": checked["spec"],
+                    "checked": checked,
+                    "diff": compute_graph_diff(existing, checked["spec"]),
+                }
+            if action == "change" and not project_intent.MODIFY_VERB.match(text):
+                plan = _engineering_proposal(
+                    root,
+                    text,
+                    repo,
+                    models,
+                    settings={"checks": _plan_checks(existing)},
+                )
+                plan["rechecked"] = (
+                    "This replaces the test-only plan with an engineering task. "
+                    "Review the new call limit before approval."
+                )
+                return plan
+            raise controls.Clarify(
+                "These checks use no agents and make no edits. Adjust the time or commands, "
+                "approve the checks, or describe a change for a new engineering plan."
+            )
     if chat and repo and not selected_run:
         # A question about the current project's tests need not refer to a previous run.
         if re.search(
@@ -2531,7 +2595,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     draft_flow = _as_dict(draft.get("flow"))
     draft_spec = _as_dict(draft_flow.get("spec"))
     existing_task = str(draft.get("text") or draft_spec.get("task") or "").strip()
-    action = _chat_action(text, repo) if chat else ""
+    action = project_intent.action(text, repo) if chat else ""
     refine = chat and not draft.get("replace")
     if (
         refine
@@ -2543,8 +2607,8 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             r"(?:modify|change|touch|edit|rename|remove|update)\b",
             text.lower().replace("’", "'"),
         )
-        and not _NO_WRITES.search(text.lower().replace("’", "'"))
-        and not _chat_goal(text)
+        and not project_intent.NO_WRITES.search(text.lower().replace("’", "'"))
+        and not project_intent.goal(text)
     ):
         # "Don't change the API" adds a constraint, unlike "Don't change anything".
         action = "constraint"
@@ -2552,7 +2616,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         action == "answer"
         and draft_flow.get("mode") == "engineering"
         and not draft_flow.get("saved")
-        and _NO_WRITES.search(text.lower().replace("’", "'"))
+        and project_intent.NO_WRITES.search(text.lower().replace("’", "'"))
     ):
         return _chat_answer(text, draft, models)
     explicit_graph_edit = bool(
@@ -2579,18 +2643,21 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         text,
         re.I,
     )
-    graph_only = not chat or (refine and not _chat_goal(text))
+    graph_only = not chat or (refine and not project_intent.goal(text))
     if graph_only and (
         (
             (control_edit or (refine and controls.limit_edit(text)))
             and existing_task
             and (draft_spec or draft.get("proposal"))
-            and not (_ENGINEERING_RE.search(text) and _CODE_TARGET_RE.search(text))
+            and not (project_intent.ENGINEERING.search(text) and _CODE_TARGET_RE.search(text))
             and controls.parse(text, models).explicit
         )
         or (
-            _MODIFY_VERB_RE.search(text)
-            and (explicit_graph_edit or (existing_task and not _ENGINEERING_RE.search(text)))
+            project_intent.MODIFY_VERB.search(text)
+            and (
+                explicit_graph_edit
+                or (existing_task and not project_intent.ENGINEERING.search(text))
+            )
         )
     ):
         if (
@@ -2658,7 +2725,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     if chat and flow_box is None:
         if action == "change":
             if refine and pending.get("mode") == "ask" and existing_task:
-                if pending.get("continue") or _NO_WRITES.search(
+                if pending.get("continue") or project_intent.NO_WRITES.search(
                     existing_task.lower().replace("’", "'")
                 ):
                     raise controls.Clarify(
@@ -2673,8 +2740,12 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         question = _refined_task(existing_task, text, refine and pending.get("mode") == "ask")
         return _chat_answer(question, draft, models)
     if not flow_box and (
-        _ENGINEERING_RE.search(text)
-        or (repo and not _PURE_QUESTION_RE.search(text) and controls.parse(text, models).explicit)
+        project_intent.ENGINEERING.search(text)
+        or (
+            repo
+            and not project_intent.PURE_QUESTION.search(text)
+            and controls.parse(text, models).explicit
+        )
     ):
         return _engineering_proposal(root, text, repo, models, settings=draft)
 
@@ -2740,7 +2811,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     if (
         repo
         and not draft.get("repo_explicit")
-        and _PURE_QUESTION_RE.search(text)
+        and project_intent.PURE_QUESTION.search(text)
         and not _CODE_TARGET_RE.search(text)
     ):
         return {
@@ -2782,7 +2853,5 @@ def enrich_checked_workflow(
     head = repo_head_of(repo) if repo else ""
     if repo and not head and Path(repo).expanduser().is_dir():
         raise ArenaError("Choose a Git project with a commit for this workflow.")
-    out["revision"] = proposal_revision(req, head)
-    if head:
-        out["repo_head"] = head
+    out.update(proposal_stamp(req, head))
     return out

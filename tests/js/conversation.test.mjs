@@ -4,6 +4,7 @@ import {
   canApprove, limitSummary, proposalHTML, sidebarHTML, startedRun, stateLabel, welcomeHTML,
 } from "../../src/agent_arena/stage/conversation.mjs";
 import { createRun, feedAll, graphOf } from "../../src/agent_arena/stage/graph.mjs";
+import { flowProposal } from "../../src/agent_arena/stage/composer.mjs";
 import {
   askHTML, canAccept, canContinue, resultHTML, timelineHTML, usageLabel,
 } from "../../src/agent_arena/stage/timeline.mjs";
@@ -46,6 +47,15 @@ test("approval is bound to the checked request and blocked by pending work", () 
     const draft = {repo:"project",text,proposal:{...proposal,request:{...request,...wrong}}};
     assert.equal(canApprove({...state,draft}, ""),false);
   }
+});
+
+test("approval names the checked branch even when sidebar metadata is stale", () => {
+  const spec = {repo:"project",task:"Fix app",limits:{calls:3},nodes:[{kind:"build",model:"codex"}]};
+  const proposal = flowProposal({spec,repo_head:"a".repeat(40),repo_branch:"other"}, ["codex"]);
+  const html = proposalHTML({proposal,repo:"project",text:spec.task}, {name:"project",branch:"stale"},
+    {ready:true,input:""});
+  assert.match(html, /project · other · aaaaaaaa/);
+  assert.doesNotMatch(html, /stale/);
 });
 
 test("show commands, access, limits and protection even outside a standard build", () => {
@@ -138,7 +148,33 @@ test("a builder response is not evidence of a change, including in older logs", 
   assert.match(result,/Review · not run/);
   assert.match(result,/saved commit/);
   assert.doesNotMatch(result,/this change can be accepted|Accept changes/);
+  assert.doesNotMatch(result,/preview-local/);
+  run.meta.destination = {ref:"refs/heads/practice",checkout:"9:1"};
+  run.meta.spec = {nodes:[{id:"build",kind:"build"}]};
+  assert.match(resultHTML(run,summary,null,{}),/data-do="preview-local"/);
   assert.match(stateLabel(summary),/Baseline failed/);
+});
+
+test("a diagnostic offers a fresh proposal only for complete, isolated test failures", () => {
+  const base = "a".repeat(40);
+  const spec = {nodes:[{kind:"check",id:"tests",command:"node --test"}]};
+  const results = (ok, overrides = {}) => {
+    const run = fold(start("flow",{base,spec,destination:{checkout:"9:1"}}),
+      event("check",{name:"tests",revision:base,sandboxed:true,status:ok?"PASS":"FAIL",...overrides}),
+      event("run_finished",{state:ok?"passed":"failed",ok,gates:{tests:ok?"pass":"fail"},calls:0,final:"done"}));
+    return resultHTML(run,{resumable:!ok},null,{});
+  };
+  const failed = results(false);
+  assert.match(failed,/Checks failed/);
+  assert.match(failed,/preview-fix/);
+  assert.match(failed,/without using model calls/);
+  assert.doesNotMatch(failed,/remaining agent calls|Accept changes|Cost unknown/);
+  for (const changes of [{revision:"other"},{sandboxed:false},{repair_blocked:"missing dependency"},
+    {environment:"network"},{name:"wrong"}]) assert.doesNotMatch(results(false,changes),/preview-fix/);
+  const passed = results(true);
+  assert.match(passed,/Checks passed/);
+  assert.match(passed,/aaaaaaaa/);
+  assert.doesNotMatch(passed,/preview-fix|View answer|Accept changes|Cost unknown/);
 });
 
 test("changed files are attributed only to the corresponding visit and lane", () => {
