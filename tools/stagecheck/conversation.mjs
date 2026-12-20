@@ -477,6 +477,53 @@ try {
   await shot("folder-question");
   assert.equal(calls(), 8);
   assert.deepEqual(readdirSync(join(folder, plain)), []);
+  // A previously misrouted question can be recovered without resuming its
+  // read-only session or promoting the model's suggested work to instructions.
+  const previous = "previous-ask-example";
+  const log = join(before.root, previous);
+  const goal = "Let’s get a useable version of the demo running.";
+  const advice = "Make an unrelated change first.";
+  const time = new Date().toISOString();
+  mkdirSync(log);
+  const saved = [
+    {kind:"run_started", agent:"run", mode:"ask", question:goal, cwd:join(folder,"project")},
+    {kind:"agent_started", agent:"solo", provider:"claude", model:"fixture", access:"read", task:goal},
+    {kind:"agent_finished", agent:"solo", ok:true, text:advice, session:"old-session"},
+    {kind:"run_finished", agent:"run", ok:true},
+  ].map((event,i) => JSON.stringify({...event, time, seq:i+1}) + "\n").join("");
+  writeFileSync(join(log,"events.jsonl"), saved);
+  await page.goto(url + "#" + previous);
+  await page.send("Page.reload", {ignoreCache:true});
+  await has(".chat-answer",advice);
+  await visible(action("plan-work"));
+  await shot("recover-work");
+  await replace(prompt,"Keep my unsent message");
+  await press("plan-work");
+  assert.equal(await page.eval(item(prompt) + ".value"), "Keep my unsent message");
+  assert.equal(await run(), previous);
+  await replace(prompt,"");
+  await press("plan-work");
+  await visible(action("start"));
+  await has(".chat-prompt",goal);
+  for (const label of ["Implement", "Review", "unittest", "Approve & run"]) {
+    await has(".chat-plan",label);
+  }
+  assert.ok(!(await text(main)).includes(advice));
+  await shot("recovered-proposal");
+  await click(`.chat-groups [data-do=open-run][data-name="${previous}"]`);
+  await visible(action("plan-work"));
+  await submit("Go ahead.");
+  await visible(action("start"));
+  await has(".chat-prompt",goal);
+  assert.ok(!(await text(main)).includes(advice));
+  assert.equal(calls(), 8);
+  await press("new");
+  await click('.chat-project[data-path$="/project"]');
+  await submit("Please get this up and running.");
+  await has(".chat-plan","Approve & run");
+  await visible(action("start"));
+  assert.equal(calls(), 8);
+  assert.equal(readFileSync(join(log,"events.jsonl"),"utf8"),saved);
   // Chromium logs a network error for the expected refusal of the stale POST.
   assert.ok(page.errors().length <= 1 && page.errors().every((e) => /Failed to load resource.*400/.test(e)), q(page.errors()));
   console.log("Chrome passed conversation, approval, repair, steering, pause, resume, review rejection, acceptance, history, Stop, edits, Advanced and stale approval.");

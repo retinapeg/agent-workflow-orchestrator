@@ -134,6 +134,18 @@ test("read-only answers require completed, successful sessions to continue", () 
   assert.equal(canContinue(run), false);
 });
 
+test("a misrouted project request offers a preview without approving or replaying the answer", () => {
+  const run = fold(start("ask",{question:"Get the demo working.", cwd:"/sample"}),
+    event("run_finished",{ok:true}));
+  const result = () => resultHTML(run, null, null, {}, false);
+  assert.doesNotMatch(result(),/plan-work/);
+  run.canPlan = true;
+  assert.match(result(),/data-do="plan-work" data-run="sample"/);
+  assert.doesNotMatch(result(),/data-do="start"|data-do="keep"/);
+  run.end.stopped = true;
+  assert.doesNotMatch(result(),/plan-work/);
+});
+
 test("a passed command cannot hide a subsequently rejected step", () => {
   const candidate = {step:"tests",lane:"b1",visit:1,revision:"candidate"};
   const run = fold(start("flow"),event("step_started",{...candidate,type:"check"}),

@@ -296,6 +296,11 @@ def parse(text: str, models: list[str]) -> Controls:
                 r"(?=\s*[,;.!?]|\s*$|\s+(?:to\s+)?(?:add|change|edit|update|refactor|write|modify)\b)",
                 low,
             )
+            chosen += re.findall(
+                rf"\b(?:use|using|have|ask)\s+(?:only\s+)?({_PROVIDER})(?:\s+only)?"
+                r"\s+(?:to\s+)?(?:get|make)\b",
+                low,
+            )
         if not chosen:
             continue
         requested = _one(set(chosen), role)

@@ -313,6 +313,7 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
   const ok = canAccept(run, change);
   const ref = String(run.meta?.destination?.ref || "").replace(/^refs\/heads\//, "");
   const label = kept ? "Changes accepted" : ok ? "Ready to accept" : state;
+  const planWork = run.mode === "ask" && run.canPlan && end?.ok && !end.stopped;
   const gates = Object.entries(end?.gates || {}).map(([name, status]) =>
     `<span class="chat-gate${status === "pass" ? " is-pass" : status === "fail" ? " is-fail" : ""}">${esc(gateLabel(run, name, status))}</span>`).join("");
   const info = join([rev(end?.revision), usageLabel(run, totals)]);
@@ -332,6 +333,7 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
   return `${answerBlock}<section class="chat-result${ok || kept ? " is-good" : ""}">
     <div class="chat-result-head"><strong>${ok || kept ? ICON.check : ""}${esc(label)}</strong><small>${esc(info)}</small></div>
     ${why && !ok && !kept ? `<p>${esc(why)}</p>` : ""}
+    ${planWork ? "<p>This answer was read-only. A builder can work on your original request and run checks in an isolated checkout.</p>" : ""}
     ${end?.summary ? `<p>${esc(end.summary)}</p>` : ""}
     ${gates ? `<div class="chat-gates">${gates}</div>` : ""}
     ${end?.branch && change?.stat ? `<pre class="chat-stat">${esc(change.stat.trim())}</pre>` : ""}
@@ -343,6 +345,7 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
       "<p>Resume reruns the saved check and may use your remaining agent calls. Completed calls still count.</p>" :
       "<p>Resume from the saved checkpoint. Completed calls count towards your limits. An unfinished step can repeat.</p>" : ""}
     <div class="chat-actions">
+      ${planWork ? `<button class="st-btn is-main" data-do="plan-work" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview engineering plan</button>` : ""}
       ${end?.branch ? `<button class="st-btn" data-do="change">${ICON.code} View changes</button>` : ""}
       ${ok ? `<button class="st-btn is-main" data-do="keep" data-run="${esc(run.name)}" data-revision="${esc(change.revision)}"${busy ? " disabled" : ""}>${busy === "accept" ? "Accepting…" : "Accept changes"}</button>` : ""}
       ${run.mode === "flow" && end?.facts?.length ? '<button class="chat-link" data-do="summary">Summary</button>' : ""}

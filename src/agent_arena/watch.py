@@ -161,6 +161,12 @@ def read_chunk(run_dir: Path, offset: int) -> dict[str, Any]:
             events.append(event)
     return {
         "events": events,
+        "can_plan": bool(
+            not offset
+            and events
+            and intent.recoverable_request(events[0])
+            and intent.repo_head_of(events[0]["cwd"])
+        ),
         "offset": offset + end,
         "more": offset + end < size,
         "stop_requested": stop_requested(run_dir),

@@ -607,24 +607,49 @@ _CODE_TARGET_RE = re.compile(
 # change code should propose a writer. Graph commands and saved roles are handled
 # separately, before this default is consulted.
 _REQUEST_PREFIX = re.compile(
-    r"^(?:(?:please|actually,?|also|only|just|(?:can|could|would|will) you|"
+    r"^(?:(?:please|actually,?|also|only|just|let's|lets|let us|(?:can|could|would|will) you|"
+    r"(?:(?:can|could) we|i (?:want|need) to|i'd like to)(?= get )|"
     r"i(?:'d like| want| need) you to)\s+)+"
 )
 _NO_WRITES = re.compile(
     r"\b(?:read[- ]only(?=$|[.,!?:;]|\s+"
     r"(?:please|instead|review|inspection|analysis|question|audit))"
-    r"|no (?:code |file )?(?:changes|edits|modifications|writes)"
+    r"|(?:^|in |use |stay in )read[- ]only mode"
+    r"|(?:no|without) (?:any )?(?:code |file )?(?:changes|edits|modifications|writes)"
+    r"|(?:^|[.,;!] |but )(?:just|only) (?:explain how|show me how|tell me how)"
     r"|(?:do not|don't|never) (?:change|modify|edit|write|touch|update)"
     r"(?=$|[.,;:!?]| (?:yet|at all)\b)"
     r"|(?:do not|don't) want (?:you )?to (?:modify|change|fix|edit|update|write)"
     r"|(?:do not|don't|never|without)\s+(?:"
     r"mak(?:e|ing)\s+(?:any )?(?:code |file )?(?:changes?|edits?)"
     r"|(?:edit(?:ing)?|chang(?:e|ing)|writ(?:e|ing)|modify(?:ing)?|touch(?:ing)?)"
-    r"\s+(?:to )?(?:(?:any|the|my|this|our) )?(?:files?|code|anything|repo(?:sitory)?|project)))\b"
+    r"\s+(?:to )?(?:(?:any|the|my|this|our) )?(?:source )?"
+    r"(?:files?|code|anything|repo(?:sitory)?|project|disk)))\b"
 )
 _CHANGE = re.compile(
     r"^(?:add|build|change|create|delete|edit|extend|fix|implement|integrate|make|migrate|"
     r"modify|move|patch|refactor|remove|rename|repair|replace|rewrite|support|update|wire)\b"
+)
+# Users often specify the desired state instead of naming an edit. Keep "get"
+# narrow: fetching a list of running services is still a question.
+_PROJECT_TARGET = (
+    r"(?:(?:(?:the|this|that|our|my|a) )?(?:existing |current |local )?"
+    r"(?:app|application|demo|project|repo|codebase|server|service|site|tool|prototype|tests?)"
+    r"|this|that|it)"
+)
+_WORKING_STATE = r"(?:running|working|to (?:run|work|start)|use?able|functional)"
+_PROJECT_OUTCOME = re.compile(
+    r"^(?:get|i (?:need|want|would like)|i'd like) (?:me )?(?:"
+    r"(?:a |the )?(?:use?able|working|functional|runnable) "
+    rf"(?:version|app|demo|build|prototype|project)(?: of {_PROJECT_TARGET})?"
+    rf"(?: {_WORKING_STATE})?|(?:(?:a|the) version of )?{_PROJECT_TARGET} {_WORKING_STATE})"
+    r"(?=$|[.,;:!?]| (?:again|locally|properly|now|here|for|on|in|with|without|by|so|please|"
+    r"end[- ]to[- ]end)\b)"
+)
+_FOLLOW_THROUGH = re.compile(
+    r"(?:(?:please|just) )?(?:go ahead(?: and do it)?|do it|handle it|take care of it)"
+    r"(?: for me)?[.!]?",
+    re.I,
 )
 _QUESTION = re.compile(
     r"^(?:explain|describe|inspect|review|summari[sz]e|audit|suggest|propose|explore|"
@@ -643,10 +668,13 @@ _VAGUE_TARGET = re.compile(
 def _chat_goal(text: str) -> str:
     """Recognise task clauses even when a provider or limit is named first."""
     words = " ".join(text.lower().replace("’", "'").split())
+    # Keep this idiom in one clause. The approved task always retains the original wording.
+    words = re.sub(r"\bup (?:and|&) running\b", "running", words)
     for clause in re.split(r"(?:[;,.!]\s+| (?:then|and) )", words):
         request = _REQUEST_PREFIX.sub("", clause)
         request = re.sub(
-            r"^(?:ask|use|have) (?:only )?(?:claude(?: code)?|codex)(?::\S+)? (?:to )?",
+            r"^(?:ask|use|have) (?:only )?(?:claude(?: code)?|codex)(?::\S+)? "
+            r"(?:only )?(?:to )?",
             "",
             request,
         )
@@ -658,6 +686,7 @@ def _chat_goal(text: str) -> str:
             _QUESTION.match(request)
             and request != "review"
             or (_CHANGE.match(request) and " " in request)
+            or _PROJECT_OUTCOME.match(request)
         ):
             return request
     return ""
@@ -680,7 +709,7 @@ def _chat_action(text: str, repo: str) -> str:
         )
     ):
         return "answer"
-    if _CHANGE.match(request):
+    if _CHANGE.match(request) or _PROJECT_OUTCOME.match(request):
         return "change"
     if re.match(r"^(?:don't|do not|never)\s+(?:modify|change|fix|edit|update|write)\b", request):
         return "answer"
@@ -689,6 +718,25 @@ def _chat_action(text: str, repo: str) -> str:
     ):
         return "change"
     return ""
+
+
+def recoverable_request(start: dict[str, Any]) -> str:
+    """Only the user's own actionable opening message can seed a fresh proposal."""
+    question, cwd = start.get("question"), start.get("cwd")
+    if (
+        start.get("kind") != "run_started"
+        or start.get("agent") != events.RUN
+        or start.get("mode") != "ask"
+        or start.get("continues")
+        or not isinstance(cwd, str)
+        or not cwd
+        or not isinstance(question, str)
+    ):
+        return ""
+    text = question.strip()
+    if not _PROJECT_OUTCOME.match(_chat_goal(text)) or _chat_action(text, cwd) != "change":
+        return ""
+    return text
 
 
 def _chat_answer(text: str, draft: dict[str, Any], models: list[str]) -> dict[str, Any]:
@@ -2237,7 +2285,12 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     models = _available_models(root, raw_models if isinstance(raw_models, list) else None)
     runs = History(root).runs()
     chat = body.get("conversational") is True
+    target_text = _REQUEST_PREFIX.sub("", text.lower().replace("’", "'")) if chat else text
+    vague = _VAGUE_TARGET.fullmatch(target_text)
     evidence = bool(_CONVERSATION_RE.search(text))
+    diagnostic = is_diagnostic_request(text) and not (
+        chat and _PROJECT_OUTCOME.match(_chat_goal(text))
+    )
     create_workflow = bool(_CREATE_RE.search(text)) and not (
         chat and re.search(r"\b(?:github actions|flow chart)\b", text, re.I)
     )
@@ -2252,17 +2305,39 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             # A different draft may be parked behind this run. None of its settings apply.
             path = (target.get("project") or {}).get("path", "")
             draft = {"repo": path, "repo_explicit": bool(path)}
+            follow_through = _FOLLOW_THROUGH.fullmatch(text)
+            if (
+                target["state"] == "done"
+                and target["mode"] == "ask"
+                and (follow_through or _PROJECT_OUTCOME.match(_chat_goal(text)))
+            ):
+                start = next(events.read_events(root / selected_run / EVENTS_FILE), {})
+                original = recoverable_request(start)
+                if original and (original == text or follow_through):
+                    folder = Path(path)
+                    if (
+                        path != start["cwd"]
+                        or not folder.is_dir()
+                        or (
+                            start.get("folder_identity")
+                            and start["folder_identity"] != folder_identity(folder)
+                        )
+                    ):
+                        raise controls.Clarify(
+                            "The original project folder changed. Choose a project for a new task."
+                        )
+                    return _engineering_proposal(root, original, path, models)
             if (
                 target["state"] != "running"
-                and not (evidence or create_workflow or is_diagnostic_request(text))
-                and not _VAGUE_TARGET.fullmatch(text)
+                and not (evidence or create_workflow or diagnostic)
+                and not vague
                 and _chat_action(text, path) == "change"
             ):
                 return _engineering_proposal(root, text, path, models)
         if (
             target
             and target.get("state") != "running"
-            and not (create_workflow or is_diagnostic_request(text))
+            and not (create_workflow or diagnostic)
             and (
                 evidence
                 or target.get("mode") != "ask"
@@ -2327,7 +2402,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         return _answer_from_run(root, target, text)
 
     # 3. Interface / workflow diagnostics (leaves draft untouched, offers disposable smoke test).
-    if is_diagnostic_request(text):
+    if diagnostic:
         return _diagnostics_response(root, text, draft, models)
 
     # 4. Natural-language workflow creation.
@@ -2439,7 +2514,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         return _modify_workflow(lifted, text, models)
 
     # 6. Ambiguous bare pronoun / underspecified target with no context ("Fix it", "Run it").
-    if _VAGUE_TARGET.fullmatch(text):
+    if vague:
         choices = []
         if runs:
             choices.append(

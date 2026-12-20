@@ -141,6 +141,25 @@ def _http_post(url: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         "Can you explain how to add a CLI flag?",
         "Only show me how to update app.py.",
         "I don't want to change app.py.",
+        "How do I get this project up and running?",
+        "Explain how to get a usable version of the demo running.",
+        "Can you tell me how to get the app working?",
+        "Let's discuss how to get the app running.",
+        "Get a list of running services.",
+        "Get the app running in read-only mode.",
+        "Get this working without changing any code.",
+        "Don't get the server running. Only explain the setup.",
+        "Get the app running time from the log.",
+        "I need a working build ID.",
+        "Get a working demo URL from the README.",
+        "I need a usable version of this answer for my notes.",
+        "Get the demo running without edits.",
+        "Get the app running without code changes.",
+        "Get this working without touching source code.",
+        "Do not edit any source files. Get this app working.",
+        "Get the app running, do not write to disk.",
+        "Get the app running, just show me how.",
+        "Get this working, but only explain how for now.",
     ],
 )
 def test_conversational_project_questions_never_propose_a_writer(
@@ -168,8 +187,20 @@ def test_conversational_project_questions_never_propose_a_writer(
         "Remove the redundant menu item.",
         "Fix app.py, but don't change the tests.",
         "Implement a read-only view.",
+        "Implement a read-only mode for the editor.",
         "Create a GitHub Actions workflow for linting.",
         "Create a flow chart in README.md.",
+        "Let’s get a useable version of the app running.",
+        "Let's get this up and running.",
+        "Please get the demo working.",
+        "Could you get this project to run?",
+        "Get the existing app running and verify the app works.",
+        "I need a usable version of this.",
+        "Let us make the demo work.",
+        "Can we get this demo running end-to-end?",
+        "I want this to work properly.",
+        "I'd like to get a version of this up & running.",
+        "Get the app working. Don't just tell me how.",
     ],
 )
 def test_conversational_changes_propose_checked_work_or_ask_for_a_project(
@@ -189,6 +220,79 @@ def test_conversational_changes_propose_checked_work_or_ask_for_a_project(
     assert result["spec"]["limits"]["calls"] and result["spec"]["limits"]["minutes"]
 
 
+@pytest.mark.parametrize("prefix", ["Use Claude Code to", "Ask Claude to", "Have Claude"])
+def test_project_outcome_preserves_provider_limits_and_read_only_folders(
+    tmp_path: Path, sample_repo: Path, prefix: str
+) -> None:
+    request = f"{prefix} get the demo running. No retries. Limit to 4 calls and $1."
+    body = {"conversational": True, "text": request, "models": CHAT_MODELS}
+    decision = intent.resolve(tmp_path, {**body, "draft": {"repo": str(sample_repo)}})
+    assert decision["intent"] == "engineering"
+    spec = decision["spec"]
+    assert spec["task"] == request
+    assert next(n for n in spec["nodes"] if n["kind"] == "build")["model"] == CHAT_MODELS[1]
+    assert any(n["kind"] == "check" and n["command"] for n in spec["nodes"])
+    assert next(n for n in spec["nodes"] if n["kind"] == "review")["model"] == CHAT_MODELS[0]
+    limits = spec["limits"]
+    assert (limits["calls"], limits["retries"], Decimal(limits["usd"])) == (4, 0, 1)
+    folder = tmp_path / "notes"
+    folder.mkdir()
+    result = intent.resolve(tmp_path, {**body, "draft": {"repo": str(folder)}})
+    assert result["intent"] == "clarify" and not result["mutate_draft"]
+    assert "Git project" in result["question"]
+
+
+def test_recover_misrouted_ask_uses_original_goal_without_model_advice(
+    api_server: tuple[str, Path], sample_repo: Path
+) -> None:
+    url, root = api_server
+    original = "Let’s get a usable demo running.\nKeep the example data intact. Limit to 4 calls."
+    for name, question in (("work", original), ("help", "How do I get the demo running?")):
+        with EventLog(root / name / EVENTS_FILE) as log:
+            log.emit(
+                "run",
+                "run_started",
+                mode="ask",
+                question=question,
+                cwd=str(sample_repo),
+                folder_identity=intent.folder_identity(sample_repo),
+            )
+            log.emit("cli", "agent_started", provider="claude", model="fixture", access="read")
+            log.emit("cli", "agent_finished", ok=True, text="Change unrelated files instead.")
+            log.emit("run", "run_finished", ok=True)
+    before = (root / "work" / EVENTS_FILE).read_bytes()
+    assert watch.read_chunk(root / "work", 0)["can_plan"]
+    assert not watch.read_chunk(root / "help", 0)["can_plan"]
+    body = {
+        "conversational": True,
+        "room": {"kind": "run", "name": "work"},
+        "models": CHAT_MODELS,
+        "draft": {"repo": str(root), "checks": ["stale=make stale"]},
+    }
+    for text in (original, "Go ahead.", "Please do it for me.", "Go ahead and do it."):
+        status, plan = _http_post(url + "/api/intent", {**body, "text": text})
+        assert status == 200 and plan["intent"] == "engineering"
+        assert plan["repo"] == str(sample_repo) and plan["spec"]["task"] == original
+        assert plan["spec"]["limits"]["calls"] == 4
+        assert "stale" not in str(plan["spec"]) and "offer_continuation" not in plan
+    for text in ("What does that mean?", "How do I get this working?", "Option 3"):
+        decision = intent.resolve(root, {**body, "text": text})
+        assert decision["intent"] == "conversation" and not decision["mutate_draft"]
+    decision = intent.resolve(
+        root, {**body, "room": {"kind": "run", "name": "help"}, "text": "Go ahead."}
+    )
+    assert not decision["mutate_draft"] and "spec" not in decision
+    sample_repo.rename(sample_repo.with_name("original"))
+    sample_repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(sample_repo)], check=True)
+    for text in (original, "Go ahead."):
+        result = intent.resolve(root, {**body, "text": text})
+        assert result["intent"] == "clarify" and not result["mutate_draft"]
+        assert "original project" in result["question"]
+    assert (root / "work" / EVENTS_FILE).read_bytes() == before
+    assert not (root / launch.INBOX).exists()
+
+
 def test_conversation_respects_intent_boundaries_and_existing_workflows(
     tmp_path: Path, sample_repo: Path
 ) -> None:
@@ -199,6 +303,8 @@ def test_conversation_respects_intent_boundaries_and_existing_workflows(
         return intent.resolve(tmp_path, {**body, "text": text})
 
     assert decide("Fix it.")["intent"] == "clarify"
+    assert decide("Let's fix it.")["intent"] == "clarify"
+    assert decide("Let’s run it.")["intent"] == "clarify"
     assert decide("Test whether the swarm interface works.")["intent"] == "diagnostics"
     assert decide("Why did the last build fail?")["intent"] == "conversation"
     assert decide("What is the capital of Italy?")["detached_repo"] == draft["repo"]
@@ -338,6 +444,7 @@ def test_provider_first_tasks_and_read_only_draft_limits(tmp_path: Path, sample_
     for text in (
         "Use Claude to add a button.",
         "Use Claude only. Add a button.",
+        "Use Claude only to get this app running.",
         "No retries. Update README.md.",
     ):
         assert chat(text)["intent"] == "engineering"

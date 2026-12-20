@@ -9,12 +9,19 @@ import sys
 import tempfile
 from pathlib import Path
 
-from engineering import PRICING, PROVIDERS, REQUEST, TESTS, original_tests, wait_for
+from engineering import PRICING, PROVIDERS, TESTS, original_tests, wait_for
 from workflows import HERE, app_server, environment, git
 
 from agent_arena.events import being_written, read_events
 from agent_arena.runs import request_stop
 from agent_arena.version import implementation_stamp
+
+# Specify the desired outcome without an explicit edit verb.
+REQUEST = (
+    "Let’s get the demo working. Leap years need the century rule in calendar_math.py. "
+    "Use Codex for implementation and Claude for independent review. "
+    "Limit to 5 minutes, 3 calls and $0.30. One repair and zero retries."
+)
 
 # Pause the *fixture* on a repair, so steering and pausing are tested at a
 # reproducible point. The real workflow still has to check and review the result.
@@ -63,6 +70,9 @@ if (home / "negative-review").is_file():
         print(json.dumps({"type":"system","subtype":"init","model":"claude-fixture"}))
         print(json.dumps({"type":"result","result":verdict,"is_error":False,"total_cost_usd":0.10}))
     raise SystemExit
+if Path(sys.argv[0]).name == "codex":
+    assert "Let’s get the demo working." in prompt
+    assert "Respect tasks explicitly reserved for the owner" in prompt
 if "Why the work came back" in prompt and Path(sys.argv[0]).name == "codex":
     (home / "repair").touch()
     end = time.monotonic() + 45

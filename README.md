@@ -51,6 +51,10 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   and limits. Inspect the project, commands and ceiling before **Approve & run**. Supply a
   missing test command or edit a discovered one in the proposal. A dollar limit uses API
   list prices and the last call can exceed it.
+- **Ask for an outcome.** “Get the demo working” proposes engineering work. “How do I
+  get the demo working?” asks for advice. If an earlier request for a working project
+  received a read-only answer, **Preview engineering plan** reopens your original request
+  for approval. The agent’s suggestions stay in the old conversation.
 - **Refine the plan.** Send a follow-up to add requirements. Use **Edit request** to
   replace the request and **Cancel edit** to leave it as it was. Check the full text
   under **Request to approve**. Ask “What are the limits?” for a local answer. If the

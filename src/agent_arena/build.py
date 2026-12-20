@@ -111,6 +111,11 @@ for approval. Report any assumptions in your final message.
 
 Rules:
 - Work only inside this directory.
+- Check relevant project instructions and handoffs. Respect tasks explicitly reserved for \
+the owner. If one part is blocked, finish the independent work within scope.
+- For a working app or demo, exercise the smallest usable path in the sandbox when possible. \
+Report what you actually ran, what worked and what remains blocked. Do not hand routine \
+commands back to the user, invent edits or claim a service is running without checking it.
 - Do not commit, push, or change Git configuration. Your changes are committed for you.
 - The required checks run after you stop. Passing tests alone cannot establish correctness.
 - Do not make a check pass by weakening it: do not delete, skip or loosen tests, and do not \

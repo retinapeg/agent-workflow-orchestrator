@@ -1,6 +1,6 @@
 # Agent Workflow Orchestrator handoff
 
-## Start here · 17 December 2026
+## Start here · 20 December 2026
 
 **Canonical checkout.** Use `~/Projects/agent-workflow-orchestrator` and its own `.venv`.
 Open **Agent Workflow Orchestrator** from the Dock or Spotlight. The native window owns its
@@ -46,8 +46,17 @@ on the left. Advanced shares its prompt, proposal, execution and approval checks
 and unsent text are temporary. Discarding a draft requires confirmation. Completed work
 and continued questions use existing logs. The timeline links a local explanation to the
 specific failed attempt and shows the final verified test count when available.
+
+**Working project requests.** “Get the demo working” now opens an engineering proposal
+locally. “How do I get the demo working?” stays read-only. For a matching earlier
+read-only answer, **Preview engineering plan** or “Go ahead” recovers the original
+user request into a new draft. Stage checks the recorded folder identity when present.
+Agent suggestions do not become task instructions. Execution still requires approval.
+Builders should exercise the usable path, respect owner-reserved work and report blockers.
+
 Run `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/conversation.py` to reproduce
-the headless Chrome journey with local stand-ins. The browser exercised a failed test,
+the headless Chrome journey with local stand-ins. The browser exercised both recovery
+paths without dispatch and took a fresh demo request through a failed test,
 steering, Pause, Resume, independent review and acceptance. The destination matched the
 reviewed commit and passed four tests. A separate change passed the same tests but
 failed review. Stage showed the blocking finding and withheld acceptance. An offscreen

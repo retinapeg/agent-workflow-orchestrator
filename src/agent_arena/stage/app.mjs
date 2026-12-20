@@ -641,6 +641,7 @@ async function pollEvents(first = false) {
       const changed = S.stopAsked !== data.stop_requested || S.pauseAsked !== Boolean(data.pause_requested);
       const opening = !run.meta;
       feedAll(run, data.events);
+      if (opening) run.canPlan = Boolean(data.can_plan);
       run.hasAnswer = data.has_answer;
       if (opening && run.meta?.continues) loadEarlier(run).catch(() => {
         if (S.run === run) hint("An earlier turn could not be opened.", true);
@@ -2870,7 +2871,8 @@ async function submit(override = "", rediscover = false) {
 
     if (S.room.kind !== "draft" || !S.draft) {
       openDraft({ repo: "" });
-      S.draft.turns.push({ text });
+      // A short go-ahead can recover an earlier request. Show what will actually run.
+      S.draft.turns.push({ text: decision.intent === "engineering" ? decision.spec.task : text });
     }
     const draft = S.draft;
     if (!rediscover) draft.editing = false;
@@ -2897,7 +2899,7 @@ async function submit(override = "", rediscover = false) {
       return;
     }
     if (decision.intent === "engineering") {
-      draft.text = text;
+      draft.text = decision.spec.task || text;
       draft.repo = decision.repo || "";
       draft.repoExplicit = Boolean(decision.repo);
       draft.automatic = "engineering";
@@ -3190,6 +3192,13 @@ root.addEventListener("click", (event) => {
       if (text) submit(text, true);
     } else setProject(button.dataset.path, true);
     return;
+  }
+  if (action === "plan-work") {
+    const run = S.run;
+    if (S.room.kind !== "run" || button.dataset.run !== run?.name || !run.canPlan ||
+        !run.end?.ok || run.end.stopped || isLive() || S.resolving || S.busy) return;
+    if ($("input").value.trim()) return hint("Send or clear your follow-up before opening the original request.");
+    return submit(run.meta.question.trim());
   }
   if (action === "new-here") {
     const text = $("input").value;
