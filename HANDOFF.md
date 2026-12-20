@@ -54,6 +54,19 @@ user request into a new draft. Stage checks the recorded folder identity when pr
 Agent suggestions do not become task instructions. Execution still requires approval.
 Builders should exercise the usable path, respect owner-reserved work and report blockers.
 
+**Branch requests and unchanged results.** In conversation, recognisable branch and pull
+request merge instructions stop before a model call. Stage names the selected checkout and
+any different local or cached main commits. It never fetches to answer this question.
+For a separate working-app request followed only by merge instructions, **Preview local
+work only** offers the original local wording for approval. Other constraints keep the
+message intact for revision. This is a routing aid. Stage has no pull request merge action.
+
+The timeline now reads recorded file paths for each builder attempt. An unchanged commit
+with the same required failures stays failed. The result and local follow-ups explain the
+original branch, the failure count and what Resume would retest. A different failure on
+the same commit also stops automatic repair. Preserve the checkpoint and run a new task
+in the intended checkout if the branch or starting commit needs to change.
+
 Run `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/conversation.py` to reproduce
 the headless Chrome journey with local stand-ins. The browser exercised both recovery
 paths without dispatch and took a fresh demo request through a failed test,

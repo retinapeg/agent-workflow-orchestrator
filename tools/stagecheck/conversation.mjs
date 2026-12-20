@@ -524,6 +524,64 @@ try {
   await visible(action("start"));
   assert.equal(calls(), 8);
   assert.equal(readFileSync(join(log,"events.jsonl"),"utf8"),saved);
+  // A mixed repository administration request must stop before dispatch.
+  await press("new");
+  await click('.chat-project[data-path$="/project"]');
+  await submit("Get the demo working and merge all branches into main. Review and merge open PRs.");
+  await has(".st-icard","Stage cannot merge");
+  assert.equal(await shown(action("start")),false);
+  await has(".st-icard","Preview local work only");
+  await shot("branch-request");
+  await replace(prompt,"An unsent detail");
+  await press("clarify-choice");
+  assert.equal(await page.eval(item(prompt) + ".value"),"An unsent detail");
+  assert.equal(await shown(action("start")),false);
+  await replace(prompt,"");
+  await press("clarify-choice");
+  await visible(action("start"));
+  await has(".chat-plan","Approve & run");
+  const localPlan = await page.eval(item(".chat-plan .chat-request pre") + "?.textContent");
+  assert.equal(localPlan,"Get the demo working");
+  assert.equal(calls(),8);
+  await shot("local-only");
+  // Replay an older no-op builder with more failures than fit in the example list.
+  const unchanged = "unchanged-example";
+  const replay = join(before.root,unchanged);
+  const project = join(folder,"project");
+  const base = execFileSync("git",["-C",project,"rev-parse","HEAD"],{encoding:"utf8"}).trim();
+  const build = {step:"build",type:"build",lane:"b1",visit:1};
+  const failures = Object.fromEntries(Array.from({length:23},(_,i)=>["test_"+i,"assert"]));
+  const detail = "23 failed, 211 passed";
+  const command = "python -m pytest";
+  const record = [
+    {kind:"run_started",mode:"flow",task:"Start the demo",repo:project,base,destination:{ref:"refs/heads/example"}},
+    {kind:"note",what:"baseline",name:"tests",command,status:"FAIL",revision:base,failures,message:"Before building · "+detail},
+    {kind:"step_started",...build},
+    {kind:"agent_started",...build,agent:"worker",provider:"codex",model:"fixture"},
+    {kind:"agent_finished",agent:"worker",ok:true,text:"The demo passed elsewhere."},
+    {kind:"note",...build,what:"scope",before:base,revision:base,paths:[],message:"Changed in "+base.slice(0,8)+" · []"},
+    {kind:"step_finished",...build,outcome:"pass",detail:"0 file(s) changed"},
+    {kind:"check",name:"b1.tests",step:"tests",lane:"b1",status:"FAIL",command,revision:base,detail,
+      baseline:{revision:base,status:"FAIL",detail},existing:Object.keys(failures).slice(0,20),
+      repair_blocked:"the same tests already fail on the original revision"},
+    {kind:"run_finished",ok:false,state:"failed",gates:{tests:"fail",review:"not run"},reason:detail,resumable:true,calls:1,cost_usd:null},
+  ].map((event,i) => JSON.stringify({agent:"run",...event, time, seq:i+1}) + "\n").join("");
+  mkdirSync(replay);
+  writeFileSync(join(replay,"events.jsonl"),record);
+  await resize(860,851);
+  await page.goto(url + "#" + unchanged);
+  await page.send("Page.reload",{ignoreCache:true});
+  await has(".chat-result","23 tests already failed on example");
+  await has(".chat-result","Review · not run");
+  await has(".chat-result","saved commit");
+  assert.doesNotMatch(await text(main),/Changed in|Updated the code|Changes accepted|Accept changes/);
+  assert.ok(!(await shown(action("keep"))));
+  await shot("unchanged");
+  await submit("What changed?");
+  await has(".st-icard .st-icard-b","No files changed");
+  await has(".st-icard .st-icard-b","Review did not run");
+  assert.equal(readFileSync(join(replay,"events.jsonl"),"utf8"),record);
+  assert.equal(calls(),8);
   // Chromium logs a network error for the expected refusal of the stale POST.
   assert.ok(page.errors().length <= 1 && page.errors().every((e) => /Failed to load resource.*400/.test(e)), q(page.errors()));
   console.log("Chrome passed conversation, approval, repair, steering, pause, resume, review rejection, acceptance, history, Stop, edits, Advanced and stale approval.");

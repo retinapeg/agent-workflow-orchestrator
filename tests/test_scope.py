@@ -12,6 +12,7 @@ import pytest
 
 from agent_arena import build, cli, delivery
 from agent_arena.errors import ArenaError
+from agent_arena.history import History
 
 from .test_build import install_scope_reviewer
 from .test_flow import (  # noqa: F401
@@ -53,6 +54,33 @@ def spec(repo: Path) -> dict[str, Any]:
     spec["task"] = "Batch large imports."
     spec["nodes"][2]["command"] = f"{PY} -m pytest -q"
     return spec
+
+
+@MAC
+def test_builder_reporting_success_without_edits_keeps_the_original_failed_gate(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+    spec: dict[str, Any],
+) -> None:
+    install_codex(tmp_path, monkeypatch, 'reply = "It worked on another branch."')
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 1 and not result["ok"] and result["calls"] == 2  # scripted plan and builder
+    assert result["gates"] == {"tests": "fail", "review": "not run"}
+    rows = events(result)
+    (scope,) = [e for e in rows if e.get("what") == "scope"]
+    (check,) = [e for e in rows if e["kind"] == "check"]
+    base = sh(repo, "rev-parse", "HEAD").strip()
+    assert scope["before"] == scope["revision"] == check["revision"] == base
+    assert scope["paths"] == [] and scope["message"] == "No files changed"
+    assert check["existing"] == [PIN] and check["repair_blocked"]
+    folder = Path(result["run_dir"])
+    saved = History(folder.parent).get(folder.name)
+    assert saved and saved["resumable"] and not saved["revision"]
+    assert "1 test already failed" in saved["baseline_failure"]
+    with pytest.raises(ArenaError):
+        delivery.recorded(folder)
 
 
 @MAC

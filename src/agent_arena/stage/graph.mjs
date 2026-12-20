@@ -176,7 +176,9 @@ export function feed(run, event) {
       });
     } else if (kind === "note" || kind === "error") {
       if (Array.isArray(event.shared)) run.shared = event.shared; // who has which part, and who waits for whom
-      run.notes.push({ ...event, message: String(event.message || event.error || "") });
+      // Older workers rendered an empty path list as a change. Trust the recorded paths.
+      const empty = event.what === "scope" && Array.isArray(event.paths) && !event.paths.length;
+      run.notes.push({ ...event, message: empty ? "No files changed" : String(event.message || event.error || "") });
     }
     return run;
   }

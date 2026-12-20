@@ -111,6 +111,8 @@ for approval. Report any assumptions in your final message.
 
 Rules:
 - Work only inside this directory.
+- Report results for this checkout. Clearly separate any evidence from another revision. \
+A temporary smoke test does not leave an app running.
 - Check relevant project instructions and handoffs. Respect tasks explicitly reserved for \
 the owner. If one part is blocked, finish the independent work within scope.
 - For a working app or demo, exercise the smallest usable path in the sandbox when possible. \
@@ -399,7 +401,7 @@ def check_scope(
             revision=tip,
             paths=paths,
             outside=extra,
-            message=f"Changed in {tip[:8]} · {json.dumps(paths)}",
+            message=f"Changed in {tip[:8]} · {json.dumps(paths)}" if paths else "No files changed",
         )
     if extra:
         raise ArenaError(
@@ -769,7 +771,10 @@ def baseline_prompt(records: dict[str, Any]) -> str:
     for name, item in records.items():
         text = f"- {name} at {item['revision'][:8]}: {item['status']}"
         if item["status"] != "PASS":
-            text += " " + json.dumps(sorted(item["failures"] or {})[:20] or [item["detail"]])
+            text += f" {item['detail']}"
+            if failures := item["failures"]:
+                sample = sorted(failures)[:20]
+                text += f" ({len(sample)} of {len(failures)}): {json.dumps(sample)}"
         lines.append(text)
     return "\n".join(lines)[:MAX_FEEDBACK_CHARS] + "\n"
 
@@ -841,6 +846,18 @@ def run_build_checks(
                 and not info.get("changed")
             ):
                 info.setdefault("repair_blocked", "no new regression could be isolated")
+        if (
+            base
+            and revision == base
+            and current.status == "FAIL"
+            and (
+                info.get("baseline", {}).get("status") == "PASS"
+                or info.get("new")
+                or info.get("changed")
+            )
+        ):
+            # Inconsistent evidence on identical source cannot establish a code regression.
+            info.setdefault("repair_blocked", "test results differed on the same commit")
         if current.connections is not None:
             info["test_loopback"] = current.connections
         if current.passed:

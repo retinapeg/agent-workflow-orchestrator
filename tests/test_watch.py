@@ -419,6 +419,9 @@ def test_diff_can_show_one_attempt_of_its_own_run_and_says_when_a_result_is_kept
     git(repo, "checkout", "-q", "main")
     _record_build(root, name, repo, base, label="b1")
 
+    git(repo, "branch", f"team/{name}-b3", base)
+    status, empty = call(f"{server}/api/diff?run={name}&branch=team/{name}-b3")
+    assert status == 200 and not empty["stat"] and not empty["kept"] and not empty["accept"]
     status, body = call(f"{server}/api/diff?run={name}")
     assert status == 200 and "+first" in body["diff"] and body["kept"] is False
     revision = body["revision"]

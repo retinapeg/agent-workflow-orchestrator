@@ -8,7 +8,7 @@ import { ICON, esc } from "./view.mjs";
 
 const roles = {
   plan: ["Planning the work", "Planned the work"],
-  build: ["Editing the code", "Updated the code"],
+  build: ["Working on the project", "Builder finished"],
   check: ["Running tests", "Ran tests"],
   review: ["Reviewing the change", "Reviewed the change"],
   verify: ["Verifying the answer", "Verified the answer"],
@@ -27,9 +27,14 @@ const elapsed = (value) => Number(value) < 1 ? "<1 s" : seconds(value);
 const stepName = (name) => String(name || "").replace(/^b\d+\./, "").replace(/[_-]+/g, " ")
   .replace(/^./, (s) => s.toUpperCase());
 
-export function canAccept(run, change) {
+export function currentChange(run, change) {
   return Boolean(run.end?.ok && !run.end.stopped && run.end.revision &&
-    run.end.revision === change?.revision && change?.accept && !change.kept && !change.error);
+    run.end.revision === change?.revision && !change.error && change.stat !== "" &&
+    change.revision !== run.meta?.base && change.revision !== change.base);
+}
+
+export function canAccept(run, change) {
+  return currentChange(run, change) && Boolean(change.accept && !change.kept);
 }
 
 export function usageLabel(run, totals = {}, live = false) {
@@ -138,7 +143,10 @@ function checkEntry(check) {
   const lane = (check.lane || check.name.split(".")[0]).match(/^b(\d+)$/);
   const stage = lane && lane[1] !== "1" ? `Take ${lane[1]}` : "";
   const label = join([stage, stepName(check.step || check.name), result]);
-  const line = join([check.command, rev(check.revision), check.comparison]);
+  const same = check.revision && check.revision === check.baseline?.revision;
+  const comparison = same ? check.comparison?.replace(/^Against [a-f0-9]+ · /i, "")
+    .replace(/failed on both revisions$/, "failed again") : check.comparison;
+  const line = join([check.command, rev(check.revision), same && "Same commit as baseline", comparison]);
   const issue = !pass && check.feedback?.split("\n").find((s) =>
     /^\s*(?:[\w.]+(?:Error|Exception):|E\s+(?:assert|[\w.]+Error)|FAILED\s+\S+::)/.test(s));
   const reason = check.repairBlocked ? `Automatic repair stopped because ${check.repairBlocked}.` : issue;
@@ -157,19 +165,24 @@ function checkEntry(check) {
   return entry(pass ? "pass" : "fail", label, line, (reason ? `<p class="chat-reply">${esc(brief(reason))}</p>` : "") + more, check.seq);
 }
 
-function stepEntry(step, agents, live, end) {
+function stepEntry(step, agents, live, end, scope) {
   const finished = Boolean(step.finished);
   const failed = step.outcome === "fail" || step.outcome === "error";
   const active = !finished && live;
   const stopped = step.outcome === "stopped" || !finished && !live;
-  const status = active ? "running" : stopped ? "stopped" : failed ? "fail" : step.outcome === "pass" ? "pass" : "note";
+  const empty = step.type === "build" && (scope ? !scope.paths.length : step.detail === "0 file(s) changed");
+  const status = active ? "running" : stopped ? "stopped" : failed ? "fail" : step.outcome === "pass" && !empty ? "pass" : "note";
   const gate = ["review", "verify"].includes(step.type);
   const agent = agents.at(-1);
   const who = nameOf((agent && modelOf(agent)) || step.model);
   const lane = /^b\d+$/.test(step.lane) && step.lane !== "b1" ? `Take ${step.lane.slice(1)}` : "";
   const kind = roles[step.type] || [step.step, step.step];
   let action = kind[active ? 0 : 1];
-  if (step.type === "build" && step.visit > 1) action = active ? "Repairing the change" : "Revised the change";
+  if (step.type === "build") {
+    if (active && step.visit > 1) action = "Repairing the change";
+    if (finished && empty) action = step.visit > 1 ? "No further changes" : "No files changed";
+    if (finished && scope?.paths.length) action = step.visit > 1 ? "Revised the change" : "Updated the code";
+  }
   if (gate && status === "pass") action = step.type === "review" ? "Approved the change" : "Verification passed";
   if (failed) action = gate && step.outcome === "fail" ? "Requested changes" : `${step.step} failed`;
   if (stopped) action = `${step.step} interrupted`;
@@ -194,7 +207,7 @@ function stepEntry(step, agents, live, end) {
       join([nameOf(modelOf(a)), a.id, a.error || (a.finished ? "Finished" : nowLines(a).at(-1) || "Working")])).join("\n"));
   } else if (agent) {
     more += agentDetails(agent, !gate);
-    if (step.type === "build" && !failed && agent.ok && agent.text) {
+    if (step.type === "build" && !failed && !empty && agent.ok && agent.text) {
       more = `<p class="chat-reply">${esc(brief(agent.text))}${agent.text.length > 240 ? "…" : ""}</p>` +
         agentDetails(agent, agent.text.length > 240);
     }
@@ -227,6 +240,7 @@ function directEntry(agent, live, run) {
 
 export function timelineHTML(run, said, live) {
   const items = [];
+  const reported = new Set();
   const add = (item, html) => items.push({ time: item.time || item.started, seq: item.seq ?? 0, html });
   for (const event of run.boundaries) {
     if (event.kind === "run_resumed") add(event, entry("resumed", "Resumed from checkpoint", limitSummary(event.limits)));
@@ -251,14 +265,17 @@ export function timelineHTML(run, said, live) {
             step.outcome === "error" && c.status === "FAIL" && c.repairBlocked && c.detail === step.detail))) continue;
       const assigned = agents.filter(belongs);
       const latest = latestReview.get([step.lane,step.step].join(".")) === step;
-      add(step, stepEntry(step, assigned, live, latest ? run.end : null));
+      const scope = step.type === "build" && run.notes.findLast((n) =>
+        n.what === "scope" && Array.isArray(n.paths) && belongs(n));
+      if (scope && !scope.paths.length && step.outcome === "pass") reported.add(scope);
+      add(step, stepEntry(step, assigned, live, latest ? run.end : null, scope));
     }
   } else if (run.mode !== "ask") {
     for (const agent of agents) add(agent, directEntry(agent, live, run));
   }
   for (const check of run.checks) add(check, checkEntry(check));
   for (const note of run.notes) {
-    if (note.message) add(note, entry(note.kind === "error" ? "fail" : "note", note.message));
+    if (note.message && !reported.has(note)) add(note, entry(note.kind === "error" ? "fail" : "note", note.message));
   }
   for (const note of said.filter((n) => n.kind === "note")) {
     const receipts = [...run.receipts].filter(([key]) => key.startsWith(note.id + "|")).map(([,value]) => value);
@@ -308,11 +325,12 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
     : end?.ok && checkFailure ? "Checks failed"
     : end?.ok ? run.mode === "ask" ? "Answered" : summary?.outcome === "unverified" ? "Finished without verification" : "Finished"
     : end ? "Failed" : stateLabel(summary);
-  const current = end?.revision && change?.revision === end.revision;
+  const current = currentChange(run, change);
   const kept = current && change.kept;
   const ok = canAccept(run, change);
   const ref = String(run.meta?.destination?.ref || "").replace(/^refs\/heads\//, "");
-  const label = kept ? "Changes accepted" : ok ? "Ready to accept" : state;
+  const baseline = end?.state === "failed" && !end.ok && summary?.baseline_failure;
+  const label = baseline ? "Blocked by existing failures" : kept ? "Changes accepted" : ok ? "Ready to accept" : state;
   const planWork = run.mode === "ask" && run.canPlan && end?.ok && !end.stopped;
   const gates = Object.entries(end?.gates || {}).map(([name, status]) =>
     `<span class="chat-gate${status === "pass" ? " is-pass" : status === "fail" ? " is-fail" : ""}">${esc(gateLabel(run, name, status))}</span>`).join("");
@@ -325,9 +343,9 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
     step.detail && reason?.includes(step.detail));
   const blocked = end?.state === "failed" && run.checks?.findLast((c) =>
     c.repairBlocked && c.status === "FAIL" && reason?.includes(c.repairBlocked));
-  const why = blocked ? `${stepName(blocked.step || blocked.name)} must pass before this change can be accepted.` :
+  const why = baseline || (blocked ? `${stepName(blocked.step || blocked.name)} must pass before this change can be accepted.` :
     run.mode === "ask" && end?.ok ? "" :
-    rejection ? `The reviewer requested changes. ${rejection.detail}` : reason;
+    rejection ? `The reviewer requested changes. ${rejection.detail}` : reason);
   const target = run.meta.repo?.split("/").at(-1);
   const location = join([target, ref]);
   return `${answerBlock}<section class="chat-result${ok || kept ? " is-good" : ""}">
@@ -341,7 +359,8 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
     ${ok ? `<p>Apply this commit locally to <b>${esc(location)}</b>. Nothing will be pushed.</p>` :
       kept ? `<p>The current checkout contains this commit.</p>` :
       end?.branch && change && !change.error ? '<p>Available for inspection. Acceptance requires passing tests, independent scope review and a clean, unchanged destination.</p>' : ""}
-    ${summary?.resumable ? blocked ?
+    ${summary?.resumable ? baseline ?
+      "<p>Resume rechecks the saved commit and may use more calls. To test another branch, start a new task in that checkout.</p>" : blocked ?
       "<p>Resume reruns the saved check and may use your remaining agent calls. Completed calls still count.</p>" :
       "<p>Resume from the saved checkpoint. Completed calls count towards your limits. An unfinished step can repeat.</p>" : ""}
     <div class="chat-actions">

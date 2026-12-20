@@ -5,7 +5,7 @@
 
 import { contextUsage, createRun, draftRun, feedAll, flatNodes, graphOf, transcript } from "./graph.mjs";
 import { canApprove, limitSummary, projectName, promptHTML, proposalHTML, sidebarHTML, stageLabel, stageMark, startedRun, stateLabel, welcomeHTML } from "./conversation.mjs";
-import { askHTML, canAccept, canContinue, resultHTML, timelineHTML, usageLabel } from "./timeline.mjs";
+import { askHTML, canAccept, canContinue, currentChange, resultHTML, timelineHTML, usageLabel } from "./timeline.mjs";
 import { queueSheetHTML, summarizeQueue, terminalDiffHTML, usageSheetHTML } from "./panels.mjs";
 import { mountEvals } from "./evals.mjs";
 import { EFFORTS, effortName, money, person, plural, seconds } from "./people.mjs";
@@ -1315,8 +1315,7 @@ function paint(options = {}) {
     graph = graphOf(S.run, live, S.said);
     const change = S.changes.get(room.name);
     const takes = graph.columns.flat().filter((node) => node.kind === "group" && node.type === "take").length;
-    const current = change?.revision && change.revision === S.run.end?.revision;
-    context = { draft: false, live, takes, folded: S.folded, density: S.density, kept: Boolean(current && change.kept), canAccept: Boolean(current && change.accept), run: room.name, revision: change?.revision, stat: change ? statLine(change.stat) : "" };
+    context = { draft: false, live, takes, folded: S.folded, density: S.density, kept: currentChange(S.run, change) && change.kept, canAccept: canAccept(S.run, change), run: room.name, revision: change?.revision, stat: change ? statLine(change.stat) : "" };
   }
   S.graph = graph;
   // What frames the stage is settled first, so the picture is fitted to the room it really has.
@@ -2256,7 +2255,7 @@ async function showChange(takeId) {
     return;
   }
   const chosen = group ? group.chosen : true;
-  const current = chosen && S.run.end?.ok && data.revision && data.revision === S.run.end.revision;
+  const current = chosen && currentChange(S.run, data);
   const keepButton = current && (data.kept || data.accept) ? (data.kept ? `<span class="st-btn is-done">${ICON.check} Accepted</span>` : `<button class="st-btn is-main" data-do="keep" data-run="${esc(name)}" data-revision="${esc(data.revision)}">Accept changes</button>`) : "";
   sheet(title, `${statLine(data.stat) || "no changes"}${data.truncated ? " · only the first part is shown" : ""}`, diffHTML(data.diff) + terminalDiffHTML(data), { actions: keepButton });
 }
@@ -2316,6 +2315,7 @@ async function showAnswer(node) {
 
 // Said plainly in the app itself: what has been asked for and is not here yet.
 const NOT_ON_STAGE = [
+  ["Merging repository branches and pull requests", "Stage works in isolation on the selected commit. Acceptance applies a verified change locally. It does not publish changes or merge GitHub pull requests."],
   ["Starting live evaluations", "Evals runs offline comparisons. A live trial requires a separate, one-use approval from team eval. Gemini is a future adapter."],
   ["Saving unsent drafts across restarts", "Drafts stay in this window. Reloading or closing it clears unsent messages. Started runs remain in your history."],
   ["Freezing an active call", "Pause waits for active workflow steps, including their nested work, to finish. Stop cancels active work. Resuming a stopped step can repeat it. Direct runs and older workers have no checkpoint pause."],
@@ -3295,6 +3295,13 @@ root.addEventListener("click", (event) => {
   else if (action === "clarify-choice") {
     const choice = S.intentCard?.choices?.[Number(button.dataset.index)];
     const pendingText = S.intentCard?.pendingText || "";
+    if (choice?.act === "preview-local") {
+      if (S.room.kind !== "draft" || S.draft?.repo !== choice.path || S.draft.text ||
+          S.draft.flow || S.resolving || S.busy || S.advanced) return;
+      if ($("input").value.trim()) return hint("Send or clear your draft before opening this preview.");
+      S.intentCard = null;
+      return submit(choice.text);
+    }
     S.intentCard = null;
     if (!choice) draw();
     else if (choice.act === "inspect-last" && choice.run) openRun(choice.run);

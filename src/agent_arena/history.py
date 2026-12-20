@@ -93,6 +93,11 @@ class Summary:
         self.continues: str | None = None
         self.branch = ""
         self.base = ""
+        self._source = ""
+        self._baseline_counts: dict[tuple[str, str], int] = {}
+        self._scope_lanes: set[str] = set()
+        self._changed = False
+        self._repeated: tuple[str, int] | None = None
         self.checks: dict[str, str] = {}
         self.preview = ""
         self.calls = 0
@@ -124,10 +129,39 @@ class Summary:
                 self._started(event)
             elif kind == "run_resumed":  # carried on by a new process: it has not ended after all
                 self.ended = None
+                self._repeated = None
                 pid = event.get("pid")
                 self.pid = pid if isinstance(pid, int) and not isinstance(pid, bool) else None
+            elif kind == "note" and event.get("what") == "baseline":
+                failures = event.get("failures")
+                if event.get("revision") == self.base and isinstance(failures, dict):
+                    # The later comparison contains at most 20 example names.
+                    key = str(event.get("name")), str(event.get("command"))
+                    self._baseline_counts[key] = len(failures)
+            elif kind == "note" and event.get("what") == "scope":
+                self._scope_lanes.add(str(event.get("lane") or ""))
+                self._changed |= (
+                    event.get("paths") != []
+                    or event.get("before") != self.base
+                    or event.get("revision") != self.base
+                )
             elif kind == "check":
                 self.checks[str(event.get("name"))] = str(event.get("status"))
+                self._repeated = None
+                baseline = event.get("baseline")
+                if (
+                    self.base
+                    and self._scope_lanes == {str(event.get("lane") or "")}
+                    and isinstance(baseline, dict)
+                    and self.base == event.get("revision") == baseline.get("revision")
+                    and event.get("status") == baseline.get("status") == "FAIL"
+                    and event.get("existing")
+                    and event.get("repair_blocked")
+                    and not any(event.get(k) for k in ("new", "changed", "cleared", "environment"))
+                ):
+                    key = str(event.get("step") or event.get("name")), str(event.get("command"))
+                    count = self._baseline_counts.get(key, 0)
+                    self._repeated = str(event.get("detail") or ""), count
             elif kind == "run_finished":
                 self.ended = event
             return
@@ -158,6 +192,9 @@ class Summary:
             self.project = {"name": str(event.get("name") or Path(repo).name), "path": repo}
         self.branch = str(event.get("branch") or "")
         self.base = str(event.get("base") or "")
+        destination = event.get("destination")
+        if isinstance(destination, dict):
+            self._source = str(destination.get("ref") or "").removeprefix("refs/heads/")
         for planned in event.get("tree") or []:  # a swarm names its whole shape up front
             if isinstance(planned, dict) and planned.get("id"):
                 self._agent(str(planned["id"])).role = str(planned.get("role") or "")
@@ -268,8 +305,30 @@ class Summary:
             }
             for (provider, model), row in self._usage.items()
         ]
+        explanation = ""
+        if (
+            not self._changed
+            and self._repeated
+            and state == "failed"
+            and ended
+            and ended.get("state") == "failed"
+            and len(ended.get("lanes") or []) <= 1
+            and len(self._scope_lanes) == 1
+            and not ended.get("revision")
+        ):
+            detail, count = self._repeated
+            if detail and detail in str(ended.get("reason") or ""):
+                target = f"{self._source} ({self.base[:8]})" if self._source else self.base[:8]
+                tests = (
+                    ("1 test" if count == 1 else f"{count} tests") if count else "Required tests"
+                )
+                explanation = (
+                    f"No files changed. {tests} already failed on {target}. "
+                    "The same tests failed again on that commit."
+                )
         return {
             "name": self.name,
+            **({"baseline_failure": explanation} if explanation else {}),
             "mode": self.mode,
             "title": self.title,
             "state": state,

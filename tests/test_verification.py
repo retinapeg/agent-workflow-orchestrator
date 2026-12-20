@@ -2,15 +2,43 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
-from agent_arena.verification import Observation, compare, environment_issue
+from agent_arena import build
+from agent_arena.verification import Observation, compare, environment_issue, snapshot
 
 
 def failed(*names: str, error: str = "AssertionError", truncated: bool = False) -> Observation:
     ids = "\n".join(f"FAILED tests/test_app.py::test_{name} - {error}" for name in names)
     summary = f"{len(names)} failed, 11 passed, 1 skipped in 1.21s"
     return Observation("FAIL", summary, f"{ids}\n{summary}", truncated=truncated)
+
+
+@pytest.mark.parametrize(
+    "original", [Observation("PASS", "passed", ""), failed("b"), failed("a", error="other")]
+)
+def test_conflicting_results_on_the_same_commit_block_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, original: Observation
+) -> None:
+    base = "a" * 40
+    baseline = dict(snapshot("pytest", original), command="pytest", revision=base)
+    job = build.BuildJob(
+        tmp_path,
+        "Fix app",
+        ("codex", "fixture"),
+        (build.CheckSpec("tests", ("pytest",)),),
+        baseline={"tests": baseline},
+    )
+    monkeypatch.setattr(build, "_observe", lambda *args: failed("a"))
+    for revision in (base, "b" * 40):
+        ((result, _),) = build.run_build_checks(
+            job, tmp_path, None, build.ProcessRunner(), 1, revision=revision, base=base
+        )
+        assert result.status == "FAIL" and result.blocked == (revision == base)
+        if revision == base:
+            assert "same commit" in result.evidence["repair_blocked"]
 
 
 def test_compare_named_failures_instead_of_totals() -> None:

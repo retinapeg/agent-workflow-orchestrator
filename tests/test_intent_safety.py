@@ -902,6 +902,166 @@ def test_usage_after_lost_dispatch_and_resume_is_not_the_old_charge(tmp_path: Pa
     assert sum(row["calls"] for row in run["usage"]) == 1  # missing usage is never invented
 
 
+def test_merge_request_stops_before_a_builder_on_the_wrong_checkout(
+    tmp_path: Path, sample_repo: Path
+) -> None:
+    root = tmp_path / "runs"
+    initial = git(sample_repo, "rev-parse", "HEAD")
+    git(sample_repo, "update-ref", "refs/remotes/origin/main", initial)
+    git(sample_repo, "checkout", "-qb", "practice")
+    git(sample_repo, "commit", "--allow-empty", "-qm", "Exercise")
+    current = git(sample_repo, "rev-parse", "HEAD")
+    body = {"conversational": True, "models": CHAT_MODELS, "draft": {"repo": str(sample_repo)}}
+    with EventLog(root / "previous" / EVENTS_FILE) as log:
+        log.emit("run", "run_started", mode="flow", task="Test app", repo=str(sample_repo))
+        log.emit("run", "run_finished", ok=False, state="failed")
+    for text in (
+        "Get the demo working and get all branches merged into main.",
+        "Please review and merge all PR’s if approved.",
+        "Can you merge the open pull requests?",
+        "Merge PR #12",
+        "Get this running, then merge it into main.",
+        "Fix the demo and merge into main.",
+        "Get the demo running. Merge all feature branches into main.",
+        "Fix tests then merge staging into main if green.",
+        "Do not change the API. Fix the app and merge all PRs.",
+    ):
+        assert not intent.recoverable_request(
+            dict(kind="run_started", agent="run", mode="ask", cwd=str(sample_repo), question=text)
+        )
+        for context in (body, {**body, "draft": {}, "room": {"kind": "run", "name": "previous"}}):
+            reply = intent.resolve(root, {**context, "text": text})
+            assert reply["intent"] == "clarify" and reply["mutate_draft"] is False
+            assert "pull requests" in reply["question"]
+            assert "practice" in reply["question"] and current[:8] in reply["question"]
+            if "main" in text:
+                assert "saved origin/main" in reply["question"] and initial[:8] in reply["question"]
+    assert git(sample_repo, "rev-parse", "HEAD") == current
+    assert git(sample_repo, "rev-parse", "main") == initial
+    local = "Get this demo up and running"
+    mixed = local + " and get all branches merged into main and review and merge all PR’s if safe."
+    response = intent.resolve(root, {**body, "text": mixed})
+    (preview,) = response["choices"]
+    assert preview["act"] == "preview-local" and preview["text"] == local
+    assert preview["path"] == str(sample_repo)
+    for suffix in (" Use only Codex.", " Do not change tests.", " Limit to two calls."):
+        assert not intent.resolve(root, {**body, "text": mixed + suffix})["choices"]
+    for prefix in ("Push branches. ", "Merge a into staging. ", "Use only two calls. "):
+        assert not intent.resolve(root, {**body, "text": prefix + mixed})["choices"]
+    parked = {**body, "draft": {**body["draft"], "text": "Existing proposal"}}
+    assert not intent.resolve(root, {**parked, "text": mixed})["choices"]
+    with EventLog(root / "earlier" / EVENTS_FILE) as log:
+        log.emit("run", "run_started", mode="ask", question=mixed, cwd=str(sample_repo))
+        log.emit("run", "run_finished", ok=True)
+    follow = intent.resolve(
+        root, {**body, "room": {"kind": "run", "name": "earlier"}, "text": "Go ahead."}
+    )
+    assert follow["intent"] == "clarify" and not follow["mutate_draft"]
+    for text in (
+        "Implement a merge button for pull requests.",
+        "Merge two JSON files in the parser.",
+        "Get the app working. Do not merge any branches.",
+        "How do I review and merge all PRs?",
+        "Explain how to review and merge PRs.",
+        "Tell me how to review and merge PRs, do not edit code.",
+        "Fix the parser and merge PR metadata by ID.",
+        "Review the open pull requests without merging.",
+    ):
+        reply = intent.resolve(root, {**body, "text": text})
+        assert "Stage cannot merge" not in reply.get("question", "")
+
+
+def test_unchanged_baseline_is_explained_from_saved_evidence(tmp_path: Path) -> None:
+    root = tmp_path / "runs"
+    base = "a" * 40
+    body = {"conversational": True, "models": CHAT_MODELS, "room": {"kind": "run", "name": "first"}}
+    history = History(root)
+    failures = {f"test_{i}": "assert" for i in range(23)}
+    detail = "23 failed, 211 passed"
+    check = dict(
+        name="b1.tests",
+        step="tests",
+        command="pytest",
+        status="FAIL",
+        revision=base,
+        baseline={"revision": base, "status": "FAIL", "detail": detail},
+        existing=list(failures)[:20],
+        detail=detail,
+        repair_blocked="already failing",
+    )
+    with EventLog(root / "first" / EVENTS_FILE) as log:
+        log.emit(
+            "run",
+            "run_started",
+            mode="flow",
+            base=base,
+            branch="team/attempt",
+            destination={"ref": "refs/heads/practice"},
+        )
+        log.emit(
+            "run",
+            "note",
+            what="baseline",
+            name="tests",
+            command="pytest",
+            revision=base,
+            status="FAIL",
+            failures=failures,
+        )
+        log.emit(
+            "run",
+            "note",
+            what="baseline",
+            name="another",
+            command="pytest",
+            revision=base,
+            status="FAIL",
+            failures={"test_other": "fail"},
+        )
+        log.emit("run", "note", what="scope", before=base, revision=base, paths=[])
+        log.emit("run", "check", **check)
+        end = dict(
+            ok=False, state="failed", reason=detail, gates={"tests": "fail", "review": "not run"}
+        )
+        log.emit("run", "run_finished", **end)
+        original = history.runs()[0]
+        assert original["state"] == "failed" and "23 tests" in original["baseline_failure"]
+        cost = intent.resolve(root, {**body, "text": "What did that cost?"})
+        assert "Result branch" not in cost["answer"]
+        assert all(link["open"] != "change" for link in cost["links"])
+        demo = intent.resolve(root, {**body, "text": "Is the demo running?"})
+        assert "no verified running service" in demo["display"]
+        for question in ("Why did it fail?", "What changed?"):
+            answer = intent.resolve(root, {**body, "text": question})
+            assert answer["intent"] == "conversation" and not answer["mutate_draft"]
+            for key in ["answer", "display"]:
+                for fact in [
+                    "practice",
+                    base[:8],
+                    "23 tests",
+                    "No files changed",
+                    "Review did not run",
+                ]:
+                    assert fact in answer[key]
+                assert "Result branch" not in answer[key]
+        log.emit("run", "run_resumed")
+        log.emit("run", "check", **check)
+        log.emit("run", "run_finished", lanes=["first", "failed elsewhere"], **end)
+        assert "baseline_failure" not in history.runs()[0]
+        for update in (
+            {"lane": "other"},
+            {"revision": "b" * 40},
+            {"new": ["test_more"]},
+            {"changed": ["test_1"]},
+            {"environment": "access denied"},
+            {"cleared": ["test_3"]},
+        ):
+            log.emit("run", "run_resumed")
+            log.emit("run", "check", **{**check, **update})
+            log.emit("run", "run_finished", **end)
+            assert "baseline_failure" not in history.runs()[0]
+
+
 def test_chat_scope_for_evidence_questions_and_explicit_changes(
     tmp_path: Path, sample_repo: Path
 ) -> None:

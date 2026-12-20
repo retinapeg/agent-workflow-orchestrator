@@ -665,12 +665,12 @@ _VAGUE_TARGET = re.compile(
 )
 
 
-def _chat_goal(text: str) -> str:
-    """Recognise task clauses even when a provider or limit is named first."""
+def _requests(text: str) -> list[str]:
+    """Keep project idioms together and remove provider prefixes only for routing."""
     words = " ".join(text.lower().replace("’", "'").split())
-    # Keep this idiom in one clause. The approved task always retains the original wording.
     words = re.sub(r"\bup (?:and|&) running\b", "running", words)
-    for clause in re.split(r"(?:[;,.!]\s+| (?:then|and) )", words):
+    requests = []
+    for clause in re.split(r"(?:[;,.!]\s+| (?:then|and|&) )(?:then |and )?", words):
         request = _REQUEST_PREFIX.sub("", clause)
         request = re.sub(
             r"^(?:ask|use|have) (?:only )?(?:claude(?: code)?|codex)(?::\S+)? "
@@ -678,6 +678,98 @@ def _chat_goal(text: str) -> str:
             "",
             request,
         )
+        requests.append(request)
+    return requests
+
+
+_MERGE_ITEMS = (
+    r"(?:(?:all|of|the|my|our|these|other|open|approved|remote|local|remaining|feature) )*"
+    r"(?:branches|branch\b|pull requests?|pr'?s?|#\d+)\b"
+)
+_MERGE_END = r"(?=$|[.?!,;:]| (?:into|to|if|once|after|when|that|which|from|please|now|#?\d+)\b)"
+_REPO_MERGE = re.compile(
+    rf"^(?:merge {_MERGE_ITEMS}{_MERGE_END}|(?:get|have) {_MERGE_ITEMS} merged\b"
+    rf"|merge (?:[\w./-]+ )?(?:into|to) (?:main|master){_MERGE_END})"
+)
+
+
+def _merge_request(text: str) -> bool:
+    requests = _requests(text)
+    lead = requests[0]
+    if (_PURE_QUESTION_RE.match(lead) and not lead.startswith("do not ")) or re.match(
+        r"^(?:explain|show|tell|describe|outline|suggest|help me understand)\b", lead
+    ):
+        return False
+    return any(_REPO_MERGE.match(request) for request in requests)
+
+
+_MERGE_ONLY = re.compile(
+    rf"(?:merge {_MERGE_ITEMS}|(?:get|have) {_MERGE_ITEMS} merged)"
+    r"(?: (?:into|to) (?:main|master))?"
+    r"(?: if (?:they are |it is )?(?:approved|green|ok|okay|safe|ready)(?: to merge)?)?"
+)
+
+
+def _local_part(text: str) -> str:
+    """Only offer a verbatim local objective when the rest is entirely merge work."""
+    parts = re.split(
+        r"(?<=\b(?:running|working))(?:[.,;!]\s+|\s+(?:and|then)\s+)",
+        text,
+        maxsplit=1,
+        flags=re.I,
+    )
+    local = _requests(parts[0])
+    if len(parts) != 2 or len(local) != 1 or not _PROJECT_OUTCOME.fullmatch(local[0]):
+        return ""
+    rest = " ".join(parts[1].lower().replace("’", "'").split()).rstrip(".!?")
+    clauses = re.split(r"[;,.!] | and | then ", rest.replace("review and merge ", "merge "))
+    return parts[0] if all(_MERGE_ONLY.fullmatch(c) for c in clauses) else ""
+
+
+def _merge_limit(text: str, repo: str, *, fresh: bool = False) -> dict[str, Any]:
+    """Explain the actual target using local refs only. Never fetch or switch branches."""
+    context = ""
+    head = repo_head_of(repo)
+    choices = []
+    if head:
+        folder = Path(repo).expanduser()
+        branch = projects.git_read(folder, "symbolic-ref", "--short", "-q", "HEAD")
+        branch = (branch or "detached HEAD").strip()
+        context = f"Stage would work on {branch} at {head[:8]}. "
+        if re.search(r"\bmain\b", text, re.I):
+            for ref, label in (
+                ("heads/main", "Local main"),
+                ("remotes/origin/main", "The saved origin/main"),
+            ):
+                tip = projects.git_read(folder, "rev-parse", "--verify", f"refs/{ref}")
+                if tip and tip.strip() != head:
+                    context += f"{label} is at {tip[:8]}. "
+        if fresh and (local := _local_part(text)):
+            choices.append(
+                {
+                    "act": "preview-local",
+                    "label": "Preview local work only",
+                    "text": local,
+                    "path": repo,
+                }
+            )
+    limit = "Stage cannot merge repository branches or GitHub pull requests. "
+    option = (
+        "I can prepare and test the local part in an isolated checkout. Nothing has started."
+        if choices
+        else "I can test and prepare local changes in an isolated checkout."
+    )
+    return {
+        "intent": "clarify",
+        "mutate_draft": False,
+        "question": context + limit + option,
+        "choices": choices,
+    }
+
+
+def _chat_goal(text: str) -> str:
+    """Recognise task clauses even when a provider or limit is named first."""
+    for request in _requests(text):
         if _PURE_QUESTION_RE.match(request) and not request.startswith("do not "):
             return request
         if _MODIFY_VERB_RE.match(request) or controls.limit_edit(request):
@@ -734,7 +826,11 @@ def recoverable_request(start: dict[str, Any]) -> str:
     ):
         return ""
     text = question.strip()
-    if not _PROJECT_OUTCOME.match(_chat_goal(text)) or _chat_action(text, cwd) != "change":
+    if (
+        _merge_request(text)
+        or not _PROJECT_OUTCOME.match(_chat_goal(text))
+        or _chat_action(text, cwd) != "change"
+    ):
         return ""
     return text
 
@@ -1048,7 +1144,16 @@ def _answer_from_run(root: Path, run_summary: dict[str, Any], question: str) -> 
         ]
         lines.append("Review independence: " + ", ".join(rev_bits) + ".")
 
-    if branch or asking_diff:
+    if run_summary.get("baseline_failure") and (asking_fail or asking_diff or not asking_cost):
+        display = run_summary["baseline_failure"]
+        if gates.get("review") == "not run":
+            display += " Review did not run."
+        if re.search(r"\b(?:app|demo|server|running|available)\b", q_low):
+            display += " There is no verified running service in the recorded checks."
+        if run_summary.get("resumable"):
+            display += " Resume rechecks the saved commit and may use more calls."
+        lines.insert(0, display)
+    elif not run_summary.get("baseline_failure") and (branch or asking_diff):
         if branch:
             files = finished.get("files_changed")
             fword = f" ({files} file(s) changed)" if files is not None else ""
@@ -2296,6 +2401,13 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     )
     if chat and selected_run and not any(r["name"] == selected_run for r in runs):
         raise controls.Clarify("That run is no longer available. Which conversation should I use?")
+    if chat and _merge_request(text):
+        project = str(draft.get("repo") or "")
+        if selected_run:
+            previous = next(r for r in runs if r["name"] == selected_run)
+            project = str((previous.get("project") or {}).get("path") or "")
+        fresh = not (selected_run or draft.get("text") or draft.get("flow"))
+        return _merge_limit(text, project, fresh=fresh)
 
     # 1. Viewing a finished run: default to local evidence conversation so an explanation request
     # never creates a new build draft or silently calls a model.
@@ -2312,6 +2424,8 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
                 and (follow_through or _PROJECT_OUTCOME.match(_chat_goal(text)))
             ):
                 start = next(events.read_events(root / selected_run / EVENTS_FILE), {})
+                if follow_through and _merge_request(str(start.get("question") or "")):
+                    return _merge_limit(str(start["question"]), path)
                 original = recoverable_request(start)
                 if original and (original == text or follow_through):
                     folder = Path(path)

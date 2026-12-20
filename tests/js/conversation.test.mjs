@@ -100,7 +100,7 @@ test("only an offered, exact revision can be accepted, and never twice", () => {
   const run = {name:"sample",meta:{repo:"project",destination:{ref:"refs/heads/test"}},end};
   const offer = {accept:true,revision:"current"};
   assert.ok(canAccept(run, offer));
-  for (const change of [{accept:false},{kept:true},{error:"changed"},{revision:"replaced"}]) {
+  for (const change of [{accept:false},{kept:true},{error:"changed"},{revision:"replaced"},{base:"current"},{stat:""}]) {
     assert.equal(canAccept(run,{...offer,...change}),false);
     assert.doesNotMatch(resultHTML(run, {}, {...offer,...change}, {}),/data-do="keep"/);
   }
@@ -108,6 +108,52 @@ test("only an offered, exact revision can be accepted, and never twice", () => {
     assert.equal(canAccept({...run,end:{...end,...change}},offer),false);
   }
   assert.match(resultHTML(run, {}, offer, {}),/data-revision="current"/);
+  for (const result of [{...end,ok:false},{...end,stopped:true}]) {
+    assert.doesNotMatch(resultHTML({...run,end:result}, {}, {...offer,kept:true}, {}),/Changes accepted/);
+  }
+  assert.doesNotMatch(resultHTML(run, {}, {...offer,stat:"",kept:true}, {}),/Changes accepted/);
+});
+
+test("a builder response is not evidence of a change, including in older logs", () => {
+  const base = "a".repeat(40);
+  const step = {step:"build",type:"build",lane:"b1",visit:1};
+  const check = {step:"tests",lane:"b1",status:"FAIL",name:"b1.tests",revision:base,
+    baseline:{revision:base,status:"FAIL"},existing:["test_a"],repair_blocked:"already failing",
+    comparison:"Against aaaaaaaa · 23 tests failed on both revisions", detail:"23 failed, 211 passed"};
+  const run = fold(start("flow",{base}),event("step_started",step),
+    event("agent_started",{...step,provider:"codex"},"builder"),
+    event("text",{text:"It works elsewhere."},"builder"),event("agent_finished",{ok:true},"builder"),
+    event("note",{...step,what:"scope",before:base,revision:base,paths:[],message:"Changed in aaaaaaaa · []"}),
+    event("step_finished",{...step,outcome:"pass",detail:"0 file(s) changed"}),
+    event("check",check),event("run_finished",{ok:false,state:"failed",reason:"already failing",
+      gates:{tests:"fail",review:"not run"}}));
+  const html = timelineHTML(run,[],false);
+  assert.equal(html.match(/No files changed/g)?.length,1);
+  assert.doesNotMatch(html,/Updated the code|Changed in|Against aaaaaaaa/);
+  assert.doesNotMatch(run.notes[0].message,/Changed in/);
+  assert.match(html,/Same commit as baseline/);
+  const summary = {state:"failed",resumable:true,baseline_failure:"No files changed. 23 tests already failed on practice."};
+  const result = resultHTML(run,summary,null,{});
+  assert.match(result,/23 tests already failed on practice/);
+  assert.match(result,/Review · not run/);
+  assert.match(result,/saved commit/);
+  assert.doesNotMatch(result,/this change can be accepted|Accept changes/);
+  assert.match(stateLabel(summary),/Baseline failed/);
+});
+
+test("changed files are attributed only to the corresponding visit and lane", () => {
+  const visit = (lane, visit, paths) => {
+    const s = {step:"build",type:"build",lane,visit};
+    return [event("step_started",s), ...(paths ? [event("note",{...s,what:"scope",paths})] : []),
+      event("step_finished",{...s,outcome:"pass"})];
+  };
+  const run = fold(start("flow"),...visit("b1",1,["app.py"]),...visit("b2",1,[]),
+    ...visit("b1",2,[]),...visit("b1",3,null));
+  const html = timelineHTML(run,[],false);
+  assert.equal(html.match(/Updated the code/g)?.length,1);
+  assert.match(html,/Take 2 · No files changed/);
+  assert.doesNotMatch(html,/Revised the change/);
+  assert.match(html,/No further changes/);
 });
 
 test("unknown and interrupted costs are never displayed as free", () => {
