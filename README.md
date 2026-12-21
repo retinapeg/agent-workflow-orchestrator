@@ -67,7 +67,16 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   A new commit can add checks to an automatic preview. Inspect the new revision and
   the full list before approving again. Stage preserves explicit commands and custom
   wrappers. Check these and monorepos yourself. Discovery cannot infer every layout.
-- **Split a task.** Ask Stage to split the work across two builders. When another
+- **Ask for an engineering team.** For example, “Use a swarm of agents to get this
+  repository working and tested.” Stage proposes one planner, two builders in separate
+  checkouts, local integration, the project checks and one independent review. The
+  default allows four agent starts with no retries. A dollar limit serializes them.
+  The planner must assign files to every builder. Stage stops if a builder goes
+  outside that assignment. You decide whether to accept the combined commit.
+  This team runs once. A failing check or rejected review leaves the change unaccepted.
+  To recover an earlier read-only answer, use **Preview engineering plan** or reply
+  “Go ahead.” Both show the proposal before any agent starts.
+- **Choose a custom split.** Ask Stage to split the work across two builders. When another
   provider can review, Stage keeps that provider out of the edits. If you explicitly
   assign both providers to write the merged change, neither can independently approve
   it. The preview warns when you will only be able to inspect the result.
@@ -275,8 +284,10 @@ shown as cost unknown, never as zero. To change prices, copy that file to
 
 With `limits.usd`, the engine checks model prices before dispatch, reserves a call on
 disk and runs one agent at a time. It stops when a charge is missing, estimated from
-incomplete data, or uncertain after interruption. Increasing the limit cannot make an
-unknown charge known. Claude receives the remaining USD limit. A final in-flight call can
+incomplete data, or uncertain after interruption. Codex can return token counts without
+confirming which model ran. In that case the requested model gives an estimate only.
+A capped workflow stops before another dispatch, even if you raise the dollar limit.
+Claude receives the remaining USD limit. A final in-flight call can
 overshoot. This controls API-equivalent spend between calls. It cannot cap subscription
 usage or guarantee a provider-side billing ceiling.
 

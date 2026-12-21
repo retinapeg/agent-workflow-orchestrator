@@ -50,6 +50,11 @@ def test_run_tests_is_a_zero_call_proposal_pinned_to_the_checkout(
     root = tmp_path / "runs"
     for text in (
         "Run the tests.",
+        "Run the tests only.",
+        "Use two agents to run the tests only.",
+        "Use a team of agents to run only the tests.",
+        "Run the tests only using a swarm of agents.",
+        "Have a swarm of agents run the project checks and report failures.",
         "Can you run all the tests?",
         "Run the test suite and report failures.",
         "Test it out and see what fails.",

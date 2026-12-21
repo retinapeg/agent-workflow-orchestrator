@@ -16,7 +16,7 @@ class Clarify(ArenaError):
     """No unambiguous workflow can honour the requested controls."""
 
 
-_NUMBERS = {
+NUMBERS = {
     "zero": 0,
     "one": 1,
     "two": 2,
@@ -30,13 +30,17 @@ _NUMBERS = {
     "ten": 10,
     "eleven": 11,
     "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
     "no": 0,
     "none": 0,
     "once": 1,
     "twice": 2,
     "single": 1,
 }
-_NUMBER = r"(?:-?\d+(?:\.\d+)?|" + "|".join(_NUMBERS) + ")"
+_NUMBER = r"(?:-?\d+(?:\.\d+)?|" + "|".join(NUMBERS) + ")"
 _PROVIDER = r"(?:claude|codex|gemini|anthropic|openai)(?::[\w.+-]*[\w-])?"
 _PROVIDERS = rf"{_PROVIDER}\b(?:\s*(?:,\s*(?:or|and)?|\bor\b|\band\b)\s*{_PROVIDER}\b)*"
 _EXCLUDED = re.compile(
@@ -46,10 +50,10 @@ _EXCLUDED = re.compile(
 )
 _NO_CALLS = re.compile(
     r"\b(?:do not|don't|never|must not)\s+spend (?:any )?(?:money|credits?)\b|"
-    r"\b(?:(?:do not|don't|never|must not)\s+(?:call|ask|use|make|run|send)|"
+    r"\b(?:(?:do not|don't|never|must not)\s+(?:call|ask|use|make|run|send|initiate|start)|"
     r"(?:without|avoid)(?: (?:using|making|running|calling))?|no|zero|0)\s+"
-    r"(?:(?:any|a|an|live|paid|external|api|model|agent|provider)\s+)*"
-    r"(?:models?|providers?|calls?)\b(?!\s+retr(?:y|ies)\b)"
+    r"(?:(?:any|a|an|live|real|paid|external|api|model|agent|provider)\s+)*"
+    r"(?:models?|providers?|agents?|calls?|inference)\b(?!\s+retr(?:y|ies)\b)"
 )
 _ROLES = {
     "build": r"(?:implementation|implement(?:er|ing|s)?|build(?:er|ing|s)?|coding|writer|fix)",
@@ -64,6 +68,7 @@ _UNITS = {
     "repairs": r"repairs?(?:\s+(?:attempts?|rounds?))?",
     "cycles": r"cycles?",
     "rounds": r"rounds?",
+    "parallel": r"(?:agents?\s+)?at (?:a time|once)",
 }
 _NEGATED_EDIT = re.compile(
     r"\b(?:do\s+not|don't|never|must\s+not|cannot)\s+"
@@ -139,7 +144,9 @@ class Controls:
             default,
         )
 
-    def split_builders(self, text: str, writers: list[str], reviewer: str) -> list[str]:
+    def split_builders(
+        self, text: str, writers: list[str], reviewer: str, *, default: str = ""
+    ) -> list[str]:
         """Reserve a reviewer outside the merged work, respecting named builders."""
         pair = re.search(
             rf"\b(?:split|divide)(?: (?:the )?(?:work|task))? (?:across|between) "
@@ -156,6 +163,8 @@ class Controls:
             return chosen
         if "build" in self.roles:
             return [self.roles["build"]]
+        if default:
+            return [default]
         judge = reviewer.partition(":")[0]
         return [m for m in writers if m.partition(":")[0] != judge] or writers
 
@@ -250,7 +259,7 @@ def parse(text: str, models: list[str]) -> Controls:
                 amounts.append("0")
         if not amounts:
             continue
-        value = _one({Decimal(str(_NUMBERS.get(a, a))) for a in amounts}, key)
+        value = _one({Decimal(str(NUMBERS.get(a, a))) for a in amounts}, key)
         if key == "hours":
             key, value = "minutes", 60 * value
         if value != int(value):
@@ -284,7 +293,7 @@ def parse(text: str, models: list[str]) -> Controls:
     low = _EXCLUDED.sub("", low)
     only = _one(
         set(
-            re.findall(rf"\bonly\s+({_PROVIDER})\b", low)
+            re.findall(rf"\bonly\s+(?:use\s+)?({_PROVIDER})\b", low)
             + re.findall(rf"\b({_PROVIDER})\s+only\b", low)
         ),
         "provider",

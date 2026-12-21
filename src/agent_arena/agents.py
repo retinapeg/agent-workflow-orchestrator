@@ -351,20 +351,6 @@ def _dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _named_model(event: dict[str, Any], depth: int = 0) -> str | None:
-    """A model name stated anywhere near the top of a stream event."""
-    value = event.get("model")
-    if isinstance(value, str) and value and value != DEFAULT_MODEL:
-        return value
-    if depth < 2:
-        for child in event.values():
-            if isinstance(child, dict):
-                found = _named_model(child, depth + 1)
-                if found:
-                    return found
-    return None
-
-
 def _process_failure(result: Any, what: str) -> str | None:
     if result.timed_out:
         return f"{what} timed out after {result.duration_seconds:.0f}s"
@@ -632,7 +618,8 @@ def codex_argv(spec: AgentSpec) -> list[str]:
 def _run_codex(
     spec: AgentSpec, log: EventLog, runner: ProcessRunner, _: Any, __: threading.Event
 ) -> _Outcome:
-    state: dict[str, Any] = {"final": None, "failed": None, "model": None, "session": None}
+    state: dict[str, Any] = {"final": None, "failed": None, "session": None}
+    reported: set[str] = set()
 
     def handle(event: dict[str, Any]) -> None:
         kind = event.get("type")
@@ -648,8 +635,12 @@ def _run_codex(
                 state["failed"] = "error in completed turn"
         if kind == "thread.started" and (spec.remember or spec.session):
             state["session"] = event.get("thread_id") or None
-        if state["model"] is None:  # use the model's real name if Codex ever states it
-            state["model"] = _named_model(event)
+        # A tool's payload can name any model. Only trust consistent CLI metadata.
+        if kind in ("thread.started", "turn.started", "turn.completed"):
+            metadata = _dict(event.get("session" if kind == "thread.started" else "turn"))
+            for value in (event.get("model"), metadata.get("model")):
+                if isinstance(value, str) and value and value != DEFAULT_MODEL:
+                    reported.add(value)
         item = _dict(event.get("item"))
         item_type = item.get("type")
         if kind == "item.completed" and item_type == "agent_message":
@@ -697,9 +688,10 @@ def _run_codex(
     )
     feed.finish()
     parsed = parse_codex_stream(result.stdout, spec.model)
-    if state["model"]:
+    if len(reported) == 1:
+        model = reported.pop()
         for call in parsed["calls"]:
-            call["model"], call["model_source"] = state["model"], "reported"
+            call["model"], call["model_source"] = model, "reported"
     outcome = _Outcome(
         text=state["final"] or ("" if spec.verdict else parsed["summary"].get("final_text") or ""),
         calls=parsed["calls"],

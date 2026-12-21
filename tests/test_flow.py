@@ -891,6 +891,23 @@ def split_spec(repo: Path, behaviour_check: str) -> dict[str, Any]:
     }
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="sandboxed macOS baseline")
+def test_split_baseline_and_budget_blocks_remain_resumable(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
+    ready = tmp_path / "fixture-ready"
+    probe = f"if not Path({str(ready)!r}).exists(): raise PermissionError(1, 'Unavailable')"
+    spec = split_spec(repo, f'{PY} -c "from pathlib import Path\n{probe}"')
+    spec["limits"] = {"calls": 1}
+    code, blocked = go(tmp_path, capsys, spec)
+    assert code == 1 and blocked["calls"] == 0 and blocked["resumable"]
+    assert "blocked before building" in blocked["reason"]
+    ready.touch()
+    code, limited = resume(tmp_path, capsys, blocked["run_dir"])
+    assert code == 3 and limited["state"] == "out of budget" and limited["resumable"]
+
+
 def test_split_work_is_merged_and_the_merged_result_is_what_gets_checked(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
@@ -922,8 +939,42 @@ name = "a.txt" if "a.txt" in part else "b.txt"
     assert states == {"b1": "merged", "b2": "merged", "m": "parked"}
 
 
+@pytest.mark.usefixtures("offline_cli")
+@pytest.mark.parametrize("path", ["", "tests/test_it.py", "tests", "AGENTS.md", "other.py"])
+def test_team_without_file_assignments_stops_before_any_builder(
+    repo: Path, tmp_path: Path, capsys: Any, path: str
+) -> None:
+    spec = split_spec(repo, "test -f a.txt")
+    if path == "other.py":
+        spec["task"] += '\nApproved paths: ["a.txt", "b.txt"]'
+    if path:
+        spec["nodes"][0]["script"] = [
+            json.dumps(
+                {
+                    "parts": [
+                        {"task": "Write A", "files": ["a.txt"]},
+                        {"task": "Change a protected path", "files": [path]},
+                    ]
+                }
+            )
+        ]
+    spec["nodes"][1]["require_files"] = True
+    spec["limits"] = {"calls": 4, "retries": 0}
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 1
+    assert ("must name editable files" if path else "needs an explicit list") in result["reason"]
+    assert [e["agent"] for e in events(result) if e["kind"] == "agent_started"] == ["plan-1"]
+
+
+@pytest.mark.parametrize(
+    "request_text",
+    [
+        "Implement a.txt and b.txt. Split the work across two builders.",
+        "Run a swarm of agents that gets this repo into a working tested state.",
+    ],
+)
 def test_automatic_split_can_accept_the_reviewed_merge(
-    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, request_text: str
 ) -> None:
     install_codex(
         tmp_path,
@@ -934,7 +985,9 @@ if "## Your part" in prompt:
     name = "a.txt" if "a.txt" in part else "b.txt"
     (work / name).write_text(name[0].upper())
 else:
-    reply = json.dumps({"parts": ["Write a.txt holding A", "Write b.txt holding B"]})
+    reply = json.dumps({"parts": [
+        {"task": "Write a.txt holding A", "files": ["a.txt"]},
+        {"task": "Write b.txt holding B", "files": ["b.txt"]}]})
 """,
     )
     install_scope_reviewer(tmp_path)
@@ -953,7 +1006,7 @@ else:
                 "plan": "codex:fixture",
                 "checks": [f"tests={PY} -m pytest -q"],
             },
-            "text": "Implement a.txt and b.txt. Split the work across two builders.",
+            "text": request_text,
         },
     )
     assert plan["intent"] == "engineering"
@@ -961,10 +1014,60 @@ else:
     assert code == 0 and result["winner"] == "m", result["reason"]
     assert result["independent"] == {"m.review": True}
     assert result["calls"] == 4
+    starts = [e for e in events(result) if e["kind"] == "agent_started"]
+    assert all("Stage coordinates this team" in e["system"] for e in starts)
+    review = starts[-1]["task"]
+    assert f"## Stage checks on {result['revision']}" in review
+    assert f'- tests PASS "{PY} -m pytest -q"' in review
+    assert '"changed_files": ["a.txt"]' in review and '"changed_files": ["b.txt"]' in review
     assert not (repo / "a.txt").exists() and not (repo / "b.txt").exists()
     delivery.accept(Path(result["run_dir"]), result["revision"], ["a.txt", "b.txt"])
     assert sh(repo, "rev-parse", "HEAD").strip() == result["revision"]
     assert (repo / "a.txt").read_text() + (repo / "b.txt").read_text() == "AB"
+
+
+@pytest.mark.parametrize("advance", [False, True])
+def test_split_review_distinguishes_a_missing_part_from_inherited_changes(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, advance: bool
+) -> None:
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        """
+if "Write A" in prompt.split("## Your part")[1]:
+    (work / "a.txt").write_text("A")
+else:
+    reply = "I also finished b.txt"
+""",
+    )
+    spec = split_spec(repo, "test -f a.txt")
+    parts = [
+        {"id": "first", "task": "Write A", "files": ["a.txt"]},
+        {"id": "second", "task": "Write B", "files": ["b.txt"], "depends_on": ["first"]},
+    ]
+    spec["nodes"][0]["script"] = [json.dumps({"parts": parts})]
+    verdict = SCOPE_APPROVE if advance else refuse("B missing")
+    spec["nodes"].insert(
+        4, {"id": "review", "kind": "review", "model": "scripted", "script": [verdict]}
+    )
+    spec["edges"][-1]["to"] = "review"
+    spec["edges"].append({"from": "review", "to": "deliver", "when": "approved"})
+    folder = tmp_path / "runs" / "split-review"
+    folder.mkdir(parents=True)
+
+    def move(event: dict[str, Any]) -> None:
+        if advance and event["kind"] == "step_started" and event["step"] == "review":
+            sh(folder / "m/work", "commit", "-q", "--allow-empty", "-m", "Later revision")
+
+    base = sh(repo, "rev-parse", "HEAD").strip()
+    result = flow.execute(flow.validate(spec), folder, repo=repo, base=base, listener=move)
+    assert result["state"] == "failed" and not result["revision"]
+    summary = History(folder.parent).get(folder.name)
+    assert summary and not result["resumable"] and not summary["resumable"]
+    assert result["gates"] == {"both": "stale" if advance else "pass", "review": "fail"}
+    review = next(e["task"] for e in events(result) if e["agent"] == "m.review-1" and "task" in e)
+    assert "I also finished" not in review
+    assert '"assignment": "Write B", "assigned_files": ["b.txt"], "changed_files": []' in review
 
 
 def test_individual_reviews_cannot_approve_a_subsequent_merge(
@@ -1004,6 +1107,7 @@ part = prompt.split("## Your part")[1]
     )
     code, result = go(tmp_path, capsys, split_spec(repo, "true"))
     assert code == 1 and result["state"] == "failed"
+    assert not result["resumable"]
     assert "part-2 does not merge with the takes before it" in result["reason"]
     assert "same.txt" in result["reason"] and sh(repo, "worktree", "list").count("\n") == 1
 
@@ -1466,6 +1570,7 @@ def test_a_part_that_reads_anothers_output_without_depending_on_it_gets_the_old_
     # The client was shown the schema as it stood, and the fixed test caught it.
     assert said_by(result, "client") == "saw schema version 1"
     assert code == 1 and result["state"] == "failed" and result["gates"] == {"contract": "fail"}
+    assert result["resumable"]
     assert not result["branch"]  # nothing stale was delivered
     failed = next(e for e in events(result) if e["kind"] == "check" and e["status"] == "FAIL")
     assert failed["name"] == "m.contract"
@@ -1483,6 +1588,9 @@ def test_a_part_that_reads_anothers_output_without_depending_on_it_gets_the_old_
     # All three were side by side.
     spans = build_times(result)
     assert max(start for start, _ in spans.values()) < min(end for _, end in spans.values())
+    code, retried = resume(tmp_path, capsys, result["run_dir"])
+    assert code == 1 and retried["calls"] == result["calls"]
+    assert steps(retried)[-1] == ("contract", "m", 2, "fail")
 
 
 def test_a_part_that_depends_on_another_starts_from_its_accepted_result_and_the_rest_overlap(
@@ -1537,6 +1645,7 @@ def test_the_planner_is_asked_once_to_settle_an_open_handoff_and_a_plan_that_can
     spec["nodes"][0]["script"] = ["A plan.\n" + json.dumps(circle)]
     code, result = go(tmp_path, capsys, spec)
     assert code == 1 and "wait for each other in a circle" in result["reason"]
+    assert not result["resumable"]
     started = [e["agent"] for e in events(result) if e["kind"] == "agent_started"]
     assert started == [
         "plan-1",
@@ -1575,6 +1684,7 @@ def test_a_part_whose_dependency_failed_is_never_started_and_the_rest_are_not_he
     assert code == 1 and result["state"] == "failed"
     lanes = {lane["part"]: lane for lane in result["lanes"]}
     assert lanes["schema"]["state"] == "failed" and lanes["notes"]["state"] == "parked"
+    assert not result["resumable"]
     assert lanes["client"]["state"] == "failed" and lanes["client"]["builds"] == 0
     assert "it needs schema, which did not finish" in lanes["client"]["reason"]
     built = [
@@ -1585,8 +1695,25 @@ def test_a_part_whose_dependency_failed_is_never_started_and_the_rest_are_not_he
     assert sorted(built) == ["b1.build-1", "b3.build-1"]  # the client's builder was never called
 
 
+def test_held_parts_behind_a_failed_builder_cannot_resume(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    install_codex(tmp_path, monkeypatch, "sys.exit(7)")
+    spec = split_spec(repo, "test -f a.txt")
+    parts = [
+        {"id": str(i), "task": f"Part {i}", "depends_on": [str(i + 1)] if i < 4 else []}
+        for i in range(1, 5)
+    ]
+    spec["nodes"][0]["script"] = [json.dumps({"parts": parts})]
+    spec["nodes"][1]["takes"] = len(parts)
+    spec["limits"] = {"retries": 0}
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 1 and result["calls"] == 2 and not result["resumable"]
+
+
+@pytest.mark.parametrize("individual", [False, True])
 def test_a_held_part_is_released_after_the_run_is_stopped_and_carried_on(
-    contract: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+    contract: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, individual: bool
 ) -> None:
     slow = THREE_WORKERS.replace(
         "time.sleep(0.4)", 'time.sleep(60 if "schema.py to version 2" in part else 0.1)'
@@ -1609,10 +1736,17 @@ def test_a_held_part_is_released_after_the_run_is_stopped_and_carried_on(
             for e in read_events(run_dir / "events.jsonl")
         ),
     )
-    request_stop(run_dir)
+    if individual:
+        post(run_dir, "stop", "b1")
+    else:
+        request_stop(run_dir)
     worker.join(timeout=30)
     stopped = json.loads(capsys.readouterr().out)
-    assert codes == [3] and stopped["state"] == "stopped"
+    if individual:
+        assert codes == [1] and stopped["state"] == "failed"
+    else:
+        assert codes == [3] and stopped["state"] == "stopped"
+    assert stopped["resumable"]
     states = {lane["part"]: lane["state"] for lane in stopped["lanes"]}
     assert states == {"schema": "stopped", "client": "held", "notes": "parked"}
 
@@ -1655,6 +1789,13 @@ def test_a_pass_counts_only_for_the_version_of_the_work_it_was_given(
     code, result = go(tmp_path, capsys, spec)
     assert code == 4 and result["state"] == "unverified" and not result["ok"]
     assert result["gates"] == {"tests": "stale", "review": "pass"}
+    first, second = [
+        e for e in events(result) if e["kind"] == "agent_started" and e["step"] == "review"
+    ]
+    assert "- tests PASS" in first["task"]
+    assert first["revision"] != second["revision"]
+    assert "- tests PASS" not in second["task"]
+    assert "No command verdicts on this revision" in second["task"]
     assert "tests passed an earlier version of the work, not the one delivered" in result["reason"]
     # Sent back through the tests instead, the same work is verified.
     spec["edges"][5] = {"from": "fix", "to": "tests"}
@@ -2440,7 +2581,7 @@ def test_resume_rejects_partial_work_already_handed_on(
             request_pause(folder)
 
     result = flow.execute(spec, folder, repo=contract, base=base, listener=pause)
-    assert result["paused"]
+    assert result["paused"] and result["resumable"]
     lanes = {w["lane"]: w for w in result["lanes"]}
     assert lanes["b2"]["based_on"] and ("m" in lanes) == after_merge
     mark_legacy_partial(result, "b1")

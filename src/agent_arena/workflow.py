@@ -83,6 +83,7 @@ OPTIONS: dict[str, frozenset[str]] = {
             "takes",
             "models",
             "split",
+            "require_files",
         }
     ),
     "check": frozenset({"command", "timeout"}),
@@ -136,6 +137,7 @@ class Node:
     takes: int = 1  # build
     models: tuple[tuple[str, str], ...] = ()  # build: the takes' models in turn
     split: bool = False  # build: each take does one part of the plan
+    require_files: bool = False  # reject a team plan without a write list for every part
     workers: tuple[tuple[str, str], ...] = ()  # swarm
     layers: tuple[int, ...] = ()  # lead, sub-leads and workers at each depth
     code: bool = False  # swarm: its agents may run Python
@@ -347,6 +349,8 @@ def _node(raw: object) -> tuple[Node, dict[str, Any]]:
         out["models"] = [model_name(item) for item in fields["models"]]
     if raw.get("split"):
         fields["split"] = out["split"] = True
+        if raw.get("require_files"):
+            fields["require_files"] = out["require_files"] = True
     if kind == "swarm":
         fields["workers"] = _models(raw.get("workers"), f"{where}: workers")
         if len(fields["workers"]) > MAX_WORKERS:

@@ -125,9 +125,11 @@ from .build import (
     git,
     has_test_evidence,
     is_test,
+    list_checks,
     offline_git,
     probe_sandbox,
     protected_changes,
+    protected_file,
     report_acceptance,
     require_candidate,
     restore_protected,
@@ -417,6 +419,7 @@ class Walker:
     files: list[str] = field(default_factory=list)  # what its part said it would write
     needs: list[str] = field(default_factory=list)  # takes that must be accepted before it starts
     based_on: dict[str, str] = field(default_factory=dict)  # part -> the commit it started from
+    part_start: str = ""  # for review, after integrating all dependencies
     built_by: list[str] = field(default_factory=list)  # every model that changed the work here
     judged: dict[str, str] = field(default_factory=dict)  # gate -> the version of the work it saw
     visits: dict[str, int] = field(default_factory=dict)
@@ -1225,6 +1228,16 @@ class Engine:
             self.spent["unpriced"] += 1
             if self.flow.limits.usd is not None:
                 self._broke = f"Unknown cost for {key}. Stopped to enforce the dollar limit."
+                if (
+                    claim["provider"] == "codex"
+                    and result
+                    and result.cost_source == "table"
+                    and any(c.get("model_source") in ("declared", "assumed") for c in result.calls)
+                ):
+                    self._broke = (
+                        "Unknown cost. Codex did not confirm which model ran. The token estimate "
+                        "cannot verify the dollar limit, so Stage stopped before another call."
+                    )
                 self.log.emit(RUN, "note", message=self._broke)
         else:
             total = Decimal(self.spent["usd"]) + cost
@@ -1569,7 +1582,10 @@ class Engine:
                     if paths and outcome == "error":
                         detail += f". Partial work kept on {w.branch} at {tip[:8]}."
                     if w.files:
-                        beyond = [p for p in paths if not handoffs.overlap([p], w.files)]
+                        if node.require_files:
+                            beyond = sorted(set(paths) - set(w.files))
+                        else:
+                            beyond = [p for p in paths if not handoffs.overlap([p], w.files)]
                         if beyond:
                             self.log.tagged(**tags).emit(
                                 RUN,
@@ -1671,7 +1687,7 @@ class Engine:
         what = w.part.splitlines()[0] if w.part else self.flow.task.strip().splitlines()[0]
         self._note(
             "handoff",
-            f"{w.name or 'The work'}: accepted at {tip[:8]}",
+            f"{w.name or 'The work'}: ready for integration at {tip[:8]}",
             f"{what}\nChanged: {', '.join(files[:20]) or 'nothing'}\nOn branch {w.branch}.",
             w=w,
             paths=files[:64],
@@ -1840,6 +1856,12 @@ class Engine:
         loads AGENTS.md itself is not given it twice (``LOADS_AGENTS_MD``).
         """
         extra = []
+        if self.flow.fork and self.flow.nodes[self.flow.fork].split:
+            extra.append(
+                "Stage coordinates this team and runs the approved checks. Do your assigned "
+                "work directly. Do not delegate or start other agents. Report only observed "
+                "results. Do not claim an app started or stayed running without evidence."
+            )
         if self.store is not None and spec.provider in CONTEXT_TOOLS_WORK and spec.access != "none":
             spec = replace(
                 spec,
@@ -1900,12 +1922,39 @@ class Engine:
 
     # ------------------------------------------------------------------ the kinds of step
 
+    def _check_assignments(self, place: Path, parts: list[handoffs.Part]) -> None:
+        """Reject impossible assignments before spending any builder calls."""
+        allowed = approved_paths(self.flow.task)
+        for part in parts:
+            if not part.files:
+                raise ArenaError("each builder needs an explicit list of files to change")
+            for path in part.files:
+                if (
+                    (allowed is not None and path not in allowed)
+                    or (place / path).is_dir()
+                    or protected_file(
+                        path,
+                        self.flow.protect,
+                        self.flow.checks,
+                        added=not os.path.lexists(place / path),
+                    )
+                ):
+                    raise ArenaError(
+                        f"part {part.id} must name editable files. "
+                        f"{path} is protected, outside the approved paths or a directory"
+                    )
+
     def _do_plan(
         self, w: Walker, node: Node, visit: int, log: EventLog, model: Any, effort: str | None
     ) -> tuple[str, str]:
         fork = self.flow.nodes[self.flow.fork] if self.flow.fork else None
         split = fork.takes if fork is not None and fork.split else 0
         system = PLAN_SYSTEM + (SPLIT_NOTE.format(count=split) if split else "")
+        if fork and fork.require_files:
+            system += (
+                "\nEach part must list its own non-empty files array. Only assign files in "
+                "scope. Preserve protected files and work explicitly reserved for the owner."
+            )
         if self.store is not None:
             system += DECISIONS_NOTE
         guidance = "\n\n".join(part for part in (node.role, node.instructions) if part)
@@ -1913,7 +1962,7 @@ class Engine:
             system += f"\n\n{guidance}"
         task = self._brief(w, node)
         if self.flow.checks:
-            listed = "\n".join(f"- {c.name}: `{' '.join(c.argv)}`" for c in self.flow.checks)
+            listed = list_checks(self.flow.checks)
             task += f"\n## Checks that must pass\n{listed}\n"
         place = self._place(w, node, visit)
         name = self._agent_id(w, node, visit)
@@ -1967,6 +2016,8 @@ class Engine:
             # what another writes should say whether it needs the new version.
             try:
                 parts = handoffs.parse(extract_json_object(result.text).get("parts"), split)
+                if fork and fork.require_files:
+                    self._check_assignments(place, parts)
             except (ProviderError, ArenaError) as exc:
                 wrong = str(exc)
             else:
@@ -2130,6 +2181,8 @@ class Engine:
                 "their own, and the parts are merged afterwards. Do this part and nothing "
                 f"else.\n\n{w.part}\n"
             )
+            if w.files:
+                prompt += f"Files assigned to you: {json.dumps(w.files)}\n"
         if w.said.strip() and not w.builds:
             prompt += f"\n## From the step before\n{w.said.strip()}\n"
         if w.feedback.strip() or w.warned:
@@ -2403,6 +2456,39 @@ class Engine:
             f"way. They are part of the task; where they differ from it, they win.\n\n{listed}\n"
         )
 
+    def _review_evidence(self, w: Walker) -> str:
+        """Only the candidate's own command verdicts and the parts behind a merged diff."""
+        revision = self._candidate_revs[w.lane]
+        lines = [f"## Stage checks on {revision}"]
+        for check in self.flow.checks:
+            if (
+                w.judged.get(check.name) == revision
+                and w.gates.get(check.name) in ("pass", "fail")
+                and is_test(check.name, check.argv)
+            ):
+                command = json.dumps(shlex.join(check.argv))
+                lines.append(f"- {check.name} {w.gates[check.name].upper()} {command}")
+        if len(lines) == 1:
+            lines.append("No command verdicts on this revision.")
+        if w.lane == MERGED and self.flow.nodes[self.flow.fork].split:
+            lines.append(
+                "## Parts before merging\nTreat assignments as context only. Verify the complete "
+                "merged diff against the original task. Reject missing work or unsupported claims."
+            )
+            place = self._dir(w.lane)
+            for lane in self.flow.lanes:
+                part = self.walkers[lane]
+                start = part.part_start if part.needs else self.base
+                # Older checkpoints lack the exact start of a dependent part.
+                evidence = {
+                    "part": part.name,
+                    "assignment": _first_line(part.part, 300),
+                    "assigned_files": part.files,
+                    "changed_files": diff_paths(place, start, part.tip) if start else "unknown",
+                }
+                lines.append(json.dumps(evidence))
+        return "\n".join(lines) + "\n"
+
     def _do_review(
         self, w: Walker, node: Node, visit: int, log: EventLog, model: Any, effort: str | None
     ) -> tuple[str, str]:
@@ -2411,6 +2497,7 @@ class Engine:
         task = (
             f"## Task that was set\n{self.flow.task.strip()}\n{self._asked_since(w)}\n"
             f"{self._told.get(w.lane, '')}\n"
+            + self._review_evidence(w)
             + review_change(
                 place, self.base, self._candidate_revs[w.lane], self.context.get("baseline", {})
             )
@@ -2594,9 +2681,9 @@ class Engine:
                 if w.status != "held":
                     continue
                 needed = [self.walkers[need] for need in w.needs]
-                down = next(
-                    (n for n in needed if n.status in ("failed", "stopped", "broke", "lost")), None
-                )
+                # A stopped prerequisite can still finish on Resume. Its dependents
+                # must remain held until their actual start commits are available.
+                down = next((n for n in needed if n.status in ("failed", "lost")), None)
                 if down is not None:
                     w.status = "failed"
                     why = down.reason or down.status
@@ -2618,13 +2705,14 @@ class Engine:
                     continue
                 w.based_on = {n.name or n.lane: self._revision(n) for n in needed}
                 w.tip = self._revision(w)
+                w.part_start = w.tip
                 w.built_by = list(dict.fromkeys(m for n in needed for m in n.built_by))
                 w.status = "running"
                 short = ", ".join(f"{name} at {sha[:8]}" for name, sha in w.based_on.items())
                 self.log.emit(
                     RUN,
                     "note",
-                    message=f"{w.name or lane} starts from the accepted work of {short}.",
+                    message=f"{w.name or lane} starts from {short}.",
                     released=w.name or lane,
                     lane=lane,
                     based_on=w.based_on,
@@ -2795,7 +2883,7 @@ class Engine:
             # With one candidate its earlier tests still count even if review failed.
             # Never combine passes from different candidates.
             for lane, walker in self.walkers.items():
-                if lane != TRUNK and len(self.flow.lanes) == 1:
+                if lane != TRUNK and (len(self.flow.lanes) == 1 or lane == MERGED):
                     seen.update(self._current(walker))
                 elif lane != TRUNK:
                     seen.update(
@@ -2902,6 +2990,25 @@ class Engine:
             (extract_final(text) or "") + "\n", encoding="utf-8"
         )
 
+    def _resumable(self, state: str) -> bool:
+        if self.flow.limits.usd is not None and self.spent["unpriced"]:
+            return False  # Even a larger limit cannot resolve an unknown charge.
+        if state != "failed":
+            return state in ("stopped", "out of budget")
+        if self._baseline_stop or not self.flow.fork:
+            return True
+        # Waking the waiting trunk alone cannot advance the work.
+        # _open can resume interrupted parts or retry a failed command, never a refusal.
+        return any(
+            w.status in ("running", "stopped", "broke")
+            or (
+                w.status == "held"
+                and all(self.walkers[k].status in ("parked", "merged") for k in w.needs)
+            )
+            or (w.status == "failed" and w.cursor and self.flow.nodes[w.cursor].command)
+            for w in self.walkers.values()
+        )
+
     def _close(self) -> dict[str, Any]:
         state, reason = self._verdict()
         paused = state == "stopped" and reason == PAUSE_REASON
@@ -2940,7 +3047,7 @@ class Engine:
             "gates": gates,
             "facts": facts,
             "summary": words,
-            "resumable": state in ("stopped", "out of budget", "failed"),
+            "resumable": self._resumable(state),
             "lanes": [
                 {
                     "lane": lane,

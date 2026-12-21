@@ -160,6 +160,54 @@ def test_unreported_model_cannot_be_promoted_to_known_cost_by_later_limit(
     assert code == 3 and "unknown cost" in again["reason"] and again["calls"] == 1
 
 
+@pytest.mark.parametrize("model_event", ["missing", "tool", "reported", "conflicting"])
+def test_only_confirmed_codex_identity_can_fund_the_next_step_under_a_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, model_event: str
+) -> None:
+    # A complete token estimate for an explicit model still needs a served model.
+    model = "gpt-6.2-sol"
+    stream: list[dict[str, Any]] = []
+    if model_event in ("reported", "conflicting"):
+        stream.append({"type": "thread.started", "session": {"model": model}})
+    if model_event == "tool":
+        stream.append({"type": "item.completed", "item": {"type": "mcp_tool_call", "model": model}})
+    if model_event == "conflicting":
+        stream.append({"type": "turn.started", "model": "gpt-6.2-astra"})
+    stream.extend(
+        [
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "42"}},
+            {
+                "type": "turn.completed",
+                "usage": {
+                    "input_tokens": 107609,
+                    "cached_input_tokens": 102934,
+                    "cache_write_input_tokens": 0,
+                    "output_tokens": 532,
+                    "reasoning_output_tokens": 31,
+                },
+            },
+        ]
+    )
+    install_codex(
+        tmp_path, monkeypatch, f"for event in {stream!r}: print(json.dumps(event))\nsys.exit(0)"
+    )
+    spec = judged(usd=2, calls=2)
+    spec["nodes"][0] = {"id": "answer", "kind": "agent", "model": "codex:" + model}
+    rates = str(Path(flow.__file__).with_name("prices.toml"))
+    code, result = go(tmp_path, capsys, spec, "--pricing", rates)
+    first = next(e for e in events(result) if e["kind"] == "agent_finished")
+    assert first["ok"] and first["cost_usd"] == "0.0249634"
+    if model_event == "reported":
+        assert code == 0 and result["calls"] == 2 and result["cost_usd"] == "0.0249634"
+        return
+    assert first["calls"][0]["model_source"] == "declared"
+    assert code == 3 and result["calls"] == 1 and result["cost_usd"] is None
+    assert "Codex" in result["reason"] and "estimate" in result["reason"]
+    assert not result["resumable"] and saved(result)["spent"]["unpriced"] == 1
+    code, again = resume(tmp_path, capsys, result["run_dir"], "--limit", "usd=10")
+    assert code == 3 and again["calls"] == 1 and not again["resumable"]
+
+
 def test_retry_spends_its_own_slot_and_claude_gets_the_remaining_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:

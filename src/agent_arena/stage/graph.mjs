@@ -199,6 +199,7 @@ export function feed(run, event) {
       visit: event.visit,
       provider: event.provider || "",
       model: event.model || "",
+      reportedModel: "",
       effort: event.effort || "",
       parent: event.parent ?? null,
       task: agent.task || String(event.task || ""),
@@ -213,6 +214,9 @@ export function feed(run, event) {
       text: "",
       review: null,
     });
+    // Resume can reuse this agent id and replace its seq. Keep evidence on the original step.
+    const open = run.steps.findLast((s) => !s.finished && s.step === agent.step && s.lane === agent.lane);
+    if (open) open.agentStarted = true;
   } else if (kind === "review") {
     agent.review = event;
   } else if (kind === "text") {
@@ -249,6 +253,10 @@ export function feed(run, event) {
     agent.error = event.error || null;
     if (typeof event.text === "string" && event.text) agent.text = event.text.slice(0, MAX_TEXT);
     const calls = Array.isArray(event.calls) ? event.calls : [];
+    if (calls.length && calls.every((call) =>
+      call.model_source === "reported" && call.model && call.model === calls[0].model)) {
+      agent.reportedModel = calls[0].model;
+    }
     agent.calls += calls.length;
     if (!calls.length && event.ok === false && event.cost_usd == null) {
       agent.missingUsage = true;

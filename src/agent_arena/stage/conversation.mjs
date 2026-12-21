@@ -137,8 +137,8 @@ function roleRows(spec, request) {
   for (const node of spec.nodes) {
     if (node.command !== undefined || node.kind === "deliver") continue;
     let who = names(assigned(node));
-    if (node.kind === "merge") who = "Combine the accepted changes";
-    if (node.takes > 1) who += ` · ${plural(node.takes, node.split ? "part" : "attempt")}`;
+    if (node.kind === "merge") who = "Combine changes locally";
+    if (node.takes > 1) who += ` · ${plural(node.takes, node.split ? "builder" : "attempt")}`;
     if (node.kind === "swarm") who += ` · ${node.protocol === "independent" ? "Independent reports and peer challenge" : "Lead and workers"}`;
     if (node.independent) who += " · Independent review required";
     if (node.access === "write") who += " · Can write files";
@@ -151,9 +151,10 @@ function roleRows(spec, request) {
 export function limitSummary(limits) {
   if (!limits) return "";
   if (limits.calls === 0) return `${limits.minutes} min · No model calls`;
+  const capped = limits.usd != null && limits.usd !== "";
   return [limits.minutes && `${limits.minutes} min`, limits.calls && plural(limits.calls, "call"),
-    limits.parallel && `${limits.parallel} at once`,
-    limits.usd != null && limits.usd !== "" ? `$${limits.usd} limit` : "No dollar limit"].filter(Boolean).join(" · ");
+    limits.parallel && `${capped ? 1 : limits.parallel} at once`,
+    capped ? `$${limits.usd} limit` : "No dollar limit"].filter(Boolean).join(" · ");
 }
 
 export function proposalHTML(draft, project, { ready, busy, input, resolving }) {
@@ -173,9 +174,10 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
     return merged ? writers.every(different) : writers.some(different);
   });
   const diagnostic = checksOnly(spec);
+  const team = builder?.split && builder.takes > 1;
   const needsRepo = builds || diagnostic;
   const title = ask ? request.continue ? "Continue this conversation" : "Read-only question"
-    : diagnostic ? "Project checks" : builds ? "Proposed changes" : "Proposed workflow";
+    : diagnostic ? "Project checks" : team ? "Engineering team" : builds ? "Proposed changes" : "Proposed workflow";
   const writes = spec?.nodes.some((n) => n.access === "write");
   const python = request?.mode === "swarm" && request.code || spec?.nodes.some((n) => n.kind === "swarm" && n.code);
   const protect = spec?.protect || request?.protect || [];
@@ -193,6 +195,8 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
   const head = proposal?.repo_head?.slice(0, 8);
   const projectInfo = [projectName(project, draft.repo), proposal?.repo_branch || project?.branch, head].filter(Boolean).join(" · ");
   const limits = spec?.limits;
+  const cappedCodex = limits?.usd && spec.nodes.some((node) =>
+    [...assigned(node), ...(node.workers || [])].some((m) => /^codex(:|$)/.test(m)));
   const caps = limits ? limitSummary(limits) : proposal?.calls ? plural(proposal.calls, "call") + (request?.rounds ? ` · up to ${plural(request.rounds, "round")}` : "") : "";
   const loops = spec?.edges?.some((e) => e.when === "fail" || e.when === "refused");
   const extra = limits && !diagnostic ? [loops ? limits.cycles != null && `${plural(limits.cycles, "repair")} in total` : "No repair loop",
@@ -210,6 +214,8 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
   const canRead = split(request?.agents).some((model) => /^(claude|codex)(:|$)/.test(model));
   const note = ask ? (canRead ? (request.cwd ? "Read-only tools start in this project." : "Read-only tools start in an empty folder.") + " No code changes." : "No file tools. No code changes.")
     : diagnostic ? "Run each command on a fresh copy of this commit. No agents or edits to your project."
+    : team ? (builder.require_files ? "Each builder gets a file list and an isolated checkout." : "Each builder works on a separate part in an isolated checkout.") +
+      (lacksReview || !commands.length ? "" : " Stage tests the combined changes before review. You decide whether to accept them.")
     : builds ? "Work starts from the last commit in an isolated checkout." + (lacksReview ? "" : " You decide whether to accept it.")
     : writes ? "File edits are confined to a separate work folder." : "";
   return `<article class="chat-plan">
@@ -230,6 +236,7 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
     ${extra ? `<p class="chat-meta">${esc(extra)}</p>` : ""}
     ${!limits && request ? '<p class="chat-meta">No dollar limit</p>' : ""}
     ${limits?.usd != null && limits.usd !== "" ? '<p class="chat-meta">Based on API prices. A call in progress can exceed the limit.</p>' : ""}
+    ${cappedCodex ? '<p class="chat-warning">If Codex does not confirm which model ran, Stage cannot verify the dollar limit and stops before another call.</p>' : ""}
     ${draft.rechecked ? `<p class="chat-warning">${esc(draft.rechecked)}</p>` : ""}
     ${message ? `<p class="${issue && !checking ? "chat-warning" : "chat-meta"}" role="status">${esc(message)}</p>` : ""}
     <div class="chat-actions">

@@ -56,15 +56,17 @@ NO_WRITES = re.compile(
     r"\b(?:read[- ]only(?=$|[.,!?:;]|\s+"
     r"(?:please|instead|review|inspection|analysis|question|audit))"
     r"|(?:^|in |use |stay in )read[- ]only mode"
-    r"|(?:no|without) (?:any )?(?:code |file )?(?:changes|edits|modifications|writes)"
+    r"|(?:no|without|(?:don't|do not) want) (?:any )?(?:code |file )?"
+    r"(?:changes|edits|modifications|writes)"
     r"|(?:no|without) (?:doing )?(?:any )?coding"
     r"|(?:change|edit|fix|modify) nothing"
-    r"|(?:plan|advice|analysis) only|only (?:plan|advise|explain)(?=$|[.,;:!?])"
+    r"|(?:plan|advice|analysis|review|inspection|audit|research) only"
+    r"|only (?:plan|advise|explain|describe|inspect|review|audit|report|outline)\b"
     r"|(?:^|[.,;!] |but )(?:just|only) (?:explain how|show me how|tell me how)"
-    r"|(?:do not|don't|never) (?:change|modify|edit|write|touch|update)"
+    r"|(?:do not|don't|never) (?:change|modify|edit|write|touch|update|implement|build|fix)"
     r"(?=$|[.,;:!?]| (?:yet|at all)\b)"
     r"|(?:do not|don't) want (?:you )?to (?:modify|change|fix|edit|update|write)"
-    r"|(?:do not|don't|never|without)\s+(?:"
+    r"|(?:do not|don't|never|without|stop before)\s+(?:"
     r"mak(?:e|ing)\s+(?:any )?(?:code |file )?(?:changes?|edits?)"
     r"|(?:edit(?:ing)?|chang(?:e|ing)|writ(?:e|ing)|modify(?:ing)?|touch(?:ing)?|"
     r"alter(?:ing)?|implement(?:ing)?|fix(?:ing)?)"
@@ -74,58 +76,138 @@ NO_WRITES = re.compile(
 _CHANGE = re.compile(
     r"^(?:add|build|change|create|delete|edit|extend|fix|implement|integrate|make|migrate|"
     r"modify|move|patch|refactor|remove|rename|repair|replace|rewrite|support|update|wire|"
+    r"resolve (?:the |these |all )?(?:issues?|bugs?|errors?|failures?)|"
     r"slim (?:it|this|the \w+) down|clean up|improve|optimi[sz]e)\b"
 )
 # Users often specify the desired state instead of naming an edit. Keep "get"
 # narrow: fetching a list of running services is still a question.
 _APP = (
     r"(?:(?:the|this|that|our|my|a) )?(?:(?:existing|current|local|web|desktop) ){0,2}"
-    r"(?:app|application|demo|project|repo|codebase|server|service|site|tool|prototype|ui|"
+    r"(?:app|application|demo|project|repo(?:sitory)?|codebase|server|service|site|tool|prototype|ui|"
     r"frontend|backend|website|dashboard|harness)"
 )
-_PROJECT_TARGET = rf"(?:{_APP}|(?:the )?tests?|all (?:of )?this|this|that|it)"
-_WORKING_STATE = r"(?:running|working|to (?:run|work|start)|use?able|functional)"
+_PROJECT_TARGET = rf"(?:(?:the code in )?{_APP}|(?:the )?tests?|all (?:of )?this|this|that|it)"
+_WORKING_STATE = r"(?:running|working|passing|to (?:run|work|start)|use?able|functional)"
 OUTCOME = re.compile(
     r"^(?:(?:get|i (?:need|want|would like)|i'd like) (?:me |to see )?(?:"
     r"(?:a |the )?(?:use?able|working|functional|runnable) "
     rf"(?:version|app|demo|build|prototype|project)(?: of {_PROJECT_TARGET})?"
     rf"(?: {_WORKING_STATE})?|(?:(?:a|the) version of )?{_PROJECT_TARGET} {_WORKING_STATE})"
     r"|get (?:all )?(?:the )?(?:tests|test suite) (?:passing|to pass|green)"
+    rf"|(?:get|bring|put|take) {_PROJECT_TARGET} (?:back )?(?:into|in|to) (?:a )?"
+    r"(?:fully )?(?:working|running|functional|use?able|passing|green) "
+    r"(?:state|shape|order|condition)"
     rf"|(?:start(?: up)?|launch|run|spin up|bring up) {_APP}"
     rf"|(?:bring|spin|start) {_PROJECT_TARGET} up"
     rf"|(?:go|continue|keep (?:going|working)) until {_PROJECT_TARGET} "
     rf"(?:works|runs|starts|passes|is (?:working|running|(?:a )?working (?:engineering )?{_APP})))"
-    r"(?=$|[.,;:!?]| (?:again|locally|properly|now|here|for|on|in|with|without|so|please|"
+    r"(?=$|[.,;:!?]| (?:again|locally|properly|now|here|for|on|in|with|without|using|so|please|"
     r"end[- ]to[- ]end)\b)"
 )
 _QUESTION = re.compile(
     r"^(?:explain|describe|inspect|review|summari[sz]e|audit|suggest|propose|explore|"
-    r"show|tell|find|compare|analyse|analyze|list|outline|investigate|help me understand)\b"
+    r"show|tell|find|compare|analyse|analyze|list|outline|investigate|research|help me understand"
+    r"|(?:create|make|draft|write|prepare|give me) (?:an? |the )?(?:implementation |engineering )?"
+    r"(?:plan|outline|recommendations?|suggestions?|summary|report|list))\b"
 )
 
 
-def _requests(text: str) -> list[str]:
-    """Keep project idioms together and remove provider prefixes only for routing."""
+# A group is a way to carry out an instruction, never permission to write by
+# itself. Interpret the underlying verb for questions, checks and Git actions too.
+_COUNT = r"(?:\d+|" + "|".join(controls.NUMBERS) + ")"
+_AGENTS = r"(?:(?:coding|engineering|parallel|ai) )?agents"
+_TEAM = re.compile(
+    r"(?:^(?:run|use|launch|start|spin up|spawn|assemble|deploy|get|have|ask|assign) "
+    r"|\b(?:using|with) )"
+    r"(?:(?:an? |the )?(?:agent swarm|swarm|team|group)"
+    rf"(?: of (?:(?P<group>{_COUNT}) )?{_AGENTS}|(?= (?:to|that|which|who) |[.!?:,]|$))"
+    rf"|(?P<count>{_COUNT}|multiple|several|parallel) {_AGENTS}"
+    rf"|as many {_AGENTS} as (?:you )?(?:need|want|needed))\b"
+)
+_NEGATED = re.compile(r"\b(?:not|don't|never|without|avoid|no|instead of)(?: \w+)? $")
+_RELATIVE_VERB = re.compile(
+    r"^(?:(get|bring|put|take|run|make|start|build|implement|update|repair|improve|refactor|"
+    r"merge|open|create|explain|review|inspect|check|test|audit|propose)s|(fix|push|publish)es)\b"
+)
+
+
+def _words(text: str) -> str:
     words = " ".join(text.lower().replace("’", "'").split())
     words = re.sub(r"\bup (?:and|&) running\b", "running", words)
+    return re.sub(r"\bworking,? (?:(?:and|&) )?(?:fully |well[- ])?tested\b", "working", words)
+
+
+def _clauses(text: str) -> list[str]:
+    return [
+        REQUEST_PREFIX.sub("", clause)
+        for clause in re.split(r"(?:[;,.!]\s+| (?:then|and|&) )(?:then |and )?", _words(text))
+    ]
+
+
+def team_size(text: str) -> int | None:
+    """Return the requested number of builders. Validate limits only at proposal time."""
+    delegated = False
+    counts = set()
+    for clause in _clauses(text):
+        assigned = re.match(rf"^(?:use|have|assign) ({_COUNT}) (?:parallel )?builders?\b", clause)
+        if assigned:
+            counts.add(_count(assigned[1]))
+        for match in _TEAM.finditer(clause):
+            if _NEGATED.search(clause[: match.start()]):
+                continue
+            if match.start() and not re.match(
+                r"^(?:$|[.!?,;:]| (?:to|that|who|which|please|now|in parallel)\b)",
+                clause[match.end() :],
+            ):
+                continue
+            delegated = True
+            raw = match["group"] or match["count"]
+            if raw and raw not in ("multiple", "parallel", "several"):
+                counts.add(_count(raw))
+    if not delegated:
+        return None
+    return next(iter(counts), 2) if len(counts) <= 1 else 0
+
+
+def _count(raw: str) -> int:
+    if raw.isdigit():
+        return int(raw) if len(raw) <= 3 else 0
+    return controls.NUMBERS[raw]
+
+
+def _objective(clause: str) -> str:
+    if team := _TEAM.match(clause):
+        goal = re.sub(r"^(?:to|that|who|which) ", "", clause[team.end() :].lstrip(" :,"))
+        return _RELATIVE_VERB.sub(r"\1\2", goal)
+    return re.sub(
+        r"^(?:ask|use|have) (?:only )?(?:(?:claude(?: code)?|codex)(?::\S+)?"
+        r"|(?:an|another|the|one) agent|it|them) "
+        r"(?:only )?(?:to )?",
+        "",
+        clause,
+    )
+
+
+def _requests(text: str) -> list[str]:
+    """Remove actor prefixes only for routing. The approved task stays verbatim."""
     requests = []
-    for clause in re.split(r"(?:[;,.!]\s+| (?:then|and|&) )(?:then |and )?", words):
-        request = REQUEST_PREFIX.sub("", clause)
-        request = re.sub(
-            r"^(?:ask|use|have) (?:only )?(?:claude(?: code)?|codex)(?::\S+)? "
-            r"(?:only )?(?:to )?",
-            "",
-            request,
-        )
-        requests.append(request)
+    delegated = False
+    for clause in _clauses(text):
+        delegated |= bool(_TEAM.match(clause))
+        request = _objective(clause)
+        requests.append(_RELATIVE_VERB.sub(r"\1\2", request) if delegated else request)
     return requests
 
 
 def checks_only(text: str) -> bool:
     """Only a complete request to run project checks, never an implied repair."""
-    words = REQUEST_PREFIX.sub("", " ".join(text.lower().replace("’", "'").split()))
+    words = REQUEST_PREFIX.sub("", _words(text))
+    if _TEAM.match(words):
+        words = _objective(words)
+    elif (team := _TEAM.search(words)) and not words[team.end() :].strip(" .!?"):
+        words = words[: team.start()].rstrip()
     command = re.match(
-        r"^(?:run (?:all )?(?:the |our |my )?(?:project |unit |integration )?"
+        r"^(?:run (?:(?:all|only) )?(?:the |our |my )?(?:project |unit |integration )?"
         r"(?:tests|checks|test suite|pytest)"
         r"|test (?:it out|this project|the project))\b",
         words,
@@ -146,7 +228,7 @@ def checks_only(text: str) -> bool:
     tail = re.sub(r"^(?:on (?:the current|this) branch|for this project|for me)\b", "", tail).strip(
         " .,"
     )
-    return not tail or bool(
+    return tail in ("", "only") or bool(
         re.fullmatch(
             r"(?:and )?(?:see what fails|tell me what (?:failed|fails)"
             r"|report (?:the )?(?:failures|results|back|what failed)"
@@ -167,10 +249,12 @@ _REPOSITORY_ACTION = re.compile(
     rf"^(?:merge {_MERGE_ITEMS}{_MERGE_END}|(?:get|have) {_MERGE_ITEMS} merged\b"
     rf"|merge (?:[\w./-]+ )?(?:into|to) [\w./-]+{_MERGE_END}"
     r"|(?:run )?(?:git (?:push|merge|pull|rebase|switch|checkout)|gh pr (?:merge|create))\b"
-    r"|(?:create|open|raise|submit) (?:a |the |another )?(?:new |draft )?(?:pr|pull request)"
-    r"(?=$|[.?!,;:]| (?:for|on|in|to|from|against|with|once|if|when|please|titled|called)\b)"
+    r"|(?:create|open|raise|submit|publish) (?:a |the |another )?(?:new |draft )?"
+    r"(?:pr|pull request)"
+    r"(?=$|[.?!,;:]| (?:for|on|in|to|from|against|with|once|after|if|when|please|titled|called)\b)"
     r"|(?:push|publish)(?=$|[.?!,;:]| (?:to|origin|upstream|it|this|now|please|when)\b"
-    r"| (?:(?:all|the|our|my|these|those|your) )*(?:changes|commits?|branches|branch|code)\b)"
+    r"| (?:(?:all|the|our|my|these|those|your) )*"
+    r"(?:changes?|commits?|branches|branch|code|fix(?:es)?|patch)\b)"
     r"|(?:switch to|check out|checkout) (?:the |latest )*(?:branch \S+|main|master|testing|"
     r"staging|develop|[\w./-]+ branch|[\w.-]+/[\w./-]+)\b)"
 )
@@ -239,6 +323,11 @@ def goal(text: str) -> str:
     return inspection
 
 
+def work_request(text: str) -> bool:
+    """A project outcome or an explicit delegation. Check write intent separately."""
+    return bool(OUTCOME.match(goal(text))) or team_size(text) is not None
+
+
 def action(text: str, repo: str) -> str:
     """Distinguish questions from requests for changes and preserve ambiguous draft edits."""
     words = " ".join(text.lower().replace("’", "'").split())
@@ -258,7 +347,7 @@ def action(text: str, repo: str) -> str:
         return "answer"
     if _CHANGE.match(request) or OUTCOME.match(request):
         return "change"
-    if re.match(r"^(?:don't|do not|never)\s+(?:modify|change|fix|edit|update|write)\b", request):
+    if re.match(r"^(?:don't|do not|never)\b", request):
         return "answer"
     if ENGINEERING.search(words) or (repo and re.match(r"^(?:write|redesign|style)\b", request)):
         return "change"

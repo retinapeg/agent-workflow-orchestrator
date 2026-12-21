@@ -32,6 +32,17 @@ approval checks. The shipping UI lives in `stage/`. Historical prototypes under
 isolated checks without a writer. “How do I get the demo working?” stays read-only.
 For an automatic split with review, `controls.py` reserves a reviewer outside all
 merged parts. Competing attempts are judged individually. Explicit roles take priority.
+For a team request, `project_intent.py` separates delegation from the underlying
+instruction. `intent.py` uses the existing plan → split build → merge → checks →
+review → deliver graph. New team proposals set `require_files` on the build step.
+Older workflows can still use text-only parts. Each builder receives the assignment
+and its file list. The reviewer sees the combined diff, verdicts on that revision
+and the paths each part changed from its own start. A dependent part from an older
+checkpoint may have no recorded start. Its paths are then shown as unknown.
+If a prerequisite stops, dependent work stays held until the prerequisite completes.
+For a Python test command without a path, the planner and builder see the executable
+Stage found. A login shell may have a different PATH. Only the checks Stage runs on
+the merged revision count for acceptance.
 Recovery proposals need fresh approval. Startup smoke checks are temporary. Free text
 can be ambiguous, so inspect the checked objective, branch and commands. Stage has no
 PR merge action. Ordinary folders support read-only questions.
@@ -84,6 +95,24 @@ Run `env -u TEAM_LIVE .venv/bin/team eval offline --tasks 6 --repeats 2 --max-ca
 for the scripted comparison. Follow [the protocol](docs/EVALS.md) for explicit billing,
 preflight and one-use approval. Keep live results separate. Gemini has no runtime.
 
+**Team verification (21 December 2026).** A disposable two-file project started with
+five failures and three passes. A subscription run with a dollar limit stopped after
+planning and one builder because Codex omitted its served model. The checkpoint stayed
+locked. A separate fresh subscription run used the normal four-start plan in 37.1 seconds.
+Claude planned, two Codex builders overlapped and all eight sandboxed tests passed after
+integration. Claude independently approved correctness and scope. Chrome accepted only
+that commit, and all eight original tests passed in the clean destination. Codex model
+identity and API-equivalent totals remain unconfirmed. This was a smoke test.
+
+Ruff, formatting and mypy passed. Python passed 927 tests with 20 opt-in cases skipped.
+Both Node commands passed the same 87 tests. Offline Chrome checks covered conversation,
+workflows and recovery after a worker restart. In a separate browser replay with stand-ins,
+the saved answer led to a new plan, two builders, review and acceptance. An extra file
+outside one assignment blocked integration. Replaying the Python checks in the builders'
+login shells with the interpreter from the final prompt passed both sets of four tests.
+
+## Historical evidence
+
 **Engineering checkpoint (20 December 2026).** Ruff and mypy passed. Python passed
 873 with 20 live skips. Both Node commands passed the same 81 tests. Chrome replayed
 the startup and merge requests in a disposable Git project. A diagnostic found 23
@@ -103,8 +132,6 @@ replay. The workflow, conversation, forced restart and Evals exercises passed.
 Earlier Chrome timeouts passed on rerun with unchanged deadlines. A short supervised
 run reused the committed build after interruption and completed both gates.
 Real provider reliability and cost still need a separately authorised task.
-
-## Historical evidence
 
 **Cleanup verification (20 December 2026).** Ruff and mypy passed, Python passed 697
 with 20 live skips, and both Node commands passed 71. Workflow, recovery, conversation

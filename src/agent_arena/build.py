@@ -40,6 +40,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -557,6 +558,19 @@ def _test_file(path: str, checks: tuple[CheckSpec, ...], *, added: bool = False)
     return False
 
 
+def protected_file(
+    path: str, patterns: tuple[str, ...], checks: tuple[CheckSpec, ...], *, added: bool
+) -> bool:
+    """Use the same rules for a proposed assignment and the actual Git diff."""
+    name = Path(path.casefold())
+    return (
+        bool(AGENT_FILES.intersection(name.parts))
+        or name.match("skills/*/skill.md")
+        or _test_file(path, checks, added=added)
+        or (not added and any(fnmatch(path, pattern) for pattern in patterns))
+    )
+
+
 def protected_changes(
     worktree: Path, base: str, patterns: tuple[str, ...], checks: tuple[CheckSpec, ...], *end: str
 ) -> list[str]:
@@ -567,10 +581,7 @@ def protected_changes(
     return [
         path
         for status, path in zip(pairs, pairs, strict=True)
-        if AGENT_FILES.intersection(Path(path.casefold()).parts)
-        or Path(path.casefold()).match("skills/*/skill.md")
-        or _test_file(path, checks, added=status == "A")
-        or (status != "A" and any(fnmatch(path, pattern) for pattern in patterns))
+        if protected_file(path, patterns, checks, added=status == "A")
     ]
 
 
@@ -1169,8 +1180,18 @@ def feedback(results: Sequence[tuple[CheckResult, str]], findings: list[str]) ->
 # --------------------------------------------------------------------------- the loop
 
 
-def checks_listed(job: BuildJob) -> str:
-    return "\n".join(f"- {check.name}: `{' '.join(check.argv)}`" for check in job.checks)
+def list_checks(checks: Sequence[CheckSpec]) -> str:
+    """A builder's login shell can select a different Python from the gate."""
+    lines = []
+    for check in checks:
+        line = f"- {check.name}: `{shlex.join(check.argv)}`"
+        if _python_runner(check.argv) and not os.path.dirname(check.argv[0]):
+            # Preserve the virtualenv path even when its interpreter is a symlink.
+            tool = shutil.which(check.argv[0])
+            if tool and os.path.isabs(tool):
+                line += f" (Stage uses `{shlex.quote(tool)}`. Use this path for local checks.)"
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def make_plan(
@@ -1189,7 +1210,7 @@ def make_plan(
         provider=provider,
         model=model,
         system=PLAN_SYSTEM,
-        task=f"## Task\n{job.task.strip()}\n\n## Checks that must pass\n{checks_listed(job)}\n"
+        task=f"## Task\n{job.task.strip()}\n\n## Checks that must pass\n{list_checks(job.checks)}\n"
         + baseline_prompt(job.baseline),
         access="read" if provider in WRITERS else "none",
         cwd=worktree,
@@ -1207,7 +1228,7 @@ def build_prompt(
     plan: str = "",
     notes: tuple[str, ...] = (),
 ) -> str:
-    prompt = f"## Task\n{job.task.strip()}\n\n## Checks that must pass\n{checks_listed(job)}\n"
+    prompt = f"## Task\n{job.task.strip()}\n\n## Checks that must pass\n{list_checks(job.checks)}\n"
     prompt += baseline_prompt(job.baseline)
     if plan.strip():
         prompt += (

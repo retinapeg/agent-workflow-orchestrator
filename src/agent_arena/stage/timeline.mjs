@@ -22,6 +22,15 @@ const roles = {
 const join = (items) => items.filter(Boolean).join(" · ");
 const modelOf = (agent) => [agent.provider, agent.model].filter(Boolean).join(":");
 const nameOf = (model) => model ? person(model).name : "";
+function requestedName(model) {
+  const name = nameOf(model);
+  if (!model?.startsWith("codex:") || name === "Codex") return name;
+  return `${name.startsWith("Codex ") ? "" : "Codex · "}${name} requested`;
+}
+function agentName(agent) {
+  if (agent.provider === "codex" && agent.reportedModel) return nameOf("codex:" + agent.reportedModel);
+  return requestedName(modelOf(agent));
+}
 const brief = (text) => String(text || "").replace(/\s+/g, " ").trim().slice(0, 240);
 const rev = (sha) => String(sha || "").slice(0, 8);
 const elapsed = (value) => Number(value) < 1 ? "<1 s" : seconds(value);
@@ -113,7 +122,7 @@ function responseText(agent, live, stopped) {
 
 export function askHTML(run, live = false) {
   return [...run.agents.values()].map((agent) =>
-    `<article class="chat-answer">${stageLabel(nameOf(modelOf(agent)) || "Answer")}
+    `<article class="chat-answer">${stageLabel(agentName(agent) || "Answer")}
       <div>${answerText(responseText(agent, live, run.end?.stopped))}</div>
       ${agent.text && agent.error ? `<p class="st-bad">${esc(agent.error)}</p>` : ""}
       ${agentDetails(agent, false)}</article>`).join("");
@@ -185,7 +194,7 @@ function checkEntry(check, diagnostic) {
   return entry(pass ? "pass" : "fail", label, line, (reason ? `<p class="chat-reply">${esc(brief(reason))}</p>` : "") + more, check.seq);
 }
 
-function stepEntry(step, agents, live, end, scope) {
+function stepEntry(step, agents, live, end, scope, split) {
   const finished = Boolean(step.finished);
   const failed = step.outcome === "fail" || step.outcome === "error";
   const active = !finished && live;
@@ -194,8 +203,10 @@ function stepEntry(step, agents, live, end, scope) {
   const status = active ? "running" : stopped ? "stopped" : failed ? "fail" : step.outcome === "pass" && !empty ? "pass" : "note";
   const gate = ["review", "verify"].includes(step.type);
   const agent = agents.at(-1);
-  const who = nameOf((agent && modelOf(agent)) || step.model);
-  const lane = /^b\d+$/.test(step.lane) && step.lane !== "b1" ? `Take ${step.lane.slice(1)}` : "";
+  const who = agent && step.type !== "swarm" ? agentName(agent) : requestedName(step.model);
+  const part = split && step.type === "build" && /^b\d+$/.test(step.lane);
+  const lane = part ? `Builder ${step.lane.slice(1)}` :
+    /^b\d+$/.test(step.lane) && step.lane !== "b1" ? `Take ${step.lane.slice(1)}` : "";
   const kind = roles[step.type] || [step.step, step.step];
   let action = kind[active ? 0 : 1];
   if (step.type === "build") {
@@ -205,7 +216,7 @@ function stepEntry(step, agents, live, end, scope) {
   }
   if (gate && status === "pass") action = step.type === "review" ? "Approved the change" : "Verification passed";
   if (failed) action = gate && step.outcome === "fail" ? "Requested changes" : `${step.step} failed`;
-  if (stopped) action = `${step.step} interrupted`;
+  if (stopped) action = step.model && !agent && !step.agentStarted ? "No agent start recorded" : `${step.step} interrupted`;
   const independent = step.type === "review" &&
     (!end?.revision || step.revision === end.revision) ?
     end?.independent?.[[step.lane, step.step].filter(Boolean).join(".")] : undefined;
@@ -214,22 +225,26 @@ function stepEntry(step, agents, live, end, scope) {
   const current = agents.filter((one) => !one.finished);
   const doing = current.map((one) => {
     const line = nowLines(one).at(-1);
-    return current.length > 1 || step.type === "swarm" ? join([nameOf(modelOf(one)), line || "Working"]) : line;
+    return current.length > 1 || step.type === "swarm" ? join([agentName(one), line || "Working"]) : line;
   }).filter(Boolean);
-  const headline = join([step.type === "swarm" ? nameOf(step.model) : who, lane, action]);
-  const detail = active ? doing.join("\n") || step.job :
+  const headline = join([who, lane, action]);
+  const activity = active ? doing.join("\n") || (!part && step.job) :
     failed || stopped ? step.detail || primaryRejectionFinding(findings) || agent?.error :
     join([tag, rev(step.revision), step.seconds != null && elapsed(step.seconds)]);
+  const detail = part ? join([step.job, activity]) : activity;
   let more = "";
   if (Array.isArray(findings) && findings.length > 1) more += details("All review findings", findings.join("\n"));
   if (step.type === "swarm") {
     more += details("Team activity", agents.map((a) =>
-      join([nameOf(modelOf(a)), a.id, a.error || (a.finished ? "Finished" : nowLines(a).at(-1) || "Working")])).join("\n"));
+      join([agentName(a), a.id, a.error || (a.finished ? "Finished" : nowLines(a).at(-1) || "Working")])).join("\n"));
   } else if (agent) {
     more += agentDetails(agent, !gate);
     if (step.type === "build" && !failed && !empty && agent.ok && agent.text) {
-      more = `<p class="chat-reply">${esc(brief(agent.text))}${agent.text.length > 240 ? "…" : ""}</p>` +
-        agentDetails(agent, agent.text.length > 240);
+      // Keep long temporary paths out of the short update. The full plain text
+      // remains available for inspection, without activating links from a model.
+      const summary = agent.text.replace(/\[([^\]\n]{1,180})\]\((?:file:\/\/)?\/[^)\n]+\)/g, "$1");
+      more = `<p class="chat-reply">${inline(brief(summary))}${summary.length > 240 ? "…" : ""}</p>` +
+        agentDetails(agent, summary !== agent.text || summary.length > 240);
     }
   }
   return entry(status, headline, detail, more, step.seq);
@@ -255,12 +270,28 @@ function directEntry(agent, live, run) {
   if (status === "fail" && !review) verdict = "Agent failed";
   if (status === "stopped") verdict = "Interrupted";
   if (active) detail = nowLines(agent).at(-1) || "";
-  return entry(status, join([nameOf(modelOf(agent)), verdict]), detail, agentDetails(agent, !review), agent.seq);
+  return entry(status, join([agentName(agent), verdict]), detail, agentDetails(agent, !review), agent.seq);
+}
+
+function scopeStop(run) {
+  const end = run.end;
+  if (end?.state !== "failed" || !run.meta?.spec?.nodes?.some((n) => n.kind === "build" && n.split)) return;
+  const step = run.steps?.findLast((s) => s.type === "build" && s.outcome === "error" &&
+    /^b\d+$/.test(s.lane) && s.detail && end.reason?.includes(s.detail));
+  if (!step) return;
+  const note = run.notes?.findLast((n) => n.warning === "undeclared" && n.lane === step.lane &&
+    n.step === step.step && n.seq > step.seq && n.seq < step.endSeq && Array.isArray(n.paths) && n.paths.length);
+  if (!note) return;
+  const paths = note.paths.map((path) => JSON.stringify(path)).join(", ");
+  return {step, message:`Builder ${step.lane.slice(1)} changed ${paths} outside its assignment. Stage stopped before merging the work.`};
 }
 
 export function timelineHTML(run, said, live) {
   const items = [];
   const reported = new Set();
+  // A budget stop can appear in a note, every waiting step and the final result.
+  const limitReason = !live && run.end?.state === "out of budget" && run.end.reason;
+  const outside = scopeStop(run);
   const add = (item, html) => items.push({ time: item.time || item.started, seq: item.seq ?? 0, html });
   for (const event of run.boundaries) {
     if (event.kind === "run_resumed") add(event, entry("resumed", "Resumed from checkpoint", limitSummary(event.limits)));
@@ -268,6 +299,7 @@ export function timelineHTML(run, said, live) {
   }
   const agents = [...run.agents.values()];
   if (run.mode === "flow") {
+    const split = run.meta?.spec?.nodes?.some((step) => step.kind === "build" && step.split);
     const latestReview = new Map();
     for (const step of run.steps) {
       if (step.type === "review") latestReview.set([step.lane,step.step].join("."),step);
@@ -288,7 +320,9 @@ export function timelineHTML(run, said, live) {
       const scope = step.type === "build" && run.notes.findLast((n) =>
         n.what === "scope" && Array.isArray(n.paths) && belongs(n));
       if (scope && !scope.paths.length && step.outcome === "pass") reported.add(scope);
-      add(step, stepEntry(step, assigned, live, latest ? run.end : null, scope));
+      const duplicate = outside?.step === step || (limitReason && step.detail === limitReason);
+      const display = duplicate ? {...step, detail:""} : step;
+      add(step, stepEntry(display, assigned, live, latest ? run.end : null, scope, split));
     }
   } else if (run.mode !== "ask") {
     for (const agent of agents) add(agent, directEntry(agent, live, run));
@@ -296,7 +330,7 @@ export function timelineHTML(run, said, live) {
   const diagnostic = checksOnly(run.meta?.spec);
   for (const check of run.checks) add(check, checkEntry(check, diagnostic));
   for (const note of run.notes) {
-    if (note.message && !reported.has(note)) add(note, noteEntry(note));
+    if (note.message && note.message !== limitReason && !reported.has(note)) add(note, noteEntry(note));
   }
   for (const note of said.filter((n) => n.kind === "note")) {
     const receipts = [...run.receipts].filter(([key]) => key.startsWith(note.id + "|")).map(([,value]) => value);
@@ -376,13 +410,13 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
     : blocked?.repairBlocked || reason :
     baseline || (blocked ? `${stepName(blocked.step || blocked.name)} must pass before this change can be accepted.` :
     run.mode === "ask" && end?.ok ? "" :
-    rejection ? `The reviewer requested changes. ${rejection.detail}` : reason);
+    rejection ? `The reviewer requested changes. ${rejection.detail}` : scopeStop(run)?.message || reason);
   const target = run.meta.repo?.split("/").at(-1);
   const location = join([target, ref]);
   return `${answerBlock}<section class="chat-result${ok || kept ? " is-good" : ""}">
     <div class="chat-result-head"><strong>${ok || kept ? ICON.check : ""}${esc(label)}</strong><small>${esc(info)}</small></div>
     ${why && !ok && !kept ? `<p>${esc(why)}</p>` : ""}
-    ${planWork ? "<p>This answer was read-only. A builder can work on your original request and run checks in an isolated checkout.</p>" : ""}
+    ${planWork ? "<p>This answer was read-only. Preview the work and checks for your original request. Nothing starts until you approve.</p>" : ""}
     ${end?.summary ? `<p>${esc(end.summary)}</p>` : ""}
     ${gates ? `<div class="chat-gates">${gates}</div>` : ""}
     ${end?.branch && change?.stat ? `<pre class="chat-stat">${esc(change.stat.trim())}</pre>` : ""}

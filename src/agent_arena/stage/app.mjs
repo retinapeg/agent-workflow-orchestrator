@@ -3002,7 +3002,16 @@ function reply(text, selected) {
   });
 }
 
+function previewOriginal(name) {
+  const run = S.run;
+  if (S.room.kind !== "run" || name !== run?.name || !run.canPlan ||
+      !run.end?.ok || run.end.stopped || isLive() || S.resolving || S.busy) return;
+  if ($("input").value.trim()) return hint("Send or clear your follow-up before opening the original request.");
+  return submit(run.meta.question.trim());
+}
+
 function againFrom(name) {
+  if (!S.advanced && S.run?.canPlan && S.run.end?.ok) return previewOriginal(name);
   const summary = summaryOf(name);
   const task = S.run && S.run.meta ? String(S.run.meta.task || S.run.meta.question || "") : "";
   const spec = S.run?.meta?.spec;
@@ -3252,13 +3261,7 @@ root.addEventListener("click", (event) => {
     const local = action === "preview-local";
     return submit(local ? "Preview local task" : "Preview a fix", false, local ? "local" : "fix");
   }
-  if (action === "plan-work") {
-    const run = S.run;
-    if (S.room.kind !== "run" || button.dataset.run !== run?.name || !run.canPlan ||
-        !run.end?.ok || run.end.stopped || isLive() || S.resolving || S.busy) return;
-    if ($("input").value.trim()) return hint("Send or clear your follow-up before opening the original request.");
-    return submit(run.meta.question.trim());
-  }
+  if (action === "plan-work") return previewOriginal(button.dataset.run);
   if (action === "new-here") {
     const text = $("input").value;
     $("input").value = "";

@@ -22,6 +22,7 @@ REQUEST = (
     "Use Codex for implementation and Claude for independent review. "
     "Limit to 5 minutes, 3 calls and $0.30. One repair and zero retries."
 )
+TEAM_REQUEST = "Run a swarm of agents that gets this repo into a working tested state."
 
 # Pause the *fixture* on a repair, so steering and pausing are tested at a
 # reproducible point. The real workflow still has to check and review the result.
@@ -137,6 +138,7 @@ def exercise(home: Path, shots: Path | None) -> None:
                     str(port),
                     str(shots or ""),
                     REQUEST,
+                    TEAM_REQUEST,
                 ],
                 check=True,
                 timeout=300,

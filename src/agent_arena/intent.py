@@ -20,7 +20,7 @@ from .build import destination
 from .errors import ArenaError
 from .history import History
 from .runs import EVENTS_FILE
-from .workflow import GATES, Node
+from .workflow import GATES, MAX_TAKES, Node
 
 _STOPWORDS = frozenset(
     {
@@ -579,7 +579,8 @@ _CODE_TARGET_RE = re.compile(
 )
 
 _FOLLOW_THROUGH = re.compile(
-    r"(?:(?:please|just) )?(?:go ahead(?: and do it)?|do it|handle it|take care of it)"
+    r"(?:(?:please|just) )?(?:go ahead(?: and (?:do|fix|implement|build) it)?"
+    r"|do it|handle it|take care of it)"
     r"(?: for me)?[.!]?",
     re.I,
 )
@@ -653,7 +654,7 @@ def recoverable_request(start: dict[str, Any]) -> str:
     text = question.strip()
     if (
         project_intent.repository_action(text)
-        or not project_intent.OUTCOME.match(project_intent.goal(text))
+        or not project_intent.work_request(text)
         or project_intent.action(text, cwd) != "change"
     ):
         return ""
@@ -1695,6 +1696,9 @@ def _modify_workflow(
                         )
             limits.update(rounds=repairs, cycles=repairs)
     limits.update(choices.limits)
+    for node in nodes:
+        if node.get("require_files"):
+            _team_budget(node["takes"], limits)
     choices.apply_roles(nodes, models)
     spec["nodes"] = nodes
     spec["edges"] = edges
@@ -1774,6 +1778,15 @@ def _plan_checks(spec: dict[str, Any]) -> list[str]:
     ]
 
 
+def _team_budget(workers: int, limits: dict[str, Any]) -> None:
+    minimum = workers + 2
+    if limits.get("calls", minimum) < minimum:
+        raise controls.Clarify(
+            f"A planner, {workers} builders and an independent reviewer need at least "
+            f"{minimum} calls. Raise the limit or use fewer agents?"
+        )
+
+
 def _engineering_proposal(
     root: Path,
     text: str,
@@ -1784,6 +1797,14 @@ def _engineering_proposal(
     settings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     settings = settings or {}
+    workers = project_intent.team_size(text)
+    if workers is not None:
+        # Catalogue order can include many versions from one provider. Use the
+        # normal CLI choices for a team unless the request assigns a specific role.
+        from .recipe import usual_model
+
+        defaults = {usual_model("claude"), usual_model("codex")}
+        models = sorted(models, key=lambda m: m not in defaults)
     choices = controls.parse(text, models)
     models = choices.restricted or models
     choices.include_settings(settings, models)
@@ -1847,29 +1868,59 @@ def _engineering_proposal(
         wants_review = choices.review
 
     team_request = re.sub(
-        r"\b(?:do not|don't|never|without|avoid|no)\s+(?:use\s+)?"
+        r"\b(?:do not|don't|never|without|avoid|no)\s+(?:us(?:e|ing)\s+)?"
         r"(?:split(?:ting)?|divid(?:e|ing)|shar(?:e|ing) parts|merg(?:e|ing) branches|"
         r"(?:two|three|\d+|parallel|competing)\s+(?:builders?|takes?|implementers?))\b",
         "",
         low.replace("’", "'"),
     )
+    if workers is not None:
+        if re.search(
+            r"\b(?:(?:competing|different) (?:solutions?|takes|implementations|versions|attempts)|"
+            r"(?:choose|pick|review) (?:the )?winner)\b",
+            low,
+        ):
+            raise controls.Clarify(
+                "Should the agents divide one change or build competing versions for comparison?"
+            )
+        if re.search(
+            r"\b(?:one|another) (?:agent )?(?:to |for )?(?:implement|build|review|test)\b", low
+        ):
+            raise controls.Clarify(
+                "How many builders should work on separate parts? Planning and review each "
+                "take one additional call."
+            )
+        if not 2 <= workers <= MAX_TAKES:
+            raise controls.Clarify(
+                f"How many builders should share the work, from 2 to {MAX_TAKES}?"
+            )
+        if choices.review is False or re.search(
+            r"\b(?:do not|don't|never|without|avoid|no) (?:split(?:ting)?|divid(?:e|ing))\b",
+            low.replace("’", "'"),
+        ):
+            raise controls.Clarify(
+                "An engineering team divides the work and reviews the combined changes. "
+                "Use a single builder instead?"
+            )
+        choices.independent = wants_review = True
+        _team_budget(workers, choices.limits)
     wants_parallel = bool(
         re.search(
             r"\b(two|three|\d+|parallel|competing)\s+(?:builders?|takes?|implementers?)\b",
             team_request,
         )
     )
-    wants_split = bool(
+    wants_split = workers is not None or bool(
         re.search(
-            r"\b(split(?![- ](?:view|screen|pane|button))|divide\s+across|"
+            r"\b((?:split|divide) (?:(?:the |this )?(?:work|task)|across|between)|"
             r"share\s+parts|merge\s+branches)\b",
             team_request,
         )
     )
-    takes = (
+    takes = workers or (
         _word_number(
             team_request,
-            r"\b(two|three|four|\d+)\s+(?:parallel\s+)?(?:builders?|takes?|implementers?)\b",
+            r"\b(two|three|four|\d+)\s+(?:(?:parallel|competing)\s+)?(?:builders?|takes?|implementers?)\b",
             2,
         )
         if (wants_parallel or wants_split)
@@ -1882,7 +1933,12 @@ def _engineering_proposal(
     )
     builders = parts["builders"]
     if wants_split and takes > 1:
-        builders = choices.split_builders(team_request, builders, reviewer if wants_review else "")
+        builders = choices.split_builders(
+            team_request,
+            builders,
+            reviewer if wants_review else "",
+            default=builder if workers is not None else "",
+        )
         builder = builders[0]
 
     repairs = (
@@ -1896,6 +1952,8 @@ def _engineering_proposal(
         )
     if choices.plan is False and wants_split:
         raise controls.Clarify("Splitting work requires a planner. Use one builder without a plan?")
+    if workers is not None:
+        repairs = 0  # The merged candidate has no graph edge back to an individual builder.
     multi_part_goal = (
         choices.plan
         if choices.plan is not None
@@ -1919,6 +1977,8 @@ def _engineering_proposal(
         build_node["models"] = builders[:takes]
         if wants_split:
             build_node["split"] = True
+        if workers is not None:
+            build_node["require_files"] = True
     nodes.append(build_node)
     if multi_part_goal:
         edges.append({"from": "plan", "to": "build"})
@@ -1967,7 +2027,7 @@ def _engineering_proposal(
         "edges": edges,
         "limits": {
             "minutes": 90,
-            "calls": max(4, base_calls + 2),
+            "calls": workers + 2 if workers is not None else max(4, base_calls + 2),
             "parallel": min(4, max(1, takes)),
             "rounds": max(1, repairs),
             "cycles": max(1, repairs) if repairs > 0 else 1,
@@ -2375,9 +2435,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     )
     vague = _VAGUE_TARGET.fullmatch(target_text)
     evidence = bool(_CONVERSATION_RE.search(text))
-    diagnostic = is_diagnostic_request(text) and not (
-        chat and project_intent.OUTCOME.match(project_intent.goal(text))
-    )
+    diagnostic = is_diagnostic_request(text) and not (chat and project_intent.work_request(text))
     create_workflow = bool(_CREATE_RE.search(text)) and not (
         chat and re.search(r"\b(?:github actions|flow chart)\b", text, re.I)
     )
@@ -2417,6 +2475,10 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             )
         return _checks_proposal(root, text, str(draft.get("repo") or ""), draft)
 
+    team = project_intent.team_size(text) if chat and not create_workflow else None
+    if team is not None and not project_intent.action(text, str(draft.get("repo") or "")):
+        raise controls.Clarify("What should the team change or get working in this project?")
+
     # 1. Viewing a finished run: default to local evidence conversation so an explanation request
     # never creates a new build draft or silently calls a model.
     if room.get("kind") == "run" and selected_run:
@@ -2429,7 +2491,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             if (
                 target["state"] == "done"
                 and target["mode"] == "ask"
-                and (follow_through or project_intent.OUTCOME.match(project_intent.goal(text)))
+                and (follow_through or project_intent.work_request(text))
             ):
                 start = next(events.read_events(root / selected_run / EVENTS_FILE), {})
                 if follow_through and project_intent.repository_action(
@@ -2737,6 +2799,17 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     # BEFORE mutating the draft's objective if there is a conflict!
     if flow_box is not None and isinstance(flow_box.get("spec"), dict):
         active_spec: dict[str, Any] = flow_box["spec"]
+        if (
+            team is not None
+            and action == "change"
+            and not any(
+                node.get("split") and node.get("takes") == team
+                for node in active_spec.get("nodes", [])
+            )
+        ):
+            raise controls.Clarify(
+                "This open plan assigns different roles. Start a new conversation for the team?"
+            )
         source = str(flow_box.get("saved") or active_spec.get("name") or "workflow")
         builtin = bool(
             flow_box.get("mode") in ("engineering", "parallel", "swarm", "continuous")

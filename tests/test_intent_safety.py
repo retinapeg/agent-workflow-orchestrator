@@ -182,6 +182,22 @@ def _http_post(url: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         "I need the server running time.",
         "Explain the start up sequence.",
         "Spin up a list of demo ideas.",
+        "How do I run a swarm of agents to fix app.py?",
+        "Use two agents to explain how to fix app.py.",
+        "Have a team of agents review the code without making changes.",
+        "Use a swarm to propose a plan to fix app.py.",
+        "Run a swarm to get this repo working, but don't edit anything.",
+        "Don't run a swarm to fix app.py. Explain what broke.",
+        "Use a team to make recommendations for getting this app working.",
+        "Run a swarm of agents to create an implementation plan for this app.",
+        "Use a team of agents to get this repository working, but only describe the steps.",
+        "Get this repo into a working state. Review only.",
+        "Run a swarm to research the market for a new app.",
+        "Run a swarm to get this repo working. I don't want any changes yet.",
+        "Run a swarm to get this repo working. But don’t implement yet.",
+        "Get two agents to fix it, but stop before changing any files.",
+        "Use an agent swarm to explain the failing tests.",
+        "How can I get a team of agents to fix this repo?",
     ],
 )
 def test_conversational_project_questions_never_propose_a_writer(
@@ -218,6 +234,7 @@ def test_conversational_project_questions_never_propose_a_writer(
         "Please get the demo working.",
         "Could you get this project to run?",
         "Get the existing app running and verify the app works.",
+        "Run the full test suite and get this repository passing.",
         "I need a usable version of this.",
         "Let us make the demo work.",
         "Can we get this demo running end-to-end?",
@@ -238,6 +255,8 @@ def test_conversational_project_questions_never_propose_a_writer(
         "Keep going until the app works.",
         "Get all tests passing.",
         "Get the test suite passing.",
+        "Get this repository into a fully working, tested state.",
+        "Bring this repo back to a working state.",
         "Fix the build on the current branch.",
         "I want to see a working demo.",
         "Investigate the startup failure and fix it.",
@@ -360,18 +379,174 @@ def test_project_outcome_preserves_provider_limits_and_read_only_folders(
     assert "Git project" in result["question"]
 
 
+@pytest.mark.parametrize(
+    ("text", "parts"),
+    [
+        ("Run a swarm of agents that gets this repo into a working tested state.", 2),
+        ("Please use a team of agents to get this repository working and tested.", 2),
+        ("Could you spin up as many agents as you need to get this app running?", 2),
+        ("Have multiple agents fix the failing tests.", 2),
+        ("Use three coding agents to fix the demo.", 3),
+        ("Launch a swarm of 3 agents that fixes the broken build.", 3),
+        ("Fix the build using a swarm of agents.", 2),
+        ("Get this repo into a working, tested state using a swarm of agents.", 2),
+        ("Run a swarm to get the tests green. No retries.", 2),
+        ("Run an agent swarm to get this project running.", 2),
+        ("Can you get a team of agents to fix this repo?", 2),
+        ("Get my project in a working state using multiple agents.", 2),
+        ("Get the code in this repo working with three agents.", 3),
+        ("Use a swarm to diagnose and resolve the failures in this repo.", 2),
+        ("Use a swarm to implement the changes. Use three builders.", 3),
+    ],
+)
+def test_team_request_builds_in_isolation_and_reviews_the_merge(
+    tmp_path: Path, sample_repo: Path, offline_cli: None, text: str, parts: int
+) -> None:
+    body = {"conversational": True, "text": text, "models": CHAT_MODELS}
+    for repo in ("", str(sample_repo)):
+        draft = {"repo": repo, "checks": ["unit=make test", "web=make web"]}
+        result = intent.resolve(tmp_path, {**body, "draft": draft})
+        assert result["intent"] == "engineering" and not result.get("answer"), result
+        plan = result["spec"]
+        assert plan["task"] == text
+        if not repo:
+            assert result["question"] and not result["repo"]
+            continue
+        assert plan["repo"] == repo and result["checked"]["repo_head"] == git(
+            sample_repo, "rev-parse", "HEAD"
+        )
+        assert [n["kind"] for n in plan["nodes"]] == [
+            "plan",
+            "build",
+            "merge",
+            "check",
+            "check",
+            "review",
+            "deliver",
+        ]
+        _, build, _, unit, web, review, _ = plan["nodes"]
+        assert build["takes"] == parts and build["split"] and build["require_files"]
+        assert plan["check_all"] and [unit["command"], web["command"]] == ["make test", "make web"]
+        assert review["independent"] and review["model"] == "claude:fixture"
+        assert {m.split(":")[0] for m in build["models"]} == {"codex"}
+        assert plan["limits"]["calls"] == parts + 2 and plan["limits"]["retries"] == 0
+        assert plan["limits"]["parallel"] == parts
+        assert not (tmp_path / launch.INBOX).exists()
+
+
+def test_team_request_uses_normal_cli_defaults_before_other_catalogue_versions(
+    tmp_path: Path, sample_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(recipe.registry, "codex_models", lambda: ([], "usual"))
+    models = ["claude:other", "codex:other", "claude:sonnet", "codex:usual"]
+    body = {"models": models, "conversational": True, "draft": {"repo": str(sample_repo)}}
+    task = "Run a swarm to fix the app."
+    for extra, model in (("", "codex:usual"), (" Use codex:other to build.", "codex:other")):
+        result = intent.resolve(tmp_path, {**body, "text": task + extra})
+        plan, build, _, _, review, _ = result["spec"]["nodes"]
+        assert plan["model"] == review["model"] == "claude:sonnet"
+        assert build["model"] == model and set(build.get("models", [model])) == {model}
+    pair = task + " Split the work between codex:usual and codex:other."
+    result = intent.resolve(tmp_path, {**body, "text": pair})
+    assert result["spec"]["nodes"][1]["models"] == ["codex:usual", "codex:other"]
+
+
+def test_team_request_preserves_controls_and_declines_impossible_plans(
+    tmp_path: Path, sample_repo: Path, offline_cli: None
+) -> None:
+    def decide(text: str, **draft: Any) -> dict[str, Any]:
+        return intent.resolve(
+            tmp_path,
+            {
+                "conversational": True,
+                "models": CHAT_MODELS,
+                "text": text,
+                "draft": {"repo": str(sample_repo), **draft},
+            },
+        )
+
+    base = "Run a swarm of agents to get this repo working."
+    result = decide(base + " Use Claude to build. Limit to 6 calls, 10 minutes and $1.")
+    spec = result["spec"]
+    assert (
+        spec["nodes"][1]["model"] == "claude:fixture"
+        and spec["nodes"][-2]["model"] == "codex:fixture"
+    )
+    assert (spec["limits"]["calls"], spec["limits"]["minutes"], Decimal(spec["limits"]["usd"])) == (
+        6,
+        10,
+        1,
+    )
+    for text in (
+        base + " No calls.",
+        base + " Do not initiate any live provider calls.",
+        base + " Do not use any live agents.",
+        base + " Don't use real models.",
+        base + " No live inference.",
+        base + " Open a PR after the tests pass.",
+        base + " Then have it push the changes to GitHub.",
+        "Run two agents to fix the build. Use three builders.",
+        "Use two agents to fix the bug, each providing a different solution.",
+        base + " Only use Claude.",
+        base + " No planning.",
+        base + " Limit to 3 calls.",
+        base + " Only Codex.",
+        base + " Allow two repairs.",
+        "Run a swarm of agents.",
+        "Use 25 agents to fix app.py.",
+        "Run a team of agents to merge PR #42 after they fix app.py.",
+        "Fix app.py, then have two agents push it to origin.",
+        "Run a swarm of agents that pushes changes to main.",
+        base + " Then publish a PR.",
+        base + " Then have another agent merge PR #19.",
+        "Run a swarm of agents that fixes the demo and pushes the fix to main.",
+        "Use two agents, one to implement app.py, one to review it.",
+        "Have two agents implement competing solutions for app.py. Choose the winner.",
+    ):
+        result = decide(text)
+        assert (
+            result["intent"] == "clarify" and not result["mutate_draft"] and "spec" not in result
+        ), text
+    assert decide(base, repo=str(tmp_path))["intent"] == "clarify"
+    for task in (
+        "Implement split payments in app.py.",
+        "Fix the split function in app.py.",
+        "Fix app.py without using a team of agents.",
+        "Fix app.py. Avoid using multiple agents.",
+        "Implement a test with two agents in the fixture.",
+    ):
+        assert not any(n.get("split") for n in decide(task)["spec"]["nodes"])
+    for text in (
+        "Implement a parser using three competing takes.",
+        "Implement the parser using 3 builders and review the winner.",
+    ):
+        builder = next(n for n in decide(text)["spec"]["nodes"] if n["kind"] == "build")
+        assert builder["takes"] == 3 and not builder.get("split")
+    serial = decide(base + " Only one at a time. Do not push.")["spec"]
+    assert serial["limits"]["parallel"] == 1
+    edit = decide("Limit to three calls.", flow={"mode": "engineering", "spec": serial})
+    assert edit["intent"] == "clarify" and not edit["mutate_draft"]
+
+
+@pytest.mark.parametrize(
+    "original",
+    [
+        "Let’s get a usable demo running.\nKeep the example data intact. Limit to 4 calls.",
+        "Run a swarm of agents that gets this repo into a working tested state.",
+        "Have two agents repair the broken tests.",
+    ],
+)
 def test_recover_misrouted_ask_uses_original_goal_without_model_advice(
-    api_server: tuple[str, Path], sample_repo: Path
+    api_server: tuple[str, Path], sample_repo: Path, original: str
 ) -> None:
     url, root = api_server
-    original = "Let’s get a usable demo running.\nKeep the example data intact. Limit to 4 calls."
     for name, question in (("work", original), ("help", "How do I get the demo running?")):
         with EventLog(root / name / EVENTS_FILE) as log:
             log.emit(
                 "run",
                 "run_started",
                 mode="ask",
-                question=question,
+                question=question + "\n",
                 cwd=str(sample_repo),
                 folder_identity=intent.folder_identity(sample_repo),
             )
@@ -387,11 +562,21 @@ def test_recover_misrouted_ask_uses_original_goal_without_model_advice(
         "models": CHAT_MODELS,
         "draft": {"repo": str(root), "checks": ["stale=make stale"]},
     }
-    for text in (original, "Go ahead.", "Please do it for me.", "Go ahead and do it."):
+    for text in (
+        original,
+        "Go ahead.",
+        "Please do it for me.",
+        "Go ahead and do it.",
+        "Go ahead and fix it.",
+        "Go ahead and implement it.",
+        "Go ahead and build it.",
+    ):
         status, plan = _http_post(url + "/api/intent", {**body, "text": text})
         assert status == 200 and plan["intent"] == "engineering"
         assert plan["repo"] == str(sample_repo) and plan["spec"]["task"] == original
         assert plan["spec"]["limits"]["calls"] == 4
+        if "agents" in original:
+            assert plan["spec"]["nodes"][1]["split"]
         assert "stale" not in str(plan["spec"]) and "offer_continuation" not in plan
     for text in ("What does that mean?", "How do I get this working?", "Option 3"):
         decision = intent.resolve(root, {**body, "text": text})

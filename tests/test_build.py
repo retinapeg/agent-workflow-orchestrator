@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -58,6 +59,26 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     sh(path, "add", "-A")
     sh(path, "commit", "-q", "-m", "start")
     return path
+
+
+def test_builder_sees_the_exact_python_when_login_shells_can_change_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tools = tmp_path / "project environment"
+    tools.mkdir()
+    python = tools / "python3"
+    python.symlink_to(sys.executable)
+    monkeypatch.setenv("PATH", str(tools))
+    command = "tests=python3 -m pytest -q"
+    job = checks.BuildJob(
+        repo=tmp_path,
+        task="Fix this",
+        agent=("codex", "default"),
+        checks=(checks.parse_check(command),),
+    )
+    prompt = checks.build_prompt(job, 1, "")
+    assert "python3 -m pytest -q" in prompt and shlex.quote(str(python)) in prompt
+    assert job.checks[0].argv == ("python3", "-m", "pytest", "-q")
 
 
 def install_codex(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, behaviour: str) -> None:

@@ -76,6 +76,99 @@ test("proposal describes grouped checks and warns when independent acceptance is
   assert.doesNotMatch(checks, /different provider|repair decision/);
 });
 
+test("a team preview shows separate builders and who checks the combined change", () => {
+  const spec = {limits:{calls:4,parallel:2,retries:0},nodes:[
+    {kind:"plan",model:"claude:x"},
+    {kind:"build",model:"codex:x",models:["codex:x"],takes:2,split:true},
+    {kind:"merge"},{kind:"check",id:"tests",command:"pytest"},
+    {kind:"review",model:"claude:x",independent:true},{kind:"deliver"},
+  ]};
+  const html = plan({mode:"flow",spec});
+  for (const detail of ["Engineering team","2 builders","Combine changes locally","4 calls",
+    "Independent review required","tests the combined changes","You decide whether to accept"]) {
+    assert.ok(html.includes(detail),detail);
+  }
+  assert.doesNotMatch(html, /already accepted|accepted changes|Read-only question/);
+  assert.match(limitSummary({...spec.limits,usd:"2"}),/1 at once · \$2 limit/);
+  assert.doesNotMatch(html, /Codex does not confirm/);
+  spec.limits.usd = "2";
+  assert.match(plan({mode:"flow",spec}), /Codex does not confirm.*before another call/);
+  spec.nodes[1].model = spec.nodes[1].models[0] = "claude:y";
+  assert.doesNotMatch(plan({mode:"flow",spec}), /Codex does not confirm/);
+});
+
+test("a model supplied by the caller is not presented as a confirmed Codex model", () => {
+  const step = {step:"build",type:"build",lane:"b1"};
+  const render = (calls) => timelineHTML(fold(start("flow"), event("step_started", step),
+    event("agent_started",{...step,provider:"codex",model:"gpt-6.2-sol"},"b1.build-1"),
+    event("agent_finished",{ok:!!calls.length,calls},"b1.build-1"),
+    event("step_finished",{...step,outcome:calls.length ? "pass" : "error"})),[],false);
+  for (const calls of [[], [{model_source:"declared"}], [{model_source:"assumed"}]]) {
+    assert.match(render(calls), /Codex · GPT-6.2 Sol requested/);
+  }
+  const confirmed = render([{model_source:"reported",model:"gpt-6.2-astra"}]);
+  assert.match(confirmed, /GPT-6.2 Astra/);
+  assert.doesNotMatch(confirmed, /Sol/);
+});
+
+test("a builder's summary keeps the file label and leaves local links inert in the full reply", () => {
+  const step = {step:"build",type:"build",lane:"b2"};
+  const text = "Updated [file.py](/private/tmp/work/file.py) to return `60`. <img src=x>";
+  const run = fold(start("flow"), event("step_started",step),
+    event("agent_started",step,"b2.build-1"),
+    event("agent_finished",{ok:true,text},"b2.build-1"),
+    event("step_finished",{...step,outcome:"pass"}));
+  const html = timelineHTML(run,[],false);
+  assert.match(html,/Updated file\.py to return <code>60<\/code>/);
+  assert.match(html,/Agent response.*\/private\/tmp\/work/s);
+  assert.doesNotMatch(html,/<img|<a /);
+});
+
+test("a queued step is not proof the requested Codex model started", () => {
+  for (const type of ["build","swarm"]) {
+    const step = {step:type,type,model:"codex:gpt-6.2-sol",lane:"b1"};
+    const reason = "Unknown cost. Codex did not confirm which model ran.";
+    const run = fold(start("flow"),event("step_started",step),
+      event("note",{message:reason}),
+      event("step_finished",{...step,outcome:"stopped",detail:reason}),
+      event("run_finished",{ok:false,stopped:true,state:"out of budget",reason}));
+    const html = timelineHTML(run,[],false);
+    assert.match(html, /GPT-6.2 Sol requested.*No agent start recorded/);
+    assert.ok(!html.includes(reason));
+    assert.ok(resultHTML(run,{state:"stopped"},null,{}).includes(reason));
+    assert.equal(run.notes[0].message,reason);
+  }
+});
+
+test("split builders retain their assignments while active and after completion", () => {
+  const a = {step:"build",type:"build",lane:"b1",job:"Repair the calendar"};
+  const b = {...a,lane:"b2",job:"Fix conversion <logic>"};
+  const run = fold(start("flow",{spec:{nodes:[{kind:"build",split:true,takes:2}]}}),
+    event("step_started",a),event("step_started",b),
+    event("step_finished",{...a,outcome:"pass"}));
+  const html = timelineHTML(run,[],true);
+  assert.match(html,/Builder 1.*Repair the calendar/s);
+  assert.match(html,/Builder 2.*Fix conversion &#60;logic&#62;/s);
+  assert.doesNotMatch(html,/Take 2|<logic>/);
+});
+
+test("an out-of-assignment change names the builder and files only for the matching stop", () => {
+  const build = {step:"build",type:"build",lane:"b2"};
+  const detail = 'Scope approval required outside this part: ["extra<file>.py"]';
+  const run = fold(start("flow",{spec:{nodes:[{kind:"build",split:true,takes:2}]}}),
+    event("step_started",build),
+    event("note",{...build,warning:"undeclared",paths:["extra<file>.py"],message:"Unexpected file"}),
+    event("step_finished",{...build,outcome:"error",detail}),
+    event("run_finished",{ok:false,state:"failed",reason:"merge needs every take, and b2 build: "+detail}));
+  const html = () => resultHTML(run,{state:"failed"},null,{});
+  assert.match(html(),/Builder 2 changed .*extra&#60;file&#62;.py.*outside its assignment.*stopped before merging/);
+  assert.doesNotMatch(html(),/merge needs|<file>|data-do="keep"/);
+  assert.doesNotMatch(timelineHTML(run,[],false),/Scope approval required outside this part/);
+  run.end.reason = "Another part failed during setup.";
+  assert.match(html(),/Another part failed/);
+  assert.doesNotMatch(html(),/outside its assignment/);
+});
+
 test("review must be independent of all merged writers, but only the winning competing take", () => {
   const build = {kind:"build",model:"codex:x",models:["codex:x","claude:y"],takes:2,split:true};
   const review = {kind:"review",model:"claude:z"};
@@ -319,12 +412,13 @@ test("a stale or malformed direct review never reads as approval", () => {
 });
 
 test("a retry after interruption belongs only to the resumed step", () => {
-  const step = {type:"build",step:"edit",lane:"b1",visit:1};
+  const step = {type:"build",step:"edit",lane:"b1",visit:1,model:"codex:fixture"};
   const run = fold(start("flow"),event("step_started",step),event("agent_started",step,"editor"),
     event("run_resumed",{limits:{calls:4}}),event("step_started",step),
     event("agent_started",step,"editor"),event("agent_finished",{text:"new text",ok:true},"editor"),
     event("step_finished",{...step,outcome:"pass"}));
   const html = timelineHTML(run,[],false);
+  assert.doesNotMatch(html,/No agent start recorded/);
   assert.match(html,/cut short.*Resumed from checkpoint.*new text/s);
   assert.equal(html.match(/new text/g).length,1);
 });

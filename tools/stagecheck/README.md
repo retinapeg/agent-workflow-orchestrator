@@ -21,6 +21,9 @@ and model list, edits a draft in multiple turns and moves the second project to 
 commit, then changes branch without moving the commit. Stale approvals must fail
 without dispatch. The exercise enters two checks together, adds suites while an automatic
 proposal is open and checks both reapproval and conversion to a build.
+It compares a fresh two-builder plan with the proposals recovered from a synthetic
+read-only answer via the preview button, a follow-up and the reuse menu. Each must
+show the same approval revision and independent reviewer without starting a run.
 It also checks unapplied command edits, runs a passing and
 a failing suite with zero calls, opens a new fix proposal and recovers just the local
 objective from a synthetic unchanged failure without altering its log. Omit the last

@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { join } from "node:path";
 import { launch, sleep } from "./cdp.mjs";
 
-const [url, folder, port, shots, request] = process.argv.slice(2);
+const [url, folder, port, shots, request, teamRequest] = process.argv.slice(2);
 assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/$/);
 const get = async (path) => (await fetch(url + "api/" + path)).json();
 const version = await get("version");
@@ -95,6 +95,22 @@ async function folderNamed(name) {
   await insert(join(folder, name));
   await key("Enter");
   await until(async () => await shown(action("reset-project")) || await shown(`.chat-project[data-path$="/${name}"].is-here`), "selected " + name);
+}
+
+const advice = "Make an unrelated change first.";
+function previousAsk(name, goal) {
+  const log = join(before.root, name);
+  const time = new Date().toISOString();
+  mkdirSync(log);
+  const saved = [
+    {kind:"run_started", agent:"run", mode:"ask", question:goal, cwd:join(folder,"project")},
+    {kind:"agent_started", agent:"solo", provider:"claude", model:"fixture", access:"read", task:goal},
+    {kind:"agent_finished", agent:"solo", ok:true, text:advice, session:"old-session"},
+    {kind:"run_finished", agent:"run", ok:true},
+  ].map((event,i) => JSON.stringify({...event, time, seq:i+1}) + "\n").join("");
+  const file = join(log,"events.jsonl");
+  writeFileSync(file, saved);
+  return () => assert.equal(readFileSync(file,"utf8"),saved);
 }
 
 try {
@@ -340,6 +356,7 @@ try {
   await has(".chat-result", "The reviewer requested changes.");
   await has(".chat-result", "1990");
   assert.ok(!await shown(action("keep")));
+  assert.ok(!await shown(action("resume")));
   assert.equal(calls(), 8);
   await shot("review-findings");
   const rejected = await run();
@@ -490,18 +507,8 @@ try {
   // A previously misrouted question can be recovered without resuming its
   // read-only session or promoting the model's suggested work to instructions.
   const previous = "previous-ask-example";
-  const log = join(before.root, previous);
   const goal = "Let’s get a useable version of the demo running.";
-  const advice = "Make an unrelated change first.";
-  const time = new Date().toISOString();
-  mkdirSync(log);
-  const saved = [
-    {kind:"run_started", agent:"run", mode:"ask", question:goal, cwd:join(folder,"project")},
-    {kind:"agent_started", agent:"solo", provider:"claude", model:"fixture", access:"read", task:goal},
-    {kind:"agent_finished", agent:"solo", ok:true, text:advice, session:"old-session"},
-    {kind:"run_finished", agent:"run", ok:true},
-  ].map((event,i) => JSON.stringify({...event, time, seq:i+1}) + "\n").join("");
-  writeFileSync(join(log,"events.jsonl"), saved);
+  const assertPreviousIntact = previousAsk(previous, goal);
   await page.goto(url + "#" + previous);
   await page.send("Page.reload", {ignoreCache:true});
   await has(".chat-answer",advice);
@@ -533,7 +540,71 @@ try {
   await has(".chat-plan","Approve & run");
   await visible(action("start"));
   assert.equal(calls(), 8);
-  assert.equal(readFileSync(join(log,"events.jsonl"),"utf8"),saved);
+  assertPreviousIntact();
+
+  // Each recovery route must yield the same checked graph as a new request.
+  // A repeat of the old read-only proposal would spend a call without doing the work.
+  const teamAsk = "previous-team-example";
+  const assertTeamAskIntact = previousAsk(teamAsk, teamRequest);
+  const runNames = async () => (await get("runs")).runs.map(r => r.name).sort();
+  const existingRuns = await runNames();
+  const project = join(folder,"project");
+  const base = execFileSync("git",["-C",project,"rev-parse","HEAD"],{encoding:"utf8"}).trim();
+  async function teamPreview() {
+    await visible(action("start"));
+    assert.equal(await text(".chat-prompt"),teamRequest);
+    assert.match(await text(".chat-plan .chat-heading"),/Engineering team|Proposed changes/i);
+    assert.equal(await page.eval(item(".chat-plan .chat-repo") + ".title"),project);
+    await has(".chat-plan .chat-repo",base.slice(0,8));
+    await has(".chat-plan .chat-command","unittest");
+    await has(".chat-plan","2 builders");
+    await has(action("start"),"Approve & run");
+    const roles = await page.eval(`[...document.querySelectorAll(".chat-plan .chat-roles > div")]
+      .map(row => [row.querySelector("dt").textContent, row.querySelector("dd").textContent])`);
+    const providers = role => roles.filter(([name]) => role.test(name))
+      .flatMap(([,who]) => who.match(/Claude|Codex/g) || []);
+    assert.ok(providers(/plan/i).length, q(roles));
+    assert.ok(roles.some(([name]) => /merge/i.test(name)), q(roles));
+    const writers = providers(/implement|build/i), reviewers = providers(/review/i);
+    assert.ok(writers.length && reviewers.some(r => !writers.includes(r)), q(roles));
+    assert.ok(!(await text(main)).includes(advice));
+    assert.doesNotMatch(await text(main), /old-session|Continue this conversation|Read-only question/);
+    assert.equal(calls(),8);
+    const revision = await approval();
+    assert.match(revision,/^rev-[a-f0-9]+$/);
+    return revision;
+  }
+  await press("new");
+  await click('.chat-project[data-path$="/project"]');
+  await submit(teamRequest);
+  const freshTeam = await teamPreview();
+  await shot("engineering-team");
+  await page.goto(url + "#" + teamAsk);
+  await page.send("Page.reload", {ignoreCache:true});
+  await has(".chat-answer",advice);
+  await visible(action("plan-work"));
+  await shot("recover-team");
+  await replace(prompt,"Unsent team follow-up");
+  await press("plan-work");
+  assert.equal(await page.eval(item(prompt) + ".value"),"Unsent team follow-up");
+  await replace(prompt,"");
+  await press("plan-work");
+  assert.equal(await teamPreview(),freshTeam);
+  await shot("recovered-team");
+  for (const path of ["follow-up","menu"]) {
+    await click(`.chat-groups [data-do=open-run][data-name="${teamAsk}"]`);
+    await visible(action("plan-work"));
+    if (path === "follow-up") await submit("Go ahead.");
+    else {
+      await press("more");
+      await click(".st-pop [data-do=again]");
+    }
+    assert.equal(await teamPreview(),freshTeam,path);
+  }
+  assertTeamAskIntact();
+  assert.deepEqual(await runNames(),existingRuns);
+  assert.equal(calls(),8);
+
   // A mixed repository administration request must stop before dispatch.
   await press("new");
   await click('.chat-project[data-path$="/project"]');
@@ -603,8 +674,7 @@ try {
   // Replay an older no-op builder with more failures than fit in the example list.
   const unchanged = "unchanged-example";
   const replay = join(before.root,unchanged);
-  const project = join(folder,"project");
-  const base = execFileSync("git",["-C",project,"rev-parse","HEAD"],{encoding:"utf8"}).trim();
+  const time = new Date().toISOString();
   const build = {step:"build",type:"build",lane:"b1",visit:1};
   const failures = Object.fromEntries(Array.from({length:23},(_,i)=>["test_"+i,"assert"]));
   const detail = "23 failed, 211 passed";
