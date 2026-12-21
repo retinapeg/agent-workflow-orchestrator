@@ -186,7 +186,7 @@
 .chat-section .chat-link { margin-left: auto; padding-block: 0; }
 .chat-section + p { margin-top: 3px; }
 .chat-command { display: flex; align-items: baseline; gap: 12px; margin-top: 5px; padding: 6px 10px; border-radius: 7px; background: var(--chat-mat); }
-.chat-command span { color: var(--chat-soft); font-size: 12px; }
+.chat-command span { flex: none; max-width: 30%; color: var(--chat-soft); font-size: 12px; }
 .chat-command code, .chat-log pre, .chat-answer code { font: 12.5px/1.6 ui-monospace, "SF Mono", Menlo, monospace; white-space: pre-wrap; }
 .chat-command code { min-width: 0; }
 .chat-actions, .in-chat .st-prow { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 15px; }

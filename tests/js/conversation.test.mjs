@@ -113,6 +113,19 @@ const teamSpec = {
   ],
 };
 
+test("approval distinguishes team size from the number that can work at once", () => {
+  const spec = structuredClone(teamSpec);
+  const html = () => plan({mode:"flow",spec});
+  spec.nodes[1].takes = 3;
+  spec.limits.calls = 8;
+  assert.match(html(),/8 calls · 3 builders · 2 at once/);
+  spec.nodes[1].adaptive = true;
+  spec.limits.usd = "5";
+  assert.match(html(),/8 calls · up to 3 builders · 1 at once · \$5 limit/);
+  spec.nodes[1].split = false;
+  assert.doesNotMatch(html(),/calls · up to 3 builders/);
+});
+
 test("team approval names the optional recovery planner, handoffs and overall limits", () => {
   const spec = structuredClone(teamSpec);
   const html = () => plan({mode:"flow",spec}, {rechecked:"New plan. The original run is unchanged."});

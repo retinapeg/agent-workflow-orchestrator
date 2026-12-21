@@ -111,7 +111,18 @@ Run `env -u TEAM_LIVE .venv/bin/team eval offline --tasks 6 --repeats 2 --max-ca
 for the scripted comparison. Follow [the protocol](docs/EVALS.md) for explicit billing,
 preflight and one-use approval. Keep live results separate. Gemini has no runtime.
 
-**Single builders and team changes (21 December 2026).** Ruff, formatting, mypy and
+**Approval at desktop widths (21 December 2026).** The approval summary now separates
+team size from concurrent work. An offline replay checked the two- and three-builder
+proposals in Chrome from 480 to 1290 pixels and a separate non-persistent macOS
+WebKit view at 775 pixels. The command stayed readable and approval stayed visible.
+The locked desktop prevented direct inspection of the user's window. A 75-second
+supervised exercise resumed after an interruption, reused the committed build,
+completed two checks and dispatched each stand-in once. The synthetic 23-failure
+case also passed with the Astra CLI stand-in enforcing read-only planning and recovery.
+All offline gates passed, including 993 Python tests with 20 opt-in skips and the
+same 95 tests under both Node commands. No additional live calls for the display fix.
+
+**Single builders and team changes (21 December 2026, `4a78005a`).** Ruff, formatting, mypy and
 all offline gates passed. Python passed 993 tests with 20 opt-in skips. Both Node
 commands passed the same 94 tests. The conversation exercise and a separate Chrome
 replay with stand-ins covered a single build, recovery, switching
@@ -123,7 +134,7 @@ target, the first merge reproduced the same 23 failures. One guided repair led t
 The editor and interrupted-worker exercises passed. The worker resumed the repaired
 commit and verified that exact revision before accepting it locally.
 
-On the final code, an isolated read-only Max subscription check confirmed Fable 5.2
+On this backend, an isolated read-only Max subscription check confirmed Fable 5.2
 returned two disjoint assignments and the required suite-to-file mapping. It stopped
 at the one-call limit before any writer (32.4 seconds, 30,703 input tokens including
 cache and 3,208 output, $0.2490 API equivalent). The first local setup found a

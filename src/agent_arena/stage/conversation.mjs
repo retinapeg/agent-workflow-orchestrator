@@ -140,6 +140,9 @@ function assigned(node) {
   if (!node.models?.length) return [node.model];
   return node.kind === "build" ? node.models.slice(0, node.takes || 1) : node.models;
 }
+function takeCount(node) {
+  return (node.adaptive ? "up to " : "") + plural(node.takes, node.split ? "builder" : "attempt");
+}
 function roleRows(spec, request) {
   if (!spec) {
     if (request?.mode === "ask") return [["Answer", names(split(request.agents))]];
@@ -160,7 +163,7 @@ function roleRows(spec, request) {
       who = esc(recoveryName(node.model)) + " requested";
     }
     if (node.kind === "merge") who = "Combine changes locally";
-    if (node.takes > 1) who += ` · ${node.adaptive ? "up to " : ""}${plural(node.takes, node.split ? "builder" : "attempt")}`;
+    if (node.takes > 1) who += ` · ${takeCount(node)}`;
     if (node.kind === "swarm") who += ` · ${node.protocol === "independent" ? "Independent reports and peer challenge" : "Lead and workers"}`;
     if (node.independent) who += " · Independent review required";
     if (node.access === "write") who += " · Can write files";
@@ -171,11 +174,12 @@ function roleRows(spec, request) {
   return rows;
 }
 
-export function limitSummary(limits) {
+export function limitSummary(limits, builder) {
   if (!limits) return "";
   if (limits.calls === 0) return `${limits.minutes} min · No model calls`;
   const capped = limits.usd != null && limits.usd !== "";
   return [limits.minutes && `${limits.minutes} min`, limits.calls && plural(limits.calls, "call"),
+    builder?.split && builder.takes > 1 && takeCount(builder),
     limits.parallel && `${capped ? 1 : limits.parallel} at once`,
     capped ? `$${limits.usd} limit` : "No dollar limit"].filter(Boolean).join(" · ");
 }
@@ -221,7 +225,7 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
   const limits = spec?.limits;
   const cappedCodex = limits?.usd && spec.nodes.some((node) =>
     [...assigned(node), ...(node.workers || [])].some((m) => /^codex(:|$)/.test(m)));
-  const caps = limits ? limitSummary(limits) : proposal?.calls ? plural(proposal.calls, "call") + (request?.rounds ? ` · up to ${plural(request.rounds, "round")}` : "") : "";
+  const caps = limits ? limitSummary(limits, builder) : proposal?.calls ? plural(proposal.calls, "call") + (request?.rounds ? ` · up to ${plural(request.rounds, "round")}` : "") : "";
   const loops = spec?.edges?.some((e) => e.when === "fail" || e.when === "refused");
   const extra = limits && !diagnostic ? [recovery ? "Up to one recovery within these limits" :
     loops ? limits.cycles != null && `${plural(limits.cycles, "repair")} in total` : "No repair loop",
