@@ -49,6 +49,20 @@ test("ordinary sessions keep their gate labels and observation has no test claim
   assert.equal(stateLabel({...r,research:true,paused:true}),"Paused");
 });
 
+test("Research distinguishes an unstarted session from unknown charges after dispatch", () => {
+  const run = createRun("blocked");
+  feedAll(run, [{kind:"run_started",agent:"run",mode:"flow",spec:{
+    research:{models, rounds:2, minutes:7, usd:"1.00"},
+  }}]);
+  const end = {kind:"run_finished",agent:"run",state:"failed",reason:"p1_t1: Use claude auth login.",cost_usd:null};
+  const show = (calls) => researchHTML({...run, end:{...end, calls}}, "Failed", false);
+  assert.match(show(0),/Agent 1 · Round 1 · Use claude auth login\. · No agent calls/);
+  assert.doesNotMatch(show(0),/p1_t1|Cost unknown|\$0\.00/);
+  for (const count of [1, undefined]) assert.match(show(count),/Cost unknown/);
+  feedAll(run, [{kind:"agent_started",agent:"p1_t1-1",participant:"p1",turn:1,provider:"claude",model:"haiku"}]);
+  assert.doesNotMatch(show(0),/No agent calls/);
+});
+
 test("replay separates identical-model seats, chat and observer notes and escapes content", () => {
   const run = activity();
   const show = researchFilter => researchHTML({...run,researchFilter},"Session complete",false);

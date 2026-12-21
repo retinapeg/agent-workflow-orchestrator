@@ -137,7 +137,7 @@ exchange check, `tools/stagecheck/team_exchange.py` generates values during exec
 It also tests ordered writes to one file and blocks an out-of-scope write.
 
 Ruff, formatting, mypy and the offline gates passed. Python passed 1,083 tests with
-20 opt-in skips. Both Node commands passed the same 106 tests. Chrome exercised
+20 opt-in skips. Both Node commands passed the same 107 tests. Chrome exercised
 the log controls at 500 and 860 pixels and checked the new project selection
 before inspecting its approval. Separate offline stress tests covered three
 four-builder runs with 36 addressed exchanges and a four-seat Research session
@@ -151,6 +151,9 @@ shared temporary path. Isolated clients now set `CLAUDE_CODE_TMPDIR` to their ow
 Local status confirms a cold start at most once, checks reported expiry and stops
 before inference on an unverified subscription. A login failure at dispatch blocks
 further fan-out and retries. A live task-free turn still needs a current Claude login.
+Research shows “No agent calls” only if the journal confirms zero starts and there
+are no agent events. Unknown charges after a launch remain unknown. Chrome checked
+the signed-out path from `/research` through reopening the session, using a stand-in.
 See the [browser exercises](tools/stagecheck/README.md) for no-inference reproductions.
 
 **Approval at desktop widths (21 December 2026).** The approval summary now separates

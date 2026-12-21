@@ -132,10 +132,12 @@ export function researchHTML(run, status, live) {
   }).join("");
   const empty = filter === "group" ? "No group messages yet." : "No turns recorded here yet.";
   const complete = run.end?.state === "unverified";
-  const cost = run.end?.cost_usd;
+  const unstarted = run.end?.calls === 0 && !run.agents.size;
+  const cost = money(run.end?.cost_usd) || (unstarted ? "No agent calls" : "Cost unknown");
+  const reason = String(run.end?.reason || "").replace(/^p([1-4])_t([1-8]):\s*/, "Agent $1 · Round $2 · ");
   const detail = complete ? run.end.final : run.end?.paused ? "Resume to continue the same session" :
-    run.end?.state === "stopped" ? "Published entries saved" : run.end?.reason;
-  const result = run.end ? `<p>${esc(detail)} · ${esc(money(cost) || "Cost unknown")}</p>` : "";
+    run.end?.state === "stopped" ? "Published entries saved" : reason;
+  const result = run.end ? `<p>${esc(detail)} · ${esc(cost)}</p>` : "";
   return `<section class="rs-session" aria-label="Research session">
     <div class="rs-overview"><strong>${esc(status)}</strong> · ${complete ? esc(plural(rounds, "round")) : `${finished.length} of ${models.length * rounds} turns`} · ${minutes} min · $${esc(usd)} stop
       <p>Requested · ${models.map((m, i) => `${label(i)} · ${esc(person(m).name)}`).join(" &nbsp; / &nbsp; ")}</p>
