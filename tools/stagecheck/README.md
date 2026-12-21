@@ -1,5 +1,17 @@
 # Looking at the stage without the real window
 
+Run `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/team_exchange.py --repeats 4`
+on macOS to exercise engineering swarms. The stand-in builders exchange unpredictable
+values through real MCP processes. The check compares their replies with the mailbox,
+the event journal, Git commits and independent test results. It also exercises two
+ordered changes to one file and an attempt to write outside an assignment.
+
+Run `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/research.py .venv/notes-shots`
+for the task-free session and per-agent log journeys in Chrome. It compiles a local
+stand-in with the macOS Command Line Tools, checks that its sandbox blocks subprocesses,
+and verifies notepad separation, group messages, pause, resume, stop, history and
+draft retention. The screenshot directory is optional. Neither exercise uses a live account.
+
 Run `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/evals.py .venv/eval-shots`
 for the offline Evals journey. It uses a fresh Stage home and an isolated Chrome profile,
 compares two panels, checks the synthetic scope violation and checkpoint recovery, switches

@@ -35,6 +35,7 @@ export function stateLabel(run) {
   if (run.state === "done" && run.outcome === "failed") return "Checks failed";
   if (run.outcome === "out of budget") return "Limit reached";
   if (run.state === "done" && run.mode === "ask") return "Answered";
+  if (run.research && run.outcome === "unverified") return "Session complete";
   if (run.state === "done" && run.outcome === "unverified") return "Unverified";
   return ({ running: "Working", done: "Finished", failed: "Failed", stopped: "Stopped",
     unverified: "Unverified", interrupted: "Interrupted" })[run.state] || run.state;
@@ -42,6 +43,15 @@ export function stateLabel(run) {
 
 export function projectName(project, repo) {
   return project?.name || repo?.split("/").filter(Boolean).at(-1) || "Choose project";
+}
+
+export function titleOf(run) {
+  if (run.label) return run.label;
+  if (run.research && run.started) {
+    const time = new Date(run.started);
+    if (Number.isFinite(time.getTime())) return "Research · " + time.toLocaleTimeString();
+  }
+  return run.title || run.mode;
 }
 
 export function sidebarHTML({ projects, runs, room, draft, selectedRepo, parked = new Map() }, when) {
@@ -60,7 +70,7 @@ export function sidebarHTML({ projects, runs, room, draft, selectedRepo, parked 
   const show = history.filter((r) => !earlier.has(r.name) || r.name === room.name || r.pinned);
   function row(run) {
     const active = run.name === room.name;
-    const title = run.label || run.title || run.mode;
+    const title = titleOf(run);
     const state = stateLabel(run);
     const dot = run.paused ? "paused" : run.state;
     const path = run.project?.path;

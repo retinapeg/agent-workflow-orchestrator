@@ -98,6 +98,7 @@ class Summary:
         self._scope_lanes: set[str] = set()
         self._changed = False
         self._grouped = False
+        self._research_seats = 0
         self._repeated: tuple[str, str, int] | None = None
         self._team_commands: dict[str, str] = {}
         self._merged = False
@@ -229,6 +230,9 @@ class Summary:
     def _started(self, event: dict[str, Any]) -> None:
         spec = event.get("spec")
         self._grouped = isinstance(spec, dict) and spec.get("check_all") is True
+        settings = spec.get("research") if isinstance(spec, dict) else None
+        if isinstance(settings, dict) and isinstance(settings.get("models"), list):
+            self._research_seats = len(settings["models"])
         nodes = spec.get("nodes") if isinstance(spec, dict) else None
         if isinstance(nodes, list) and any(
             isinstance(n, dict) and n.get("split") and n.get("require_files") for n in nodes
@@ -331,7 +335,7 @@ class Summary:
         if not calls and event.get("ok") is False and cost is None:
             self._missing_usage = True
         self.agent_seconds += float(event.get("duration_seconds") or 0)
-        if not self.preview and event.get("ok") and event.get("text"):
+        if not self._research_seats and not self.preview and event.get("ok") and event.get("text"):
             self.preview = str(event["text"]).strip()[:PREVIEW_CHARS]
         if calls:
             agent.used = True
@@ -454,6 +458,7 @@ class Summary:
             "name": self.name,
             **({"baseline_failure": explanation} if explanation else {}),
             **({"team_failure": team} if team else {}),
+            **({"research": True} if self._research_seats else {}),
             "mode": self.mode,
             "title": self.title,
             "state": state,
@@ -470,7 +475,8 @@ class Summary:
             "pid": self.pid,
             "seconds": None if seconds is None else round(seconds, 1),
             "agent_seconds": round(self.agent_seconds, 1),
-            "agents": sum(1 for agent in self._agents.values() if agent.role != "plan"),
+            "agents": self._research_seats
+            or sum(1 for agent in self._agents.values() if agent.role != "plan"),
             "calls": calls,
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,

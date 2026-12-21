@@ -153,9 +153,15 @@ try {
   await press("open-draft");
   await visible(action("start"));
   assert.ok((await text(".chat-plan")).includes("not-for-the-calendar-project"));
+  const approval = () => page.eval(item(action("start")) + "?.dataset.revision");
+  const otherApproval = await approval();
   await click('.chat-project[data-path$="/project"]');
-  if (await shown(action("reset-project"))) await press("reset-project");
+  await press("reset-project");
+  // The old approval can remain in the DOM until the next frame. Wait for
+  // the selected project to change before checking its new proposal.
+  await visible('.chat-project[data-path$="/project"].is-here');
   await visible(action("start"));
+  assert.notEqual(await approval(), otherApproval);
   const plan = await text(".chat-plan");
   for (const part of ["Implement","Review","3 calls","5 min","$0.30","unittest"]) {
     assert.ok(plan.includes(part), part + " missing in " + plan);
@@ -391,7 +397,6 @@ try {
   await has(".chat-plan","0 provider retries");
   await has(".chat-plan","$0.30");
   await has(".chat-plan","Claude");
-  const approval = () => page.eval(item(action("start")) + "?.dataset.revision");
   await visible(action("start"));
   const revised = await approval();
   assert.notEqual(revised, initial);

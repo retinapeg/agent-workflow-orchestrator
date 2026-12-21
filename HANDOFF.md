@@ -26,6 +26,8 @@ approval checks. The shipping UI lives in `stage/`. Historical prototypes under
 | Changes, Queue and Usage | `stage/panels.mjs` diffHTML, terminalDiffHTML and sheet renderers | `js/panels.test.mjs` |
 | Execution and review | `flow.py` step handlers, `build.py` worktrees, `verdicts.py` findings | `test_flow.py`, `test_scope.py` |
 | Engineering teams | `team_followup.py` fresh proposals, `team_mail.py` scoped MCP notes, `team_recovery.py` planner decisions | `test_team_followup.py`, `test_team_mail.py`, `test_team_recovery.py` |
+| Agent logs and handoffs | `handoffs.py` ownership, `flow.py` commit checks and mail receipts, `stage/agent-log.mjs` per-agent replay | `test_handoffs.py`, `test_flow.py`, `js/agent-log.test.mjs` |
+| Task-free Research | `stage/research.mjs` → `/api/research` → `research.py` → `flow.py` _research_turn and `agents.py` | `test_research.py`, `test_eval_auth.py`, `js/research.test.mjs` |
 | Sandbox and baseline | `loopback.py`, `_check/team_check_loopback.py`, `verification.py` compare | `test_check_sandbox.py`, `test_verification.py` |
 | Evaluation | `stage/evals.mjs`, `evals/` plans → worker → trial → isolation | `test_evals.py`, `test_eval_auth.py` |
 
@@ -52,6 +54,20 @@ on a red baseline requires an assigned implementation target per failed suite.
 Only unchanged, identified failures in targeted work qualify for that narrow return.
 An owner reservation can stop the planner before builders start. Peers can exchange
 bounded run-local notes through the context MCP server. They confer no permissions.
+The mailbox records the first retrieval under the same lock as sends. The controller
+mirrors both events into the journal. Agent logs replay recent events per dispatch,
+including the lane and visit when models repeat. New split plans reject ambiguous paths.
+Work on a shared file must follow a dependency. Dependents and integration use recorded
+commit IDs and fail closed on branch drift.
+
+**Research mode** uses the same local launch revision, lock, ledger, journal and
+checkpoint. Its fixed graph binds 2–4 seats, 1–8 sequential rounds, 1–60 minutes,
+a required dollar stop and zero retries. Participants may pass. Each turn starts an
+empty sandbox with subscription preflight and no project, MCP, tools or saved client
+session. Only validated notes and group messages can be published. Keep this path
+separate from project context, the operator inbox, the queue and task-based research.
+Completion is recorded as `unverified` because there is no deliverable to accept.
+Only Claude Code currently meets the tool-free requirement here.
 
 The automatic path uses the approved graph. Switching a guided build to a team or
 reconfiguring a team from its run needs fresh approval and revalidates the original
@@ -110,6 +126,32 @@ See [browser exercises](tools/stagecheck/README.md) for conversation and Evals c
 Run `env -u TEAM_LIVE .venv/bin/team eval offline --tasks 6 --repeats 2 --max-calls 60 --wait`
 for the scripted comparison. Follow [the protocol](docs/EVALS.md) for explicit billing,
 preflight and one-use approval. Keep live results separate. Gemini has no runtime.
+
+**Peer exchange and observation (21 December 2026).** Two subscription Codex builders
+worked concurrently in separate worktrees on a synthetic library. A fixed plan assigned
+one module each. Both sent and retrieved notes. Five of eight tests failed before
+the build and all eight passed after integration. The three-step allowance covered
+the recorded fixture plan and both builders. It ran out before independent review.
+Nothing was accepted. The peer markers were also present in the plan. For a stricter
+exchange check, `tools/stagecheck/team_exchange.py` generates values during execution.
+It also tests ordered writes to one file and blocks an out-of-scope write.
+
+Ruff, formatting, mypy and the offline gates passed. Python passed 1,083 tests with
+20 opt-in skips. Both Node commands passed the same 106 tests. Chrome exercised
+the log controls at 500 and 860 pixels and checked the new project selection
+before inspecting its approval. Separate offline stress tests covered three
+four-builder runs with 36 addressed exchanges and a four-seat Research session
+with two pauses. Each of the 32 turns received only its own earlier notes and
+the prior group messages. These stress tests used stand-ins.
+
+The initial mixed-provider trial stopped at Claude sign-in. A separate live observation
+attempt failed at CLI startup and stopped on unknown cost. Keep both results separate
+from the successful Codex exchange. Network-denied reproduction identified the CLI's
+shared temporary path. Isolated clients now set `CLAUDE_CODE_TMPDIR` to their own scratch.
+Local status confirms a cold start at most once, checks reported expiry and stops
+before inference on an unverified subscription. A login failure at dispatch blocks
+further fan-out and retries. A live task-free turn still needs a current Claude login.
+See the [browser exercises](tools/stagecheck/README.md) for no-inference reproductions.
 
 **Approval at desktop widths (21 December 2026).** The approval summary now separates
 team size from concurrent work. An offline replay checked the two- and three-builder

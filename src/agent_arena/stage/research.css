@@ -1,0 +1,47 @@
+/* The observation sheet and per-agent histories share Stage's palette and type. */
+.rs-setup, .agent-log, .rs-unavailable { padding: 4px 22px 10px; font-size: 14px; line-height: 1.5; }
+.rs-setup { display: grid; gap: 18px; }
+.rs-setup p, .rs-session p { margin: 0; }
+.rs-options, .rs-people { display: grid; gap: 12px; grid-template-columns: repeat(4, minmax(0,1fr)); }
+.rs-people { grid-template-columns: repeat(2, minmax(0,1fr)); }
+.rs-setup label { display: grid; gap: 6px; color: var(--chat-soft); font-size: 12.5px; font-weight: 550; }
+.rs-setup :is(input, select) { min-width: 0; width: 100%; height: 37px; border: 1px solid var(--chat-stroke); background: var(--chat-page); border-radius: 8px; padding: 0 9px; color: var(--chat-ink); font: inherit; }
+.rs-setup input { user-select: text; -webkit-user-select: text; }
+.rs-setup :is(input, select):focus-visible, .agent-tab:focus-visible, .rs-tabs button:focus-visible { outline: 2px solid var(--chat-accent); }
+.rs-billing, .rs-overview { padding: 12px 14px; border-radius: 10px; background: var(--chat-mat); color: var(--chat-soft); font-size: 13px; }
+.rs-billing strong, .rs-overview strong { color: var(--chat-ink); font-weight: 600; }
+.rs-billing p, .rs-overview p { margin-top: 3px; }
+.rs-ready { display: flex; align-items: center; justify-content: space-between; gap: 14px; font-size: 13px; }
+.rs-ready button.st-btn { height: 38px; padding: 0 18px; flex: none; }
+.rs-overview { margin-bottom: 12px; }
+.rs-tabs, .agent-tabs { display: flex; gap: 5px; flex-wrap: wrap; position: sticky; top: 0; z-index: 1; border-bottom: 1px solid var(--chat-edge); padding: 6px 0 10px; background: var(--chat-page); }
+.rs-tabs button, .agent-tab { font-size: 13px; color: var(--chat-soft); padding: 7px 10px; border-radius: 8px; font-weight: 500; overflow-wrap: anywhere; }
+.rs-tabs button:hover, .agent-tab:hover { background: var(--chat-fill); }
+.rs-tabs [aria-pressed=true], .agent-tab[aria-pressed=true] { color: var(--chat-deep); background: var(--chat-tint); }
+.rs-turn { padding: 18px 0; border-bottom: 1px solid var(--chat-edge); }
+.rs-turn header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 10px; }
+.rs-turn time { margin-left: auto; font-variant-numeric: tabular-nums; }
+.rs-turn footer, .rs-turn header :is(span, time), .rs-turn small { color: var(--chat-soft); font-size: 12.5px; }
+.rs-turn footer, .rs-session .chat-meta { margin-top: 9px; }
+.rs-note, .rs-message { white-space: pre-wrap; margin: 11px 0; border-left: 3px solid var(--chat-stroke); padding: 0 12px; }
+.rs-turn small { display: block; margin-bottom: 3px; font-weight: 500; }
+.rs-message { border-color: var(--chat-accent); }
+.rs-message small { color: var(--chat-accent); }
+.agent-tabs { background: var(--st-tile); }
+.agent-log { user-select: text; -webkit-user-select: text; }
+.agent-events { padding: 0; margin: 0; list-style: none; }
+.agent-event { display: grid; grid-template-columns: 66px minmax(0,1fr); gap: 10px; border-bottom: 1px solid var(--chat-edge); padding: 12px 0; overflow-wrap: anywhere; }
+.agent-event time, .agent-meta { font-size: 12.5px; color: var(--chat-soft); }
+.agent-event time { font-variant-numeric: tabular-nums; padding-top: 1px; }
+.agent-meta { display: block; }
+.agent-detail { white-space: pre-wrap; margin-top: 4px; }
+.st-bar .st-btn.agent-open svg { display: block; }
+.st-bar .st-btn.agent-open { min-width: 32px; flex: none; justify-content: center; }
+.in-advanced .agent-open span { display: none; }
+@media (max-width: 800px) { .agent-open span { display: none; } }
+@media (max-width: 580px) {
+  .rs-options { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .rs-people { grid-template-columns: minmax(0,1fr); }
+  .rs-ready { align-items: stretch; flex-direction: column; }
+  .rs-tabs, .agent-tabs { position: static; }
+}

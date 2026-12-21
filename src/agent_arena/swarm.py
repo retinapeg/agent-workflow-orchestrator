@@ -34,7 +34,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, TextIO
 
-from .agents import PROVIDERS, AgentError, AgentResult, AgentSpec, run_agent
+from .agents import CLAUDE_SIGN_IN, PROVIDERS, AgentError, AgentResult, AgentSpec, run_agent
 from .ask import LivePrinter, format_usd, load_prices
 from .coderun import CodeRunner, extract_run_block, tool_instructions
 from .errors import ArenaError, ProviderError
@@ -569,6 +569,7 @@ class Swarm:
         self.protocol = protocol
         self._forbidden_inputs = tuple(forbidden_inputs)
         self._dispatch = dispatch
+        self._sign_in_required = threading.Event()
         self._gate = threading.BoundedSemaphore(parallel)
         self._runner = runner or ProcessRunner()
         self._prices, self._clients = prices, clients or {}
@@ -645,6 +646,9 @@ class Swarm:
             script=self._script_for(agent_id),
         )
         with self._gate:  # held only while this one call runs, never while waiting on a team
+            if self._sign_in_required.is_set():
+                # Already running peers can finish. An unstarted step has no usage or log entry.
+                return AgentResult(agent_id, False, "", CLAUDE_SIGN_IN)
             result = (
                 self._dispatch(spec)
                 if self._dispatch
@@ -657,6 +661,8 @@ class Swarm:
                     cancel=self._cancel,
                 )
             )
+            if result.error == CLAUDE_SIGN_IN:
+                self._sign_in_required.set()
         with self._results_lock:
             self._results.append(result)
         return result
@@ -853,6 +859,8 @@ class Swarm:
             PLAN_SYSTEM.format(count=count) + self._plan_note(),
             self._context(node, task),
         )
+        if plan.error == CLAUDE_SIGN_IN:
+            return plan
         subtasks = parse_subtasks(plan.text, count) if plan.ok else None
         if subtasks is None:
             reason = plan.error or f"the plan was not a list of exactly {count} sub-tasks"

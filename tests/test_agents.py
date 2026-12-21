@@ -170,6 +170,56 @@ def test_claude_error_result_is_a_failure(tmp_path: Path, log: EventLog) -> None
     assert not result.ok and result.error == "Claude Code reported error_max_turns"
 
 
+def test_expired_login_is_identified_only_for_a_failed_cli(tmp_path: Path, log: EventLog) -> None:
+    message = "Failed to authenticate: this login reached its time limit and cannot be renewed."
+    for error in (True, False):
+        events = [{**CLAUDE_EVENTS[-1], "result": message, "is_error": error}]
+        spec = AgentSpec("c1", "claude", "m", "q", executable=fake_cli(tmp_path, "claude", events))
+        result = run_agent(spec, log)
+        assert result.ok is not error
+        assert ("claude auth login" in (result.error or "")) is error
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"error": "authentication_failed"},
+        {"errors": ["Failed to authenticate: this login expired. sensitive"]},
+        {"is_error": True, "result": "Failed to authenticate: this login expired. sensitive"},
+        None,
+    ],
+)
+def test_claude_sign_in_failure_is_safe_across_cli_formats(
+    tmp_path: Path, log: EventLog, event: dict[str, Any] | None
+) -> None:
+    terminal = {"type": "result", "subtype": "error", **(event or {})}
+    cli = fake_cli(tmp_path, "claude", [terminal], code=1)
+    if not event:
+        Path(cli).write_text(
+            f"#!{sys.executable}\nimport sys\n"
+            "sys.exit('Not logged in · Please run /login sensitive')"
+        )
+    result = run_agent(AgentSpec("c1", "claude", "m", "q", executable=cli), log)
+    assert not result.ok and "claude auth login" in (result.error or "")
+    assert "sensitive" not in str(events_of(log, "c1"))
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"type": "assistant", "error": "authentication_failed"},
+        {"type": "error", "error": {"type": "authentication_failed"}},
+        {"type": "stream_event", "event": {"type": "error", "error": "authentication_failed"}},
+    ],
+)
+def test_generic_result_cannot_hide_auth_failure(
+    tmp_path: Path, log: EventLog, error: dict[str, Any]
+) -> None:
+    cli = fake_cli(tmp_path, "claude", [error, {"type": "result", "is_error": True}])
+    result = run_agent(AgentSpec("c1", "claude", "m", "q", executable=cli), log)
+    assert "claude auth login" in (result.error or "")
+
+
 def test_timeout_is_a_failure_not_an_exception(tmp_path: Path, log: EventLog) -> None:
     spec = AgentSpec(
         "c1",

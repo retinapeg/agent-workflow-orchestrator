@@ -96,8 +96,8 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from . import context as shared
-from . import handoffs, intent, team_mail, team_recovery, workflows
-from .agents import STOPPED, AgentResult, AgentSpec, quota_refusal, run_agent
+from . import handoffs, intent, research, team_mail, team_recovery, workflows
+from .agents import CLAUDE_SIGN_IN, STOPPED, AgentResult, AgentSpec, quota_refusal, run_agent
 from .ask import LivePrinter, format_usd, load_prices
 from .build import (
     BUILD_SYSTEM,
@@ -536,6 +536,7 @@ class Engine:
         self._first_checked: dict[str, str] = {}
         self._baseline_stop = ""
         self._mail_seq = 0
+        self._mail_warned = False
         self._commits: dict[str, dict[str, str]] = saved.get("commits", {})
         self._writers = WriterEvidence()
         self._ending: dict[str, dict[str, Any]] = {}
@@ -567,8 +568,11 @@ class Engine:
         # Only deliberate, manual resume clears a provider refusal.
         if recovering:
             self._broke = self.spent.get("quota_pause", "")
+            if self.spent.get("sign_in_required"):
+                self._broke = CLAUDE_SIGN_IN
         else:
             self.spent.pop("quota_pause", None)
+            self.spent.pop("sign_in_required", None)
         if saved and saved.get("version", 1) < 2 and self.spent["calls"]:
             # Old checkpoints didn't journal interrupted calls or distinguish
             # assumed rates. They cannot establish a hard spending balance.
@@ -627,8 +631,8 @@ class Engine:
         for event in read_events(self.log.path):
             kind = event["kind"]
             lane = event.get("lane")
-            if kind == "note" and event.get("what") == "team_message":
-                self._mail_seq = max(self._mail_seq, event["message_id"])
+            if kind == "note" and event.get("what") in ("team_message", "team_read"):
+                self._mail_seq += 1  # journal position counts retrievals as well as sends
             if kind in ("agent_started", "agent_finished"):
                 self._writers.feed(event)
             if kind == "run_finished":
@@ -912,21 +916,29 @@ class Engine:
     def _publish_mail(self) -> None:
         """Mirror peer notes to the timeline. They cannot act as operator requests."""
         try:
-            rows = team_mail.transcript(self.run_dir)
+            rows = team_mail.journal(self.run_dir)
         except ArenaError as exc:
-            if self._mail_seq >= 0:
+            if not self._mail_warned:
                 self.log.emit(RUN, "note", warning="handoff", message=str(exc))
-                self._mail_seq = -1
+                self._mail_warned = True
             return
-        for row in rows[max(0, self._mail_seq) :]:
+        for row in rows[self._mail_seq :]:
+            sender, recipient = f"Builder {row['from'][1:]}", f"Builder {row['to'][1:]}"
+            sent = "message" in row
             self.log.emit(
                 RUN,
                 "note",
-                what="team_message",
+                what="team_message" if sent else "team_read",
                 message_id=row["id"],
-                message=f"Builder {row['from'][1:]} to Builder {row['to'][1:]} · {row['message']}",
+                sender=row["from"],
+                recipient=row["to"],
+                message=(
+                    f"{sender} to {recipient} · {row['message']}"
+                    if sent
+                    else f"{recipient} retrieved message {row['id']} from {sender}"
+                ),
             )
-            self._mail_seq = row["id"]
+            self._mail_seq += 1
 
     def _together(self, walkers: list[Walker]) -> None:
         """The takes, each on a thread of its own. One can be stopped without the others.
@@ -950,7 +962,7 @@ class Engine:
             mail = self.store is not None and self.flow.nodes[self.flow.fork].require_files
             while working:
                 done, _ = wait(working, timeout=0.5 if mail else None, return_when=FIRST_COMPLETED)
-                if mail and self._mail_seq >= 0:
+                if mail:
                     self._publish_mail()
                 if not done:
                     continue
@@ -1178,6 +1190,8 @@ class Engine:
                     self._last_output[w.lane] = reply.text
                     log.emit(RUN, "note", message=f"Recovered completed call {spec.agent_id}.")
                     return reply
+                if "research" in self.flow.spec and not spec.lounge:
+                    raise ArenaError("Research requires an isolated client.")
                 if self._over() or self._stopping(w):
                     raise ArenaError(self._broke or "stopped before dispatch")
                 ceiling = self.flow.limits.usd
@@ -1273,8 +1287,15 @@ class Engine:
             self.spent["usd"] = str(total)
             if self.flow.limits.usd is not None and total > self.flow.limits.usd:
                 self._broke = f"the limit of ${self.flow.limits.usd} was exceeded"
+        if result and result.error == CLAUDE_SIGN_IN:
+            self.spent["sign_in_required"] = True
+            self._broke = self._broke or CLAUDE_SIGN_IN
+            self.log.emit(RUN, "note", message=CLAUDE_SIGN_IN, warning="authentication")
+            return
         if result and not result.ok and quota_refusal(result.error):
             pause = f"{claim['provider']} usage limit reached. Resume after the allowance resets."
+            if "research" in self.flow.spec:
+                pause = "Claude usage limit reached. Start a new session when it resets."
             self.spent["quota_pause"] = pause
             self._broke = self._broke or pause
             self.log.emit(RUN, "note", message=pause, warning="quota")
@@ -1364,6 +1385,8 @@ class Engine:
 
     def _read_edits(self) -> None:
         """Apply any queued workflow edits before the next step begins."""
+        if "research" in self.flow.spec:
+            return
         with self._lock:
             for entry in read_inbox(self.run_dir):
                 if entry.get("kind") != "edit":
@@ -1385,6 +1408,8 @@ class Engine:
         model: tuple[str, str] | None,
     ) -> list[dict[str, Any]]:
         """Pick up inbox notes addressed to this walk when an agent step is about to run."""
+        if "research" in self.flow.spec:
+            return []
         picked: list[dict[str, Any]] = []
         responder = model_name(model)
         with self._lock:
@@ -1611,7 +1636,8 @@ class Engine:
                     if paths and outcome == "error":
                         detail += f". Partial work kept on {w.branch} at {tip[:8]}."
                     if w.files:
-                        if node.require_files or self.context.get("recovery"):
+                        scoped = node.require_files or bool(self.context.get("recovery"))
+                        if scoped:
                             beyond = sorted(set(paths) - set(w.files))
                         else:
                             beyond = [p for p in paths if not handoffs.overlap([p], w.files)]
@@ -1628,6 +1654,19 @@ class Engine:
                             raise ArenaError(
                                 f"Scope approval required outside this part: {json.dumps(beyond)}"
                             )
+                        if scoped and paths:
+                            # Check Git's committed modes, even on replay after a crash. A
+                            # deletion has no tree entry. Redirects cannot become handoffs.
+                            tree = git(
+                                place, "--literal-pathspecs", "ls-tree", "-z", tip, "--", *paths
+                            )
+                            for entry in tree.split("\0")[:-1]:
+                                mode, _, name = entry.partition("\t")
+                                if not mode.startswith(("100644 ", "100755 ")):
+                                    raise ArenaError(
+                                        f"part {w.name or w.lane} must name editable files. "
+                                        f"{name!r} is not a regular file at {tip[:8]}."
+                                    )
             except (ArenaError, OSError) as exc:
                 outcome, detail = "error", str(exc)
         if outcome != "stopped" and self._stopping(w):
@@ -1706,20 +1745,25 @@ class Engine:
         with contextlib.suppress(ArenaError, OSError):  # the record must never stop the work
             self.store.add(kind, title, body, source=source, **more)
 
+    def _part_files(self, repo: Path, w: Walker) -> list[str] | None:
+        """Attribute only changes made after dependencies landed. Older starts may be unknown."""
+        start = w.part_start if w.needs else self.base
+        return diff_paths(repo, start, w.tip) if start else None
+
     def _accepted(self, w: Walker) -> None:
         """A take has passed everything on its way: write down what it made and at which commit."""
         if self.store is None or self.repo is None:
             return
-        changed = git(self.repo, "diff", "--name-only", f"{self.base}..{w.branch}", check=False)
-        files = changed.split()
-        tip = self._revision(w)
+        tip = w.tip
+        files = self._part_files(self.repo, w)
+        changed = "unknown" if files is None else ", ".join(files[:20]) or "nothing"
         what = w.part.splitlines()[0] if w.part else self.flow.task.strip().splitlines()[0]
         self._note(
             "handoff",
             f"{w.name or 'The work'}: ready for integration at {tip[:8]}",
-            f"{what}\nChanged: {', '.join(files[:20]) or 'nothing'}\nOn branch {w.branch}.",
+            f"{what}\nChanged: {changed}\nOn branch {w.branch}.",
             w=w,
-            paths=files[:64],
+            paths=(files or [])[:64],
             revision=tip,
             source={"by": ", ".join(w.built_by)},
         )
@@ -1729,6 +1773,8 @@ class Engine:
     ) -> None:
         """Where this walk goes after a step: along an edge, to its end, or nowhere."""
         if outcome == "stopped":
+            if self._paused and "research" in self.flow.spec:
+                return  # paused during preflight, before visiting this seat
             self._halted(w, node)
             if w.status == "running":  # neither stopped nor over a limit: it was cut off
                 w.status, w.reason = "stopped", detail or "stopped before it finished"
@@ -1870,6 +1916,7 @@ class Engine:
             failed_outright = not result.ok and not result.text.strip()
             if (
                 not failed_outright
+                or result.error == CLAUDE_SIGN_IN
                 or attempt == tries
                 or self._stopping(w)
                 or (f"{spec.agent_id}.try{attempt + 1}" not in self._replies and self._over())
@@ -1966,13 +2013,14 @@ class Engine:
     def _check_assignments(self, place: Path, parts: list[handoffs.Part]) -> None:
         """Reject impossible assignments before spending any builder calls."""
         allowed = approved_paths(self.flow.task)
+        handoffs.check_spellings(parts, git(place, "ls-files", "-z").split("\0")[:-1])
         for part in parts:
             if not part.files:
                 raise ArenaError("each builder needs an explicit list of files to change")
             for path in part.files:
                 if (
                     (allowed is not None and path not in allowed)
-                    or (place / path).is_dir()
+                    or not handoffs.editable_path(place, path)
                     or protected_file(
                         path,
                         self.flow.protect,
@@ -1982,7 +2030,7 @@ class Engine:
                 ):
                     raise ArenaError(
                         f"part {part.id} must name editable files. "
-                        f"{path} is protected, outside the approved paths or a directory"
+                        f"{path!r} is protected, outside the approved paths or not a regular file"
                     )
 
     def _has_recovery(self) -> bool:
@@ -2143,6 +2191,7 @@ class Engine:
                     attempt < tries
                     and (_attempt_id(name, attempt + 1) in self._replies or not self._over(node))
                     and "timed out" not in (result.error or "")
+                    and result.error != CLAUDE_SIGN_IN
                 ):
                     wrong = result.error or "the planner wrote nothing"
                     continue
@@ -2225,9 +2274,43 @@ class Engine:
         w.feedback = ""
         return "pass", _first_line(text)
 
+    def _research_turn(self, w: Walker, node: Node, visit: int, log: EventLog) -> tuple[str, str]:
+        # Do not pass the ordinary task brief, project instructions or other seats' notes.
+        seats = self.flow.spec["research"]["models"]
+        entries = self.context.setdefault("entries", {})
+        participant, number = node.id.split("_t")
+        assert node.model is not None
+        name = self._agent_id(w, node, visit)
+        # Settled replies can be recovered without signing in or spending again.
+        with contextlib.ExitStack() as stack:
+            channel = None if name in self._replies else stack.enter_context(research.channel())
+            if stop_requested(self.run_dir):
+                self.cancel.set()
+            if self._stopping(w) or self._pause_at_boundary():
+                return "stopped", "Turn did not start."
+            spec = AgentSpec(
+                agent_id=name,
+                provider=node.model[0],
+                model=node.model[1],
+                system=research.PROTOCOL,
+                task=research.prompt(node.id, len(seats), entries),
+                timeout_seconds=self._timeout(node),
+                lounge=channel,
+            )
+            result = self._dispatch(w, spec, log.tagged(participant=participant, turn=int(number)))
+        if self._stopping(w):
+            return "stopped", ""
+        if not result.ok:
+            return "error", result.error or "Research turn failed."
+        entries[node.id] = json.loads(result.text)
+        w.said = research.summary(entries)
+        return "pass", " · ".join(entries[node.id]) or "Quiet turn"
+
     def _do_agent(
         self, w: Walker, node: Node, visit: int, log: EventLog, model: Any, effort: str | None
     ) -> tuple[str, str]:
+        if "research" in self.flow.spec:
+            return self._research_turn(w, node, visit, log)
         place = self._place(w, node, visit)
         access = self._access(node, model, node.access)
         recovered = self._committed_visit(w, node, visit, log)
@@ -2340,6 +2423,11 @@ class Engine:
             if saved and saved.get("before") == head and saved.get("tree"):
                 head = saved["head"]
             require_candidate(place, w.branch, head)
+        if node.require_files or recovering:
+            # A dependency may have replaced a planned file or directory with a symlink.
+            self._check_assignments(
+                place, [handoffs.Part(w.name or w.lane, w.part, tuple(w.files))]
+            )
         job = BuildJob(
             repo=place,
             task=self.flow.task,
@@ -2638,6 +2726,8 @@ class Engine:
                 )
                 if self._stopping(w):
                     return "stopped", ""
+                if result.error == CLAUDE_SIGN_IN:
+                    return "error", result.error
                 verdict = _read_verdict(
                     result, allow_reply=has_new_notes, require_scope=node.kind == "review"
                 )
@@ -2699,13 +2789,12 @@ class Engine:
                 if lane not in self.walkers:
                     continue
                 part = self.walkers[lane]
-                start = part.part_start if part.needs else self.base
-                # Older checkpoints lack the exact start of a dependent part.
+                files = self._part_files(place, part)
                 evidence = {
                     "part": part.name,
                     "assignment": _first_line(part.part, 300),
                     "assigned_files": part.files,
-                    "changed_files": diff_paths(place, start, part.tip) if start else "unknown",
+                    "changed_files": files if files is not None else "unknown",
                 }
                 lines.append(json.dumps(evidence))
         return "\n".join(lines) + "\n"
@@ -2891,6 +2980,12 @@ class Engine:
             probe_sandbox(probe, self._dir(started[0]), self.runners[TRUNK])
         self._save()
 
+    def _require_tips(self, parts: list[Walker]) -> None:
+        """Check for concurrent edits. Consume only the immutable commits checked here."""
+        for part in parts:
+            if not part.tip or self._revision(part) != part.tip:
+                raise ArenaError(f"{part.name or part.lane} changed after its work was recorded.")
+
     def _release(self) -> list[Walker]:
         """Start each held take whose dependencies have been accepted, from their result.
 
@@ -2916,19 +3011,18 @@ class Engine:
                     continue
                 if not all(n.status in ("parked", "merged") for n in needed):
                     continue
+                self._require_tips(needed)
                 first, *others = needed
-                self._checkout(lane, w.branch, create=True, start=first.branch)
+                self._checkout(lane, w.branch, create=True, start=first.tip)
                 clash = ""
                 for other in others:
-                    clash = self._merge_into(
-                        self._dir(lane), other.branch, other.name or other.lane
-                    )
+                    clash = self._merge_into(self._dir(lane), other.tip, other.name or other.lane)
                     if clash:
                         break
                 if clash:
                     w.status, w.reason = "failed", f"what it needs does not go together: {clash}"
                     continue
-                w.based_on = {n.name or n.lane: self._revision(n) for n in needed}
+                w.based_on = {n.name or n.lane: n.tip for n in needed}
                 if self.flow.nodes[self.flow.fork].require_files:
                     reports = {n.name: n.said for n in needed if n.said}
                     w.said = (
@@ -2953,8 +3047,8 @@ class Engine:
                 self._save()
         return started
 
-    def _merge_into(self, place: Path, branch: str, who: str) -> str:
-        """Merge a branch into the checkout at ``place``. Returns what clashed, or nothing."""
+    def _merge_into(self, place: Path, revision: str, who: str) -> str:
+        """Merge the recorded commit into the checkout. Return what clashed, or nothing."""
         merged = subprocess.run(
             [
                 "git",
@@ -2965,12 +3059,12 @@ class Engine:
                 "-q",
                 "-m",
                 f"team flow: merge {who}",
-                branch,
+                revision,
             ],
             capture_output=True,
             text=True,
             check=False,
-            env={**os.environ, **_GIT_IDENTITY},
+            env={**os.environ, **_GIT_IDENTITY, "GIT_NO_REPLACE_OBJECTS": "1"},
         )
         if merged.returncode == 0:
             return ""
@@ -3026,6 +3120,7 @@ class Engine:
     def _merge(self, trunk: Walker, takes: list[Walker]) -> bool:
         """Put the takes' branches together. A conflict ends the run: nothing guesses at one."""
         assert self.repo is not None
+        self._require_tips(takes)
         node = self.flow.nodes[self.flow.merge]
         visit = trunk.visits.get(node.id, 0) + 1
         trunk.visits[node.id] = visit
@@ -3041,7 +3136,7 @@ class Engine:
             self._checkout(MERGED, branch, create=True)
             place = self._dir(MERGED)
             for take in takes:
-                clash = self._merge_into(place, take.branch, take.name or take.lane)
+                clash = self._merge_into(place, take.tip, take.name or take.lane)
                 if clash:
                     outcome, detail = "error", clash
                     break
@@ -3127,9 +3222,17 @@ class Engine:
 
     def _verdict(self, provisional: bool = False) -> tuple[str, str]:
         trunk = self.walkers[TRUNK]
-        if self.cancel.is_set() or (self._paused and stop_requested(self.run_dir)):
+        research_mode = "research" in self.flow.spec
+        if self.cancel.is_set() or (
+            (self._paused or research_mode) and stop_requested(self.run_dir)
+        ):
             return "stopped", "stopped before it finished"
-        if self._over(dispatch=False):
+        pending = bool(
+            research_mode and self._paused and trunk.cursor and self.flow.nodes[trunk.cursor].model
+        )
+        if self._over(dispatch=pending):
+            if self._broke == CLAUDE_SIGN_IN:
+                return "failed", CLAUDE_SIGN_IN
             return "out of budget", self._broke
         if self._paused and not provisional:
             return "stopped", PAUSE_REASON
@@ -3156,6 +3259,10 @@ class Engine:
         stale = [gate for gate, how in gates.items() if how == "stale"]
         if failing:
             return "failed", f"finished with {', '.join(failing)} failing"
+        if "research" in self.flow.spec:
+            return "unverified", "Session complete. " + research.summary(
+                self.context.get("entries", {})
+            )
         if not gates:
             return "unverified", "finished; nothing in this workflow had to pass"
         if stale:
@@ -3245,6 +3352,13 @@ class Engine:
 
     def _close(self) -> dict[str, Any]:
         state, reason = self._verdict()
+        if (
+            self.store is not None
+            and self.flow.fork
+            and self.flow.nodes[self.flow.fork].require_files
+        ):
+            # A restart may only rerun a gate. Catch up even if no builders run again.
+            self._publish_mail()
         paused = state == "stopped" and reason == PAUSE_REASON
         trunk = self.walkers[TRUNK]
         branch = str(self.result.get("branch") or "")
@@ -3281,7 +3395,7 @@ class Engine:
             "gates": gates,
             "facts": facts,
             "summary": words,
-            "resumable": self._resumable(state),
+            "resumable": paused if "research" in self.flow.spec else self._resumable(state),
             "lanes": [
                 {
                     "lane": lane,
@@ -3568,6 +3682,8 @@ def missing(flow: Flow) -> list[str]:
     providers, its key). Found at the start, it costs nothing; found at the step, it costs
     every step before it.
     """
+    if "research" in flow.spec and sys.platform != "darwin":
+        return ["Research requires the macOS sandbox."]
     if flow.checks_only and sys.platform != "darwin":
         return ["isolated project checks require the macOS sandbox"]
     wanted: dict[str, list[str]] = {}
@@ -3615,6 +3731,19 @@ def execute(
     runner_factory: Callable[[Ledger], Tracked] | None = None,
 ) -> dict[str, Any]:
     """Run the workflow in ``run_dir`` (new, or one being carried on) to its end."""
+    if "research" in flow.spec or (saved and "research" in saved["spec"]):
+        if (
+            repo
+            or base
+            or target
+            or (
+                saved
+                and (saved["spec"] != flow.spec or saved.get("repo") or saved.get("destination"))
+            )
+        ):
+            raise ArenaError("A Research session cannot change its settings or access a project.")
+        if saved and saved.get("ended") and not saved["ended"].get("paused"):
+            raise ArenaError("This Research session ended. Start a fresh session to continue.")
     intent.assert_no_workflow_conflicts(flow.spec, flow.task)
     with _claimed(run_dir):
         if saved is not None:
@@ -4000,6 +4129,8 @@ def run(
         if args.approved is not None and approval(flow.spec, base, target) != args.approved:
             raise ArenaError("The approved workflow or destination changed. Validate again.")
     lacking = missing(flow)
+    if "research" in flow.spec:
+        research.check_models(root, flow.spec["research"])
     if lacking:
         raise ArenaError("this workflow cannot start here. " + "; ".join(lacking))
     if run_dir is None:

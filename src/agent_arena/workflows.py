@@ -53,6 +53,8 @@ def check(
     A workflow being put together has no task yet, and one that builds may have no repository
     yet. Those are stood in for here, so that everything else about it can be checked.
     """
+    if "research" in spec:
+        raise ArenaError("Use Research mode to preview a session without a task or project.")
     filled = {**spec, "task": task or str(spec.get("task") or "") or "(what you ask for)"}
     if repo:
         filled["repo"] = repo

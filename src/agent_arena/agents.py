@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from . import research
 from .errors import ArenaError
 from .events import EventLog
 from .pricing import PriceTable, price_calls
@@ -106,8 +107,20 @@ class AgentSpec:
     context_tags: tuple[tuple[str, str], ...] = ()
     verdict: bool = False  # a gate needs one final answer
     team_mail: Mailbox | None = None  # only assigned to split builders
+    lounge: research.Channel | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
+        if self.lounge and (
+            self.provider != "claude"
+            or self.access != "none"
+            or self.context_store
+            or self.team_mail
+            or self.session
+            or self.remember
+            or self.cwd
+            or self.executable
+        ):
+            raise AgentError("Research participants require a fresh tool-free Claude Code channel.")
         if self.provider not in PROVIDERS:
             raise AgentError(
                 f"unknown provider {self.provider!r}; choose one of {', '.join(PROVIDERS)}"
@@ -157,6 +170,12 @@ def _missing_breakdown(call: dict[str, Any], prices: PriceTable) -> bool:
     )
 
 
+CLAUDE_SIGN_IN = "Claude Code sign-in failed. Use claude auth login to sign in again."
+_LOGIN_FAILURE = re.compile(
+    r"failed to authenticate: this login|not logged in .+ /login|authentication_failed", re.I
+)
+
+
 def quota_refusal(message: str | None) -> bool:
     """Classify failure diagnostics only, as in desktop-swarm's provider adapter."""
     return bool(
@@ -194,8 +213,8 @@ def run_agent(
         parent=spec.parent,
         access=spec.access,
         effort=spec.effort,
-        system=spec.system,
-        task=spec.task,
+        system="" if spec.lounge else spec.system,
+        task="" if spec.lounge else spec.task,
     )
     stop = cancel or threading.Event()
     if stop.is_set():
@@ -215,6 +234,20 @@ def run_agent(
             outcome.error = STOPPED
         elif outcome.error is None and _TOOL_MARKUP.search(outcome.text):
             outcome.error = UNRUN_TOOL_CALL
+    if spec.lounge:
+        if outcome.error:
+            outcome.text = ""
+            if quota_refusal(outcome.error):
+                outcome.error = "Claude subscription usage limit reached."
+            elif outcome.error not in (STOPPED, CLAUDE_SIGN_IN):
+                outcome.error = (
+                    "Claude Code did not complete a tool-free turn. Check sign-in and model access."
+                )
+        else:
+            try:
+                outcome.text = research.publish(outcome.text)
+            except (ValueError, RecursionError):
+                outcome.text, outcome.error = "", "Invalid Research reply. No entry was published."
     if outcome.error:
         log.emit(spec.agent_id, "error", message=outcome.error)
 
@@ -430,9 +463,15 @@ def claude_argv(spec: AgentSpec, session: str | None = None) -> list[str]:
         # Without this the stream carries no text deltas and no final per-call token counts.
         "--include-partial-messages",
         *kept,
-        *([] if tools else ["--append-system-prompt", _NO_TOOLS]),
+        *(
+            ["--system-prompt", research.PROTOCOL]
+            if spec.lounge
+            else []
+            if tools
+            else ["--append-system-prompt", _NO_TOOLS]
+        ),
         "--max-turns",
-        str(spec.max_turns if tools else 2),
+        str(1 if spec.lounge else spec.max_turns if tools else 2),
         "--tools",
         tools,
         *(["--allowedTools", allowed] if tools else []),
@@ -463,6 +502,41 @@ def _run_claude(
             verdicts.add(text.strip())
 
     def handle(event: dict[str, Any]) -> None:
+        error = event.get("error") or _dict(event.get("event")).get("error")
+        if error and not event.get("parent_tool_use_id") and _LOGIN_FAILURE.search(str(error)):
+            state["sign_in"] = True
+            state["failed"] = CLAUDE_SIGN_IN
+        if state.get("sign_in") and event.get("type") in ("assistant", "stream_event"):
+            return
+        if spec.lounge:
+            inner = _dict(event.get("event"))
+            if (
+                event.get("parent_tool_use_id")
+                or event.get("permission_denials")
+                or ("num_turns" in event and event.get("num_turns") != 1)
+                or "tool" in str(event.get("type", ""))
+                or "tool" in str(_dict(inner.get("content_block")).get("type", ""))
+                or _dict(inner.get("delta")).get("type") == "input_json_delta"
+            ):
+                state["failed"] = "Unexpected tool use or multiple turns"
+            if event.get("type") == "system" and event.get("subtype") == "init":
+                if (
+                    state.get("isolated")
+                    or event.get("tools") != []
+                    or event.get("mcp_servers")
+                    or event.get("apiKeySource") not in (None, "none")
+                ):
+                    state["failed"] = "Unexpected tool or authentication configuration"
+                state["isolated"] = True
+            if event.get("type") == "assistant":
+                blocks = _dict(event.get("message")).get("content") or []
+                if any("tool" in str(_dict(item).get("type", "")) for item in blocks):
+                    state["failed"] = "Unexpected tool use"
+            # Never journal or stream partial notepad text, tool inputs or unvalidated output.
+            if event.get("type") in ("stream_event", "assistant"):
+                if event.get("error") or _dict(event.get("event")).get("type") == "error":
+                    state["failed"] = str(event.get("error") or "stream error")
+                return
         if event.get("parent_tool_use_id"):
             return
         kind = event.get("type")
@@ -525,6 +599,8 @@ def _run_claude(
                 diagnostics = " ".join(
                     str(event.get(k) or "") for k in ("subtype", "error", "result", "errors")
                 )
+                if _LOGIN_FAILURE.search(diagnostics):
+                    state["sign_in"] = True
                 state["failed"] = (
                     "usage limit reached"
                     if quota_refusal(diagnostics)
@@ -533,13 +609,14 @@ def _run_claude(
 
     session = str(uuid.uuid4()) if spec.remember and not spec.session else None
     feed = _LineFeed(handle)
+    argv = claude_argv(spec, session)
     result = runner.run(
-        claude_argv(spec, session),
-        cwd=spec.cwd or Path.cwd(),
+        [*spec.lounge.prefix, *argv[1:]] if spec.lounge else argv,
+        cwd=spec.lounge.cwd if spec.lounge else spec.cwd or Path.cwd(),
         timeout_seconds=spec.timeout_seconds,
         max_output_bytes=MAX_CLI_OUTPUT_BYTES,
-        stdin_text=_prompt(spec),
-        env=sanitized_environment(CLI_ENV),
+        stdin_text=spec.task if spec.lounge else _prompt(spec),
+        env=spec.lounge.env if spec.lounge else sanitized_environment(CLI_ENV),
         on_output=feed,
     )
     feed.finish()
@@ -554,6 +631,8 @@ def _run_claude(
         session=state["session"] or spec.session or session,
     )
     outcome.error = _process_failure(result, "Claude Code")
+    if spec.lounge and (not state.get("isolated") or not state["final"] or len(outcome.calls) != 1):
+        outcome.error = "Claude Code did not confirm the Research turn."
     if verdicts and verdicts != {outcome.text.strip()}:
         outcome.error = "Claude Code returned contradictory reviewer answers"
     if state["failed"] and (outcome.error is None or quota_refusal(state["failed"])):
@@ -564,6 +643,10 @@ def _run_claude(
         feed.malformed or summary["is_error"] or summary["subtype"] not in (None, "success")
     ):
         outcome.error = "Claude Code returned an invalid or failed result"
+    if outcome.error and (
+        state.get("sign_in") or _LOGIN_FAILURE.search(f"{state['failed']} {result.stderr}")
+    ):
+        outcome.text, outcome.error = "", CLAUDE_SIGN_IN
     return outcome
 
 

@@ -25,6 +25,7 @@ time without affecting a run or the queue.
                                     really list, and what does not work yet
     POST /api/models/refresh        check explicitly selected models with one real call each
     POST /api/propose               the workflow that fits an objective, ready to start
+    POST /api/research              preview a task-free, subscription-only session
     POST /api/preflight             try a project's checks now, with no agent
     POST /api/start                 start a run described by a JSON body
     POST /api/accept?run=           move the project forward to a build's result (never pushes)
@@ -71,6 +72,7 @@ from . import (
     projects,
     recipe,
     registry,
+    research,
     sessions,
     workflows,
 )
@@ -96,7 +98,7 @@ from .version import implementation_stamp
 
 DEFAULT_PORT = 8765
 APP_ID = "agent-workflow-orchestrator"
-API_VERSION = 5  # raised when the page needs something an older server cannot give
+API_VERSION = 6  # Research preview and visible agent logs
 MAX_CHUNK_BYTES = 2_000_000  # per poll; the page asks again straight away if there is more
 STOP_HEADER = "X-Team-Watch"
 MAX_BODY_BYTES = 300_000
@@ -114,6 +116,9 @@ STAGE_FILES = {
     "app.mjs": _SCRIPT,
     "conversation.css": "text/css; charset=utf-8",
     "conversation.mjs": _SCRIPT,
+    "research.mjs": _SCRIPT,
+    "agent-log.mjs": _SCRIPT,
+    "research.css": "text/css; charset=utf-8",
     "timeline.mjs": _SCRIPT,
     "composer.mjs": _SCRIPT,
     "graph.mjs": _SCRIPT,
@@ -299,6 +304,9 @@ def tell_flow(run_dir: Path, body: dict[str, Any]) -> dict[str, Any]:
     The run checks an edit like a workflow and answers for it in its log, so only its shape
     is checked here.
     """
+    checkpoint = run_dir / flow.STATE_FILE
+    if checkpoint.is_file() and "research" in json.loads(checkpoint.read_text()).get("spec", {}):
+        raise ArenaError("Research is observation only. You can pause or stop the session.")
     kind, to = str(body.get("kind") or "note"), str(body.get("to") or "all")
     value = str(body.get("value") or "").strip()
     if kind == "note":
@@ -615,6 +623,7 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
             # this page's own script can start, stop or change anything.
             posts = {"/api/stop", "/api/start", "/api/queue", "/api/projects", "/api/open"}
             posts |= {"/api/propose", "/api/preflight", "/api/accept", "/api/tell", "/api/intent"}
+            posts.add("/api/research")
             posts |= {"/api/session", "/api/models/refresh", "/api/pause", "/api/evals"}
             posts |= {"/api/workflows/prepare", "/api/workflows", "/api/flow/check", "/api/resume"}
             if url.path not in posts or self.headers.get(STOP_HEADER) != "1":
@@ -660,6 +669,8 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
                     self._json(tell(resolve_run(root, name), history.get(name) or {}, said))
                 elif url.path == "/api/intent":
                     self._json(intent.resolve(root, self._body()))
+                elif url.path == "/api/research":
+                    self._json(research.preview(root, self._body()))
                 elif url.path == "/api/propose":
                     proposal = recipe.propose(root, self._body())
                     # The page also uses these fields to display the preview. Keep the

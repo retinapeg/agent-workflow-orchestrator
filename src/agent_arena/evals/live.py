@@ -14,12 +14,13 @@ import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from ..coderun import SANDBOX_EXEC
 from ..errors import ArenaError
-from ..process import ProcessRunner
+from ..process import ProcessResult, ProcessRunner
 from ..replies import unique_fields
 from .isolation import EnvironmentFailure, environment, profile
 
@@ -82,9 +83,9 @@ def _binary(name: str) -> tuple[Path, str]:
         ) from None
 
 
-def binaries() -> dict[str, str]:
+def binaries(names: tuple[str, ...] = CLIENTS) -> dict[str, str]:
     """Preview fingerprints only. Never invoke either CLI here."""
-    return {name: _binary(name)[1] for name in CLIENTS}
+    return {name: _binary(name)[1] for name in names}
 
 
 def _check_api(name: str, key: str) -> None:
@@ -119,6 +120,23 @@ def _check_api(name: str, key: str) -> None:
         conn.close()
 
 
+def _current_login(expiry: object) -> bool:
+    """Some clients still report the subscription tier after a time-limited login ends."""
+    if expiry is None:
+        return True  # older clients and sign-ins without a time limit
+    now = datetime.now(UTC)
+    if type(expiry) is int:
+        millis = expiry if expiry >= 10**11 else expiry * 1000
+        return now.timestamp() * 1000 < millis <= 253402300799999  # end of year 9999
+    if isinstance(expiry, str):
+        try:
+            end = datetime.fromisoformat(expiry)
+            return end.tzinfo is not None and now < end
+        except ValueError:
+            return False
+    return False
+
+
 def _subscription_status(name: str, stdout: str, stderr: str) -> bool:
     if name == "codex":
         return (stdout + stderr).strip() == "Logged in using ChatGPT"
@@ -127,18 +145,19 @@ def _subscription_status(name: str, stdout: str, stderr: str) -> bool:
         name == "claude"
         and status.get("authMethod") == "claude.ai"
         and not status.get("apiKeySource")
+        and _current_login(status.get("loginExpiresAt"))
         and status.get("subscriptionType") in ("pro", "max", "team", "enterprise")
     )
 
 
-def _claude_status(stdout: str) -> dict[str, Any]:
+def _claude_status(stdout: str, *, logged_in: bool = True) -> dict[str, Any]:
     try:
         status: Any = json.loads(stdout, object_pairs_hook=unique_fields)
     except (ValueError, RecursionError):
         return {}
     if (
         isinstance(status, dict)
-        and status.get("loggedIn") is True
+        and status.get("loggedIn") is logged_in
         and status.get("apiProvider") == "firstParty"
     ):
         return status
@@ -163,6 +182,8 @@ class Client:
         user = pwd.getpwuid(os.getuid()).pw_name
         env.update(USER=user, LOGNAME=user, TMPDIR=str(self.home / "tmp"))
         if self.name == "claude":
+            # --settings otherwise tries to create /tmp/claude-<uid>, outside this sandbox.
+            env["CLAUDE_CODE_TMPDIR"] = env["TMPDIR"]
             env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
             if self.billing == "api":
                 env["CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST"] = "1"
@@ -205,7 +226,7 @@ class Client:
             env["CODEX_API_KEY"] = self.key
         yield env, config, ()
 
-    def check(self) -> str:
+    def _local_status(self) -> ProcessResult:
         args = ["auth", "status", "--json"] if self.name == "claude" else ["login", "status"]
         # The same disposable home, grants and executable will be used at dispatch.
         # Even the client's own transport is unavailable to the local login command.
@@ -223,17 +244,35 @@ class Client:
             raise EnvironmentFailure(f"{self.name} status timed out. Check its local sign-in.")
         if result.stdout_truncated or result.stderr_truncated:
             raise EnvironmentFailure(f"{self.name} status output too large. Check the client.")
-        out, err = result.stdout, result.stderr
-        if err.startswith("sandbox-exec:"):
+        if result.stderr.startswith("sandbox-exec:"):
             raise EnvironmentFailure(
                 f"{self.name} status sandbox failed. Check macOS sandbox access."
             )
+        return result
+
+    def check(self, guard: Callable[[], None] | None = None) -> str:
+        settings = self.home / ".claude.json"
+        cold = self.name == "claude" and self.billing == "subscription" and not settings.exists()
+        result = self._local_status()
+        # On first use Claude Code can report logged out while initialising an empty
+        # home. Confirm once in that same sandbox, still without network or inference.
+        if cold and result.exit_code == 1 and settings.is_file() and not settings.is_symlink():
+            first = _claude_status(result.stdout, logged_in=False)
+            if (
+                first
+                and not first.get("apiKeySource")
+                and first.get("authMethod") in ("none", None)
+            ):
+                if guard:
+                    guard()
+                result = self._local_status()
+        out, err = result.stdout, result.stderr
         if self.billing == "subscription":
             if not result.ok or not _subscription_status(self.name, out, err):
                 if self.name == "claude":
                     raise EnvironmentFailure(
                         "Claude subscription unverified. Unlock the login keychain and check "
-                        "claude auth status for a Claude.ai subscription."
+                        "claude auth status. If signed out or expired, use claude auth login."
                     )
                 raise EnvironmentFailure(
                     "Codex subscription unverified. Check codex login status for a ChatGPT sign-in."
@@ -310,7 +349,7 @@ def authenticate(
         client = Client(name, mode, executable, home, reads, key)
         if guard:
             guard()
-        message = client.check()
+        message = client.check(guard)
         if mode == "api" and verify_api:
             if guard:
                 guard()

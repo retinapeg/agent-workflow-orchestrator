@@ -126,7 +126,42 @@ def test_concurrent_senders_obey_per_lane_limit_across_restarts(tmp_path: Path) 
     recipient = Mailbox(tmp_path, "b3", ("b1", "b2"))
     page = recipient.read()
     assert len(page) == team_mail.PER_BUILDER
+    assert [r["id"] for r in team_mail.journal(tmp_path) if "message" not in r] == [
+        r["id"] for r in page
+    ]
     assert page + recipient.read(page[-1]["id"]) == transcript(tmp_path)
+
+
+def test_first_retrieval_is_durable_without_renumbering_legacy_mail(tmp_path: Path) -> None:
+    first = {"id": 1, "from": "b1", "to": "b2", "message": "First"}
+    (tmp_path / "team-mail.jsonl").write_text(json.dumps(first) + "\n")
+    recipient = Mailbox(tmp_path, "b2", ("b1",))
+    assert not recipient.read(after=1)
+    assert not Mailbox(tmp_path, "b3", ("b1",)).read()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert list(pool.map(recipient.read, [0] * 8)) == [[first]] * 8
+    assert Mailbox(tmp_path, "b2", ("b1",)).send("b1", "Reply") == 2
+    second = {"id": 2, "from": "b2", "to": "b1", "message": "Reply"}
+    assert transcript(tmp_path) == [first, second]
+    assert team_mail.journal(tmp_path) == [first, {"id": 1, "from": "b1", "to": "b2"}, second]
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        '{"read":1,"by":"b1"}',
+        '{"read":2,"by":"b2"}',
+        '{"read":true,"by":"b2"}',
+        '{"read":1,"by":"b1","by":"b2"}',
+        '{"read":1,"by":"b2"}\n{"read":1,"by":"b2"}',
+    ],
+)
+def test_invalid_retrieval_evidence_blocks_mail(tmp_path: Path, receipt: str) -> None:
+    Mailbox(tmp_path, "b1", ("b2",)).send("b2", "First")
+    with (tmp_path / "team-mail.jsonl").open("a") as f:
+        f.write(receipt + "\n")
+    with pytest.raises(ArenaError, match="unavailable"):
+        Mailbox(tmp_path, "b2", ("b1",)).read()
 
 
 def test_damaged_or_redirected_mail_does_not_touch_run_controls(tmp_path: Path) -> None:

@@ -9,6 +9,7 @@
 // Pure: no page, no network, no clock. The tests run this file under Node.
 
 import { activity, effortName, lastLine, person, plainMaths } from "./people.mjs";
+import { recordAgentEvent } from "./agent-log.mjs";
 
 const MAX_TEXT = 400_000;
 const MAX_PARTS = 600;
@@ -41,6 +42,7 @@ export function createRun(name = "") {
     implementation: null, // most recent start or resume, independent of the current window
     end: null, // the run_finished event
     agents: new Map(), // the engine's agent id -> what that agent did
+    logs: new Map(), // agent-specific views of the same durable log
     steps: [], // a workflow's steps as they were visited: {step, type, lane, visit, outcome, ...}
     shared: [], // work shared out into parts: {lane, part, needs, files} for each take
     checks: [],
@@ -94,6 +96,7 @@ export function feed(run, event) {
   run.seq = Math.max(run.seq, count(event.seq));
   run.lastTime = event.time || run.lastTime;
   const kind = event.kind;
+  if (!run.meta?.spec?.research) recordAgentEvent(run.logs, event);
   if (event.agent === "run") {
     if (kind === "run_started") {
       run.meta = event;
@@ -211,6 +214,8 @@ export function feed(run, event) {
       task: agent.task || String(event.task || ""),
       // In a workflow, everything an agent does says which step, take and visit it is part of.
       step: String(event.step || agent.step || ""),
+      participant: event.participant,
+      turn: event.turn,
       lane: String(event.lane || agent.lane || ""),
       system: String(event.system || ""),
       started: agent.started || event.time,
@@ -259,6 +264,11 @@ export function feed(run, event) {
     agent.error = event.error || null;
     if (typeof event.text === "string" && event.text) agent.text = event.text.slice(0, MAX_TEXT);
     const calls = Array.isArray(event.calls) ? event.calls : [];
+    if (agent.participant) {
+      agent.tokenCounts = calls.length > 0 && calls.every((c) =>
+        Number.isFinite(c.input) && Number.isFinite(c.output));
+      agent.turnCost = event.cost_usd;
+    }
     if (calls.length && calls.every((call) =>
       call.model_source === "reported" && call.model && call.model === calls[0].model)) {
       agent.reportedModel = calls[0].model;

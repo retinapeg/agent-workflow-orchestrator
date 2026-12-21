@@ -313,6 +313,40 @@ def test_restart_after_repair_writer_committed_directly(
     assert len(repair) == 1
 
 
+def test_recovered_repair_cannot_turn_an_assigned_file_into_a_symlink(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    sample(repo)
+    team(
+        tmp_path,
+        monkeypatch,
+        extra='(work/"core.py").unlink(); (work/"core.py").symlink_to("client.py")',
+    )
+    folder = tmp_path / "runs" / "recovery"
+    folder.mkdir(parents=True)
+    spec = workflow.validate(propose(repo)["spec"])
+    base = sh(repo, "rev-parse", "HEAD").strip()
+    commit = flow.Engine._commit
+
+    def interrupt(
+        engine: flow.Engine, w: flow.Walker, node: workflow.Node, visit: int, by: str
+    ) -> int:
+        result = commit(engine, w, node, visit, by)
+        if node.id == "repair":
+            raise RuntimeError("Interrupted after commit")
+        return result
+
+    monkeypatch.setattr(flow.Engine, "_commit", interrupt)
+    with pytest.raises(RuntimeError, match="Interrupted after commit"):
+        flow.execute(spec, folder, repo=repo, base=base)
+    monkeypatch.setattr(flow.Engine, "_commit", commit)
+    code, result = resume(tmp_path, capsys, str(folder))
+    assert code == 1 and "must name editable files" in result["reason"]
+    assert result["calls"] == 5 and not result["branch"]
+    assert len([e for e in events(result) if e["kind"] == "check"]) == 1
+    assert not (repo / "core.py").is_symlink()
+
+
 def test_exact_model_and_opt_out_on_initial_team(repo: Path, offline_cli: None) -> None:
     assert (
         propose(repo, GOAL + " Use Astra 6.3 for planning.")["spec"]["nodes"][0]["model"] == ASTRA

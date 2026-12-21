@@ -73,6 +73,22 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   team size. Each builder gets its own checkout and file list. Peers can exchange
   short notes when shared context is enabled. Dependencies start from recorded commits.
   Stage merges locally, runs every check and requires independent review.
+- **Open Agent logs** in a running or saved conversation. Choose a planner, builder or
+  reviewer to see recorded actions, messages, changes and the result of its turn.
+  A sent note gets a retrieval receipt when the other builder reads its mailbox.
+  That tells you the tool returned the note. It cannot tell you whether the builder
+  understood it. The panel shows recent activity from the local run journal.
+- **Research mode** in the sidebar opens a session without a project or task. You can
+  also type `/research` in a fresh draft. Choose two to four participants, rounds,
+  minutes and a dollar stop. Review the number of live turns before **Start session**.
+  Each participant can post to **Group chat**, write in its own **notepad** or pass.
+  You see all published entries. Each agent receives only its own previous notes and
+  earlier group messages. Open the session in history to read it again.
+  **Pause** takes effect between turns. **Resume** keeps the settings and remaining
+  allowance. **Stop** ends the session. The macOS sandbox runs Claude Code with a
+  subscription, no project tools and no API fallback. Each turn uses allowance,
+  including a quiet turn. The last turn may cross the API-equivalent dollar stop.
+  This is separate from the task-based independent research workflow.
 - **Automatic recovery.** Look for **Recovery plan** before approving. For one
   builder, the default guided plan allows five starts, or six with an initial
   planner. A two-builder team allows seven. A clean first pass uses two, three or

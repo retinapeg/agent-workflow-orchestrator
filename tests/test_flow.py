@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from agent_arena import cli, delivery, flow, intent
+from agent_arena import cli, context, delivery, flow, intent
 from agent_arena.errors import ArenaError
 from agent_arena.events import read_events
 from agent_arena.history import History
@@ -940,11 +940,31 @@ name = "a.txt" if "a.txt" in part else "b.txt"
 
 
 @pytest.mark.usefixtures("offline_cli")
-@pytest.mark.parametrize("path", ["", "tests/test_it.py", "tests", "AGENTS.md", "other.py"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "",
+        "tests/test_it.py",
+        "tests",
+        "AGENTS.md",
+        "other.py",
+        ".git",
+        "nested/.GIT/config",
+        "README.md/file",
+        "bad\x00name",
+        "alias.py",
+        "redirect/a.txt",
+    ],
+)
 def test_team_without_file_assignments_stops_before_any_builder(
     repo: Path, tmp_path: Path, capsys: Any, path: str
 ) -> None:
     spec = split_spec(repo, "test -f a.txt")
+    if path in ("alias.py", "redirect/a.txt"):
+        (repo / "alias.py").symlink_to("a.txt")
+        (repo / "redirect").symlink_to(".", target_is_directory=True)
+        sh(repo, "add", "-A")
+        sh(repo, "commit", "-qm", "Two aliases")
     if path == "other.py":
         spec["task"] += '\nApproved paths: ["a.txt", "b.txt"]'
     if path:
@@ -964,6 +984,160 @@ def test_team_without_file_assignments_stops_before_any_builder(
     assert code == 1
     assert ("must name editable files" if path else "needs an explicit list") in result["reason"]
     assert [e["agent"] for e in events(result) if e["kind"] == "agent_started"] == ["plan-1"]
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ("café.py", "CAFÉ.py"),
+        ("café.py", "cafe\u0301.py"),
+        ("src/a.py", "Src/b.py"),
+        ("readme.md", "new.py"),  # the repository spells this README.md
+    ],
+)
+def test_ambiguous_team_spelling_stops_before_building(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+    first: str,
+    second: str,
+) -> None:
+    spec = split_spec(repo, "test -f README.md")
+    spec["nodes"][0]["script"] = [
+        json.dumps({"parts": [{"task": f"Edit {p}", "files": [p]} for p in (first, second)]})
+    ]
+    spec["nodes"][1]["require_files"] = True
+    spec["limits"] = {"retries": 0}
+    install_codex(tmp_path, monkeypatch, 'raise RuntimeError("Unexpected builder")')
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 1 and "exact Git spelling" in result["reason"]
+    assert [e["agent"] for e in events(result) if e["kind"] == "agent_started"] == ["plan-1"]
+
+
+@pytest.mark.parametrize("when", ["before release", "during release", "before merge"])
+def test_modified_parked_branch_cannot_enter_a_handoff_or_merge(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, when: str
+) -> None:
+    depends = when != "before merge"
+    spec = split_spec(repo, "test -f a.txt")
+    parts = [
+        {"id": "first", "task": "Write A", "files": ["a.txt"]},
+        {"task": "Write B", "files": ["b.txt"], "depends_on": ["first"] if depends else []},
+    ]
+    spec["nodes"][0]["script"] = [json.dumps({"parts": parts})]
+    spec["nodes"][1]["require_files"] = True
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        '(work / ("a.txt" if work.parent.name=="b1" else "b.txt")).write_text("ok")',
+    )
+    require_tips = flow.Engine._require_tips
+
+    def concurrent_change(engine: flow.Engine, checked: list[flow.Walker]) -> None:
+        if when == "during release":
+            require_tips(engine, checked)
+        checkout = engine._dir("b1")
+        (checkout / "unassigned.txt").write_text("concurrent change")
+        sh(checkout, "add", "unassigned.txt")
+        sh(checkout, "commit", "-qm", "Concurrent writer")
+        if when != "during release":
+            require_tips(engine, checked)
+
+    monkeypatch.setattr(flow.Engine, "_require_tips", concurrent_change)
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 1 and "changed after" in result["reason"], result
+    assert not result["branch"]
+    assert not any(e["kind"] == "check" for e in events(result))
+    assert result["calls"] == (2 if when == "before release" else 3)
+    if when == "during release":
+        # The reference changed after checking. The dependent still saw the original
+        # commit, and the subsequent integration caught the drift.
+        edits = {e["lane"]: e for e in events(result) if e.get("what") == "scope"}
+        released = next(e for e in events(result) if e.get("released"))
+        assert released["based_on"] == {"first": edits["b1"]["revision"]}
+        assert edits["b2"]["before"] == edits["b1"]["revision"]
+    else:
+        assert not any(e.get("released") for e in events(result))
+    assert not (repo / "unassigned.txt").exists()
+
+
+def test_team_receipts_survive_a_resume_without_restarting_builders(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    journal = flow.team_mail.journal
+    interrupted = False
+
+    def flaky_poll(folder: Path) -> list[dict[str, Any]]:
+        nonlocal interrupted
+        rows = journal(folder)
+        if rows and not interrupted:
+            interrupted = True
+            raise ArenaError("Transient mailbox error")
+        return rows
+
+    monkeypatch.setattr(flow.team_mail, "journal", flaky_poll)
+    spec = split_spec(repo, "test -f missing.txt")
+    spec["nodes"][0]["script"] = [
+        json.dumps({"parts": [{"task": f"Write {p}", "files": [p]} for p in ("a.txt", "b.txt")]})
+    ]
+    spec["nodes"][1]["require_files"] = True
+    install_codex(
+        tmp_path,
+        monkeypatch,
+        """
+import tomllib
+config = "\\n".join(a for a in args if a.startswith("mcp_servers."))
+server = tomllib.loads(config)["mcp_servers"]["context"]
+sys.path.insert(0, server["env"]["PYTHONPATH"])
+from agent_arena.team_mail import Mailbox
+folder, lane, peer = server["args"][-3:]
+if lane == "b1":
+    Mailbox(Path(folder), lane, (peer,)).send("b2", "Using milliseconds")
+(work / ("a.txt" if lane == "b1" else "b.txt")).write_text("ready")
+""",
+    )
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 1 and result["resumable"], result
+    assert sum(e.get("message") == "Transient mailbox error" for e in events(result)) == 1
+    assert [e["what"] for e in events(result) if "message_id" in e] == ["team_message"]
+    # An interruption can leave a retrieval in the mailbox after the last poll.
+    box = flow.team_mail.Mailbox(Path(result["run_dir"]), "b2", ("b1",))
+    assert [r["message"] for r in box.read()] == ["Using milliseconds"]
+    for _ in range(2):
+        code, result = resume(tmp_path, capsys, result["run_dir"])
+        assert code == 1 and result["calls"] == 3
+        notes = [e for e in events(result) if "message_id" in e]
+        assert [e["what"] for e in notes] == ["team_message", "team_read"]
+        assert all((e["message_id"], e["sender"], e["recipient"]) == (1, "b1", "b2") for e in notes)
+
+
+@pytest.mark.parametrize("second", ["a.txt", "b.txt"])
+def test_a_dependent_builder_cannot_follow_a_redirect_introduced_after_planning(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, second: str
+) -> None:
+    spec = split_spec(repo, "test -f a.txt")
+    spec["nodes"][0]["script"] = [
+        json.dumps(
+            {
+                "parts": [
+                    {"id": "one", "task": "Create a.txt", "files": ["a.txt"]},
+                    {"task": f"Extend {second}", "files": [second], "depends_on": ["one"]},
+                ]
+            }
+        )
+    ]
+    spec["nodes"][1]["require_files"] = True
+    target = "README.md" if second == "a.txt" else "b.txt"
+    install_codex(tmp_path, monkeypatch, f'(work / "a.txt").symlink_to({target!r})')
+    code, result = go(tmp_path, capsys, spec)
+    assert code == 1 and "must name editable files" in result["reason"]
+    assert not any(e.get("released") for e in events(result))
+    assert [e["agent"] for e in events(result) if e["kind"] == "agent_started"] == [
+        "plan-1",
+        "b1.build-1",
+    ]
+    assert (repo / "README.md").read_text() == "# project\n"
 
 
 @pytest.mark.parametrize(
@@ -1068,6 +1242,11 @@ else:
     review = next(e["task"] for e in events(result) if e["agent"] == "m.review-1" and "task" in e)
     assert "I also finished" not in review
     assert '"assignment": "Write B", "assigned_files": ["b.txt"], "changed_files": []' in review
+    records = context.Store(context.store_path(folder.parent, repo)).records()
+    handoff = next(
+        r for r in records if r["kind"] == "handoff" and r["source"].get("take") == "second"
+    )
+    assert handoff["paths"] == [] and "Changed: nothing" in handoff["body"]
 
 
 def test_individual_reviews_cannot_approve_a_subsequent_merge(
@@ -1610,6 +1789,11 @@ def test_a_part_that_depends_on_another_starts_from_its_accepted_result_and_the_
     lanes = {lane.get("part"): lane for lane in result["lanes"] if lane.get("part")}
     schema_tip = sh(contract, "rev-parse", lanes["schema"]["branch"]).strip()
     assert lanes["client"]["based_on"] == {"schema": schema_tip}
+    records = context.Store(context.store_path(Path(result["run_dir"]).parent, contract)).records()
+    handoff = next(
+        r for r in records if r["kind"] == "handoff" and r["source"].get("take") == "client"
+    )
+    assert handoff["paths"] == ["client.py"] and "schema.py" not in handoff["body"]
     released = next(e for e in log if e["kind"] == "note" and e.get("released") == "client")
     assert released["based_on"] == {"schema": schema_tip}
     assert sh(contract, "merge-base", "--is-ancestor", schema_tip, lanes["client"]["branch"]) == ""

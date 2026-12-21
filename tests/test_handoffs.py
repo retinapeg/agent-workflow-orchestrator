@@ -110,6 +110,17 @@ def test_two_parts_that_write_the_same_file_are_put_in_the_plans_order() -> None
     assert [(part.id, part.needs) for part in reverse] == [("schema", ("bump",)), ("bump", ())]
 
 
+def test_mac_case_and_accent_aliases_share_a_single_writer_at_a_time() -> None:
+    parts = parse(
+        [
+            {"id": str(index), "task": "Update the schema", "files": [path]}
+            for index, path in enumerate(("café.py", "CAFÉ.py", "cafe\u0301.py"))
+        ],
+        3,
+    )
+    assert before(parts) == {"0": set(), "1": {"0"}, "2": {"0", "1"}}
+
+
 def test_a_plan_that_cannot_be_run_is_refused_before_anything_starts() -> None:
     def refused(*parts: Any, count: int | None = None) -> str:
         with pytest.raises(ArenaError) as caught:

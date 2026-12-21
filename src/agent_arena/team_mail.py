@@ -6,12 +6,14 @@ import fcntl
 import json
 import os
 import stat
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .context import redact
 from .errors import ArenaError
+from .replies import unique_fields
 
 MAX_CHARS = 480
 PER_BUILDER = 8
@@ -31,13 +33,59 @@ def _message(value: object) -> str:
     return redact(value.strip())[:MAX_CHARS]
 
 
-def _exchange(run_dir: Path, outgoing: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Check the sender's quota and append under the same cross-process lock."""
-    flags = os.O_RDWR | os.O_APPEND | os.O_CREAT if outgoing else os.O_RDONLY
+def _records(
+    lines: Iterable[bytes],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[int]]:
+    """Legacy message IDs count sends only. Each can have one later receipt from its peer."""
+    messages: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+    retrieved: set[int] = set()
+    for line in lines:
+        row = json.loads(line, object_pairs_hook=unique_fields)
+        if not line.endswith(b"\n") or not isinstance(row, dict):
+            raise ValueError
+        if row.keys() == {"read", "by"}:
+            n = row["read"]
+            if type(n) is not int or not 1 <= n <= len(messages) or n in retrieved:
+                raise ValueError
+            original = messages[n - 1]
+            if row["by"] != original["to"]:
+                raise ValueError
+            retrieved.add(n)
+            events.append({"id": n, "from": original["from"], "to": original["to"]})
+            continue
+        if (
+            len(messages) >= MAX_MESSAGES
+            or row.keys() != {"id", "from", "to", "message"}
+            or type(row["id"]) is not int
+            or row["id"] != len(messages) + 1
+            or row["from"] not in _LANES
+            or row["to"] not in _LANES
+            or row["from"] == row["to"]
+        ):
+            raise ValueError
+        row["message"] = _message(row["message"])
+        messages.append(row)
+        events.append(row)
+    return messages, events, retrieved
+
+
+def _exchange(
+    run_dir: Path,
+    outgoing: dict[str, Any] | None = None,
+    *,
+    reader: Mailbox | None = None,
+    after: int = 0,
+) -> list[dict[str, Any]]:
+    """Check quotas and record sends or first retrievals under one cross-process lock."""
+    write = outgoing is not None or reader is not None
+    flags = os.O_RDWR | os.O_APPEND if write else os.O_RDONLY
+    if outgoing:
+        flags |= os.O_CREAT
     try:
         fd = os.open(run_dir / _FILE, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-        with os.fdopen(fd, "a+b" if outgoing else "rb") as file:
-            fcntl.flock(file, fcntl.LOCK_EX if outgoing else fcntl.LOCK_SH)
+        with os.fdopen(fd, "a+b" if write else "rb") as file:
+            fcntl.flock(file, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
             info = os.fstat(file.fileno())
             if (
                 not stat.S_ISREG(info.st_mode)
@@ -46,23 +94,19 @@ def _exchange(run_dir: Path, outgoing: dict[str, Any] | None = None) -> list[dic
             ):
                 raise ValueError
             file.seek(0)
-            rows = []
-            for number, line in enumerate(file, 1):
-                row = json.loads(line)
-                if (
-                    number > MAX_MESSAGES
-                    or not line.endswith(b"\n")
-                    or not isinstance(row, dict)
-                    or row.keys() != {"id", "from", "to", "message"}
-                    or type(row["id"]) is not int
-                    or row["id"] != number
-                    or row["from"] not in _LANES
-                    or row["to"] not in _LANES
-                    or row["from"] == row["to"]
-                ):
-                    raise ValueError
-                row["message"] = _message(row["message"])
-                rows.append(row)
+            rows, events, retrieved = _records(file)
+            if reader:
+                page = [
+                    row
+                    for row in rows[after:]
+                    if row["to"] == reader.lane and row["from"] in reader.peers
+                ][:PER_BUILDER]
+                for row in page:
+                    if row["id"] not in retrieved:
+                        receipt = {"read": row["id"], "by": reader.lane}
+                        file.write(json.dumps(receipt).encode() + b"\n")
+                file.flush()
+                return page
             if outgoing:
                 if (
                     len(rows) >= MAX_MESSAGES
@@ -73,7 +117,8 @@ def _exchange(run_dir: Path, outgoing: dict[str, Any] | None = None) -> list[dic
                 file.write(json.dumps(outgoing, ensure_ascii=False).encode() + b"\n")
                 file.flush()
                 rows.append(outgoing)
-            return rows
+                return rows
+            return events
     except (OSError, ValueError, RecursionError) as exc:
         if isinstance(exc, FileNotFoundError) and not outgoing:
             return []
@@ -81,7 +126,12 @@ def _exchange(run_dir: Path, outgoing: dict[str, Any] | None = None) -> list[dic
 
 
 def transcript(run_dir: Path) -> list[dict[str, Any]]:
-    """Read-only, bounded copy for the run timeline."""
+    """Message-only view. Inspecting the log never marks anything as retrieved."""
+    return [row for row in journal(run_dir) if "message" in row]
+
+
+def journal(run_dir: Path) -> list[dict[str, Any]]:
+    """Sends and receipts in append order. Receipts omit the message body."""
     return _exchange(run_dir)
 
 
@@ -110,8 +160,4 @@ class Mailbox:
     def read(self, after: int = 0) -> list[dict[str, Any]]:
         if type(after) is not int or not 0 <= after <= MAX_MESSAGES:
             raise ArenaError("after must be a nonnegative team message id.")
-        return [
-            row
-            for row in transcript(self.run_dir)[after:]
-            if row["to"] == self.lane and row["from"] in self.peers
-        ][:PER_BUILDER]
+        return _exchange(self.run_dir, reader=self, after=after)

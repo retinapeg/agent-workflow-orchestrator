@@ -544,6 +544,13 @@ def validate(spec: object, *, checks_pending: bool = False) -> Flow:
     """Check a workflow and return it ready to run. Raises ArenaError saying what is wrong."""
     if not isinstance(spec, dict):
         raise ArenaError("a workflow is a JSON object with a task, nodes and edges")
+    if "research" in spec:
+        from . import research
+
+        if spec != research.spec(spec["research"]):
+            raise ArenaError(
+                "Research has no project or task. Start a new session to change its settings."
+            )
     only_known(
         spec,
         {
@@ -562,6 +569,7 @@ def validate(spec: object, *, checks_pending: bool = False) -> Flow:
             "layout",
             "role_decisions",
             "suggested_limits",
+            "research",
         },
         "the workflow",
     )
@@ -768,6 +776,8 @@ def validate(spec: object, *, checks_pending: bool = False) -> Flow:
             )
 
     out: dict[str, Any] = {"name": _words(spec.get("name") or "", "name").strip(), "task": task}
+    if "research" in spec:
+        out["research"] = spec["research"]
     if "suggested_limits" in spec:
         if not isinstance(spec["suggested_limits"], bool):
             raise ArenaError("suggested_limits must be true or false")

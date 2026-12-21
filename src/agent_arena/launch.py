@@ -92,6 +92,10 @@ def flow_spec(body: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(spec, dict):
         raise ArenaError("a workflow request carries the workflow itself, as spec")
     text = _text(body, "text")
+    if "research" in spec and (
+        not body.get("revision") or text != spec.get("task") or body.get("cwd")
+    ):
+        raise ArenaError("Preview this Research session before starting it.")
     filled = {**spec, "task": text}
     repo = _text(body, "repo")
     if repo:
@@ -118,6 +122,10 @@ def command(root: Path, body: dict[str, Any], request: Path) -> list[str]:
         raise ArenaError(f"mode must be one of {', '.join(MODES)}")
     if mode == "flow":  # the workflow is written beside the request's text (see ``prepare``)
         spec = flow_spec(body)
+        if "research" in spec:
+            from . import research
+
+            research.check_models(root, spec["research"])
         spec_file = str(request.with_suffix(".json"))
         return [*_flow_command(spec), spec_file, "--out", str(root), "--quiet"]
     argv = [sys.executable, "-m", "agent_arena", mode, str(request)]
@@ -320,6 +328,16 @@ def resume(
     from . import flow, intent
 
     validated_saved = validate(saved["spec"]).spec
+    if "research" in validated_saved:
+        from . import research
+
+        research.check_models(root, validated_saved["research"])
+    if "research" in validated_saved and (
+        limits or (saved.get("ended") and not saved["ended"].get("paused"))
+    ):
+        raise ArenaError(
+            "Only paused or interrupted Research sessions can resume, with their original limits."
+        )
     intent.assert_no_workflow_conflicts(validated_saved)
     flow.check_checkpoint(run_dir, saved)
     argv = [*_flow_command(saved["spec"]), "--resume", str(run_dir)]

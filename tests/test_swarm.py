@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from agent_arena import cli
+from agent_arena.agents import CLAUDE_SIGN_IN, AgentResult, AgentSpec
 from agent_arena.errors import ArenaError
 from agent_arena.events import EventLog, read_events
 from agent_arena.runs import EVENTS_FILE
@@ -174,6 +175,24 @@ def test_single_agent_is_the_baseline(tmp_path: Path) -> None:
     result, events = scripted_swarm(tmp_path, "1", {"lead": ("FINAL ANSWER: yes",)})
     assert result.final == "yes" and len(result.results) == 1
     assert [e["agent"] for e in events if e["kind"] == "agent_started"] == ["lead"]
+
+
+@pytest.mark.parametrize("planner_ok", [False, True])
+def test_login_failure_stops_the_swarm_without_a_whole_task_fallback(
+    tmp_path: Path, planner_ok: bool
+) -> None:
+    calls = []
+
+    def dispatch(spec: AgentSpec) -> AgentResult:
+        calls.append(spec.agent_id)
+        if planner_ok and len(calls) == 1:
+            return AgentResult(spec.agent_id, True, '{"subtasks": ["left", "right"]}', None)
+        return AgentResult(spec.agent_id, False, "", CLAUDE_SIGN_IN)
+
+    result, log = scripted_swarm(tmp_path, "1,2,4", {}, parallel=1, dispatch=dispatch)
+    assert not result.ok and not result.stopped
+    assert len(calls) == len(result.results) == 1 + int(planner_ok)
+    assert not any("whole task" in e.get("message", "") for e in log)
 
 
 def test_bad_plan_falls_back_to_the_whole_task_and_says_so(tmp_path: Path) -> None:

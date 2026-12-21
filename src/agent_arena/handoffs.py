@@ -26,9 +26,10 @@ from __future__ import annotations
 
 import graphlib
 import re
+import stat
 import unicodedata
 from dataclasses import dataclass
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from .errors import ArenaError
 
@@ -86,6 +87,50 @@ def _key(path: str) -> str:
     is written. (The December engine's rule, kept so that plans mean the same in both.)"""
     clean = str(PurePosixPath(path.strip().replace("\\", "/")))
     return unicodedata.normalize("NFD", clean.casefold())
+
+
+def check_spellings(parts: list[Part], tracked: list[str]) -> None:
+    """Use one literal spelling per file and directory, including files yet to be created."""
+    names: dict[str, str] = {}
+
+    def check(path: str, *, planned: bool) -> None:
+        prefix = ""
+        for component in path.split("/"):
+            prefix = f"{prefix}/{component}" if prefix else component
+            key = unicodedata.normalize("NFD", prefix.casefold())
+            if key not in names:
+                if not planned:
+                    return  # no assignment touches this subtree
+                names[key] = prefix
+            elif names[key] != prefix:
+                raise ArenaError(f"Use one exact Git spelling for {names[key]!r} and {prefix!r}.")
+
+    for part in parts:
+        for path in part.files:
+            check(path, planned=True)
+    for path in tracked:
+        check(path, planned=False)
+
+
+def editable_path(root: Path, path: str) -> bool:
+    """An assignment must name a regular file or a new file, never a redirect."""
+    name = Path(path)
+    if (
+        not path.isprintable()
+        or name.is_absolute()
+        or not name.parts
+        or any(part.casefold() in (".git", "..") for part in name.parts)
+    ):
+        return False
+    for index, part in enumerate(name.parts):
+        root /= part
+        try:
+            mode = root.lstat().st_mode
+        except FileNotFoundError:
+            return True
+        if not (stat.S_ISREG(mode) if index == len(name.parts) - 1 else stat.S_ISDIR(mode)):
+            return False
+    return True
 
 
 def overlap(left: tuple[str, ...] | list[str], right: tuple[str, ...] | list[str]) -> list[str]:

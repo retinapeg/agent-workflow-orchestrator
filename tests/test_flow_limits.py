@@ -330,6 +330,41 @@ def test_a_sibling_checkpoint_keeps_the_last_finished_visit(
     assert "build" not in snapshots[0]["visits"]
 
 
+@pytest.mark.parametrize("failed_step", ["answer", "gate"])
+def test_expired_sign_in_is_not_retried_or_reported_as_a_bad_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, failed_step: str
+) -> None:
+    original = flow.run_agent
+    refused = []
+
+    def dispatch(spec: AgentSpec, *args: Any, **kwargs: Any) -> AgentResult:
+        if spec.agent_id.startswith(failed_step):
+            refused.append(spec.agent_id)
+            return AgentResult(spec.agent_id, False, "", flow.CLAUDE_SIGN_IN)
+        return original(spec, *args, **kwargs)
+
+    monkeypatch.setattr(flow, "run_agent", dispatch)
+    _, result = go(tmp_path, capsys, judged(retries=4))
+    assert len(refused) == 1
+    assert not result["ok"] and "claude auth login" in result["reason"]
+
+
+def test_sign_in_failure_blocks_recursive_fan_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    def refused(spec: AgentSpec, *args: Any, **kwargs: Any) -> AgentResult:
+        return AgentResult(spec.agent_id, False, "", flow.CLAUDE_SIGN_IN)
+
+    monkeypatch.setattr(flow, "run_agent", refused)
+    spec = tree(retries=4, parallel=1)
+    spec["nodes"][0].update(model="claude:fixture", workers=["claude:fixture"])
+    _, result = go(tmp_path, capsys, spec)
+    assert result["state"] == "failed" and result["calls"] == 1
+    assert flow.CLAUDE_SIGN_IN in result["reason"]
+    assert saved(result)["spent"]["unpriced"] == 1
+    assert saved(result)["spent"]["sign_in_required"] is True
+
+
 def test_quota_refusal_pauses_before_retry_or_swarm_fan_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:

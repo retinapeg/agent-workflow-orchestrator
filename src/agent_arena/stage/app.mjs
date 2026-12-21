@@ -4,10 +4,12 @@
 // that is drawn calls a route that exists.
 
 import { contextUsage, createRun, draftRun, feedAll, flatNodes, graphOf, transcript } from "./graph.mjs";
-import { canAdjustTeam, canApprove, limitSummary, projectName, promptHTML, proposalHTML, sidebarHTML, stageLabel, stageMark, startedRun, stateLabel, welcomeHTML } from "./conversation.mjs";
+import { canAdjustTeam, canApprove, limitSummary, projectName, promptHTML, proposalHTML, sidebarHTML, stageLabel, stageMark, startedRun, stateLabel, titleOf, welcomeHTML } from "./conversation.mjs";
 import { askHTML, canAccept, canContinue, currentChange, recheckWarning, resultHTML, timelineHTML, usageLabel } from "./timeline.mjs";
 import { diffHTML, queueSheetHTML, summarizeQueue, terminalDiffHTML, usageSheetHTML } from "./panels.mjs";
 import { mountEvals } from "./evals.mjs";
+import { mountResearch, researchHTML } from "./research.mjs";
+import { renderAgentLogs } from "./agent-log.mjs";
 import { EFFORTS, effortName, money, person, plural, seconds } from "./people.mjs";
 import { ICON, Stage, avatar, esc } from "./view.mjs";
 import {
@@ -520,6 +522,17 @@ async function launchError(draft, proposal, error) {
   else draw();
 }
 
+async function findStartedRun(reply) {
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    await refreshRuns();
+    const found = startedRun(S.runs, reply);
+    if (found) return found;
+    await new Promise((resolve) => setTimeout(resolve, 350));
+  }
+  return null;
+}
+
 async function start() {
   if (S.room.kind !== "draft") return;
   const draft = S.draft;
@@ -544,13 +557,7 @@ async function start() {
   try {
     const reply = await api("/api/start", requestBody);
     if (draft.repo) keep("repo", draft.repo);
-    const deadline = Date.now() + 15000;
-    let found = null;
-    while (!found && Date.now() < deadline) {
-      await refreshRuns();
-      found = startedRun(S.runs, reply);
-      if (!found) await new Promise((resolve) => setTimeout(resolve, 350));
-    }
+    const found = await findStartedRun(reply);
     if (!found) {
       proposal.ready = false;
       draft.error = "Started. Watch history for this conversation before trying again.";
@@ -686,6 +693,8 @@ async function pollEvents(first = false) {
       const changed = S.stopAsked !== data.stop_requested || S.pauseAsked !== Boolean(data.pause_requested);
       const opening = !run.meta;
       feedAll(run, data.events);
+      if (opening && run.meta?.spec?.research) setView(false);
+      if (S.activeSheet === "agent-logs" && data.events.length) refreshAgentLogs(run);
       if (opening) run.canPlan = Boolean(data.can_plan);
       run.hasAnswer = data.has_answer;
       if (opening && run.meta?.continues) loadEarlier(run).catch(() => {
@@ -1224,7 +1233,8 @@ async function stopRun() {
     await api(`/api/stop?run=${encodeURIComponent(S.room.name)}`, null);
     if (S.run !== run) return;
     S.stopAsked = true;
-    if (run.mode === "build" || run.mode === "flow") hint("Stopping. Any commits stay on the run’s branch.");
+    if (run.meta?.spec?.research) hint("Stopping the session. Published entries stay in history.");
+    else if (run.mode === "build" || run.mode === "flow") hint("Stopping. Any commits stay on the run’s branch.");
   } catch (error) {
     hint(error.message, true);
   }
@@ -1394,6 +1404,7 @@ function paint(options = {}) {
   $("surface").hidden = !S.advanced;
   $("zoom").hidden = !S.advanced;
   $("ins").hidden = !inspecting;
+  $("view").hidden = Boolean(S.room.kind === "run" && S.run.meta?.spec?.research);
   $("view").setAttribute("aria-pressed", String(S.advanced));
   updateHTML($("view"), S.advanced ? ICON.chat + "Conversation" : ICON.controls + "Advanced");
   paintBar(graph);
@@ -1438,6 +1449,7 @@ function updateHTML(el, html) {
 }
 
 function setView(advanced) {
+  if (advanced && S.room.kind === "run" && S.run.meta?.spec?.research) return;
   if (S.advanced === advanced) return;
   hint("");
   S.advanced = advanced;
@@ -1492,6 +1504,11 @@ function paintConversation(graph) {
     const summary = summaryOf(run.name);
     const live = isLive();
     if (!run.meta) html = '<p class="chat-meta">Opening conversation…</p>';
+    else if (run.meta.spec?.research) {
+      status = live ? S.stopAsked ? "Stopping…" : S.pauseAsked ? "Pausing after this turn…" : "Observing"
+        : run.end?.paused ? "Paused" : run.end?.state === "unverified" ? "Session complete" : summary ? stateLabel(summary) : "Session ended";
+      html = researchHTML(run, status, live);
+    }
     else {
       html = earlierHTML(S.earlier, run) + promptHTML(graph.task);
       if (run.meta.spec?.limits) html += `<div class="chat-meta">${esc(limitSummary(run.meta.spec.limits))}</div>`;
@@ -1616,11 +1633,9 @@ function paintBar(graph) {
     main = `<button class="st-btn${summary.team_failure ? "" : " is-main"}" data-do="resume"${S.busy || S.resolving ? " disabled" : ""}>${label}</button>`;
   } else if (S.advanced) main = '<button class="st-btn" data-do="again">Ask again</button>';
   if (S.advanced && graph.mode === "flow" && S.run.end?.facts?.length) main = '<button class="st-btn" data-do="summary">Summary</button>' + main;
-  updateHTML(actions, `${S.advanced ? queuePill : ""}${more}${main}`);
-}
-
-function titleOf(run) {
-  return run.label || run.title || run.mode;
+  const logs = S.run.logs.size && !S.run.meta?.spec?.research ?
+    `<button class="st-btn agent-open" data-do="agent-logs" title="Agent logs" aria-label="Agent logs">${ICON.everyone}<span>Agent logs</span></button>` : "";
+  updateHTML(actions, `${S.advanced ? queuePill : ""}${logs}${more}${main}`);
 }
 
 function faces(run, limit = 4, size = 22) {
@@ -1790,6 +1805,14 @@ function sayMode() {
 function paintDock(graph) {
   const bench = $("bench");
   const mode = sayMode();
+  const observing = Boolean(S.room.kind === "run" && S.run.meta?.spec?.research);
+  $("say").hidden = observing;
+  if (observing) {
+    bench.hidden = $("sug").hidden = $("slash").hidden = $("icard").hidden = true;
+    $("latest").hidden = S.follow;
+    $("help").textContent = "Observation only · Notes and group messages are saved in this conversation.";
+    return;
+  }
   const cardParent = S.advanced ? $("saywrap") : $("log");
   if ($("icard").parentElement !== cardParent) {
     if (S.advanced) cardParent.prepend($("icard"));
@@ -2036,6 +2059,7 @@ function paintIntentCard() {
 // Who a message would reach right now: the take that is selected, or everyone building.
 // Null when nothing said could be acted on (an answer is a single call).
 function sayTarget(graph) {
+  if (S.run?.meta?.spec?.research) return null;
   if (S.room.kind !== "run" || !S.run || !hears(S.run.mode) || !isLive()) return null;
   const node = findNode(graph, S.selected);
   let take = null;
@@ -2299,6 +2323,62 @@ async function runQueueAction(body) {
   }
 }
 
+function refreshAgentLogs(run) {
+  const host = $("sheet").querySelector("[data-agent-logs]");
+  if (!host || run !== S.run || host.dataset.agentLogs !== run.name) return;
+  const scroller = host.parentElement;
+  const atEnd = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 24;
+  const focused = host.contains(document.activeElement);
+  updateHTML(host, renderAgentLogs(run.logs, run.logAgent));
+  if (focused) host.querySelector('[aria-pressed=true]')?.focus({ preventScroll: true });
+  if (atEnd && scroller.scrollTop) scroller.scrollTop = scroller.scrollHeight;
+}
+
+function showAgentLogs() {
+  const run = S.run;
+  if (!run?.logs.size) return;
+  sheet("Agent logs", "Recorded activity · Times in UTC", `<div data-agent-logs="${esc(run.name)}"></div>`);
+  S.activeSheet = "agent-logs";
+  refreshAgentLogs(run);
+  $("sheet").querySelector("[data-agent-logs]").addEventListener("click", (event) => {
+    const id = event.target.closest("[data-log-agent]")?.dataset.logAgent;
+    if (!id || !run.logs.has(id)) return;
+    run.logAgent = id;
+    refreshAgentLogs(run);
+    $("sheet").querySelector(".st-sb").scrollTop = 0;
+  });
+}
+
+function showResearch() {
+  if (S.busy || S.resolving) return;
+  S.drawer = S.hist.open = false;
+  draw();
+  sheet("Research mode", "Open session · No task", '<section data-research></section>', { narrow: true });
+  S.activeSheet = "research";
+  const host = $("sheet").querySelector("[data-research]");
+  const models = readyModels().filter((id) => id.startsWith("claude:")).map(listed);
+  mountResearch(host, models, api, async (body) => {
+    if (S.busy || S.resolving) throw new Error("Another request is in progress.");
+    S.busy = "research";
+    try {
+      const reply = await api("/api/start", body);
+      const found = await findStartedRun(reply);
+      if (host.isConnected) {
+        closeSheet();
+        if (found) {
+          setView(false);
+          openRun(found.name);
+          return;
+        }
+      }
+      hint("Research started. Open the session from history.");
+    } finally {
+      S.busy = "";
+      draw();
+    }
+  });
+}
+
 function showEvals() {
   sheet("Evals", "Coding comparisons · stored locally", '<section class="ev"></section>');
   S.activeSheet = "evals";
@@ -2336,6 +2416,7 @@ const NOT_ON_STAGE = [
   ["Merging repository branches and pull requests", "Stage works in isolation on the selected commit. Acceptance applies a verified change locally. It does not publish changes or merge GitHub pull requests."],
   ["Starting live evaluations", "Evals runs offline comparisons. A live trial requires a separate, one-use approval from team eval. Gemini is a future adapter."],
   ["Saving unsent drafts across restarts", "Drafts stay in this window. Reloading or closing it clears unsent messages. Started runs remain in your history."],
+  ["Unattended, unlimited Research", "Research uses tool-free Claude Code participants on a subscription. They take turns and can stay quiet. Only deliberately published entries appear. Stop ends that session. Pause keeps its remaining turns."],
   ["Freezing an active call", "Pause waits for active workflow steps, including their nested work, to finish. Stop cancels active work. Resuming a stopped step can repeat it. Direct runs and older workers have no checkpoint pause."],
   ["Interrupting an agent in the middle of a round", "What you tell a builder or workflow is received before the next agent step, not mid-call. Stopping a take or run is immediate."],
   ["Speaking to a standalone swarm or side-by-side answers", "Direct ask and standalone swarm calls have no multi-step inbox. Builds and workflows receive notes and show who answered."],
@@ -2829,6 +2910,12 @@ async function submit(override = "", rediscover = false, fromFailure = "") {
   const text = override || input.value.trim();
   const mode = sayMode();
   if (!text || S.busy || S.resolving) return;
+  if (S.room.kind === "run" && S.run.meta?.spec?.research) return;
+  if (mode === "draft" && !override && /^(?:\/research|(?:open |start )?research mode)[.!]?$/i.test(text)) {
+    input.value = "";
+    paintSlash();
+    return showResearch();
+  }
   if (!override && /^\/[a-z]+(?:\s|$)/i.test(text)) {
     if (!/^\/(?:solo|pair|team|start|stop|keep|new)$/.test(text) && !/^\/(?:rounds|effort)\s+\S+$/.test(text)) {
       return hint("Enter a slash command on its own, or remove the slash to send a message.", true);
@@ -3044,6 +3131,7 @@ function previewOriginal(name) {
 }
 
 function againFrom(name) {
+  if (summaryOf(name)?.research || (name === S.run?.name && S.run?.meta?.spec?.research)) return showResearch();
   if (!S.advanced && S.run?.canPlan && S.run.end?.ok) return previewOriginal(name);
   const summary = summaryOf(name);
   const task = S.run && S.run.meta ? String(S.run.meta.task || S.run.meta.question || "") : "";
@@ -3208,6 +3296,7 @@ $("sidebtn").innerHTML = $("collapse").innerHTML = ICON.sidebar;
 $("histbtn").insertAdjacentHTML("afterbegin", ICON.search);
 $("zoom").innerHTML = `<button data-do="zoom-out" aria-label="Zoom out">${ICON.minus}</button><span class="st-pc">100%</span><button data-do="zoom-in" aria-label="Zoom in">${ICON.plus}</button><span class="st-sep"></span><button data-do="fit">Fit</button>`;
 $("newbtn").insertAdjacentHTML("afterbegin", ICON.compose);
+$("researchbtn").insertAdjacentHTML("afterbegin", ICON.everyone);
 $("thread").addEventListener("scroll", updateFollow);
 
 // Capture before the graph, composer or toolbar can act on the old commands.
@@ -3240,6 +3329,15 @@ root.addEventListener("click", (event) => {
   if (!button || button.closest(".st-pop")) return;
   const action = button.dataset.do;
   if (action === "view") return setView(!S.advanced);
+  if (action === "research") return showResearch();
+  if (action === "agent-logs") return showAgentLogs();
+  if (action === "research-tab" && S.run?.meta?.spec?.research) {
+    S.run.researchFilter = button.dataset.name;
+    S.follow = false;
+    $("thread").scrollTop = 0;
+    draw();
+    return;
+  }
   if (["start", "queue", "prepare"].includes(S.busy) && S.room.kind === "draft" &&
       !["sidebar", "latest", "history", "close-sheet", "open-run"].includes(action)) return;
   if (action === "latest") {
@@ -3410,6 +3508,7 @@ root.addEventListener("click", (event) => {
     else if (choice.act === "load-flow") workflowPicker($("actions")?.querySelector("[data-do=load-flow]") || button);
   }
   else if (action === "limits") limitsPopover(button);
+  else if (action === "resume" && S.run?.meta?.spec?.research) resumeRun(S.run.name);
   else if (action === "resume") limitsPopover(button, true);
   else if (action === "summary") showSummary();
   else if (action === "save-flow") saveFlow(button);
@@ -3463,6 +3562,8 @@ root.addEventListener("click", (event) => {
     const node = findNode(S.graph, S.selected);
     const agent = node && S.run.agents.get(node.runs[node.runs.length - 1]);
     if (agent) sheet(`What ${node.who.short} was asked`, "exactly as it was sent", `<div class="st-prose">${esc(agent.task)}</div>`, { narrow: true });
+  } else if (action === "stop" && S.run?.meta?.spec?.research) {
+    popover(button, '<b>End this session?</b><p>Published entries stay in history. Pause instead if you want to resume.</p><div class="st-prow"><button class="st-btn is-stop" data-do="yes">Stop</button><button class="st-btn" data-do="no">Carry on</button></div>', { yes: () => stopRun(), no: () => null });
   } else if (action === "stop") {
     popover(button, '<b>Stop everything?</b><p>Agents stop where they are. What they have committed so far stays on its branch.</p><div class="st-prow"><button class="st-btn is-stop" data-do="yes">Stop</button><button class="st-btn" data-do="no">Carry on</button></div>', { yes: () => stopRun(), no: () => null });
   } else if (action === "more") {
@@ -3480,7 +3581,8 @@ root.addEventListener("click", (event) => {
     const discard = current && !S.busy && !S.resolving &&
       (current.text || current.flow || current.turns.length || $("input").value.trim()) ?
       '<button data-do="discard">Discard draft…</button>' : "";
-    const again = here && !isLive() ? '<button data-do="again">Use this request again</button>' : "";
+    const again = here && !isLive() ? (here.research ?
+      '<button data-do="again">New Research session…</button>' : '<button data-do="again">Use this request again</button>') : "";
     popover(button, `<div class="st-menu">${again}${discard}${effort}${session}${folder}${projFolder}${context}<button data-do="queue">Queue${esc(qBadge)}…</button><button data-do="usage">Usage & totals…</button><button data-do="evals">Evals…</button>${models}<button data-do="notyet">What does not work yet</button></div>`, {
       again: () => againFrom(here.name),
       discard: () => {

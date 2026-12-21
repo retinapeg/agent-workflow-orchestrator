@@ -195,6 +195,77 @@ def test_both_results_are_safe_on_failed_login(
     assert not result["ok"] and result["inference_calls"] == 0
 
 
+@pytest.mark.parametrize(
+    ("expires", "ok"),
+    [
+        (None, True),
+        ("2000-01-01T00:00:00Z", False),
+        (946684800000, False),
+        (4102444800000, True),
+        pytest.param(10**400, False, id="out-of-range"),
+        ("2100-01-01T00:00:00+00:00", True),
+        ("invalid", False),
+    ],
+)
+def test_reported_max_sign_in_must_still_be_current(expires: object, ok: bool) -> None:
+    status = json.dumps(
+        dict(
+            loggedIn=True,
+            apiProvider="firstParty",
+            authMethod="claude.ai",
+            subscriptionType="max",
+            loginExpiresAt=expires,
+        )
+    )
+    assert live._subscription_status("claude", status, "") is ok
+
+
+@pytest.mark.parametrize("verified", [True, False, None])
+def test_cold_claude_home_gets_one_offline_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verified: bool | None
+) -> None:
+    calls = []
+
+    def status(self: ProcessRunner, argv: list[str], **kw: Any) -> ProcessResult:
+        calls.append(kw["cwd"])
+        assert argv[-3:] == ["auth", "status", "--json"]
+        assert argv[2].endswith("(deny network*)")
+        assert kw["env"].get("CLAUDE_CODE_TMPDIR") == kw["env"]["TMPDIR"]
+        assert not set(live.KEYS.values()).intersection(kw["env"])
+        (kw["cwd"] / ".claude.json").write_text("{}")
+        ok = bool(verified) and len(calls) == 2
+        out = json.dumps(
+            {
+                "loggedIn": ok,
+                "apiProvider": "firstParty",
+                "authMethod": "claude.ai" if ok else "none",
+                "subscriptionType": "max" if ok else None,
+            }
+        )
+        return ProcessResult(
+            tuple(argv), "", int(not ok), False, 0.1, out, "", len(out), 0, False, False
+        )
+
+    monkeypatch.setattr(ProcessRunner, "run", status)
+    monkeypatch.setattr(live, "profile", lambda *a, **kw: "")
+    client = live.Client("claude", "subscription", tmp_path / "cli", tmp_path, (), "")
+    if verified is None:
+
+        def cancelled() -> None:
+            raise worker.Halt("Stopped during status")
+
+        with pytest.raises(worker.Halt, match="Stopped during status"):
+            client.check(cancelled)
+        assert calls == [tmp_path]
+        return
+    if verified:
+        assert "Max" in client.check()
+    else:
+        with pytest.raises(EnvironmentFailure, match="unverified"):
+            client.check()
+    assert calls == [tmp_path, tmp_path]
+
+
 @pytest.mark.parametrize("code", [200, 301, 401, 403, 429, 503, 0])
 def test_api_preflight_only_gets_fixed_first_party_metadata(
     monkeypatch: pytest.MonkeyPatch, code: int
@@ -228,7 +299,7 @@ def test_api_preflight_only_gets_fixed_first_party_metadata(
             pass
 
     monkeypatch.setattr(live.http.client, "HTTPSConnection", Connection)
-    monkeypatch.setattr(live.Client, "check", lambda self: "API key selected")
+    monkeypatch.setattr(live.Client, "check", lambda self, guard: "API key selected")
     result = live.preflight(API, live.selected_keys(API))
     assert requests == [
         ("GET", "api.anthropic.com", "/v1/models?limit=1"),
@@ -246,7 +317,7 @@ def test_preflight_honours_stop_during_status_before_metadata_or_next_client(
     job.keys = KEYS
     seen = []
 
-    def stop(self: live.Client) -> str:
+    def stop(self: live.Client, guard: Any) -> str:
         seen.append(self.name)
         runs.request_stop(job.folder)
         return "API key selected"
@@ -307,7 +378,7 @@ def test_pre_dispatch_auth_failure_never_reserves_or_rotates(
     job = batch(tmp_path, plans.prepare(options, "live", 0))
     seen = []
 
-    def check(self: live.Client) -> str:
+    def check(self: live.Client, guard: Any) -> str:
         seen.append(self.name)
         if len(seen) == 3:
             raise EnvironmentFailure("Expired local sign-in.")
@@ -424,7 +495,7 @@ def test_stage_propagates_budget_halt_after_preflight(
 
     plan = plans.prepare(options, "live", 0)
     entry = plan["panel"][1]
-    monkeypatch.setattr(live.Client, "check", lambda self: "ok")
+    monkeypatch.setattr(live.Client, "check", lambda self, guard: "ok")
 
     def reject(event: dict[str, Any]) -> None:
         assert event["kind"] == "agent_started"
