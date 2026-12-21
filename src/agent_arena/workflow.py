@@ -51,13 +51,14 @@ ACCESS = ("none", "read", "write")
 CONTEXT = ("selective", "all", "none")
 MAX_NODES, MAX_TAKES, MAX_WORKERS, MAX_TEXT = 40, 16, 16, 20_000
 MAX_SWARM_DEPTH, MAX_SWARM_SIZE = 8, 128
+TEAM_PLANNERS = ("claude:claude-fable-5-2", "codex:gpt-6.3-astra")
 ID = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 RESERVED = re.compile(r"all|run|trunk|m|b[0-9]+")
 
 _COMMON = {"model", "effort", "instructions", "role", "timeout", "script"}
 PROTOCOLS = ("divide", "independent")
 OPTIONS: dict[str, frozenset[str]] = {
-    "plan": frozenset(_COMMON | {"escalate"}),
+    "plan": frozenset(_COMMON | {"escalate", "recovery"}),
     "agent": frozenset(_COMMON | {"escalate", "access"}),
     "swarm": frozenset(
         {
@@ -84,6 +85,7 @@ OPTIONS: dict[str, frozenset[str]] = {
             "models",
             "split",
             "require_files",
+            "adaptive",
         }
     ),
     "check": frozenset({"command", "timeout"}),
@@ -138,6 +140,8 @@ class Node:
     models: tuple[tuple[str, str], ...] = ()  # build: the takes' models in turn
     split: bool = False  # build: each take does one part of the plan
     require_files: bool = False  # reject a team plan without a write list for every part
+    adaptive: bool = False  # takes is a maximum, not a requirement to create filler
+    recovery: bool = False  # read-only planning on the exact failed integrated candidate
     workers: tuple[tuple[str, str], ...] = ()  # swarm
     layers: tuple[int, ...] = ()  # lead, sub-leads and workers at each depth
     code: bool = False  # swarm: its agents may run Python
@@ -351,6 +355,13 @@ def _node(raw: object) -> tuple[Node, dict[str, Any]]:
         fields["split"] = out["split"] = True
         if raw.get("require_files"):
             fields["require_files"] = out["require_files"] = True
+    for flag in ("adaptive", "recovery"):
+        if flag in raw and not isinstance(raw[flag], bool):
+            raise ArenaError(f"{where}: {flag} must be true or false")
+        if raw.get(flag):
+            fields[flag] = out[flag] = True
+    if fields.get("adaptive") and not fields.get("require_files"):
+        raise ArenaError("An adaptive team requires a split with explicit file assignments.")
     if kind == "swarm":
         fields["workers"] = _models(raw.get("workers"), f"{where}: workers")
         if len(fields["workers"]) > MAX_WORKERS:
@@ -475,6 +486,46 @@ def _order(start: str, edges: Sequence[Edge]) -> list[str]:
     return seen
 
 
+def _check_team_recovery(nodes: dict[str, Node], edges: list[Edge], start: str) -> None:
+    """This one post-merge plan can only send an in-scope fix back to the entire suite."""
+    checks = [n.id for n in nodes.values() if n.kind == "check"]
+    roles = {
+        "plan": "plan",
+        "build": "build",
+        "merge": "merge",
+        "review": "review",
+        "deliver": "deliver",
+        "recover": "plan",
+        "repair": "build",
+    }
+    if (
+        start != "plan"
+        or not checks
+        or len(nodes) != len(roles) + len(checks)
+        or any(key not in nodes or nodes[key].kind != kind for key, kind in roles.items())
+        or not nodes["build"].require_files
+        or not nodes["review"].independent
+        or nodes["plan"].recovery
+        or not nodes["recover"].recovery
+        or model_name(nodes["recover"].model) not in TEAM_PLANNERS
+        or nodes["recover"].escalate
+        or nodes["repair"].escalate
+        or nodes["repair"].model not in (nodes["build"].models or (nodes["build"].model,))
+    ):
+        raise ArenaError(
+            "Recovery requires a file-scoped team, a listed Fable 5.2 or Astra 6.3 "
+            "planner, an original builder and independent review."
+        )
+    forward = ["plan", "build", "merge", *checks, "review", "deliver"]
+    expected: set[tuple[str, str, str, int | None]] = {
+        (a, b, "pass", None) for a, b in zip(forward, forward[1:], strict=False)
+    }
+    expected.update({("recover", "repair", "pass", None), ("repair", checks[0], "pass", None)})
+    expected.update((n, "recover", "fail", 1) for n in [*checks, "review"])
+    if {(e.source, e.target, e.when, e.max) for e in edges} != expected:
+        raise ArenaError("Team recovery must return to all checks and independent review.")
+
+
 def validate(spec: object) -> Flow:
     """Check a workflow and return it ready to run. Raises ArenaError saying what is wrong."""
     if not isinstance(spec, dict):
@@ -591,6 +642,15 @@ def validate(spec: object) -> Flow:
         )
         for edge in edges
     }
+    if any(n.recovery for n in nodes.values()):
+        _check_team_recovery(nodes, edges, start)
+        if spec.get("sandbox_checks") is False or (
+            sum(n.kind == "check" for n in nodes.values()) > 1 and not spec.get("check_all")
+        ):
+            raise ArenaError("Team recovery requires the complete sandboxed check series.")
+        # Only the edges into recovery count as a cycle. The validated return
+        # through repair to the first check must not consume a second cycle.
+        bounds = {edge.key: edge.max for edge in edges}
 
     def only(kind: str) -> str:
         found = [node.id for node in nodes.values() if node.kind == kind]
@@ -656,7 +716,7 @@ def validate(spec: object) -> Flow:
                     "been built yet"
                 )
         for name in sorted(during):
-            if nodes[name].kind in ("plan", "summary"):
+            if nodes[name].kind in ("plan", "summary") and not nodes[name].recovery:
                 raise ArenaError(
                     f"step {name} ({nodes[name].kind}) is inside the takes; put it before "
                     f"{fork} or after {deliver}"
@@ -719,7 +779,9 @@ def validate(spec: object) -> Flow:
             for name in group
         }
         if len(repairs) != 1 or any(
-            nodes[target].kind != "build" for route in repairs for target, _ in route
+            nodes[target].kind != "build" and not nodes[target].recovery
+            for route in repairs
+            for target, _ in route
         ):
             raise ArenaError("Grouped checks must use the same repair steps and limits.")
         for source, target in zip(group, group[1:], strict=False):

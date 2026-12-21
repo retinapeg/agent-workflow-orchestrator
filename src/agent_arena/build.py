@@ -993,6 +993,7 @@ def run_build_checks(
     base: str = "",
     compare_passing: bool = False,
     diagnostic: bool = False,
+    targeted: bool = False,
 ) -> list[tuple[BuildCheck, str]]:
     """Always run the candidate. Only a standalone diagnostic needs a fresh comparison."""
     sandbox = job.sandbox_checks and sys.platform == "darwin"
@@ -1021,7 +1022,7 @@ def run_build_checks(
                 )
             else:
                 original = _observe(check, worktree, runner, sandbox, base, left, job.repo)
-        info = compare(tool, current, base, original)
+        info = compare(tool, current, base, original, targeted=targeted and revision != base)
         if (
             diagnostic
             and current.status == "FAIL"
@@ -1038,6 +1039,7 @@ def run_build_checks(
                     in {"npm", "yarn", "pnpm", "cargo", "go", "make", "gmake", "node"}
                 )
                 and job.baseline[check.name]["status"] == "FAIL"
+                and not info.get("targeted_failure")
                 and not info.get("new")
                 and not info.get("changed")
             ):
@@ -1058,6 +1060,8 @@ def run_build_checks(
         detail = current.detail
         if info.get("comparison"):
             detail += f" · {info['comparison']}"
+        if info.get("targeted_failure"):
+            detail += " · Requested failures remain in the assigned work."
         if info.get("repair_blocked"):
             prefix = "Check blocked." if diagnostic else "Automatic repair stopped because"
             detail += f" · {prefix} {info['repair_blocked']}."
@@ -1160,7 +1164,12 @@ def feedback(results: Sequence[tuple[CheckResult, str]], findings: list[str]) ->
                 labels = [
                     ("new", "Candidate-only failures to investigate within scope"),
                     ("changed", "Changed diagnostics, investigate only changes you caused"),
-                    ("existing", "Pre-existing failures, do not repair"),
+                    (
+                        "existing",
+                        "Requested baseline failures, stay within the named targets"
+                        if info.get("targeted_failure")
+                        else "Pre-existing failures, do not repair",
+                    ),
                 ]
                 guidance = "\n".join(
                     f"{label}: {json.dumps(info[k])}" for k, label in labels if k in info

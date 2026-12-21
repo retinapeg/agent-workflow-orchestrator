@@ -122,6 +122,17 @@ const roleNames = { plan: "Plan", build: "Implement", review: "Review", agent: "
   verify: "Verify", swarm: "Research", merge: "Merge", summary: "Summarise", deliver: "Deliver" };
 const names = (list) => list.filter(Boolean).map((id) => esc(person(id).name)).join(", ");
 const split = (text) => String(text || "").split(/[,\s]+/).filter(Boolean);
+export function fileTeam(spec) {
+  return Boolean(spec?.nodes?.some((n) => n.kind === "build" && n.split && n.require_files && n.takes > 1));
+}
+export function recoveryPlanner(spec) {
+  return spec?.nodes?.find((n) => n.kind === "plan" && n.recovery);
+}
+export function recoveryName(model) {
+  // A bare alias carries no evidence of the version the provider will run.
+  const fable = /^claude:(?:claude-)?fable-(\d+)[.-](\d+)\b/i.exec(model);
+  return fable ? `Claude Fable ${fable[1]}.${fable[2]}` : person(model).name;
+}
 function assigned(node) {
   if (!node.models?.length) return [node.model];
   return node.kind === "build" ? node.models.slice(0, node.takes || 1) : node.models;
@@ -134,15 +145,24 @@ function roleRows(spec, request) {
     return [];
   }
   const rows = [];
+  const recovery = recoveryPlanner(spec);
   for (const node of spec.nodes) {
     if (node.command !== undefined || node.kind === "deliver") continue;
+    if (node === recovery) {
+      rows.push(["Recovery plan", esc(recoveryName(node.model)) + " requested"]);
+      continue;
+    }
     let who = names(assigned(node));
+    if (node.kind === "plan" && /^claude:claude-fable-\d+-\d+/.test(node.model)) {
+      who = esc(recoveryName(node.model)) + " requested";
+    }
     if (node.kind === "merge") who = "Combine changes locally";
-    if (node.takes > 1) who += ` · ${plural(node.takes, node.split ? "builder" : "attempt")}`;
+    if (node.takes > 1) who += ` · ${node.adaptive ? "up to " : ""}${plural(node.takes, node.split ? "builder" : "attempt")}`;
     if (node.kind === "swarm") who += ` · ${node.protocol === "independent" ? "Independent reports and peer challenge" : "Lead and workers"}`;
     if (node.independent) who += " · Independent review required";
     if (node.access === "write") who += " · Can write files";
-    const role = node.kind === "agent" && node.access === "write" ? "Edit files" : roleNames[node.kind];
+    const role = recovery && node.id === "repair" && node.kind === "build" ? "Repair" :
+      node.kind === "agent" && node.access === "write" ? "Edit files" : roleNames[node.kind];
     rows.push([role || node.id, who]);
   }
   return rows;
@@ -175,6 +195,7 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
   });
   const diagnostic = checksOnly(spec);
   const team = builder?.split && builder.takes > 1;
+  const recovery = recoveryPlanner(spec);
   const needsRepo = builds || diagnostic;
   const title = ask ? request.continue ? "Continue this conversation" : "Read-only question"
     : diagnostic ? "Project checks" : team ? "Engineering team" : builds ? "Proposed changes" : "Proposed workflow";
@@ -199,7 +220,8 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
     [...assigned(node), ...(node.workers || [])].some((m) => /^codex(:|$)/.test(m)));
   const caps = limits ? limitSummary(limits) : proposal?.calls ? plural(proposal.calls, "call") + (request?.rounds ? ` · up to ${plural(request.rounds, "round")}` : "") : "";
   const loops = spec?.edges?.some((e) => e.when === "fail" || e.when === "refused");
-  const extra = limits && !diagnostic ? [loops ? limits.cycles != null && `${plural(limits.cycles, "repair")} in total` : "No repair loop",
+  const extra = limits && !diagnostic ? [recovery ? "Up to one recovery within these limits" :
+    loops ? limits.cycles != null && `${plural(limits.cycles, "repair")} in total` : "No repair loop",
     limits.retries != null && plural(limits.retries, "provider retry", "provider retries"),
     spec.overnight ? "Overnight supervision" : ""].filter(Boolean).join(" · ") : "";
   const checking = draft.checking || resolving;
@@ -214,13 +236,15 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
   const canRead = split(request?.agents).some((model) => /^(claude|codex)(:|$)/.test(model));
   const note = ask ? (canRead ? (request.cwd ? "Read-only tools start in this project." : "Read-only tools start in an empty folder.") + " No code changes." : "No file tools. No code changes.")
     : diagnostic ? "Run each command on a fresh copy of this commit. No agents or edits to your project."
-    : team ? (builder.require_files ? "Each builder gets a file list and an isolated checkout." : "Each builder works on a separate part in an isolated checkout.") +
+    : team ? (builder.require_files ? "Builders work in isolated checkouts with assigned files." +
+      (spec.context === "none" ? "" : " Teammates can share handoff notes.") : "Each builder works on a separate part in an isolated checkout.") +
       (lacksReview || !commands.length ? "" : " Stage tests the combined changes before review. You decide whether to accept them.")
     : builds ? "Work starts from the last commit in an isolated checkout." + (lacksReview ? "" : " You decide whether to accept it.")
     : writes ? "File edits are confined to a separate work folder." : "";
   return `<article class="chat-plan">
     ${stageLabel(title)}
     ${note ? `<p>${esc(note)}</p>` : ""}
+    ${recovery ? '<p>If checks fail, the recovery planner can guide a repair. The revised change must pass checks and review.</p>' : ""}
     ${lacksReview ? '<p class="chat-warning">You can inspect the changes. Acceptance requires a review from a different provider.</p>' : ""}
     ${python ? '<p class="chat-warning">Workers may run Python.</p>' : ""}
     ${spec?.sandbox_checks === false && commands.length ? '<p class="chat-warning">These commands will run outside the sandbox.</p>' : ""}

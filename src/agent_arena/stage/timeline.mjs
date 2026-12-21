@@ -1,7 +1,7 @@
 // A chronological reading of the same event fold that drives the graph.
 // A successful model call means it answered. Only the engine decides a gate,
 // and only the exact commit returned by /api/diff can offer acceptance.
-import { limitSummary, promptHTML, stageLabel, stateLabel } from "./conversation.mjs";
+import { fileTeam, limitSummary, promptHTML, recoveryName, recoveryPlanner, stageLabel, stateLabel } from "./conversation.mjs";
 import { checksOnly } from "./composer.mjs";
 import { approvedReview, jsonIn, nowLines, primaryRejectionFinding } from "./graph.mjs";
 import { activity, money, person, plural, seconds } from "./people.mjs";
@@ -194,7 +194,7 @@ function checkEntry(check, diagnostic) {
   return entry(pass ? "pass" : "fail", label, line, (reason ? `<p class="chat-reply">${esc(brief(reason))}</p>` : "") + more, check.seq);
 }
 
-function stepEntry(step, agents, live, end, scope, split) {
+function stepEntry(step, agents, live, end, scope, split, recovery) {
   const finished = Boolean(step.finished);
   const failed = step.outcome === "fail" || step.outcome === "error";
   const active = !finished && live;
@@ -203,19 +203,26 @@ function stepEntry(step, agents, live, end, scope, split) {
   const status = active ? "running" : stopped ? "stopped" : failed ? "fail" : step.outcome === "pass" && !empty ? "pass" : "note";
   const gate = ["review", "verify"].includes(step.type);
   const agent = agents.at(-1);
-  const who = agent && step.type !== "swarm" ? agentName(agent) : requestedName(step.model);
+  const planning = recovery && step.step === recovery.id && step.type === "plan";
+  const repairing = recovery && step.step === "repair" && step.type === "build";
+  const who = step.type === "plan" && step.model?.startsWith("claude:claude-fable-") ? (agent?.reportedModel ?
+    recoveryName("claude:" + agent.reportedModel) : recoveryName(step.model) + " requested") :
+    agent && step.type !== "swarm" ? agentName(agent) : requestedName(step.model);
   const part = split && step.type === "build" && /^b\d+$/.test(step.lane);
   const lane = part ? `Builder ${step.lane.slice(1)}` :
     /^b\d+$/.test(step.lane) && step.lane !== "b1" ? `Take ${step.lane.slice(1)}` : "";
   const kind = roles[step.type] || [step.step, step.step];
   let action = kind[active ? 0 : 1];
+  if (planning) action = active ? "Planning recovery" : "Planned recovery";
   if (step.type === "build") {
-    if (active && step.visit > 1) action = "Repairing the change";
-    if (finished && empty) action = step.visit > 1 ? "No further changes" : "No files changed";
-    if (finished && scope?.paths.length) action = step.visit > 1 ? "Revised the change" : "Updated the code";
+    const revised = repairing || step.visit > 1;
+    if (active && revised) action = "Repairing the change";
+    if (finished && empty) action = revised ? "No further changes" : "No files changed";
+    if (finished && scope?.paths.length) action = revised ? "Revised the change" : "Updated the code";
   }
   if (gate && status === "pass") action = step.type === "review" ? "Approved the change" : "Verification passed";
-  if (failed) action = gate && step.outcome === "fail" ? "Requested changes" : `${step.step} failed`;
+  if (failed) action = planning ? "Recovery planning stopped" :
+    gate && step.outcome === "fail" ? "Requested changes" : `${step.step} failed`;
   if (stopped) action = step.model && !agent && !step.agentStarted ? "No agent start recorded" : `${step.step} interrupted`;
   const independent = step.type === "review" &&
     (!end?.revision || step.revision === end.revision) ?
@@ -273,6 +280,13 @@ function directEntry(agent, live, run) {
   return entry(status, join([agentName(agent), verdict]), detail, agentDetails(agent, !review), agent.seq);
 }
 
+function teamBlock(run) {
+  // Earlier attempts remain on the timeline, never as the reason this one stopped.
+  const since = run.boundaries?.at(-1)?.seq || 0;
+  return run.end?.state === "failed" && run.notes?.findLast((note) =>
+    note.what === "team_blocked" && note.message && note.seq > since);
+}
+
 function scopeStop(run) {
   const end = run.end;
   if (end?.state !== "failed" || !run.meta?.spec?.nodes?.some((n) => n.kind === "build" && n.split)) return;
@@ -292,6 +306,7 @@ export function timelineHTML(run, said, live) {
   // A budget stop can appear in a note, every waiting step and the final result.
   const limitReason = !live && run.end?.state === "out of budget" && run.end.reason;
   const outside = scopeStop(run);
+  const blocked = teamBlock(run);
   const add = (item, html) => items.push({ time: item.time || item.started, seq: item.seq ?? 0, html });
   for (const event of run.boundaries) {
     if (event.kind === "run_resumed") add(event, entry("resumed", "Resumed from checkpoint", limitSummary(event.limits)));
@@ -300,6 +315,7 @@ export function timelineHTML(run, said, live) {
   const agents = [...run.agents.values()];
   if (run.mode === "flow") {
     const split = run.meta?.spec?.nodes?.some((step) => step.kind === "build" && step.split);
+    const recovery = recoveryPlanner(run.meta?.spec);
     const latestReview = new Map();
     for (const step of run.steps) {
       if (step.type === "review") latestReview.set([step.lane,step.step].join("."),step);
@@ -320,9 +336,11 @@ export function timelineHTML(run, said, live) {
       const scope = step.type === "build" && run.notes.findLast((n) =>
         n.what === "scope" && Array.isArray(n.paths) && belongs(n));
       if (scope && !scope.paths.length && step.outcome === "pass") reported.add(scope);
-      const duplicate = outside?.step === step || (limitReason && step.detail === limitReason);
+      const duplicate = outside?.step === step || (limitReason && step.detail === limitReason) ||
+        (step.type === "plan" && step.detail && run.notes.some((n) =>
+          n.what === "team_blocked" && n.message === step.detail && n.seq > step.seq && n.seq < step.endSeq));
       const display = duplicate ? {...step, detail:""} : step;
-      add(step, stepEntry(display, assigned, live, latest ? run.end : null, scope, split));
+      add(step, stepEntry(display, assigned, live, latest ? run.end : null, scope, split, recovery));
     }
   } else if (run.mode !== "ask") {
     for (const agent of agents) add(agent, directEntry(agent, live, run));
@@ -330,13 +348,21 @@ export function timelineHTML(run, said, live) {
   const diagnostic = checksOnly(run.meta?.spec);
   for (const check of run.checks) add(check, checkEntry(check, diagnostic));
   for (const note of run.notes) {
-    if (note.message && note.message !== limitReason && !reported.has(note)) add(note, noteEntry(note));
+    if (note !== blocked && note.message && note.message !== limitReason && !reported.has(note)) add(note, noteEntry(note));
   }
+  const deliveries = new Map();
   for (const note of said.filter((n) => n.kind === "note")) {
     const receipts = [...run.receipts].filter(([key]) => key.startsWith(note.id + "|")).map(([,value]) => value);
     add(note, promptHTML(note.value, join(["Steering note", note.to !== "all" && note.to,
       receipts.length ? "" : live || run.end?.paused ? "Sent" : "No receipt"])));
     for (const receipt of receipts) {
+      if (receipt.state === "received" && receipt.evidence?.type === "build") {
+        const key = JSON.stringify([receipt.seat, receipt.step, receipt.visit, receipt.revision]);
+        const group = deliveries.get(key) || { receipt, count: 0 };
+        group.count++;
+        deliveries.set(key, group);
+        continue;
+      }
       const state = ({ answered: "Replied to your note", received: "Received your note",
         read: "Read your note", missed: "Note not used" })[receipt.state] || receipt.state;
       const title = join([nameOf(receipt.by) || stepName(receipt.step || receipt.seat), state]);
@@ -345,6 +371,11 @@ export function timelineHTML(run, said, live) {
       const body = approved && /^approved[.:]\s*approved\.?$/i.test(reply) ? "The reviewer approved the change." : reply;
       add(receipt, entry("note", title, body, details("Reply evidence", receipt.raw), receipt.seq));
     }
+  }
+  for (const {receipt, count} of deliveries.values()) {
+    const builder = /^b\d+$/.test(receipt.seat) ? `Builder ${receipt.seat.slice(1)}` : stepName(receipt.step);
+    add(receipt, entry("note", join([builder, count === 1 ? "Received your note" : `Received ${count} notes`]),
+      "", "", receipt.seq));
   }
   items.sort((a,b) => (Date.parse(a.time) - Date.parse(b.time)) || a.seq - b.seq);
   return items.map((item) => item.html).join("");
@@ -371,6 +402,8 @@ function gateLabel(run, name, status) {
   return `${label} passed`;
 }
 
+export const recheckWarning = "Recheck reruns the saved checks on the same candidate. Later steps may use remaining agent calls. Completed calls still count.";
+
 export function resultHTML(run, summary, change, totals, busy, answer) {
   const end = run.end;
   if (!end && !summary) return "";
@@ -387,13 +420,16 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
   const baseline = end?.state === "failed" && !end.ok && summary?.baseline_failure;
   const diagnostic = run.mode === "flow" && checksOnly(run.meta?.spec);
   const canReopen = end?.state === "failed" && !end.ok && run.meta?.destination?.checkout && run.meta.spec;
+  const canRecover = canReopen && run.mode === "flow" && fileTeam(run.meta.spec);
+  const failure = end?.state === "failed" && !end.ok && summary?.team_failure;
   const canFix = diagnostic && canReopen && run.meta.spec.nodes.every((node) => {
     const check = run.checks.findLast((c) => (c.step || c.name) === node.id);
     return check?.sandboxed && check.revision === run.meta.base &&
       !check.repairBlocked && !check.environment && ["PASS", "FAIL"].includes(check.status);
   }) && Object.values(end.gates || {}).includes("fail");
   const label = diagnostic && end?.ok ? "Checks passed" : diagnostic && end?.state === "failed" ? "Checks failed"
-    : baseline ? "Blocked by existing failures" : kept ? "Changes accepted" : ok ? "Ready to accept" : state;
+    : teamBlock(run) ? "Team blocked" : baseline || failure ? "Blocked by existing failures" :
+      kept ? "Changes accepted" : ok ? "Ready to accept" : state;
   const planWork = run.mode === "ask" && run.canPlan && end?.ok && !end.stopped;
   const gates = Object.entries(end?.gates || {}).map(([name, status]) =>
     `<span class="chat-gate${status === "pass" ? " is-pass" : status === "fail" ? " is-fail" : ""}">${esc(gateLabel(run, name, status))}</span>`).join("");
@@ -408,7 +444,7 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
     c.repairBlocked && c.status === "FAIL" && reason?.includes(c.repairBlocked));
   const why = diagnostic ? end?.ok ? "Tested in isolation. No project files were changed."
     : blocked?.repairBlocked || reason :
-    baseline || (blocked ? `${stepName(blocked.step || blocked.name)} must pass before this change can be accepted.` :
+    teamBlock(run)?.message || failure || baseline || (blocked ? `${stepName(blocked.step || blocked.name)} must pass before this change can be accepted.` :
     run.mode === "ask" && end?.ok ? "" :
     rejection ? `The reviewer requested changes. ${rejection.detail}` : scopeStop(run)?.message || reason);
   const target = run.meta.repo?.split("/").at(-1);
@@ -416,6 +452,7 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
   return `${answerBlock}<section class="chat-result${ok || kept ? " is-good" : ""}">
     <div class="chat-result-head"><strong>${ok || kept ? ICON.check : ""}${esc(label)}</strong><small>${esc(info)}</small></div>
     ${why && !ok && !kept ? `<p>${esc(why)}</p>` : ""}
+    ${canRecover ? "<p>Preview recovery opens a new plan for the original task. The saved run stays intact. Nothing starts until you approve.</p>" : ""}
     ${planWork ? "<p>This answer was read-only. Preview the work and checks for your original request. Nothing starts until you approve.</p>" : ""}
     ${end?.summary ? `<p>${esc(end.summary)}</p>` : ""}
     ${gates ? `<div class="chat-gates">${gates}</div>` : ""}
@@ -424,13 +461,14 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
     ${ok ? `<p>Apply this commit locally to <b>${esc(location)}</b>. Nothing will be pushed.</p>` :
       kept ? `<p>The current checkout contains this commit.</p>` :
       end?.branch && change && !change.error ? '<p>Available for inspection. Acceptance requires passing tests, independent scope review and a clean, unchanged destination.</p>' : ""}
-    ${summary?.resumable ? diagnostic ?
+    ${summary?.resumable ? failure ? `<p>${recheckWarning}</p>` : diagnostic ?
       "<p>Resume rechecks the saved commit without using model calls.</p>" : baseline ?
       "<p>Resume rechecks the saved commit and may use more calls. To test another branch, start a new task in that checkout.</p>" : blocked ?
       "<p>Resume reruns the saved check and may use your remaining agent calls. Completed calls still count.</p>" :
       "<p>Resume from the saved checkpoint. Completed calls count towards your limits. An unfinished step can repeat.</p>" : ""}
     <div class="chat-actions">
-      ${baseline && canReopen ? `<button class="st-btn is-main" data-do="preview-local" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview local task</button>` : ""}
+      ${canRecover ? `<button class="st-btn is-main" data-do="preview-recovery" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview recovery</button>` :
+        baseline && canReopen ? `<button class="st-btn is-main" data-do="preview-local" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview local task</button>` : ""}
       ${canFix ? `<button class="st-btn is-main" data-do="preview-fix" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview a fix</button>` : ""}
       ${planWork ? `<button class="st-btn is-main" data-do="plan-work" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview engineering plan</button>` : ""}
       ${end?.branch ? `<button class="st-btn" data-do="change">${ICON.code} View changes</button>` : ""}

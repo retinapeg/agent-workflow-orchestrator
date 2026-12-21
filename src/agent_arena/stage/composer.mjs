@@ -184,6 +184,7 @@ export function flowProposal(checked, models, requireCheck = false) {
     ...(checked.revision ? { revision: checked.revision } : {}),
     ...(checked.repo_head ? { repo_head: checked.repo_head } : {}),
     ...(checked.repo_branch ? { repo_branch: checked.repo_branch } : {}),
+    ...(checked.checkout_id ? { checkout_id: checked.checkout_id } : {}),
     ...(checked.conflicts ? { conflicts: checked.conflicts } : {}),
     ...(checked.ambiguous_roles ? { ambiguous_roles: checked.ambiguous_roles } : {}),
     request: { mode: "flow", spec, text: spec.task, repo: spec.repo || "" },

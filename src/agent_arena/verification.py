@@ -198,7 +198,12 @@ def snapshot(tool: str, check: Observation) -> dict[str, Any]:
 
 
 def compare(
-    tool: str, current: Observation, base: str, original: Observation | dict[str, Any] | None
+    tool: str,
+    current: Observation,
+    base: str,
+    original: Observation | dict[str, Any] | None,
+    *,
+    targeted: bool = False,
 ) -> dict[str, Any]:
     """Explain baseline overlap without blessing red tests or claiming causation."""
     info: dict[str, Any] = {}
@@ -272,7 +277,12 @@ def compare(
                     info[key] = [name[:240] for name in sorted(group)[:20]]
             summary = ", ".join(parts) or "both passed"
             if current.status == "FAIL" and same and not new and not changed:
-                blocked = blocked or "the same tests already fail on the original revision"
+                if targeted and not (
+                    gone or blocked or issue or original["issue"] or current.truncated
+                ):
+                    info["targeted_failure"] = True
+                else:
+                    blocked = blocked or "the same tests already fail on the original revision"
         elif original["status"] == "PASS":
             summary = "baseline passed, candidate failed"
         elif current.status == "PASS":

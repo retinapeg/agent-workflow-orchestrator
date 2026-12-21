@@ -14,13 +14,22 @@ import re
 from pathlib import Path
 from typing import Any
 
-from . import catalog, controls, events, project_intent, projects, registry, workflows
+from . import (
+    catalog,
+    controls,
+    events,
+    project_intent,
+    projects,
+    registry,
+    team_followup,
+    workflows,
+)
 from .ask import folder_identity, format_usd
 from .build import destination
 from .errors import ArenaError
 from .history import History
 from .runs import EVENTS_FILE
-from .workflow import GATES, MAX_TAKES, Node
+from .workflow import GATES, MAX_TAKES, TEAM_PLANNERS, Node
 
 _STOPWORDS = frozenset(
     {
@@ -473,6 +482,7 @@ def proposal_stamp(request: dict[str, Any], head: str) -> dict[str, str]:
     payload = canonical_proposal_payload(request, head)
     stamp = {"revision": _revision(payload)}
     if head:
+        stamp["checkout_id"] = _revision(_as_dict(payload["destination"]))
         ref = _as_dict(payload["destination"]).get("ref", "")
         stamp.update(repo_head=head, repo_branch=ref.removeprefix("refs/heads/") or "detached HEAD")
     return stamp
@@ -861,6 +871,8 @@ def _answer_from_run(root: Path, run_summary: dict[str, Any], question: str) -> 
     state = str(run_summary.get("outcome") or run_summary.get("state") or "unknown")
     reason = str(finished.get("reason") or run_summary.get("reason") or "").strip()
     branch = str(finished.get("branch") or run_summary.get("branch") or "").strip()
+    if finished and run_summary.get("mode") == "flow":
+        branch = str(finished.get("branch") or "").strip()
     gates = _as_dict(finished.get("gates"))
     independent = _as_dict(finished.get("independent"))
     facts = _as_list(finished.get("facts"))
@@ -970,8 +982,9 @@ def _answer_from_run(root: Path, run_summary: dict[str, Any], question: str) -> 
         ]
         lines.append("Review independence: " + ", ".join(rev_bits) + ".")
 
-    if run_summary.get("baseline_failure") and (asking_fail or asking_diff or not asking_cost):
-        display = run_summary["baseline_failure"]
+    baseline_failure = run_summary.get("baseline_failure") or run_summary.get("team_failure")
+    if baseline_failure and (asking_fail or asking_diff or not asking_cost):
+        display = baseline_failure
         if gates.get("review") == "not run":
             display += " Review did not run."
         if re.search(r"\b(?:app|demo|server|running|available)\b", q_low):
@@ -979,7 +992,7 @@ def _answer_from_run(root: Path, run_summary: dict[str, Any], question: str) -> 
         if run_summary.get("resumable"):
             display += " Resume rechecks the saved commit and may use more calls."
         lines.insert(0, display)
-    elif not run_summary.get("baseline_failure") and (branch or asking_diff):
+    elif not baseline_failure and (branch or asking_diff):
         if branch:
             files = finished.get("files_changed")
             fword = f" ({files} file(s) changed)" if files is not None else ""
@@ -1517,6 +1530,10 @@ def _modify_workflow(
             low,
         )
     )
+    if remove_retry or choices.repairs == 0:
+        _remove_recovery(spec)
+        nodes = [n for n in nodes if n in spec["nodes"]]
+        edges = [e for e in edges if e in spec["edges"]]
     if remove_retry:
         order = {str(n.get("id")): idx for idx, n in enumerate(nodes)}
         edges = [
@@ -1787,6 +1804,152 @@ def _team_budget(workers: int, limits: dict[str, Any]) -> None:
         )
 
 
+def _team_recovery(
+    spec: dict[str, Any],
+    models: list[str],
+    choices: controls.Controls,
+    *,
+    preferred: str = "",
+    default_calls: bool,
+    adaptive: bool = False,
+) -> None:
+    """Reserve one plan, one in-scope repair and a second review in the proposal only."""
+    nodes, edges, limits = spec["nodes"], spec["edges"], spec["limits"]
+    build = next(n for n in nodes if n.get("require_files"))
+    plan = next(n for n in nodes if n["id"] == "plan")
+    needs_recovery = bool(
+        re.search(
+            r"\b(?:for recovery|to recover|(?:enable|use|with) (?:automatic )?recovery)\b",
+            spec["task"],
+            re.I,
+        )
+    )
+    if preferred and preferred not in models:
+        raise controls.Clarify(f"{preferred} is unavailable. Which listed planner should be used?")
+    planner = preferred or next((name for name in TEAM_PLANNERS if name in models), "")
+    if not planner:
+        if choices.repairs or needs_recovery:
+            raise controls.Clarify(
+                "Automatic team recovery needs Fable 5.2 or Astra 6.3 for planning."
+            )
+        return
+    if "plan" not in choices.roles or preferred:
+        plan["model"] = planner
+    if adaptive:
+        build["adaptive"] = True
+    default = build["takes"] + 2
+    if choices.repairs == 0:
+        return
+    if default_calls:
+        limits["calls"] = default + 3
+    if limits["calls"] < default + 2:
+        if choices.repairs or needs_recovery:
+            raise controls.Clarify(
+                f"One team repair needs at least {default + 2} calls including verification review."
+            )
+        return
+    checks = [n["id"] for n in nodes if n["kind"] == "check"]
+    nodes.extend(
+        [
+            {"id": "recover", "kind": "plan", "model": planner, "recovery": True},
+            {
+                "id": "repair",
+                "kind": "build",
+                "model": (build.get("models") or [build["model"]])[0],
+            },
+        ]
+    )
+    edges.extend(
+        {"from": key, "to": "recover", "when": "fail", "max": 1} for key in [*checks, "review"]
+    )
+    edges.extend([{"from": "recover", "to": "repair"}, {"from": "repair", "to": checks[0]}])
+
+
+def _remove_recovery(spec: dict[str, Any]) -> None:
+    if any(n.get("recovery") for n in spec["nodes"]):
+        extra = {"recover", "repair"}
+        spec["nodes"] = [n for n in spec["nodes"] if n["id"] not in extra]
+        spec["edges"] = [e for e in spec["edges"] if not extra.intersection((e["from"], e["to"]))]
+
+
+def _reconfigure_team(
+    spec: dict[str, Any],
+    text: str,
+    models: list[str],
+    notice: str,
+    *,
+    from_run: bool,
+) -> dict[str, Any]:
+    task, repo = spec.get("task"), spec.get("repo")
+    if not task or not repo or not _plan_checks(spec) or not spec.get("limits", {}).get("calls"):
+        raise controls.Clarify(
+            "Select a project, objective and required checks before editing the team."
+        )
+    choices = controls.parse(task, models)
+    eligible = choices.restricted or models
+    build = next(n for n in spec["nodes"] if n.get("require_files"))
+    old_calls = spec["limits"]["calls"]
+    old_size = project_intent.team_size(task) or build["takes"]
+    original = next((n for n in spec["nodes"] if n.get("recovery")), None)
+    default = (
+        from_run
+        and "calls" not in choices.limits
+        and old_calls == old_size + (5 if original else 2)
+    )
+    preferred = team_followup.requested_model(text)
+    if re.search(r"\b(?:smarter|better|stronger|more capable) models?\b", text, re.I):
+        preferred = next((name for name in TEAM_PLANNERS if name in eligible), "")
+        if not preferred:
+            raise controls.Clarify(
+                "Neither Fable 5.2 nor Astra 6.3 is available to plan this team."
+            )
+        plan = next(n for n in spec["nodes"] if n["id"] == "plan")
+        if plan["model"] == preferred and original and original["model"] == preferred:
+            raise controls.Clarify(
+                "Both plans already use the preferred model. Which role should change?"
+            )
+        plan["model"] = preferred
+    if original:
+        if preferred:
+            original["model"] = preferred
+        if original["model"] not in eligible:
+            raise controls.Clarify("The selected recovery planner is unavailable or excluded.")
+        if default:
+            spec["limits"]["calls"] = build["takes"] + 5
+    elif from_run or "for recovery" in text.lower():
+        _team_recovery(
+            spec,
+            eligible,
+            choices,
+            preferred=preferred,
+            default_calls=default,
+            adaptive=(text == "Preview recovery" and project_intent.adaptive_team(task)),
+        )
+    if "for recovery" in text.lower() and (
+        not any(n.get("recovery") for n in spec["nodes"])
+        or spec["limits"]["calls"] < build["takes"] + 4
+    ):
+        raise controls.Clarify(
+            "The current limits do not allow automatic recovery. Change them first?"
+        )
+    _team_budget(build["takes"], spec["limits"])
+    checked = workflows.check(spec, task, repo)
+    if (new_calls := spec["limits"]["calls"]) != old_calls:
+        notice += f" This proposal changes the maximum from {old_calls} to {new_calls} calls."
+    return {
+        "intent": "engineering",
+        "reconfigured": True,
+        "from_team_run": from_run,
+        "mutate_draft": True,
+        "mode": "engineering",
+        "repo": repo,
+        "checks": {"lines": _plan_checks(spec), "source": "from original request"},
+        "spec": checked["spec"],
+        "checked": checked,
+        "rechecked": notice,
+    }
+
+
 def _engineering_proposal(
     root: Path,
     text: str,
@@ -1946,14 +2109,14 @@ def _engineering_proposal(
         if choices.repairs is not None
         else choices.limits.get("rounds", 1 if creating else 2)
     )
-    if choices.repairs and wants_split:
+    if choices.repairs and wants_split and (workers is None or choices.repairs > 1):
         raise controls.Clarify(
             "Split builds cannot return to a single builder. Use one builder for repairs?"
         )
     if choices.plan is False and wants_split:
         raise controls.Clarify("Splitting work requires a planner. Use one builder without a plan?")
     if workers is not None:
-        repairs = 0  # The merged candidate has no graph edge back to an individual builder.
+        repairs = 0  # Team recovery is a separate, approved path on the merged branch.
     multi_part_goal = (
         choices.plan
         if choices.plan is not None
@@ -1992,7 +2155,9 @@ def _engineering_proposal(
     # Integrated whole-project test gate(s).
     check_ids: list[str] = []
     # Missing commands become empty, unlaunchable fields after graph validation below.
-    for step in workflows.check_nodes(checks or ["tests=true"]):
+    for step in workflows.check_nodes(
+        checks or ["tests=true"], reserved={"recover", "repair"} if workers else None
+    ):
         cid = step["id"]
         nodes.append(step)
         edges.append({"from": prev, "to": cid, **({"when": "pass"} if prev in check_ids else {})})
@@ -2046,6 +2211,20 @@ def _engineering_proposal(
             )
     if protect:
         spec["protect"] = protect
+    if workers is not None:
+        preferred = team_followup.planner_for_task(text)
+        if preferred and choices.roles.get("plan", preferred) != preferred:
+            raise controls.Clarify(
+                "The selected planner and your named model differ. Which should plan?"
+            )
+        _team_recovery(
+            spec,
+            models,
+            choices,
+            preferred=preferred,
+            default_calls="calls" not in choices.limits,
+            adaptive=project_intent.adaptive_team(text),
+        )
     for node in nodes:
         if "model" in node:
             seat = "b1" if node["kind"] == "build" else node["kind"]
@@ -2441,7 +2620,16 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     )
     if chat and selected_run and not any(r["name"] == selected_run for r in runs):
         raise controls.Clarify("That run is no longer available. Which conversation should I use?")
-    if body.get("from_failure"):
+    reconfigure = chat and team_followup.requested(text)
+    if reconfigure and not selected_run:
+        active = _as_dict(_as_dict(draft.get("flow")).get("spec"))
+        if any(n.get("require_files") and n.get("id") == "build" for n in active.get("nodes", [])):
+            spec = copy.deepcopy(active)
+            team_followup.adjust(spec, text, models)
+            return _reconfigure_team(
+                spec, text, models, "Check the updated team before approval.", from_run=False
+            )
+    if body.get("from_failure") or (selected_run and reconfigure):
         if (
             not chat
             or room.get("kind") != "run"
@@ -2450,7 +2638,29 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         ):
             raise controls.Clarify("Select the original failed conversation.")
         previous = next(r for r in runs if r["name"] == selected_run)
+        if reconfigure or body.get("from_failure") == "team":
+            spec, notice, checkout = team_followup.prepare(root, previous, text, models)
+            proposal = _reconfigure_team(spec, text, models, notice, from_run=True)
+            checked = proposal["checked"]
+            if checked.get("repo_head") != previous.get("base") or checked.get(
+                "checkout_id"
+            ) != _revision(checkout):
+                raise controls.Clarify(
+                    "The original checkout moved. Start a new task in the current checkout."
+                )
+            return proposal
         return _failure_plan(root, previous, str(body["from_failure"]), models)
+    if body.get("live_steering") and chat:
+        if (
+            team_followup.control_like(text)
+            or controls.limit_edit(text)
+            or project_intent.repository_action(text)
+            or controls.parse(text, models).explicit
+        ):
+            raise controls.Clarify(
+                "Model, team and limit changes need a new approval. Request one change at a time."
+            )
+        return {"intent": "steer", "mutate_draft": False}
     if chat and project_intent.repository_action(text):
         project = str(draft.get("repo") or "")
         if selected_run:

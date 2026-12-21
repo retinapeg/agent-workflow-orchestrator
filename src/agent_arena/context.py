@@ -71,8 +71,8 @@ _SECRETS = [
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
 ]
 _NAMED = re.compile(
-    r"(?i)\b(password|passwd|secret|token|api[_-]?key|authorization)\b(\s*[:=]\s*)"
-    r"(\"[^\"]{6,}\"|'[^']{6,}'|\S{6,})"
+    r"""(?i)\b(password|passwd|secret|token|api[_-]?key|authorization)\b(["']?\s*[:=]\s*)"""
+    r"""((?:Bearer|Basic)\s+\S+|"[^"]{6,}"|'[^']{6,}'|\S{6,})"""
 )
 _SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL")
 _WORD = re.compile(r"[a-z][a-z0-9_]{2,}")

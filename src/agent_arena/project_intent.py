@@ -122,6 +122,7 @@ _TEAM = re.compile(
     r"(?:(?:an? |the )?(?:agent swarm|swarm|team|group)"
     rf"(?: of (?:(?P<group>{_COUNT}) )?{_AGENTS}|(?= (?:to|that|which|who) |[.!?:,]|$))"
     rf"|(?P<count>{_COUNT}|multiple|several|parallel) {_AGENTS}"
+    rf"|(?:the )?(?:optimal|best) number of {_AGENTS}"
     rf"|as many {_AGENTS} as (?:you )?(?:need|want|needed))\b"
 )
 _NEGATED = re.compile(r"\b(?:not|don't|never|without|avoid|no|instead of)(?: \w+)? $")
@@ -167,6 +168,15 @@ def team_size(text: str) -> int | None:
     if not delegated:
         return None
     return next(iter(counts), 2) if len(counts) <= 1 else 0
+
+
+def adaptive_team(text: str) -> bool:
+    """Let the planner use fewer people when no specific count or pair was requested."""
+    return not re.search(
+        rf"\b{_COUNT} (?:(?:coding|engineering|parallel|ai) )?(?:agents|builders)\b"
+        r"|\b(?:across|between) (?:codex|claude)\b",
+        _words(text),
+    )
 
 
 def _count(raw: str) -> int:

@@ -38,6 +38,7 @@ from .pricing import PriceTable, price_calls
 from .process import ProcessRunner, ProcessTerminationError, sanitized_environment
 from .replies import unique_fields
 from .streams import parse_claude_stream, parse_codex_stream
+from .team_mail import Mailbox
 
 PROVIDERS = ("claude", "codex", "anthropic", "openai", "scripted")
 Access = Literal["none", "read", "write"]
@@ -104,6 +105,7 @@ class AgentSpec:
     context_store: Path | None = None
     context_tags: tuple[tuple[str, str], ...] = ()
     verdict: bool = False  # a gate needs one final answer
+    team_mail: Mailbox | None = None  # only assigned to split builders
 
     def __post_init__(self) -> None:
         if self.provider not in PROVIDERS:
@@ -380,9 +382,14 @@ def context_server(spec: AgentSpec) -> dict[str, Any] | None:
     if spec.context_store is None or spec.access == "none":
         return None
     package = str(Path(__file__).resolve().parent.parent)
+    args = ["-m", "agent_arena.context_mcp", "--store", str(spec.context_store)]
+    if spec.team_mail and spec.access == "write":
+        box = spec.team_mail
+        args.insert(0, "-P")  # Never import the server from the builder's checkout.
+        args.extend(["--team", str(box.run_dir.absolute()), box.lane, ",".join(box.peers)])
     return {
         "command": sys.executable,
-        "args": ["-m", "agent_arena.context_mcp", "--store", str(spec.context_store)],
+        "args": args,
         "env": {"PYTHONPATH": package, **dict(spec.context_tags)},
     }
 
@@ -392,9 +399,10 @@ def claude_argv(spec: AgentSpec, session: str | None = None) -> list[str]:
     tools = {"none": "", "read": _READ_TOOLS, "write": _WRITE_TOOLS}[spec.access]
     server = context_server(spec)
     servers = {CONTEXT_SERVER: server} if server else {}
-    allowed = ",".join(
-        [tools, *(f"mcp__{CONTEXT_SERVER}__{name}" for name in CONTEXT_TOOLS if server)]
-    )
+    names: tuple[str, ...] = CONTEXT_TOOLS
+    if spec.team_mail and spec.access == "write":
+        names = (*names, "team_send", "team_read")
+    allowed = ",".join([tools, *(f"mcp__{CONTEXT_SERVER}__{name}" for name in names if server)])
     settings: dict[str, Any] = {"disableAllHooks": True}
     if spec.access == "write":
         # Commands run inside the working directory only, with no network, and never outside

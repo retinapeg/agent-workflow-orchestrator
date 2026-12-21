@@ -4,8 +4,8 @@
 // that is drawn calls a route that exists.
 
 import { contextUsage, createRun, draftRun, feedAll, flatNodes, graphOf, transcript } from "./graph.mjs";
-import { canApprove, limitSummary, projectName, promptHTML, proposalHTML, sidebarHTML, stageLabel, stageMark, startedRun, stateLabel, welcomeHTML } from "./conversation.mjs";
-import { askHTML, canAccept, canContinue, currentChange, resultHTML, timelineHTML, usageLabel } from "./timeline.mjs";
+import { canApprove, fileTeam, limitSummary, projectName, promptHTML, proposalHTML, sidebarHTML, stageLabel, stageMark, startedRun, stateLabel, welcomeHTML } from "./conversation.mjs";
+import { askHTML, canAccept, canContinue, currentChange, recheckWarning, resultHTML, timelineHTML, usageLabel } from "./timeline.mjs";
 import { diffHTML, queueSheetHTML, summarizeQueue, terminalDiffHTML, usageSheetHTML } from "./panels.mjs";
 import { mountEvals } from "./evals.mjs";
 import { EFFORTS, effortName, money, person, plural, seconds } from "./people.mjs";
@@ -256,6 +256,7 @@ function blankDraft(from = {}) {
     repoCleared: false,
     checkSource: "",
     checkHead: "",
+    teamSource: null,
     automatic: false,
     answer: Boolean(from.answer),
     continues: from.continues || "",
@@ -338,6 +339,10 @@ async function propose() {
       return;
     }
     // A validated graph on a newer commit can still contain obsolete defaults.
+    if (draft.teamSource && (draft.repo !== draft.teamSource.repo || proposal.checkout_id !== draft.teamSource.checkout ||
+        proposal.repo_head !== draft.teamSource.head || proposal.repo_branch !== draft.teamSource.branch)) {
+      throw new Error("This project moved since the saved run. Start a new task to use the current checkout.");
+    }
     // Re-use zero-call discovery, keep edits and limits, then validate any added gates.
     if (flow && draft.automatic === flow.mode && draft.checkHead && proposal.repo_head !== draft.checkHead) {
       const fresh = await api("/api/intent", {
@@ -740,6 +745,18 @@ async function tell(to, kind, value) {
   }
 }
 
+async function sendSteering(run, to, text) {
+  // A note is bound to the run and seat selected when Send was pressed.
+  const input = $("input");
+  if (S.run !== run || !isLive() || S.stopAsked) {
+    hint("This run can no longer receive guidance. Your message was kept.", true);
+  } else if (await tell(to, "note", text)) return;
+  const restore = (pending) => [text, pending].filter(Boolean).join("\n");
+  if (S.room.kind === "run" && S.room.name === run.name) input.value = restore(input.value);
+  else S.pendingRunText.set(run.name, restore(S.pendingRunText.get(run.name)));
+  draw();
+}
+
 const changeRequests = new Map();
 async function loadChange(name, branch = "") {
   const key = branch ? `${name} ${branch}` : name;
@@ -1083,6 +1100,7 @@ function settleLimits() {
 
 function limitsPopover(anchor, resume = false) {
   const run = S.room.name;
+  const recheck = resume && summaryOf(run)?.team_failure;
   const spec = resume ? S.run.meta.spec : S.draft.flow.spec;
   const baseLimits = resume ? spec.limits : S.draft.proposal?.request.spec.limits || spec.limits;
   const pending = !resume ? S.draft.pendingLimits : null;
@@ -1098,9 +1116,9 @@ function limitsPopover(anchor, resume = false) {
   const extra = resume ? "<p>Leave blanks to keep the current limits. Supply new totals to extend a budget.</p>" :
     `${protect}<label class="st-wtick"><input type="checkbox" name="overnight"${shownOvernight ? " checked" : ""}> Overnight supervision</label><p>Keep the Mac awake. Sleep interrupts work and shutdown ends the process.</p>`;
   const discardBtn = !resume ? `<button class="st-btn" data-do="discard"${pending?.dirty ? "" : " hidden"}>Discard</button>` : "";
-  const el = popover(anchor, `<b>${resume ? "Resume from checkpoint" : "Run limits"}</b>${limitsHTML(shownLimits, resume, shownContext, checksOnly(spec))}${extra}
+  const el = popover(anchor, `<b>${recheck ? "Recheck saved candidate" : resume ? "Resume from checkpoint" : "Run limits"}</b>${recheck ? `<p>${recheckWarning}</p>` : ""}${limitsHTML(shownLimits, resume, shownContext, checksOnly(spec))}${extra}
     <p class="st-bad" data-el="limerr" role="alert"></p>
-    <div class="st-prow"><button class="st-btn is-main" data-do="apply">${resume ? "Resume" : "Apply"}</button>${discardBtn}</div>`, {
+    <div class="st-prow"><button class="st-btn is-main" data-do="apply">${recheck ? "Recheck" : resume ? "Resume" : "Apply"}</button>${discardBtn}</div>`, {
     apply: () => {
       if (resume) {
         const next = {};
@@ -1360,6 +1378,7 @@ function paint(options = {}) {
   S.graph = graph;
   // What frames the stage is settled first, so the picture is fitted to the room it really has.
   const node = findNode(graph, S.selected);
+  if (!node && S.selected && S.run?.shared?.length) S.selected = "";
   const inspecting = S.advanced && Boolean(node) && ["seat", "group", "tests", "step"].includes(node.kind);
   const overlay = S.advanced || window.innerWidth <= 760;
   S.strip = overlay ? S.drawer : S.stripWish !== "off";
@@ -1490,7 +1509,7 @@ function paintConversation(graph) {
       html += messagesHTML(S.questions.get(run.name) || []);
     }
   }
-  if (S.resolving) {
+  if (S.resolving && S.pendingIntent) {
     html += promptHTML(S.pendingIntent);
     html += '<p class="chat-meta">Checking your request locally…</p>';
   }
@@ -1592,7 +1611,9 @@ function paintBar(graph) {
     if (summary?.can_pause || S.pauseAsked) main += `<button class="st-btn" data-do="pause" title="Finish active workflow steps and pause at a checkpoint"${S.pauseAsked || S.stopAsked ? " disabled" : ""}>${ICON.pause}${S.pauseAsked ? "Pausing…" : "Pause"}</button>`;
     main += `<button class="st-btn is-stop" data-do="stop"${S.stopAsked ? " disabled" : ""}>${ICON.stop} Stop</button>`;
   } else if (summary?.resumable && graph.mode === "flow" && S.run.meta?.spec) {
-    main = `<button class="st-btn is-main" data-do="resume"${S.busy ? " disabled" : ""}>${S.busy === "resume" ? "Resuming…" : "Resume"}</button>`;
+    const label = summary.team_failure ? (S.busy === "resume" ? "Rechecking…" : "Recheck") :
+      (S.busy === "resume" ? "Resuming…" : "Resume");
+    main = `<button class="st-btn${summary.team_failure ? "" : " is-main"}" data-do="resume"${S.busy || S.resolving ? " disabled" : ""}>${label}</button>`;
   } else if (S.advanced) main = '<button class="st-btn" data-do="again">Ask again</button>';
   if (S.advanced && graph.mode === "flow" && S.run.end?.facts?.length) main = '<button class="st-btn" data-do="summary">Summary</button>' + main;
   updateHTML(actions, `${S.advanced ? queuePill : ""}${more}${main}`);
@@ -1898,12 +1919,16 @@ function paintPrompt(graph, mode) {
     target = ICON.everyone;
     caption = canSteer ? "Steer this run" : "Working";
     help = canSteer ? "Notes are read before the next agent step. A call in progress won’t see them." : "You can stop this run above.";
+    if (canSteer && fileTeam(S.run.meta?.spec)) help = "Notes reach the next agent step. Model and team changes need a new approval.";
   } else {
     const linked = canContinue(S.run);
-    input.placeholder = linked ? "Ask a follow-up…" : "Ask what changed or why a check failed…";
-    caption = linked ? "Continue conversation" : "From the run log";
+    const team = fileTeam(S.run.meta?.spec);
+    input.placeholder = linked ? "Ask a follow-up…" : team ? "Ask about this run or adjust the team…" :
+      "Ask what changed or why a check failed…";
+    caption = linked ? "Continue conversation" : team ? "Engineering team" : "From the run log";
     target = `<button type="button" class="chat-repo" data-do="new-here" title="Start a new task${repo ? " in " + esc(name) : ""}">${ICON.plus}<span>New task${repo ? " in " + esc(name) : ""}</span></button>`;
-    if (!linked) help = "Questions use recorded evidence. Choose New task for more work.";
+    if (!linked) help = team ? "Questions use recorded evidence. Changes need a new approval." :
+      "Questions use recorded evidence. Choose New task for more work.";
   }
   updateHTML($("to"), target);
   $("caption").textContent = caption;
@@ -2582,6 +2607,7 @@ function setProject(path, confirmed = false) {
   S.follow = true;
   if (changed) {
     draft.checks = undefined;
+    draft.teamSource = null;
     draft.checkSource = "";
     draft.checkHead = "";
     draft.untested = false;
@@ -2813,17 +2839,13 @@ async function submit(override = "", rediscover = false, fromFailure = "") {
     draw();
     return;
   }
-  if (mode === "live") {
-    const target = sayTarget(S.graph);
-    if (!target || S.stopAsked) return;
-    const run = S.run;
+  const liveRun = mode === "live" ? S.run : null;
+  const target = liveRun && sayTarget(S.graph);
+  if (liveRun && (!target || S.stopAsked)) return;
+  if (liveRun && (S.advanced || !fileTeam(liveRun.meta?.spec))) {
     input.value = "";
     S.follow = true;
-    const sent = await tell(target.to, "note", text);
-    if (!sent) {
-      if (S.run === run) input.value = [text, input.value].filter(Boolean).join("\n");
-      else S.pendingRunText.set(run.name, text);
-    }
+    await sendSteering(liveRun, target.to, text);
     draw();
     return;
   }
@@ -2842,6 +2864,7 @@ async function submit(override = "", rediscover = false, fromFailure = "") {
   try {
     const decision = await api("/api/intent", {
       text,
+      ...(liveRun ? { live_steering: true } : {}),
       ...(fromFailure ? { from_failure: fromFailure } : {}),
       conversational: rediscover || !S.advanced,
       room: currentRoom,
@@ -2868,8 +2891,12 @@ async function submit(override = "", rediscover = false, fromFailure = "") {
       } : {},
     });
     if (ticket !== intentTicket || currentRoom !== S.room || draftSnap && S.draft !== draftSnap) return;
-    S.resolving = false;
     S.pendingIntent = "";
+    if (liveRun && decision.intent === "steer") {
+      await sendSteering(liveRun, target.to, text);
+      return;
+    }
+    S.resolving = false;
     if (draftSnap && (beforeEdit !== proposing || draftSnap.pendingLimits?.dirty)) {
       if (!override) input.value = text;
       return hint("The plan changed while your message was being checked. Review the changes and send it again.", true);
@@ -2930,15 +2957,21 @@ async function submit(override = "", rediscover = false, fromFailure = "") {
     if (decision.intent === "engineering" || decision.intent === "checks") {
       // A follow-up can reuse the previous commands. Keep their discovery
       // revision when repeating a diagnostic or turning it into a build.
-      const inherited = !fromFailure && draft.flow?.mode === "checks" && draft.checkHead &&
+      const revised = fromFailure || decision.reconfigured;
+      const inherited = !revised && draft.flow?.mode === "checks" && draft.checkHead &&
         draft.repo === decision.repo && decision.checks?.source === "your command";
       draft.text = decision.spec.task || text;
       draft.repo = decision.repo || "";
       draft.repoExplicit = Boolean(decision.repo);
-      draft.automatic = fromFailure ? false : decision.intent;
-      if (!inherited) {
+      const teamEdit = decision.reconfigured && !decision.from_team_run;
+      if (decision.from_team_run) {
+        draft.teamSource = {repo: decision.repo, head: decision.checked?.repo_head,
+          checkout: decision.checked?.checkout_id, branch: decision.checked?.repo_branch};
+      }
+      if (!teamEdit) draft.automatic = revised ? false : decision.intent;
+      if (!inherited && !teamEdit) {
         draft.checkSource = decision.checks?.source || "";
-        draft.checkHead = !fromFailure && draft.checkSource !== "your command" ? decision.checked?.repo_head : "";
+        draft.checkHead = !revised && draft.checkSource !== "your command" ? decision.checked?.repo_head : "";
       }
       S.intentCard = decision.intent === "engineering" && (!decision.repo || decision.prerequisites?.length && decision.checks?.lines?.length)
         ? { kind: "engineering", question: decision.question, prerequisites: decision.prerequisites, projects: decision.projects }
@@ -3253,11 +3286,12 @@ root.addEventListener("click", (event) => {
     } else setProject(button.dataset.path, true);
     return;
   }
-  if (action === "preview-local" || action === "preview-fix") {
+  if (action === "preview-local" || action === "preview-fix" || action === "preview-recovery") {
     const run = S.run;
     if (S.room.kind !== "run" || button.dataset.run !== run?.name || run.end?.state !== "failed" ||
         isLive() || S.resolving || S.busy || S.advanced) return;
     if ($("input").value.trim()) return hint("Send or clear your follow-up before opening a new plan.");
+    if (action === "preview-recovery") return submit("Preview recovery", false, "team");
     const local = action === "preview-local";
     return submit(local ? "Preview local task" : "Preview a fix", false, local ? "local" : "fix");
   }

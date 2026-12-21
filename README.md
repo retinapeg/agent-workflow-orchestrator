@@ -68,12 +68,23 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   the full list before approving again. Stage preserves explicit commands and custom
   wrappers. Check these and monorepos yourself. Discovery cannot infer every layout.
 - **Ask for an engineering team.** For example, “Use a swarm of agents to get this
-  repository working and tested.” Stage proposes one planner, two builders in separate
-  checkouts, local integration, the project checks and one independent review. The
-  default allows four agent starts with no retries. A dollar limit serializes them.
-  The planner must assign files to every builder. Stage stops if a builder goes
-  outside that assignment. You decide whether to accept the combined commit.
-  This team runs once. A failing check or rejected review leaves the change unaccepted.
+  repository working and tested.” When available, Fable 5.2 or Astra 6.3 plans the
+  work and can choose up to two builders by default. Name a count for a specific
+  team size. Each builder gets its own checkout and file list. Peers can exchange
+  short notes when shared context is enabled. Dependencies start from recorded commits.
+  Stage merges locally, runs every check and requires independent review.
+- **Automatic recovery.** The default two-builder plan with recovery allows seven
+  starts and zero provider retries. A clean first pass uses at most four. A check
+  failure or review rejection can trigger one read-only plan and one in-scope repair,
+  followed by the full checks and review. A dollar cap serializes calls. Explicit caps,
+  unavailable models or “No repairs” can leave recovery out. Check the proposed roles.
+  Missing permissions, environmental failures and unrelated baseline failures stop work.
+  Only you can accept a passing candidate.
+- **Change the team.** “Use Astra 6.3 for planning” or “Use more agents” can open a
+  fresh proposal. On an eligible failed team, **Preview recovery** starts from the
+  original commit if you approve. Review the new limits. A separate plan leaves the
+  previous run intact, including any work still running. **Recheck** tests the saved
+  candidate and retains the old allowance. Questions use recorded evidence.
   To recover an earlier read-only answer, use **Preview engineering plan** or reply
   “Go ahead.” Both show the proposal before any agent starts.
 - **Choose a custom split.** Ask Stage to split the work across two builders. When another

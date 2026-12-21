@@ -65,7 +65,7 @@ _UNITS = {
     "minutes": r"(?:minutes?|mins?)",
     "hours": r"(?:hours?|hrs?)",
     "retries": r"(?:(?:agent|provider|model)\s+)?retr(?:y|ies)",
-    "repairs": r"repairs?(?:\s+(?:attempts?|rounds?))?",
+    "repairs": r"(?:automatic\s+)?(?:repairs?|recovery)(?:\s+(?:attempts?|rounds?))?",
     "cycles": r"cycles?",
     "rounds": r"rounds?",
     "parallel": r"(?:agents?\s+)?at (?:a time|once)",
@@ -253,6 +253,12 @@ def parse(text: str, models: list[str]) -> Controls:
         amounts += re.findall(
             rf"\b{unit}(?:\s+(?:cap|limit|budget))?\s*(?:to|of|at|=|:|is)\s*({_NUMBER})\b", low
         )
+        if key == "repairs" and re.search(
+            r"\b(?:(?:do not|don't|never) (?:automatically )?(?:repair|recover)"
+            r"|(?:disable|without) (?:automatic )?(?:repairs?|recovery))\b",
+            low,
+        ):
+            amounts.append("0")
         if key == "retries":
             amounts += re.findall(r"\bretry\s+(once|twice)\b", low)
             if re.search(r"\b(?:do not|don't|never)\s+retry\b", low):

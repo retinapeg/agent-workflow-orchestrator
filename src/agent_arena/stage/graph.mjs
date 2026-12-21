@@ -160,21 +160,27 @@ export function feed(run, event) {
       });
     } else if (kind === "note" && event.re) {
       // The run's answer to something left in its inbox: received, answered, read, applied, refused or missed.
+      // Older builds copied the step summary to every note. Only a dedicated
+      // reply is an answer. The step itself already carries the builder's output.
+      const builder = event.evidence?.type === "build";
+      const explicit = builder && event.raw && jsonIn(event.raw);
+      const summary = builder && event.state === "answered" && !explicit?.reply;
+      const by = String(event.by || "");
       run.receipts.set(`${event.re}|${event.seat || ""}`, {
         seq: event.seq,
-        state: String(event.state || ""),
+        state: summary ? "received" : String(event.state || ""),
         seat: String(event.seat || ""),
         what: String(event.what || ""),
         round: event.round ?? null,
         step: String(event.step || ""),
         visit: event.visit ?? null,
-        by: String(event.by || ""),
+        by: by.startsWith("codex:") ? "codex" : by, // A receipt only knows the assigned model.
         outcome: String(event.outcome || ""),
         revision: String(event.revision || ""),
         evidence: event.evidence && typeof event.evidence === "object" ? event.evidence : null,
         raw: String(event.raw || ""),
         time: event.time,
-        message: String(event.message || ""),
+        message: summary ? "" : String(event.message || ""),
       });
     } else if (kind === "note" || kind === "error") {
       if (Array.isArray(event.shared)) run.shared = event.shared; // who has which part, and who waits for whom
@@ -974,7 +980,9 @@ function flowGraph(run, live, said) {
   const inTakes = fork ? reach(fork, edges, ends) : new Set();
   const pastMerge = merge ? reach(merge, edges, ends) : new Set();
   const pastDeliver = deliver ? reach(deliver, edges) : new Set();
-  const lanes = fork && Array.isArray(meta.lanes) && meta.lanes.length ? meta.lanes : fork ? ["b1"] : [];
+  const seats = fork && Array.isArray(meta.lanes) && meta.lanes.length ? meta.lanes : fork ? ["b1"] : [];
+  const lanes = byId.get(fork)?.adaptive && run.shared?.length
+    ? seats.filter((lane) => run.shared.some((part) => part.lane === lane)) : seats;
   const over = Boolean(run.end) || (!live && !meta.draft);
   const bounds = meta.bounds || {};
   const isTest = (id) => kind(id) === "check" || (kind(id) === "verify" && Boolean(byId.get(id).command));
@@ -996,7 +1004,9 @@ function flowGraph(run, live, said) {
   };
   const lastVisit = (id, lane) => visitsOf(id, lane).reduce((highest, step) => Math.max(highest, step.visit), 0);
   const stateOf = (last) => (!last ? (meta.draft || over ? "planned" : "waiting") : !last.finished ? (live ? "working" : "stopped") : last.outcome === "pass" ? "done" : last.outcome === "stopped" ? "stopped" : "failed");
-  const partOf = (node, last, lane) => (last && last.job) || jobLine(node.instructions || "") || STEP_WORDS[node.kind] || node.kind;
+  const recovery = nodes.some((node) => node.kind === "plan" && node.recovery);
+  const partOf = (node, last, lane) => (last && last.job) || jobLine(node.instructions || "") ||
+    (node.recovery ? "plans recovery" : recovery && node.id === "repair" ? "repairs the merged change" : STEP_WORDS[node.kind] || node.kind);
 
   const trunkHeard = saidTo(run, said, "trunk", live && !run.end, true);
 
@@ -1124,12 +1134,14 @@ function flowGraph(run, live, said) {
         // A step with a role of its own goes by the name it was given in the workflow.
         const what = node.kind === "agent" ? [id, (last && last.job) || jobLine(node.instructions || "")].filter(Boolean).join(" · ") : partOf(node, last, lane);
         const part = what + (visit > 1 ? ` · visit ${visit}${most(id) ? ` of ${most(id)}` : ""}` : "");
-        const worker = seat(`${key}.${id}`, takeModel, "builds", part, agentsOf(id, lane), { step: id, lane, round: 0, rounds: 0 });
+        const worker = seat(`${key}.${id}`, takeModel, node.recovery ? "plans" : "builds", part, agentsOf(id, lane), { step: id, lane, round: 0, rounds: 0 });
         worker.effort = worker.effort || (last && last.effort) || node.effort || "";
         worker.state = stateOf(last);
         if (last && last.outcome === "error") worker.error = worker.error || last.detail;
         members.push(worker);
-        first = first || worker;
+        // An optional repair must not appear to be running or done just
+        // because the merged candidate is being tested or has passed.
+        if (!(recovery && lane === "m")) first = first || worker;
       }
     }
     if (first) {
@@ -1161,7 +1173,7 @@ function flowGraph(run, live, said) {
     const lastFail = [...mine].reverse().find((step) => step.finished && step.outcome === "fail");
     const back = lastFail && (round > 1 || phase === "back") ? (isTest(lastFail.step) ? "A check failed" : "It was sent back") : "";
     const main = String(meta.branch || "");
-    const branch = !lane ? "" : ending && ending.branch ? ending.branch : lane === "m" || lanes.length === 1 ? main : `${main}-${lane}`;
+    const branch = !lane ? "" : ending && ending.branch ? ending.branch : lane === "m" || seats.length === 1 ? main : `${main}-${lane}`;
     return {
       id: key,
       kind: "group",

@@ -99,6 +99,11 @@ class Summary:
         self._changed = False
         self._grouped = False
         self._repeated: tuple[str, str, int] | None = None
+        self._team_commands: dict[str, str] = {}
+        self._merged = False
+        self._merged_checks: dict[str, tuple[str, int, str]] = {}
+        self._empty_builder = False
+        self._only_file: str | None = ""
         self.checks: dict[str, str] = {}
         self.preview = ""
         self.calls = 0
@@ -131,24 +136,55 @@ class Summary:
             elif kind == "run_resumed":  # carried on by a new process: it has not ended after all
                 self.ended = None
                 self._repeated = None
+                self._merged_checks.clear()
                 pid = event.get("pid")
                 self.pid = pid if isinstance(pid, int) and not isinstance(pid, bool) else None
             elif kind == "note" and event.get("what") == "baseline":
                 failures = event.get("failures")
+                key = str(event.get("name")), str(event.get("command"))
+                if self._team_commands:
+                    self._baseline_counts.pop(key, None)
+                    if (
+                        event.get("status") != "FAIL"
+                        or event.get("sandboxed") is not True
+                        or event.get("blocked")
+                        or event.get("issue")
+                        or event.get("missing")
+                    ):
+                        return
                 if event.get("revision") == self.base and isinstance(failures, dict):
                     # The later comparison contains at most 20 example names.
-                    key = str(event.get("name")), str(event.get("command"))
                     self._baseline_counts[key] = len(failures)
             elif kind == "note" and event.get("what") == "scope":
-                self._scope_lanes.add(str(event.get("lane") or ""))
+                lane = str(event.get("lane") or "")
+                self._scope_lanes.add(lane)
+                if self._team_commands:
+                    self._merged_checks.clear()
+                    paths = event.get("paths")
+                    if paths == []:
+                        self._empty_builder |= lane.startswith("b")
+                    elif (
+                        isinstance(paths, list)
+                        and len(paths) == 1
+                        and isinstance(paths[0], str)
+                        and self._only_file in ("", paths[0])
+                    ):
+                        self._only_file = paths[0]
+                    else:
+                        self._only_file = None
                 self._changed |= (
                     event.get("paths") != []
                     or event.get("before") != self.base
                     or event.get("revision") != self.base
                 )
+            elif kind == "step_finished" and event.get("type") == "merge":
+                self._merged = event.get("outcome") == "pass"
+                self._merged_checks.clear()
             elif kind == "check":
                 self.checks[str(event.get("name"))] = str(event.get("status"))
                 step = str(event.get("step") or event.get("name"))
+                if self._merged and self._team_commands:
+                    self._merged_check(step, event)
                 # A later passing suite in the same group does not clear the
                 # earlier failure. A retry or a different revision does.
                 if (
@@ -193,6 +229,15 @@ class Summary:
     def _started(self, event: dict[str, Any]) -> None:
         spec = event.get("spec")
         self._grouped = isinstance(spec, dict) and spec.get("check_all") is True
+        nodes = spec.get("nodes") if isinstance(spec, dict) else None
+        if isinstance(nodes, list) and any(
+            isinstance(n, dict) and n.get("split") and n.get("require_files") for n in nodes
+        ):
+            self._team_commands = {
+                str(n.get("id")): str(n.get("command"))
+                for n in nodes
+                if isinstance(n, dict) and n.get("kind") == "check"
+            }
         self.mode = str(event.get("mode") or self.mode)
         self.started = str(event.get("time") or "") or None
         pid = event.get("pid")
@@ -214,6 +259,69 @@ class Summary:
             if isinstance(planned, dict) and planned.get("id"):
                 self._agent(str(planned["id"])).role = str(planned.get("role") or "")
                 self._asked_for(planned)
+
+    def _merged_check(self, step: str, event: dict[str, Any]) -> None:
+        """Keep only the latest group's counts, never the test output or feedback."""
+        if step == next(iter(self._team_commands)):
+            self._merged_checks.clear()
+        command = str(event.get("command"))
+        baseline = event.get("baseline")
+        count = self._baseline_counts.get((step, command), 0)
+        if (
+            event.get("lane") != "m"
+            or event.get("sandboxed") is not True
+            or command != self._team_commands.get(step)
+            or not event.get("revision")
+            or any(event.get(k) for k in ("new", "changed", "environment", "evidence_lost"))
+        ):
+            self._merged_checks.clear()
+            return
+        if event.get("status") == "PASS":
+            count = 0
+        elif not (
+            count
+            and isinstance(baseline, dict)
+            and self.base
+            and baseline.get("revision") == self.base
+            and baseline.get("status") == event.get("status") == "FAIL"
+            and isinstance(event.get("existing"), list)
+            and len(event["existing"]) == min(count, 20)
+            and not event.get("cleared")
+            and event.get("repair_blocked")
+        ):
+            self._merged_checks.clear()
+            return
+        self._merged_checks[step] = (
+            str(event.get("revision")),
+            count,
+            str(event.get("detail") or ""),
+        )
+
+    def _team_failure(self, ended: dict[str, Any]) -> str:
+        checks = self._merged_checks
+        if (
+            not checks
+            or checks.keys() != self._team_commands.keys()
+            or len({revision for revision, _, _ in checks.values()}) != 1
+            or ended.get("state") != "failed"
+            or ended.get("revision")
+            or ended.get("branch")
+            or not any(
+                count and detail and detail in str(ended.get("reason") or "")
+                for _, count, detail in checks.values()
+            )
+        ):
+            return ""
+        count = sum(n for _, n, _ in checks.values())
+        tests = "1 test" if count == 1 else f"{count} tests"
+        explanation = (
+            f"{tests} failed on both the original {self.base[:8]} and the merged candidate."
+        )
+        if self._only_file and self._only_file.replace(".", "").isalnum():
+            explanation += f" The only recorded file change was {self._only_file}."
+        if self._empty_builder:
+            explanation += " At least one builder changed no files."
+        return explanation
 
     def _finished(self, agent: _Agent, event: dict[str, Any]) -> None:
         calls = [call for call in event.get("calls") or [] if isinstance(call, dict)]
@@ -341,9 +449,11 @@ class Summary:
                     f"No files changed. {tests} already failed on {target}. "
                     "The same tests failed again on that commit."
                 )
+        team = self._team_failure(ended) if state == "failed" and ended else ""
         return {
             "name": self.name,
             **({"baseline_failure": explanation} if explanation else {}),
+            **({"team_failure": team} if team else {}),
             "mode": self.mode,
             "title": self.title,
             "state": state,
@@ -372,7 +482,7 @@ class Summary:
             "preview": self.preview,
             "project": self.project,
             "continues": self.continues,
-            "branch": str((ended or {}).get("branch") or self.branch),
+            "branch": "" if team else str((ended or {}).get("branch") or self.branch),
             "base": self.base,
             "revision": str((ended or {}).get("revision") or ""),
             "files_changed": (ended or {}).get("files_changed"),

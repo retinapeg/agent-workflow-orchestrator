@@ -97,6 +97,119 @@ test("a team preview shows separate builders and who checks the combined change"
   assert.doesNotMatch(plan({mode:"flow",spec}), /Codex does not confirm/);
 });
 
+const teamSpec = {
+  limits:{calls:7,parallel:2,retries:0,cycles:1},nodes:[
+    {id:"plan",kind:"plan",model:"claude:sonnet"},
+    {id:"build",kind:"build",model:"codex:x",takes:2,split:true,require_files:true},
+    {id:"merge",kind:"merge"},{id:"tests",kind:"check",command:"pytest"},
+    {id:"review",kind:"review",model:"claude:sonnet",independent:true},
+    {id:"deliver",kind:"deliver"},
+    {id:"recover",kind:"plan",model:"codex:gpt-6.3-astra",recovery:true},
+    {id:"repair",kind:"build",model:"codex:x"},
+  ],edges:[
+    {from:"plan",to:"build"},{from:"build",to:"merge"},{from:"merge",to:"tests"},
+    {from:"tests",to:"review",when:"pass"},{from:"review",to:"deliver",when:"approved"},
+    {from:"tests",to:"recover",when:"fail",max:1},{from:"recover",to:"repair"},{from:"repair",to:"tests"},
+  ],
+};
+
+test("team approval names the optional recovery planner, handoffs and overall limits", () => {
+  const spec = structuredClone(teamSpec);
+  const html = () => plan({mode:"flow",spec}, {rechecked:"New plan. The original run is unchanged."});
+  for (const part of ["Recovery plan", "GPT-6.3 Astra requested", "Repair", "7 calls",
+    "one recovery", "handoff", "Independent review required", "The original run is unchanged."]) {
+    assert.ok(html().includes(part),part);
+  }
+  assert.doesNotMatch(html(),/No repair loop|different provider/);
+  assert.doesNotMatch(html(),/up to 2 builders/);
+  spec.nodes[1].adaptive = true;
+  assert.match(html(),/up to 2 builders/);
+  spec.nodes.find(n=>n.recovery).model = "claude:claude-fable-5-2";
+  assert.match(html(), /Claude Fable 5\.2 requested/);
+  spec.nodes.find(n=>n.recovery).model = "claude:fable";
+  assert.doesNotMatch(html(), /Fable 5\.2/);
+});
+
+test("failed file-scoped teams distinguish approving recovery from rechecking saved work", () => {
+  const run = fold(start("flow",{spec:structuredClone(teamSpec),destination:{checkout:"project"}}),
+    event("run_finished",{state:"failed",ok:false,revision:"1234",branch:"saved"}));
+  const summary = {team_failure:"The same tests failed before and after the merge.",resumable:true};
+  const html = resultHTML(run,summary,null,{},false);
+  assert.match(html,/The same tests failed before and after the merge/);
+  assert.match(html,/data-do="preview-recovery" data-run="sample"[^>]*>Preview recovery/);
+  assert.match(html,/Recheck.*saved.*remaining.*calls/);
+  assert.doesNotMatch(html,/Resume|data-do="keep"|data-do="preview-local"/);
+  assert.match(resultHTML(run,{},null,{},false), /Preview recovery/);
+  assert.match(resultHTML(run,summary,null,{},"start"), /data-do="preview-recovery"[^>]*disabled/);
+  run.meta.spec.nodes[1].require_files = false;
+  assert.doesNotMatch(resultHTML(run,{},null,{},false),/Preview recovery/);
+  run.meta.spec = teamSpec;
+  delete run.meta.destination;
+  assert.doesNotMatch(resultHTML(run,summary,null,{},false),/Preview recovery/);
+});
+
+test("adaptive teams display only assigned seats, with no peer tooling promised in private mode", () => {
+  const spec = structuredClone(teamSpec);
+  spec.nodes[1].adaptive = true;
+  spec.context = "none";
+  assert.doesNotMatch(plan({mode:"flow", spec}), /share handoff notes/);
+  const run = fold(start("flow",{repo:"project",spec,lanes:["b1","b2"]}),
+    event("note",{shared:[{lane:"b1",part:"core",needs:[],files:["core.py"]}]}));
+  const graph = graphOf(run, true, []);
+  assert.deepEqual(graph.seats.filter(s => s.step === "build").map(s => s.lane),["b1"]);
+});
+
+test("a merged candidate can pass without ever running its optional recovery steps", () => {
+  const run = fold(start("flow",{repo:"project",spec:teamSpec,lanes:["b1","b2"]}),
+    event("run_finished",{ok:true,state:"passed",branch:"saved"}));
+  const graph = graphOf(run, false, []);
+  const recovery = graph.seats.filter((seat)=>["recover","repair"].includes(seat.step));
+  assert.deepEqual(recovery.map((seat)=>seat.role),["plans","builds"]);
+  assert.deepEqual(recovery.map((seat)=>seat.state),["planned","planned"]);
+  assert.doesNotMatch(resultHTML(run,{},null,{},false),/Preview recovery/);
+});
+
+test("recovery work and blockers are shown once for the appropriate attempt", () => {
+  const recover = {lane:"m",step:"recover",type:"plan",model:"codex:gpt-6.3-astra",visit:1};
+  const repair = {lane:"m",step:"repair",type:"build",model:"codex:x",visit:1};
+  const message = "The owner reserved <core.py>.";
+  const run = fold(start("flow",{spec:teamSpec}),
+    event("note",{what:"team_message",message:"Builder 1 to Builder 2 · Check <schema>."}),
+    event("step_started",recover));
+  assert.match(timelineHTML(run,[],true), /Builder 1 to Builder 2 · Check &#60;schema&#62;.*GPT-6\.3 Astra requested.*Planning recovery/s);
+  feedAll(run,[event("note",{what:"team_blocked",message}),event("step_finished",{...recover,outcome:"error",detail:message}),
+    event("run_finished",{state:"failed",ok:false,reason:"The team stopped. " + message})]);
+  const full = timelineHTML(run,[],false)+resultHTML(run,{},null,{},false);
+  assert.equal(full.match(/owner reserved/g)?.length,1);
+  assert.doesNotMatch(full,/<core.py>/);
+  feedAll(run,[event("run_resumed",{}),event("step_started",repair)]);
+  assert.match(timelineHTML(run,[],true),/Repairing the change/);
+  feedAll(run,[event("step_finished",{...repair,outcome:"error",detail:"Conflict"}),
+    event("run_finished",{state:"failed",ok:false,reason:"Conflict"})]);
+  const result = resultHTML(run,{},null,{},false);
+  assert.match(result,/Conflict/);
+  assert.doesNotMatch(result,/owner reserved/);
+});
+
+test("legacy builder summaries are delivery evidence, not replies to each steering note", () => {
+  const notes = ["Change the model","Use more agents","Add another planner"].map((value,i)=>
+    ({id:"n"+i,value,kind:"note",to:"all"}));
+  const receipts = ["b1","b2"].flatMap(seat=>notes.map(note=>event("note",{
+    re:note.id,seat,by:"codex:gpt-6.3-astra",step:"build",visit:1,state:"answered",
+    evidence:{type:"build"},message:"Generic builder summary",
+  })));
+  const run = fold(start("flow",{spec:teamSpec}),...receipts,
+    event("note",{re:"n1",seat:"m",by:"claude:sonnet",step:"review",state:"answered",
+      evidence:{type:"review"},message:"Reviewed the schema.",raw:'{"reply":"Reviewed the schema."}'}));
+  const html = timelineHTML(run,notes,false);
+  for (const note of notes) assert.ok(html.includes(note.value));
+  assert.equal(html.match(/Received 3 notes/g)?.length,2);
+  assert.doesNotMatch(html,/GPT-6\.3 Astra|Generic builder summary/);
+  assert.equal(html.match(/Replied to your note/g)?.length,1);
+  assert.match(html,/Reviewed the schema/);
+  assert.equal(run.receipts.get("n0|b1").state,"received");
+});
+
 test("a model supplied by the caller is not presented as a confirmed Codex model", () => {
   const step = {step:"build",type:"build",lane:"b1"};
   const render = (calls) => timelineHTML(fold(start("flow"), event("step_started", step),

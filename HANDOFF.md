@@ -25,6 +25,7 @@ approval checks. The shipping UI lives in `stage/`. Historical prototypes under
 | History and execution | `stage/app.mjs` openRun → `stage/timeline.mjs`, `history.py`, `events.py` | `test_history.py`, `js/conversation.test.mjs` |
 | Changes, Queue and Usage | `stage/panels.mjs` diffHTML, terminalDiffHTML and sheet renderers | `js/panels.test.mjs` |
 | Execution and review | `flow.py` step handlers, `build.py` worktrees, `verdicts.py` findings | `test_flow.py`, `test_scope.py` |
+| Engineering teams | `team_followup.py` fresh proposals, `team_mail.py` scoped MCP notes, `team_recovery.py` planner decisions | `test_team_followup.py`, `test_team_mail.py`, `test_team_recovery.py` |
 | Sandbox and baseline | `loopback.py`, `_check/team_check_loopback.py`, `verification.py` compare | `test_check_sandbox.py`, `test_verification.py` |
 | Evaluation | `stage/evals.mjs`, `evals/` plans → worker → trial → isolation | `test_evals.py`, `test_eval_auth.py` |
 
@@ -43,7 +44,17 @@ If a prerequisite stops, dependent work stays held until the prerequisite comple
 For a Python test command without a path, the planner and builder see the executable
 Stage found. A login shell may have a different PATH. Only the checks Stage runs on
 the merged revision count for acceptance.
-Recovery proposals need fresh approval. Startup smoke checks are temporary. Free text
+New team proposals can include one read-only recovery plan, one repair and a full
+return through all checks and independent review. See `workflow.py:_check_team_recovery`.
+All failure edges share the same recovery allowance. An explicit tested-state goal
+on a red baseline requires an assigned implementation target per failed suite.
+Only unchanged, identified failures in targeted work qualify for that narrow return.
+An owner reservation can stop the planner before builders start. Peers can exchange
+bounded run-local notes through the context MCP server. They confer no permissions.
+
+The automatic path uses the approved graph. Reconfiguring a team from its run needs
+fresh approval and revalidates the original checkout. A live source run continues.
+Startup smoke checks are temporary. Free text
 can be ambiguous, so inspect the checked objective, branch and commands. Stage has no
 PR merge action. Ordinary folders support read-only questions.
 
@@ -94,6 +105,17 @@ See [browser exercises](tools/stagecheck/README.md) for conversation and Evals c
 Run `env -u TEAM_LIVE .venv/bin/team eval offline --tasks 6 --repeats 2 --max-calls 60 --wait`
 for the scripted comparison. Follow [the protocol](docs/EVALS.md) for explicit billing,
 preflight and one-use approval. Keep live results separate. Gemini has no runtime.
+
+**Automatic recovery verification (21 December 2026).** All offline gates passed
+with 971 Python tests, 20 opt-in skips and 93 tests under each Node command.
+Chrome covered an owner blocker, two-way messages, recovery and acceptance with
+stand-ins. In a separate subscription smoke test Fable 5.2 planned two assignments.
+Both Codex builders sent peer notes. Eight tests passed, then independent review
+rejected an additional input compatibility defect. Fable 5.2 replanned, one builder
+repaired one file and all eight tests and fresh review passed. A separate sandbox
+probe reproduced the defect and verified the repair. Seven starts took 101 seconds.
+Codex declared its requested model without confirming the served identity. The
+candidate stayed isolated. This single trial establishes no reliability rate.
 
 **Team verification (21 December 2026).** A disposable two-file project started with
 five failures and three passes. A subscription run with a dollar limit stopped after
