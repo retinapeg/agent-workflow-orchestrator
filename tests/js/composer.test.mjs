@@ -218,7 +218,7 @@ test("undoHistory restores removed steps and all four disconnected edges", () =>
 });
 
 test("commitPendingLimits applies unapplied 8-hour/12-call/1-cycle/0-retry edits atomically or blocks without losing edits", () => {
-  const spec = { ...engineer(), task: "Overnight build", repo: "/project" };
+  const spec = { ...engineer(), task: "Overnight build", repo: "/project", suggested_limits: true };
   const flow = { spec, history: [] };
   const originalLimits = structuredClone(spec.limits);
   const badPending = {
@@ -232,6 +232,7 @@ test("commitPendingLimits applies unapplied 8-hour/12-call/1-cycle/0-retry edits
   assert.equal(blocked.ok, false);
   assert.match(blocked.error, /Model calls must be a whole number/);
   assert.deepEqual(flow.spec.limits, originalLimits, "invalid limit blocks without mutating spec");
+  assert.equal(flow.spec.suggested_limits, true);
   assert.equal(badPending.values.minutes, "480", "pending user edits are preserved");
 
   const validPending = {
@@ -243,6 +244,7 @@ test("commitPendingLimits applies unapplied 8-hour/12-call/1-cycle/0-retry edits
   };
   const applied = commitPendingLimits(flow, validPending, true, "step:build");
   assert.equal(applied.ok, true);
+  assert.equal(flow.spec.suggested_limits, false, "manual limits stay pinned during resizing");
   assert.deepEqual(flow.spec.limits, {
     minutes: 480,
     calls: 12,

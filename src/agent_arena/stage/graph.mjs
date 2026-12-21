@@ -1006,7 +1006,7 @@ function flowGraph(run, live, said) {
   const stateOf = (last) => (!last ? (meta.draft || over ? "planned" : "waiting") : !last.finished ? (live ? "working" : "stopped") : last.outcome === "pass" ? "done" : last.outcome === "stopped" ? "stopped" : "failed");
   const recovery = nodes.some((node) => node.kind === "plan" && node.recovery);
   const partOf = (node, last, lane) => (last && last.job) || jobLine(node.instructions || "") ||
-    (node.recovery ? "plans recovery" : recovery && node.id === "repair" ? "repairs the merged change" : STEP_WORDS[node.kind] || node.kind);
+    (node.recovery ? "plans recovery" : recovery && node.id === "repair" ? (merge ? "repairs the merged change" : "repairs the change") : STEP_WORDS[node.kind] || node.kind);
 
   const trunkHeard = saidTo(run, said, "trunk", live && !run.end, true);
 

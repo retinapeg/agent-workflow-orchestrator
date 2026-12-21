@@ -1611,9 +1611,7 @@ class Engine:
                     if paths and outcome == "error":
                         detail += f". Partial work kept on {w.branch} at {tip[:8]}."
                     if w.files:
-                        if node.require_files or (
-                            w.lane == MERGED and self.context.get("recovery")
-                        ):
+                        if node.require_files or self.context.get("recovery"):
                             beyond = sorted(set(paths) - set(w.files))
                         else:
                             beyond = [p for p in paths if not handoffs.overlap([p], w.files)]
@@ -2000,21 +1998,30 @@ class Engine:
         """One read-only decision on a clean copy of this exact failed revision."""
         place, revision = self._dir(w.lane), self._candidate_revs[w.lane]
         if (
-            w.lane != MERGED
+            w.lane != (MERGED if self.flow.merge else "b1")
             or not w.feedback
             or not any(
                 w.judged.get(key) == revision and state == "fail" for key, state in w.gates.items()
             )
         ):
-            raise ArenaError("Recovery requires a recorded failure on this merged candidate.")
+            raise ArenaError("Recovery requires a recorded failure on this candidate.")
         require_candidate(place, w.branch, revision)
         paths = approved_paths(self.flow.task)
-        if paths is None:
-            paths = set(diff_paths(place, self.base, revision))
-        assigned = {path for p in self.context["parts"] for path in p["files"]}
+        changed = set(diff_paths(place, self.base, revision))
+        assigned = (
+            {path for p in self.context["parts"] for path in p["files"]}
+            if w.lane == MERGED
+            else changed
+        )
         if w.targeted_checks:
             assigned &= {self.context["targets"][key] for key in w.targeted_checks}
-        allowed = sorted(paths & assigned)
+        allowed = sorted(
+            path
+            for path in assigned & (paths if paths is not None else changed)
+            if not protected_file(
+                path, self.flow.protect, self.flow.checks, added=not os.path.lexists(place / path)
+            )
+        )
         if not allowed:
             return self._team_blocked(log, "No assigned files are eligible for automatic repair.")
         task = (
@@ -2321,7 +2328,7 @@ class Engine:
                 w.said = shared.redact(self._last_output.get(w.lane, ""))[:1000]
             return "pass", "already committed"
         place = self._dir(w.lane)
-        recovering = w.lane == MERGED and self._has_recovery()
+        recovering = node.id == "repair" and self._has_recovery()
         if recovering:
             decision = self.context.get("recovery", {})
             if not w.files or decision.get("files") != w.files or not w.feedback:
@@ -2346,7 +2353,7 @@ class Engine:
             prompt += f"\n{self._told[w.lane]}"
         if recovering:
             prompt += (
-                "\n## One approved repair on the merged candidate\n"
+                "\n## One approved repair on the failed candidate\n"
                 f"Follow this narrower assignment only. Preserve all other work.\n{w.part}\n"
                 f"## Recorded failure\n{w.feedback}\n"
             )

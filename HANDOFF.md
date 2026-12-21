@@ -44,16 +44,21 @@ If a prerequisite stops, dependent work stays held until the prerequisite comple
 For a Python test command without a path, the planner and builder see the executable
 Stage found. A login shell may have a different PATH. Only the checks Stage runs on
 the merged revision count for acceptance.
-New team proposals can include one read-only recovery plan, one repair and a full
-return through all checks and independent review. See `workflow.py:_check_team_recovery`.
+New team and single-builder proposals can include one read-only recovery plan,
+one repair and a full return through all checks and independent review. See
+`workflow.py:_check_recovery`. Single-builder repairs stay within the existing diff.
 All failure edges share the same recovery allowance. An explicit tested-state goal
 on a red baseline requires an assigned implementation target per failed suite.
 Only unchanged, identified failures in targeted work qualify for that narrow return.
 An owner reservation can stop the planner before builders start. Peers can exchange
 bounded run-local notes through the context MCP server. They confer no permissions.
 
-The automatic path uses the approved graph. Reconfiguring a team from its run needs
-fresh approval and revalidates the original checkout. A live source run continues.
+The automatic path uses the approved graph. Switching a guided build to a team or
+reconfiguring a team from its run needs fresh approval and revalidates the original
+checkout. A live source run continues. Only plans with `suggested_limits` can
+automatically resize new guided proposals. The Limits form clears that flag. When
+reopening an older split without recovery, its former default can be recognised
+by builder count and original request. Stage shows the change before approval.
 Startup smoke checks are temporary. Free text
 can be ambiguous, so inspect the checked objective, branch and commands. Stage has no
 PR merge action. Ordinary folders support read-only questions.
@@ -106,7 +111,28 @@ Run `env -u TEAM_LIVE .venv/bin/team eval offline --tasks 6 --repeats 2 --max-ca
 for the scripted comparison. Follow [the protocol](docs/EVALS.md) for explicit billing,
 preflight and one-use approval. Keep live results separate. Gemini has no runtime.
 
-**Automatic recovery verification (21 December 2026).** All offline gates passed
+**Single builders and team changes (21 December 2026).** Ruff, formatting, mypy and
+all offline gates passed. Python passed 993 tests with 20 opt-in skips. Both Node
+commands passed the same 94 tests. The conversation exercise and a separate Chrome
+replay with stand-ins covered a single build, recovery, switching
+to a team and editing planning without changing recovery. A private synthetic pytest
+fixture started with 23 failures and 211 passes. Both an owner blocker and a plan
+without an implementation target stopped after one planning call. With an authorised
+target, the first merge reproduced the same 23 failures. One guided repair led to
+234 passes and independent review using stand-ins. No project files were used.
+The editor and interrupted-worker exercises passed. The worker resumed the repaired
+commit and verified that exact revision before accepting it locally.
+
+On the final code, an isolated read-only Max subscription check confirmed Fable 5.2
+returned two disjoint assignments and the required suite-to-file mapping. It stopped
+at the one-call limit before any writer (32.4 seconds, 30,703 input tokens including
+cache and 3,208 output, $0.2490 API equivalent). The first local setup found a
+different Python and stopped before dispatch. Use the same interpreter for discovery
+and execution. Offline replay of the exact new plan with the earlier candidate,
+review and repair evidence reproduced the final Git tree. Astra 6.3 selection and
+the guided single-builder path were tested offline only.
+
+**Automatic recovery verification (21 December 2026, `776b6875`).** All offline gates passed
 with 971 Python tests, 20 opt-in skips and 93 tests under each Node command.
 Chrome covered an owner blocker, two-way messages, recovery and acceptance with
 stand-ins. In a separate subscription smoke test Fable 5.2 planned two assignments.

@@ -25,9 +25,10 @@ _MODELS = re.compile(
     r"(?: too| as well| to plan| (?:for|as) (?:the )?(?:planner|planning|recovery))?"
 )
 _TEAM = re.compile(
-    r"(?:use|get|add|have|spin up|run|bring in) (?:the )?"
+    r"(?:use|get|add|have|spin up|run|bring in) (?:the )?(?:"
     rf"(?P<count>more|another|(?:optimal|best) number of|\d+|{'|'.join(controls.NUMBERS)})"
     r" (?:coding )?(?:agents?|builders?)"
+    r"|(?:a )?(?:swarm|team)(?: of (?:coding )?agents?)?)"
     r"(?: working)?(?: on (?:this(?: work)?|it))?(?: together)?(?: as a swarm)?"
 )
 _UNSAFE = (
@@ -88,6 +89,16 @@ def requested_model(text: str) -> str:
     return next(iter(choices), "")
 
 
+def planner_role(text: str) -> str:
+    """A named role in a follow-up narrows the change to that step."""
+    words = _words(text)
+    if re.search(r"\b(?:for|as) (?:the )?recovery\b", words):
+        return "recover"
+    if re.search(r"\b(?:to plan|(?:for|as) (?:the )?(?:planner|planning))\b", words):
+        return "plan"
+    return ""
+
+
 def planner_for_task(text: str) -> str:
     """A model named in a control clause is different from a project called Astra."""
     words = text.lower().replace("’", "'")
@@ -96,7 +107,7 @@ def planner_for_task(text: str) -> str:
     if re.search(
         rf"\b(?:(?:use|using|choose|with|via|avoid|without|switch to|planner is) "
         rf"(?:the )?(?:{_MODEL})"
-        rf"|(?:{_MODEL}) (?:for (?:planning|recovery)|as (?:the )?planner|to plan))\b",
+        rf"|(?:{_MODEL}) (?:for (?:the )?(?:planning|recovery)|as (?:the )?planner|to plan))\b",
         words,
     ):
         if re.search(
@@ -139,15 +150,17 @@ def _original(start: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
         standard.update(recover="plan", repair="build")
         if not any(n["id"] == "recover" and n.get("recovery") is True for n in raw["nodes"]):
             raise controls.Clarify(_UNSAFE)
+        if not flow.merge:  # validate() already requires the exact guided single-builder graph.
+            del standard["merge"]
+            if "plan" not in nodes:
+                del standard["plan"]
     if (
         raw != flow.spec
         or not flow.sandbox_checks
         or not flow.repo
         or kinds != standard
         or not build
-        or not build.split
-        or not build.require_files
-        or build.takes < 2
+        or ("merge" in standard and not (build.split and build.require_files and build.takes >= 2))
         or not review
         or not review.independent
         or not flow.checks
@@ -243,7 +256,7 @@ def prepare(
         if entry["kind"] == "note":
             _steering(str(entry.get("value") or ""))
             previous = True
-    adjust(spec, text, models)
+    change = adjust(spec, text, models)
     notice = (
         f"This is a separate run from the original commit {start['base'][:8]}. "
         "No saved result is applied. The original run and checkpoint are unchanged. "
@@ -256,36 +269,92 @@ def prepare(
             " The original team is still running and can use its existing allowance. "
             "Approving this plan starts a separate run."
         )
-    return spec, notice, start["destination"]
+    return spec, notice + change, start["destination"]
 
 
-def adjust(spec: dict[str, Any], text: str, models: list[str]) -> None:
+def check_delegation(task: str) -> None:
+    if re.search(
+        r"\b(?:solo\b|(?:one|single|1) (?:agent|builder)\b|"
+        r"(?:no|do not|don't|must not|never|without|avoid) "
+        r"(?:(?:use|using|start|add|spawn|spin up|create|run|involve) )?"
+        r"(?:(?:the|a|any|new|more|extra|additional|other|parallel) )*"
+        r"(?:split|divid|delegat|team|swarm|(?:sub[- ]?)?agent|builder))",
+        task.replace("’", "'"),
+        re.I,
+    ):
+        raise controls.Clarify("The current task restricts delegation. Start a new team task.")
+
+
+def _share(spec: dict[str, Any], takes: int) -> None:
+    """Convert a fresh copy of a guided build, preserving its exact task and gates."""
+    flow = validate(spec)
+    if flow.merge or not flow.nodes["recover"].recovery:
+        raise controls.Clarify(_UNSAFE)
+    nodes = spec["nodes"]
+    build = next(n for n in nodes if n["id"] == "build")
+    if flow.start == "build":
+        recovery = next(n for n in nodes if n["id"] == "recover")
+        nodes.insert(0, {"id": "plan", "kind": "plan", "model": recovery["model"]})
+        spec["edges"].insert(0, {"from": "plan", "to": "build"})
+    build.update(takes=takes, split=True, require_files=True)
+    nodes.insert(nodes.index(build) + 1, {"id": "merge", "kind": "merge"})
+    next(e for e in spec["edges"] if e["from"] == "build")["from"] = "merge"
+    spec["edges"].append({"from": "build", "to": "merge"})
+
+
+def adjust(spec: dict[str, Any], text: str, models: list[str]) -> str:
     """Apply a single user edit to a fresh copy of a team proposal."""
     nodes = {n["id"]: n for n in spec["nodes"]}
-    if (
-        not {"plan", "build", "merge", "review", "deliver"} <= nodes.keys()
-        or not nodes["build"].get("require_files")
-        or not nodes["review"].get("independent")
+    single = nodes.get("recover", {}).get("recovery") and "merge" not in nodes
+    if not {"build", "review", "deliver"} <= nodes.keys() or not nodes["review"].get("independent"):
+        raise controls.Clarify(_UNSAFE)
+    if not single and (
+        not {"plan", "merge"} <= nodes.keys() or not nodes["build"].get("require_files")
     ):
         raise controls.Clarify(_UNSAFE)
     if planner := requested_model(text):
         if planner not in models:
             raise controls.Clarify(f"{planner} is unavailable. Select an available planner.")
-        nodes["plan"]["model"] = planner
+        if "plan" in nodes and planner_role(text) != "recover":
+            nodes["plan"]["model"] = planner
+    change = ""
     if size := _TEAM.fullmatch(_words(text)):
+        check_delegation(spec["task"])
         build = nodes["build"]
-        count = size["count"]
-        if count.endswith("number of"):
-            build["adaptive"] = True
+        count = size["count"] or "optimal number of"
+        adaptive = count.endswith("number of")
+        if adaptive:
+            takes = build.get("takes", 2)
         else:
             takes = (
-                build["takes"] + 1 if count in ("more", "another") else controls.NUMBERS.get(count)
+                build.get("takes", 1) + 1
+                if count in ("more", "another")
+                else controls.NUMBERS.get(count)
             )
             if takes is None:
                 takes = int(count) if len(count) <= 3 else 0
             if not 2 <= takes <= MAX_TAKES:
                 raise controls.Clarify(f"Choose between 2 and {MAX_TAKES} builders for a team.")
+        limits = spec["limits"]
+        old = limits["calls"]
+        original = 5 + int("plan" in nodes) if single else build["takes"] + 5
+        if spec.get("suggested_limits") and old == original:
+            limits["calls"] = takes + 5
+            if single:
+                limits["parallel"] = min(takes, 4)
+            if limits["calls"] != old:
+                change = (
+                    f" This proposal changes the maximum from {old} to {limits['calls']} calls."
+                )
+        if nodes.get("recover") and limits["calls"] < takes + 4:
+            raise controls.Clarify("This team cannot fit a repair within the current call limit.")
+        if single:
+            _share(spec, takes)
+        if adaptive:
+            build["adaptive"] = True
+        else:
             build["takes"] = takes
             build.pop("adaptive", None)
             if build.get("models"):
                 build["models"] = build["models"][:takes]
+    return change

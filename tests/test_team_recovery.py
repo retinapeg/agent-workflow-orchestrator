@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from agent_arena import flow, intent, team_recovery, workflow
+from agent_arena import delivery, flow, intent, team_recovery, workflow
 from agent_arena.errors import ArenaError
 from agent_arena.verification import Observation, compare
 
@@ -18,6 +18,7 @@ from .test_flow import PY, events, go, install_codex, no_prices, repo, resume, s
 
 pytestmark = pytest.mark.usefixtures("no_prices")
 GOAL = "Use a team of agents to get this project working and tested."
+SINGLE = "Fix the calculation in core.py."
 FABLE = "claude:claude-fable-5-2"
 ASTRA = "codex:gpt-6.3-astra"
 
@@ -118,10 +119,10 @@ def team(
         tmp_path,
         monkeypatch,
         f"""
-if "## One approved repair on the merged candidate" in prompt:
+if "## One approved repair" in prompt:
     (work / "core.py").write_text("def value(): return {repair} # repaired\\n")
     {extra}
-elif "Fix the calculation" in prompt.split("## Your part")[1]:
+elif "## Your part" not in prompt or "Fix the calculation" in prompt.split("## Your part")[1]:
     (work / "core.py").write_text("def value(): return {initial} # first\\n")
     reply = "Core interface available"
 else:
@@ -266,11 +267,18 @@ def test_team_fails_closed_without_unbounded_spend(
         assert "reserved" in result["reason"]
 
 
+@pytest.mark.parametrize(("text", "lane", "calls"), [(GOAL, "m", 6), (SINGLE, "b1", 4)])
 def test_restart_after_repair_writer_committed_directly(
-    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+    text: str,
+    lane: str,
+    calls: int,
 ) -> None:
     """Restore the bound writer response across a crash before the Stage commit record."""
-    sample(repo)
+    sample(repo, value=2 if lane == "b1" else 0)
     team(
         tmp_path,
         monkeypatch,
@@ -279,7 +287,7 @@ def test_restart_after_repair_writer_committed_directly(
     )
     folder = tmp_path / "runs" / "recovery"
     folder.mkdir(parents=True)
-    spec = workflow.validate(propose(repo)["spec"])
+    spec = workflow.validate(propose(repo, text)["spec"])
     base = sh(repo, "rev-parse", "HEAD").strip()
     commit = flow.Engine._commit
 
@@ -296,9 +304,11 @@ def test_restart_after_repair_writer_committed_directly(
     monkeypatch.setattr(flow.Engine, "_commit", commit)
     code, result = resume(tmp_path, capsys, str(folder))
     assert code == 0, result["reason"]
-    assert result["calls"] == 6
+    assert result["calls"] == calls
     repair = [
-        e for e in events(result) if e.get("agent") == "m.repair-1" and e["kind"] == "agent_started"
+        e
+        for e in events(result)
+        if e.get("agent") == lane + ".repair-1" and e["kind"] == "agent_started"
     ]
     assert len(repair) == 1
 
@@ -333,7 +343,12 @@ def test_unambiguous_decision_and_narrow_baseline_targets() -> None:
         with pytest.raises(ArenaError):
             team_recovery.decision(doc)
     red = {"tests": {"status": "FAIL"}}
-    for clause in ["Do not push.", "Only use my existing subscription."]:
+    for clause in [
+        "Do not push.",
+        "Only use my existing subscription.",
+        "Do not edit tests.",
+        "Fix the functions without changing their signatures or tests.",
+    ]:
         assert team_recovery.red_checks(GOAL + " " + clause, red) == ["tests"]
     for clause in ["Do not repair the old failures.", "Leave existing test failures alone."]:
         assert not team_recovery.red_checks(GOAL + " " + clause, red)
@@ -348,13 +363,16 @@ def test_unambiguous_decision_and_narrow_baseline_targets() -> None:
     assert compare("pytest", after, "base", before, targeted=True)["repair_blocked"]
 
 
+@pytest.mark.parametrize(("text", "lane"), [(GOAL, "m"), (SINGLE, "b1")])
 def test_group_rechecks_all_commands_on_new_commit_before_review(
     repo: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: Any,
+    text: str,
+    lane: str,
 ) -> None:
-    sample(repo)
+    sample(repo, value=2 if lane == "b1" else 0)
     team(tmp_path, monkeypatch)
     (repo / "tests/test_other.py").write_text("def test_ok():\n    assert True\n")
     sh(repo, "add", "-A")
@@ -366,19 +384,19 @@ def test_group_rechecks_all_commands_on_new_commit_before_review(
     spec = intent.resolve(
         tmp_path,
         {
-            "text": GOAL,
+            "text": text,
             "conversational": True,
             "draft": {"repo": str(repo), "checks": checks},
             "models": ["claude:sonnet", FABLE, ASTRA],
         },
     )["spec"]
-    assert spec["check_all"]
+    assert spec["check_all"] and workflow.validate(spec).nodes["recover"].recovery
     code, result = go(tmp_path, capsys, spec)
     assert code == 0, result["reason"]
     observed = [
         (e["step"], e["status"], e["revision"])
         for e in events(result)
-        if e["kind"] == "check" and e.get("lane") == "m"
+        if e["kind"] == "check" and e.get("lane") == lane
     ]
     before, after = observed[0][2], result["revision"]
     assert before != after
@@ -391,3 +409,111 @@ def test_group_rechecks_all_commands_on_new_commit_before_review(
     for modified in ({**spec, "check_all": False}, {**spec, "sandbox_checks": False}):
         with pytest.raises(ArenaError):
             workflow.validate(modified)
+
+
+def test_single_recovery_stays_within_the_proposed_roles_and_limits(
+    repo: Path, offline_cli: None
+) -> None:
+    spec = propose(repo, SINGLE)["spec"]
+    checked = workflow.validate(spec)
+    assert checked.lanes == ("b1",)
+    assert checked.start == "build"
+    assert checked.nodes["recover"].model == tuple(FABLE.split(":"))
+    assert checked.nodes["review"].independent
+    assert checked.nodes["build"].model == checked.nodes["repair"].model
+    assert spec["limits"]["calls"] == 5
+    assert not any(e["to"] == "build" for e in spec["edges"])
+    for text in (" No repairs.", " No review.", " No plan.", " Limit to three calls."):
+        alt = propose(repo, SINGLE + text)["spec"]
+        assert not any(n.get("recovery") for n in alt["nodes"])
+    alternate = propose(repo, SINGLE + " Use Astra 6.3 for recovery.")["spec"]
+    assert workflow.validate(alternate).nodes["recover"].model == tuple(ASTRA.split(":"))
+    planned = propose(repo, SINGLE + " Use Astra 6.3 for planning.")["spec"]
+    assert workflow.validate(planned).nodes["plan"].model == tuple(ASTRA.split(":"))
+    assert propose(repo, GOAL + " No subagents.")["intent"] == "clarify"
+    for text in (" Use Fable 5.1 for recovery.", " Use Fable 5.2 for recovery. No review."):
+        assert propose(repo, SINGLE + text)["intent"] == "clarify"
+    low = propose(repo, SINGLE + " Use automatic recovery. Limit to three calls.")
+    assert low["intent"] == "clarify"
+    for role, key, value in [
+        ("build", "takes", 2),
+        ("review", "independent", False),
+        ("review", "model", "codex:another"),
+        ("review", "model", "scripted"),
+        ("review", "escalate", [{"after": 1, "model": "codex:other"}]),
+        ("repair", "model", "codex:other"),
+        ("recover", "model", "claude:sonnet"),
+        ("tests", "command", "true"),
+    ]:
+        alt = copy.deepcopy(spec)
+        next(n for n in alt["nodes"] if n["id"] == role)[key] = value
+        with pytest.raises(ArenaError):
+            workflow.validate(alt)
+
+
+@pytest.mark.parametrize("mode", ["regression", "review", "preexisting", "outside"])
+def test_single_recovery_only_on_failed_modified_candidate(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, mode: str
+) -> None:
+    sample(repo, value=0 if mode == "preexisting" else 2)
+    reject = mode == "review"
+    team(
+        tmp_path,
+        monkeypatch,
+        initial=2 if reject else 0,
+        reject=reject,
+        recovery={**FIX, "files": ["extra.py"]} if mode == "outside" else FIX,
+    )
+    plan = propose(repo, SINGLE + (" Plan first." if reject else ""))["spec"]
+    code, result = go(tmp_path, capsys, plan)
+    calls = [e for e in events(result) if e["kind"] == "agent_started"]
+    assert sh(repo, "rev-parse", "HEAD") != result.get("revision")
+    if mode in ("preexisting", "outside"):
+        assert code and result["calls"] == (1 if mode == "preexisting" else 2)
+        assert not any(e["step"] == "repair" for e in calls)
+        return
+    assert code == 0 and result["independent"] == {"b1.review": True}, result["reason"]
+    assert [e["step"] for e in calls] == [
+        *(["plan"] if reject else []),
+        "build",
+        *(["review"] if reject else []),
+        "recover",
+        "repair",
+        "review",
+    ]
+    assert calls[-3]["access"] == "read" and calls[-3]["model"] == "claude-fable-5-2"
+    assert "team_send" not in calls[-2]["system"]
+    assert result["revision"] in calls[-1]["task"]
+    delivery.accept(Path(result["run_dir"]), result["revision"], ["core.py"])
+    assert "# repaired" in (repo / "core.py").read_text()
+
+
+@pytest.mark.parametrize("goal", [SINGLE, GOAL])
+def test_no_guided_repair_when_recovery_is_disabled(
+    repo: Path, goal: str, offline_cli: None
+) -> None:
+    for phrase in [
+        "Do not use automatic recovery.",
+        "Never enable recovery.",
+        "Do not attempt automatic repairs.",
+        "Don't automatically recover.",
+    ]:
+        proposal = propose(repo, f"{goal} {phrase}")
+        spec = proposal["spec"]
+        assert not any(n.get("recovery") for n in spec["nodes"])
+        assert not any(e.get("when") == "fail" for e in spec["edges"])
+
+
+def test_recovery_model_must_be_priceable_before_first_call(repo: Path, offline_cli: None) -> None:
+    from agent_arena.pricing import PriceTable
+
+    spec = propose(
+        repo,
+        SINGLE + " Use Astra 6.3 for recovery. Limit to $1.",
+        models=["codex:builder", "claude:sonnet", ASTRA],
+    )["spec"]
+    price = {"input_per_mtok": 1, "output_per_mtok": 2}
+    checked = workflow.validate(spec)
+    assert checked.nodes["build"].model == ("codex", "builder")
+    assert ASTRA in workflow.budget_issue(checked, PriceTable({"builder": price}))
+    assert not list(repo.parent.glob("*/events.jsonl"))

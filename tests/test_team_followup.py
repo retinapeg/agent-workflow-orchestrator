@@ -389,3 +389,159 @@ def test_team_draft_edits_keep_explicit_limits_disablement_and_custom_roles(
     assert adjust(SELECT)["spec"]["limits"]["calls"] == 4
     assert adjust("Use Fable 5.2 for recovery.")["intent"] == "clarify"
     assert adjust(MORE)["intent"] == "clarify"
+
+
+@pytest.mark.parametrize("initial_plan", [True, False])
+def test_single_builder_can_propose_a_swarm_without_editing_live_work(
+    tmp_path: Path, start: dict[str, Any], initial_plan: bool
+) -> None:
+    root = tmp_path / "runs"
+    draft = {
+        "repo": start["repo"],
+        "protect": ["locked/**"],
+        "checks": ["tests=pytest -q", "web=make test"],
+    }
+    task = "Fix the parser." + (" Plan first." if initial_plan else "")
+    common = {"models": MODELS, "conversational": True}
+    original = intent.resolve(root, {**common, "text": task, "draft": draft})["spec"]
+    start.update(task=task, spec=original)
+    path = root / "original" / EVENTS_FILE
+    with EventLog(path) as log:
+        log.emit("run", "run_started", **start)
+        before = path.read_bytes()
+        live = {**common, "room": {"kind": "run", "name": "original"}, "live_steering": True}
+        reply = intent.resolve(root, {**live, "text": "Use Astra 6.3 for recovery."})
+        assert reply["intent"] == "engineering", reply.get("question")
+        revised = validate(reply["spec"])
+        assert revised.nodes["recover"].model == ("codex", "gpt-6.3-astra")
+        if initial_plan:
+            assert revised.nodes["plan"].model == validate(original).nodes["plan"].model
+        else:
+            absent = intent.resolve(root, {**live, "text": "Use Astra for planning."})
+            assert absent["intent"] == "clarify"
+        assert not revised.merge and revised.limits == validate(original).limits
+        assert "still running" in reply["rechecked"]
+        for message in (MORE, "Spin up a swarm of agents.", "Use the optimal number of agents"):
+            proposal = intent.resolve(root, {**live, "text": message})
+            assert proposal["intent"] == "engineering", proposal.get("question")
+            flow = validate(proposal["spec"])
+            assert flow.merge and flow.nodes["build"].takes == 2
+            assert flow.nodes["build"].require_files and flow.nodes["review"].independent
+            assert flow.task == task and flow.checks == validate(original).checks
+            assert flow.protect == validate(original).protect
+            assert flow.limits.calls == 7 and flow.limits.parallel == 2
+            assert flow.nodes["recover"].model == flow.nodes["plan"].model
+            assert "to 7 calls" in proposal["rechecked"]
+        assert path.read_bytes() == before
+        log.emit("run", "run_finished", ok=False, state="failed", reason="failed review")
+    via_draft = {**draft, "text": task, "flow": {"mode": "engineering", "spec": original}}
+    reply = intent.resolve(root, {**common, "draft": via_draft, "text": "Use three agents."})
+    assert validate(reply["spec"]).nodes["build"].takes == 3
+    assert validate(original).nodes["build"].takes == 1
+    via_draft["flow"]["spec"] = reply["spec"]
+    more = intent.resolve(root, {**common, "draft": via_draft, "text": MORE})
+    assert validate(more["spec"]).nodes["build"].takes == 4
+    assert more["spec"]["limits"]["calls"] == 9
+    assert not list(path.parent.glob("inbox*"))
+
+
+@pytest.mark.parametrize(
+    "constraint",
+    [
+        "Use one builder.",
+        "Limit to five calls.",
+        "At most 5 CLI starts.",
+        "Do not split.",
+        "Do not use subagents.",
+        "No extra agents.",
+    ],
+)
+def test_single_builder_delegation_respects_explicit_constraints(
+    tmp_path: Path, start: dict[str, Any], constraint: str
+) -> None:
+    task = "Fix the parser. " + constraint
+    draft = {"repo": start["repo"], "checks": ["tests=pytest -q"]}
+    base = {"models": MODELS, "conversational": True, "draft": draft}
+    first = intent.resolve(tmp_path, {**base, "text": task})
+    assert first["intent"] == "engineering"
+    draft.update(text=task, flow={"mode": "engineering", "spec": first["spec"]})
+    reply = intent.resolve(tmp_path, {**base, "text": MORE})
+    assert reply["intent"] == "clarify" and not reply.get("spec")
+
+
+def test_explicit_form_limits_equal_to_defaults_remain_fixed(
+    tmp_path: Path, start: dict[str, Any]
+) -> None:
+    task = "Fix the parser."
+    settings = {
+        "repo": start["repo"],
+        "checks": ["tests=pytest -q"],
+        "limits": {"calls": 5, "parallel": 1, "minutes": 9, "usd": "2"},
+    }
+    body = {"conversational": True, "draft": settings, "models": MODELS}
+    spec = intent.resolve(tmp_path, {**body, "text": task})["spec"]
+    assert not spec.get("suggested_limits")
+    settings.update(text=task, flow={"mode": "engineering", "spec": spec})
+    result = intent.resolve(tmp_path, {**body, "text": "Use 3 builders."})
+    assert result["intent"] == "clarify" and not result.get("spec")
+    assert spec["limits"]["calls"] == 5 and spec["limits"]["parallel"] == 1
+
+
+@pytest.mark.parametrize(
+    "original", ["Fix the parser. Plan first.", "Run a swarm to fix the parser."]
+)
+def test_planner_edits_change_only_the_requested_role(
+    tmp_path: Path, start: dict[str, Any], original: str
+) -> None:
+    settings = {"repo": start["repo"], "checks": ["tests=pytest -q"]}
+    body = {"conversational": True, "models": MODELS, "draft": settings}
+    spec = intent.resolve(tmp_path, {**body, "text": original})["spec"]
+
+    def update(message: str) -> tuple[str, str]:
+        nonlocal spec
+        draft = {**settings, "text": original, "flow": {"mode": "engineering", "spec": spec}}
+        result = intent.resolve(tmp_path, {**body, "draft": draft, "text": message})
+        assert result["intent"] == "engineering", result
+        spec = result["spec"]
+        models = {n["id"]: n["model"] for n in spec["nodes"] if n["kind"] == "plan"}
+        return models["plan"], models["recover"]
+
+    assert update("Use Astra for planning.") == (team.ASTRA, team.FABLE)
+    assert update("Use Astra for the recovery.") == (team.ASTRA, team.ASTRA)
+    assert update("Use smarter models for recovery.") == (team.ASTRA, team.FABLE)
+    assert update("Use Fable for planning.") == (team.FABLE, team.FABLE)
+    assert update("Use Astra for the recovery.") == (team.FABLE, team.ASTRA)
+
+
+def test_new_team_with_explicit_four_call_cap_cannot_inherit_a_legacy_default(
+    tmp_path: Path, start: dict[str, Any]
+) -> None:
+    task = "Run a swarm to fix the parser."
+    settings = {
+        "repo": start["repo"],
+        "checks": ["tests=pytest -q"],
+        "limits": {"calls": 4, "parallel": 1},
+    }
+    root = tmp_path / "runs"
+    proposal = intent.resolve(
+        root, {"conversational": True, "models": MODELS, "draft": settings, "text": task}
+    )
+    spec = proposal["spec"]
+    assert spec["suggested_limits"] is False
+    with EventLog(root / "capped" / EVENTS_FILE) as log:
+        log.emit("run", "run_started", **{**start, "task": task, "spec": spec})
+        log.emit("run", "run_finished", ok=False, state="failed", reason="failed tests")
+    for message in ["Use Astra 6.3 for planning.", "Use Fable too.", "Preview recovery"]:
+        reply = intent.resolve(
+            root,
+            {
+                "conversational": True,
+                "models": MODELS,
+                "room": {"kind": "run", "name": "capped"},
+                "text": message,
+                **({"from_failure": "team"} if message == "Preview recovery" else {}),
+            },
+        )
+        updated = validate(reply["spec"])
+        assert updated.limits.calls == 4 and updated.limits.parallel == 1
+        assert "recover" not in updated.nodes

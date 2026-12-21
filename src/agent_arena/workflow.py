@@ -141,7 +141,7 @@ class Node:
     split: bool = False  # build: each take does one part of the plan
     require_files: bool = False  # reject a team plan without a write list for every part
     adaptive: bool = False  # takes is a maximum, not a requirement to create filler
-    recovery: bool = False  # read-only planning on the exact failed integrated candidate
+    recovery: bool = False  # read-only planning on the exact failed candidate
     workers: tuple[tuple[str, str], ...] = ()  # swarm
     layers: tuple[int, ...] = ()  # lead, sub-leads and workers at each depth
     code: bool = False  # swarm: its agents may run Python
@@ -486,26 +486,31 @@ def _order(start: str, edges: Sequence[Edge]) -> list[str]:
     return seen
 
 
-def _check_team_recovery(nodes: dict[str, Node], edges: list[Edge], start: str) -> None:
-    """This one post-merge plan can only send an in-scope fix back to the entire suite."""
+def _check_recovery(nodes: dict[str, Node], edges: list[Edge], start: str) -> None:
+    """One strong plan and one scoped repair, always back through every gate."""
     checks = [n.id for n in nodes.values() if n.kind == "check"]
+    split = "merge" in nodes and nodes["merge"].kind == "merge"
+    planned = split or ("plan" in nodes and nodes["plan"].kind == "plan")
     roles = {
-        "plan": "plan",
         "build": "build",
-        "merge": "merge",
         "review": "review",
         "deliver": "deliver",
         "recover": "plan",
         "repair": "build",
     }
+    if planned:
+        roles["plan"] = "plan"
+    if split:
+        roles["merge"] = "merge"
     if (
-        start != "plan"
+        start != ("plan" if planned else "build")
         or not checks
         or len(nodes) != len(roles) + len(checks)
         or any(key not in nodes or nodes[key].kind != kind for key, kind in roles.items())
-        or not nodes["build"].require_files
+        or (split and not nodes["build"].require_files)
+        or (not split and (nodes["build"].takes != 1 or nodes["build"].models))
         or not nodes["review"].independent
-        or nodes["plan"].recovery
+        or (planned and nodes["plan"].recovery)
         or not nodes["recover"].recovery
         or model_name(nodes["recover"].model) not in TEAM_PLANNERS
         or nodes["recover"].escalate
@@ -513,20 +518,29 @@ def _check_team_recovery(nodes: dict[str, Node], edges: list[Edge], start: str) 
         or nodes["repair"].model not in (nodes["build"].models or (nodes["build"].model,))
     ):
         raise ArenaError(
-            "Recovery requires a file-scoped team, a listed Fable 5.2 or Astra 6.3 "
-            "planner, an original builder and independent review."
+            "Recovery requires one builder or a file-scoped team, a listed Fable 5.2 or "
+            "Astra 6.3 planner, an original builder for repair and independent review."
         )
-    forward = ["plan", "build", "merge", *checks, "review", "deliver"]
+    writers = {model[0] for model in (nodes["build"].models or (nodes["build"].model,)) if model}
+    writers.update(rule.model[0] for rule in nodes["build"].escalate if rule.model)
+    reviewer = nodes["review"]
+    if any(
+        model and model[0] in writers | {"scripted"}
+        for model in (reviewer.model, *(rule.model for rule in reviewer.escalate))
+    ):
+        raise ArenaError("Recovery requires a reviewer independent of every builder.")
+    forward = (["plan"] if planned else []) + ["build"] + (["merge"] if split else [])
+    forward.extend([*checks, "review", "deliver"])
     expected: set[tuple[str, str, str, int | None]] = {
         (a, b, "pass", None) for a, b in zip(forward, forward[1:], strict=False)
     }
     expected.update({("recover", "repair", "pass", None), ("repair", checks[0], "pass", None)})
     expected.update((n, "recover", "fail", 1) for n in [*checks, "review"])
     if {(e.source, e.target, e.when, e.max) for e in edges} != expected:
-        raise ArenaError("Team recovery must return to all checks and independent review.")
+        raise ArenaError("Recovery must return to all checks and independent review.")
 
 
-def validate(spec: object) -> Flow:
+def validate(spec: object, *, checks_pending: bool = False) -> Flow:
     """Check a workflow and return it ready to run. Raises ArenaError saying what is wrong."""
     if not isinstance(spec, dict):
         raise ArenaError("a workflow is a JSON object with a task, nodes and edges")
@@ -547,6 +561,7 @@ def validate(spec: object) -> Flow:
             "context",
             "layout",
             "role_decisions",
+            "suggested_limits",
         },
         "the workflow",
     )
@@ -643,11 +658,15 @@ def validate(spec: object) -> Flow:
         for edge in edges
     }
     if any(n.recovery for n in nodes.values()):
-        _check_team_recovery(nodes, edges, start)
+        _check_recovery(nodes, edges, start)
+        if not checks_pending and any(
+            not is_test(n.id, n.command) for n in nodes.values() if n.kind == "check"
+        ):
+            raise ArenaError("Guided recovery requires real test commands.")
         if spec.get("sandbox_checks") is False or (
             sum(n.kind == "check" for n in nodes.values()) > 1 and not spec.get("check_all")
         ):
-            raise ArenaError("Team recovery requires the complete sandboxed check series.")
+            raise ArenaError("Recovery requires the complete sandboxed check series.")
         # Only the edges into recovery count as a cycle. The validated return
         # through repair to the first check must not consume a second cycle.
         bounds = {edge.key: edge.max for edge in edges}
@@ -749,6 +768,10 @@ def validate(spec: object) -> Flow:
             )
 
     out: dict[str, Any] = {"name": _words(spec.get("name") or "", "name").strip(), "task": task}
+    if "suggested_limits" in spec:
+        if not isinstance(spec["suggested_limits"], bool):
+            raise ArenaError("suggested_limits must be true or false")
+        out["suggested_limits"] = spec["suggested_limits"]
     if spec.get("about"):  # a line saying what the workflow is for, shown where it is chosen
         out["about"] = _words(spec["about"], "about").strip()
     if repo is not None:

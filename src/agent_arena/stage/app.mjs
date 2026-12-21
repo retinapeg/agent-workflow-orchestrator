@@ -4,7 +4,7 @@
 // that is drawn calls a route that exists.
 
 import { contextUsage, createRun, draftRun, feedAll, flatNodes, graphOf, transcript } from "./graph.mjs";
-import { canApprove, fileTeam, limitSummary, projectName, promptHTML, proposalHTML, sidebarHTML, stageLabel, stageMark, startedRun, stateLabel, welcomeHTML } from "./conversation.mjs";
+import { canAdjustTeam, canApprove, limitSummary, projectName, promptHTML, proposalHTML, sidebarHTML, stageLabel, stageMark, startedRun, stateLabel, welcomeHTML } from "./conversation.mjs";
 import { askHTML, canAccept, canContinue, currentChange, recheckWarning, resultHTML, timelineHTML, usageLabel } from "./timeline.mjs";
 import { diffHTML, queueSheetHTML, summarizeQueue, terminalDiffHTML, usageSheetHTML } from "./panels.mjs";
 import { mountEvals } from "./evals.mjs";
@@ -1919,10 +1919,10 @@ function paintPrompt(graph, mode) {
     target = ICON.everyone;
     caption = canSteer ? "Steer this run" : "Working";
     help = canSteer ? "Notes are read before the next agent step. A call in progress won’t see them." : "You can stop this run above.";
-    if (canSteer && fileTeam(S.run.meta?.spec)) help = "Notes reach the next agent step. Model and team changes need a new approval.";
+    if (canSteer && canAdjustTeam(S.run.meta?.spec)) help = "Notes reach the next agent step. Model and team changes need a new approval.";
   } else {
     const linked = canContinue(S.run);
-    const team = fileTeam(S.run.meta?.spec);
+    const team = canAdjustTeam(S.run.meta?.spec);
     input.placeholder = linked ? "Ask a follow-up…" : team ? "Ask about this run or adjust the team…" :
       "Ask what changed or why a check failed…";
     caption = linked ? "Continue conversation" : team ? "Engineering team" : "From the run log";
@@ -2842,7 +2842,7 @@ async function submit(override = "", rediscover = false, fromFailure = "") {
   const liveRun = mode === "live" ? S.run : null;
   const target = liveRun && sayTarget(S.graph);
   if (liveRun && (!target || S.stopAsked)) return;
-  if (liveRun && (S.advanced || !fileTeam(liveRun.meta?.spec))) {
+  if (liveRun && (S.advanced || !canAdjustTeam(liveRun.meta?.spec))) {
     input.value = "";
     S.follow = true;
     await sendSteering(liveRun, target.to, text);

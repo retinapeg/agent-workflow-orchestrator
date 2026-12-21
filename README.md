@@ -73,15 +73,21 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   team size. Each builder gets its own checkout and file list. Peers can exchange
   short notes when shared context is enabled. Dependencies start from recorded commits.
   Stage merges locally, runs every check and requires independent review.
-- **Automatic recovery.** The default two-builder plan with recovery allows seven
-  starts and zero provider retries. A clean first pass uses at most four. A check
-  failure or review rejection can trigger one read-only plan and one in-scope repair,
-  followed by the full checks and review. A dollar cap serializes calls. Explicit caps,
-  unavailable models or “No repairs” can leave recovery out. Check the proposed roles.
+- **Automatic recovery.** Look for **Recovery plan** before approving. For one
+  builder, the default guided plan allows five starts, or six with an initial
+  planner. A two-builder team allows seven. A clean first pass uses two, three or
+  four respectively. If a check fails or review finds a defect, Fable 5.2 or
+  Astra 6.3 can inspect the exact candidate and direct one in-scope repair.
+  All checks and independent review must then pass on the new commit. A single
+  builder can only repair files it already changed. Provider retries default
+  to zero on guided plans. A dollar cap serializes calls. Explicit limits,
+  unavailable models or “No repairs” can leave guided recovery out.
   Missing permissions, environmental failures and unrelated baseline failures stop work.
   Only you can accept a passing candidate.
-- **Change the team.** “Use Astra 6.3 for planning” or “Use more agents” can open a
-  fresh proposal. On an eligible failed team, **Preview recovery** starts from the
+- **Change the team.** “Use Astra 6.3 for recovery” or “Use more agents” can open
+  a fresh proposal. A guided single build can become a team with “Spin up a swarm”.
+  Manually entered limits carry forward. Suggested limits may change with the team
+  size. On an eligible failed team, **Preview recovery** starts from the
   original commit if you approve. Review the new limits. A separate plan leaves the
   previous run intact, including any work still running. **Recheck** tests the saved
   candidate and retains the old allowance. Questions use recorded evidence.

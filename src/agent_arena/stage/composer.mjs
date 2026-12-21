@@ -337,6 +337,8 @@ export function commitPendingLimits(flow, pending, hasBuild = false, selected = 
   }
   pushHistory(flow, selected);
   flow.spec.limits = next;
+  if ("suggested_limits" in flow.spec || flow.spec.nodes?.some(n=>n.require_files || n.recovery))
+    flow.spec.suggested_limits = false;
   flow.spec.context = pending.context || "selective";
   if (hasBuild && pending.protect !== null && pending.protect !== undefined) {
     const patterns = String(pending.protect || "").split("\n").map((line) => line.trim()).filter(Boolean);

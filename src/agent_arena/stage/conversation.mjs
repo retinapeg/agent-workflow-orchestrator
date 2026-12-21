@@ -128,6 +128,9 @@ export function fileTeam(spec) {
 export function recoveryPlanner(spec) {
   return spec?.nodes?.find((n) => n.kind === "plan" && n.recovery);
 }
+export function canAdjustTeam(spec) {
+  return fileTeam(spec) || Boolean(recoveryPlanner(spec));
+}
 export function recoveryName(model) {
   // A bare alias carries no evidence of the version the provider will run.
   const fable = /^claude:(?:claude-)?fable-(\d+)[.-](\d+)\b/i.exec(model);
@@ -244,7 +247,7 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
   return `<article class="chat-plan">
     ${stageLabel(title)}
     ${note ? `<p>${esc(note)}</p>` : ""}
-    ${recovery ? '<p>If checks fail, the recovery planner can guide a repair. The revised change must pass checks and review.</p>' : ""}
+    ${recovery ? '<p>If checks fail or review finds a defect, the planner can guide one repair. The revised change must pass checks and review.</p>' : ""}
     ${lacksReview ? '<p class="chat-warning">You can inspect the changes. Acceptance requires a review from a different provider.</p>' : ""}
     ${python ? '<p class="chat-warning">Workers may run Python.</p>' : ""}
     ${spec?.sandbox_checks === false && commands.length ? '<p class="chat-warning">These commands will run outside the sandbox.</p>' : ""}

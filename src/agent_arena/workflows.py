@@ -46,6 +46,7 @@ def check(
     *,
     source_name: str = "",
     builtin: bool = False,
+    checks_pending: bool = False,
 ) -> dict[str, Any]:
     """The workflow as it would run, checked: its plain form and where each step stands.
 
@@ -57,7 +58,7 @@ def check(
         filled["repo"] = repo
     elif needs_repo(spec) and not spec.get("repo"):
         filled["repo"] = "."
-    flow = validate(filled)
+    flow = validate(filled, checks_pending=checks_pending)
     plain = dict(flow.spec)
     plain["task"] = task or str(spec.get("task") or "")
     if not repo and not spec.get("repo"):

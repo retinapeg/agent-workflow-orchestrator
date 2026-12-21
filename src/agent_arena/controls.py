@@ -61,7 +61,7 @@ _ROLES = {
     "plan": r"(?:plan(?:ner|ning|s)?)",
 }
 _UNITS = {
-    "calls": r"(?:(?:total|live|paid|external|agent|model|provider|api)\s+)*calls?",
+    "calls": r"(?:(?:total|live|paid|external|agent|model|provider|api)\s+)*(?:calls?|cli starts?)",
     "minutes": r"(?:minutes?|mins?)",
     "hours": r"(?:hours?|hrs?)",
     "retries": r"(?:(?:agent|provider|model)\s+)?retr(?:y|ies)",
@@ -254,8 +254,9 @@ def parse(text: str, models: list[str]) -> Controls:
             rf"\b{unit}(?:\s+(?:cap|limit|budget))?\s*(?:to|of|at|=|:|is)\s*({_NUMBER})\b", low
         )
         if key == "repairs" and re.search(
-            r"\b(?:(?:do not|don't|never) (?:automatically )?(?:repair|recover)"
-            r"|(?:disable|without) (?:automatic )?(?:repairs?|recovery))\b",
+            r"\b(?:(?:do not|don't|must not|never) (?:automatically )?"
+            r"(?:(?:use|attempt|enable|allow|run|try) )?|disable |without |avoid )"
+            r"(?:any )?(?:automatic |guided )?(?:repairs?|recover|recovery)\b",
             low,
         ):
             amounts.append("0")

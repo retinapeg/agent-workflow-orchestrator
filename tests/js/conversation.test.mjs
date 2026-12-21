@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  canApprove, limitSummary, proposalHTML, sidebarHTML, startedRun, stateLabel, welcomeHTML,
+  canAdjustTeam, canApprove, limitSummary, proposalHTML, sidebarHTML, startedRun, stateLabel, welcomeHTML,
 } from "../../src/agent_arena/stage/conversation.mjs";
 import { createRun, feedAll, graphOf } from "../../src/agent_arena/stage/graph.mjs";
 import { flowProposal } from "../../src/agent_arena/stage/composer.mjs";
@@ -128,6 +128,22 @@ test("team approval names the optional recovery planner, handoffs and overall li
   assert.match(html(), /Claude Fable 5\.2 requested/);
   spec.nodes.find(n=>n.recovery).model = "claude:fable";
   assert.doesNotMatch(html(), /Fable 5\.2/);
+});
+
+test("one builder can change teams and recover after review without claiming a merge", () => {
+  const spec = structuredClone(teamSpec);
+  spec.nodes = spec.nodes.filter(n => !["merge","plan"].includes(n.id));
+  spec.nodes[0] = {id:"build",kind:"build",model:"codex:x"};
+  spec.edges = spec.edges.filter(e=>e.from!=="plan" && e.from!=="merge");
+  spec.edges[0].to = "tests";
+  spec.limits = {calls:5,parallel:1,cycles:1,retries:0};
+  assert.equal(canAdjustTeam(spec),true);
+  const html = plan({mode:"flow",spec});
+  assert.match(html,/review finds a defect/);
+  assert.match(html,/Recovery plan.*GPT-6\.3 Astra requested/);
+  assert.doesNotMatch(html,/Merge|handoff|2 builders/);
+  spec.nodes = spec.nodes.filter(n=>!n.recovery);
+  assert.equal(canAdjustTeam(spec),false);
 });
 
 test("failed file-scoped teams distinguish approving recovery from rechecking saved work", () => {
