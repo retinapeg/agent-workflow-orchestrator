@@ -138,6 +138,10 @@ export function fileTeam(spec) {
 export function recoveryPlanner(spec) {
   return spec?.nodes?.find((n) => n.kind === "plan" && n.recovery);
 }
+export function repairLimit(spec) {
+  const most = (spec.edges || []).filter((e) => e.to === "recover").map((e) => e.max || 1);
+  return Math.min(Math.max(1, ...most), spec.limits?.cycles || 1);
+}
 export function canAdjustTeam(spec) {
   return fileTeam(spec) || Boolean(recoveryPlanner(spec));
 }
@@ -213,6 +217,7 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
   const diagnostic = checksOnly(spec);
   const team = builder?.split && builder.takes > 1;
   const recovery = recoveryPlanner(spec);
+  const repairs = recovery ? repairLimit(spec) : 0;
   const needsRepo = builds || diagnostic;
   const title = ask ? request.continue ? "Continue this conversation" : "Read-only question"
     : diagnostic ? "Project checks" : team ? "Engineering team" : builds ? "Proposed changes" : "Proposed workflow";
@@ -237,7 +242,8 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
     [...assigned(node), ...(node.workers || [])].some((m) => /^codex(:|$)/.test(m)));
   const caps = limits ? limitSummary(limits, builder) : proposal?.calls ? plural(proposal.calls, "call") + (request?.rounds ? ` · up to ${plural(request.rounds, "round")}` : "") : "";
   const loops = spec?.edges?.some((e) => e.when === "fail" || e.when === "refused");
-  const extra = limits && !diagnostic ? [recovery ? "Up to one recovery within these limits" :
+  const extra = limits && !diagnostic ? [recovery ? repairs > 1 ? `Up to ${repairs} repairs within these limits` :
+    "Up to one recovery within these limits" :
     loops ? limits.cycles != null && `${plural(limits.cycles, "repair")} in total` : "No repair loop",
     limits.retries != null && plural(limits.retries, "provider retry", "provider retries"),
     spec.overnight ? "Overnight supervision" : ""].filter(Boolean).join(" · ") : "";
@@ -261,7 +267,7 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
   return `<article class="chat-plan">
     ${stageLabel(title)}
     ${note ? `<p>${esc(note)}</p>` : ""}
-    ${recovery ? '<p>If checks fail or review finds a defect, the planner can guide one repair. The revised change must pass checks and review.</p>' : ""}
+    ${recovery ? `<p>If checks fail or review finds a defect, the planner can guide ${repairs > 1 ? `up to ${repairs} repairs` : "one repair"}. The revised change must pass checks and review.</p>` : ""}
     ${lacksReview ? '<p class="chat-warning">You can inspect the changes. Acceptance requires a review from a different provider.</p>' : ""}
     ${python ? '<p class="chat-warning">Workers may run Python.</p>' : ""}
     ${spec?.sandbox_checks === false && commands.length ? '<p class="chat-warning">These commands will run outside the sandbox.</p>' : ""}
@@ -272,6 +278,7 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
     ${commandEditor ? `<div class="chat-section"><strong>Checks</strong>${source && source !== "none" ? `<small>${esc(source)}</small>` : ""}
       <button class="chat-link" data-do="edit-checks">${needCommand || !checks ? "Add command" : "Edit"}</button></div>${checks}` : ""}
     ${spec?.check_all ? '<p class="chat-meta">All suites run on the same commit before a repair decision.</p>' : ""}
+    ${proposal?.failing_tests ? `<p class="chat-meta">${esc(proposal.failing_tests)}</p>` : ""}
     ${protect.length ? `<p class="chat-meta">Protected · ${esc(Array.isArray(protect) ? protect.join(", ") : protect)}</p>` : ""}
     ${caps ? `<div class="chat-section"><strong>Limits</strong>${limitsButton}</div><p>${esc(caps)}</p>` : ""}
     ${extra ? `<p class="chat-meta">${esc(extra)}</p>` : ""}

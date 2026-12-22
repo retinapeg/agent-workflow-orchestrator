@@ -333,6 +333,110 @@ def goal(text: str) -> str:
     return inspection
 
 
+# ----------------------------------------------------------------- failures at the start
+
+# Tests can fail before any work begins. Whether they belong to a request depends on what it
+# talks about: the project as a whole, what is wrong or unfinished in it, or one other thing.
+_GOOD = (
+    r"(?:work(?:s|ing)?|run(?:s|ning)?|start(?:s|ing)?|pass(?:es|ed|ing)?|green|done|"
+    r"finish(?:ed)?|completed?|tested|use?able|functional|ready|demo)"
+)
+_BAD = (
+    r"(?:broken|fail(?:s|ed|ing|ures?)?|red|missing|unfinished|incomplete|unimplemented|"
+    r"remaining|outstanding|left|bugs|errors|issues|problems|crash(?:es|ing)?|"
+    r"not (?:working|done|finished|passing|implemented)|"
+    r"(?:do|does)(?:n't| not) (?:work|run|start|pass))"
+)
+_WHOLE = rf"(?:everything|anything|nothing|the rest|the whole thing|all of (?:it|this)|{_APP})"
+_PRONOUN = r"(?:it|this|that|them|these|those)"
+_LINK = (
+    r"(?: (?:all|actually|really|properly|just|fully|finally|completely|still|even|should|must|"
+    r"will|can|to|be|is|are|gets?|into|in|a|an|the|point|state|where|i|we|you|that))*"
+)
+_SUITE = r"(?:tests?|checks?|suites?|ci)"
+_SUITE_PASSES = re.compile(
+    rf"\b{_SUITE}(?: [\w-]+){{0,4}}? (?:pass(?:es|ing)?|green|succeed|work(?:ing)?)\b"
+)
+_SUITE_FAILS = re.compile(
+    rf"\b(?:{_BAD}(?: [\w-]+){{0,3}}? {_SUITE}|{_SUITE}(?: [\w-]+){{0,3}}? {_BAD})\b"
+)
+_MEND = (
+    r"(?:fix|repair|resolve|finish|complete|sort(?: out)?|solve|implement|clean(?: up)?|build|"
+    r"work through|go through|deal with|address|correct|debug|patch|tackle|do)"
+)
+_AFTER_PRONOUN = (
+    r"(?=$|[.!?,;:]| (?:up|out|off|all|together|now|today|tonight|overnight|properly|please|by|"
+    r"for|so|until|with|using|in|on|at|completely)\b)"
+)
+_MEND_ALL = re.compile(
+    rf"\b{_MEND}(?: (?:all|out|up|through|the|these|those|any|every|my|our|of))*"
+    rf" (?:{_WHOLE}\b|what(?:ever)? (?:is |are )?{_BAD}\b"
+    rf"|{_BAD}(?: [\w-]+){{0,2}}? (?:\w+s|work|code|functionality)\b|(?:bugs|errors|issues|"
+    r"problems|failures)\b)"
+)
+_MEND_IT = re.compile(rf"\b{_MEND} {_PRONOUN}{_AFTER_PRONOUN}")
+_OTHER_WORK = re.compile(
+    r"^(?:add|change|convert|create|delete|document|edit|extend|improve|integrate|make|migrate|"
+    r"modify|move|optimi[sz]e|port|redesign|refactor|remove|rename|replace|restyle|rewrite|style|"
+    r"support|translate|update|upgrade|wire|write)\b|^(?:build|implement) (?:an?|another|new) "
+)
+_FILE = re.compile(
+    r"\b[\w/-]+\.(?:py|mjs|cjs|jsx?|tsx?|rs|go|rb|java|kt|swift|c|cc|cpp|h|css|html|sql|sh)\b"
+)
+_LEAVE_FAILURES = re.compile(
+    r"\b(?:only (?:fix|address) (?:new |the )?regressions"
+    r"|(?:ignore|except(?: for)?|excluding|(?<!n't )(?<!not )(?<!never )leave)(?: [\w-]+){0,4} "
+    r"(?:baseline|pre[- ]?existing|existing|old|failing|broken|failures?|regressions?)"
+    r"|(?:do not|don't|never|without|avoid) (?:(?:fix|repair|resolve|address|touch)(?:ing)?|"
+    r"worry(?:ing)? about|bother(?:ing)? with)(?: [\w-]+){0,4} "
+    r"(?:baseline|pre[- ]?existing|old|failing|broken|failures?|regressions?|tests?))\b"
+)
+
+
+def failure_scope(text: str) -> str:
+    """Which failures at the start belong to a request for work: all, related or none.
+
+    ``all`` needs a working, tested or finished project. ``related`` repairs or finishes one
+    thing, so a failure counts once the work starts to clear them. ``none`` is other work, or
+    a request that leaves old failures alone. A pronoun refers to the clause before it.
+    """
+    if _LEAVE_FAILURES.search(_words(text)):
+        return "none"
+    found: list[str] = []
+    last = "all"
+    for clause in _requests(text):
+        request = re.sub(r"\b(it|that|what|whatever|everything|nothing)'?s\b", r"\1 is", clause)
+        other = _OTHER_WORK.match(request)
+        if other and re.match(rf"^\w+ {_PRONOUN}{_LINK}(?: |$)", request):
+            other = None  # "make it work" and "change this until it runs" name no new thing
+        pronoun = re.search(rf"\b{_PRONOUN}{_LINK} (?:{_GOOD}|{_BAD})\b", request)
+        if (
+            _SUITE_PASSES.search(request)
+            or (not other and _SUITE_FAILS.search(request))
+            or re.search(rf"\b(?:everything|the rest){_LINK} (?:{_GOOD}|{_BAD})\b", request)
+        ):
+            scope = "all"
+        elif not other and (pronoun or _MEND_IT.search(request)):
+            scope = last
+        elif OUTCOME.match(request) or (
+            (not other or request.startswith("make "))
+            and (
+                _MEND_ALL.search(request)
+                or re.search(rf"\b{_WHOLE}{_LINK} (?:{_GOOD}|{_BAD})\b", request)
+            )
+        ):
+            scope = "related" if _FILE.search(request) else "all"  # one file is not the project
+        elif other:
+            scope = "none"
+        elif re.search(rf"\b(?:{_MEND}|{_BAD})\b", request):
+            scope = "related"
+        else:
+            continue
+        found.append(scope)
+        last = scope
+    return next((scope for scope in ("all", "related", "none") if scope in found), "related")
+
+
 def work_request(text: str) -> bool:
     """A project outcome or an explicit delegation. Check write intent separately."""
     return bool(OUTCOME.match(goal(text))) or team_size(text) is not None

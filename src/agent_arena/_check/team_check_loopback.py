@@ -2,12 +2,14 @@
 
 Only synchronous TCP on a fresh loopback port is delegated. Listen, accept and
 data transfer use real kernel sockets. Other operations retain the OS policy.
+It also lists the tests that ran and passed, which pytest's own summary leaves out.
 This module has no dependencies on the orchestrator or the project under test.
 """
 
 from __future__ import annotations
 
 import errno
+import json
 import os
 import socket
 import struct
@@ -16,8 +18,40 @@ import threading
 import weakref
 from typing import Any
 
+_passes = ""
+_outcomes: dict[str, bool] = {}
+
+
+def pytest_runtest_logreport(report: Any) -> None:
+    """A test passed if its own call did and no phase failed. An expected failure proves nothing."""
+    if report.failed or report.skipped or hasattr(report, "wasxfail"):
+        _outcomes[report.nodeid] = False
+    elif report.when == "call":
+        _outcomes.setdefault(report.nodeid, True)
+
+
+def pytest_sessionfinish(session: Any) -> None:
+    """Name each pass as the summary names a failure: from the folder where the command ran."""
+    config = session.config
+    if not _passes or hasattr(config, "workerinput"):  # parallel workers report to one session
+        return
+    try:
+        start, root = str(config.invocation_params.dir), str(config.rootpath)
+        names = []
+        for name in (test for test, passed in _outcomes.items() if passed):
+            path, separator, test = name.partition("::")
+            if start != root:
+                path = os.path.relpath(os.path.join(root, path), start)
+            names.append(path + separator + test)
+        with open(_passes, "w", encoding="utf-8") as file:
+            json.dump(names, file)
+    except (AttributeError, OSError, ValueError):
+        return  # an unusual pytest: the reader falls back to the totals
+
 
 def _install() -> None:
+    global _passes
+    _passes = os.environ.pop("TEAM_CHECK_PASSES", "")
     channel = socket.socket(fileno=int(os.environ.pop("TEAM_CHECK_FD")))
     channel.set_inheritable(False)
     channel.settimeout(3)

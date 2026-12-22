@@ -821,6 +821,8 @@ def propose(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     repo_str = str(plan.get("repo") or plan["request"].get("repo") or "")
     head = intent.repo_head_of(repo_str) if repo_str else ""
     stamp = intent.proposal_stamp(plan["request"], head)
+    if plan["kind"] == "build" and text and plan["checks"]["lines"]:
+        stamp["failing_tests"] = intent.failing_tests_note(text)
     return {**plan, "models": models, "ready": not plan["problems"], **stamp}
 
 

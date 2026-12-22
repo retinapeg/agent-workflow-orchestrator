@@ -11,7 +11,13 @@ from .build import changed_paths, destination, git, is_test, offline_git
 from .errors import ArenaError
 from .events import RUN, read_events
 from .runs import EVENTS_FILE, read_inbox
-from .workflow import MAX_TAKES, TEAM_PLANNERS, validate
+from .workflow import (
+    MAX_TAKES,
+    TEAM_PLANNERS,
+    affordable_repairs,
+    recovery_calls,
+    validate,
+)
 
 FABLE, ASTRA = TEAM_PLANNERS
 
@@ -337,17 +343,25 @@ def adjust(spec: dict[str, Any], text: str, models: list[str]) -> str:
                 raise controls.Clarify(f"Choose between 2 and {MAX_TAKES} builders for a team.")
         limits = spec["limits"]
         old = limits["calls"]
-        original = 5 + int("plan" in nodes) if single else build["takes"] + 5
+        routes = [e for e in spec["edges"] if e["to"] == "recover" and e["from"] != "review"]
+        repairs = max((e["max"] for e in routes), default=1)
+        original = recovery_calls(build.get("takes", 1), repairs, planned="plan" in nodes)
         if spec.get("suggested_limits") and old == original:
-            limits["calls"] = takes + 5
+            limits["calls"] = recovery_calls(takes, repairs, planned=True)
             if single:
                 limits["parallel"] = min(takes, 4)
             if limits["calls"] != old:
                 change = (
                     f" This proposal changes the maximum from {old} to {limits['calls']} calls."
                 )
-        if nodes.get("recover") and limits["calls"] < takes + 4:
-            raise controls.Clarify("This team cannot fit a repair within the current call limit.")
+        if routes:
+            repairs = affordable_repairs(limits["calls"], takes, repairs, planned=True)
+            if repairs < 1:
+                raise controls.Clarify(
+                    "This team cannot fit a repair within the current call limit."
+                )
+            for route in routes:
+                route["max"] = repairs
         if single:
             _share(spec, takes)
         if adaptive:

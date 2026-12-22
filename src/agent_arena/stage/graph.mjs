@@ -150,6 +150,7 @@ export function feed(run, event) {
         newFailures: event.new,
         changedFailures: event.changed,
         clearedFailures: event.cleared,
+        lostFailures: event.lost,
         localConnections: event.test_loopback,
         step: event.step || "",
         lane: event.lane || "",

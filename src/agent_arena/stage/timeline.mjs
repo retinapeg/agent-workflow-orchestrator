@@ -186,7 +186,8 @@ function checkEntry(check, diagnostic) {
     group("Newly failing", check.newFailures),
     group("Failed with different diagnostics", check.changedFailures),
     group("Failed on both revisions", check.existingFailures),
-    group("Failed only on the baseline", check.clearedFailures),
+    group("Failed at the start and pass now", check.clearedFailures),
+    group("Failed at the start and did not run again", check.lostFailures),
     Number.isInteger(check.localConnections) && `Sandboxed pytest · ${plural(check.localConnections, "local TCP connection")}`,
     check.feedback || check.detail,
   ].filter(Boolean).join("\n\n");

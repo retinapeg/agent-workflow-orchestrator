@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,6 +19,8 @@ class Observation:
     truncated: bool = False
     excluded: int | None = None
     failed: int = 0
+    # Tests that ran and passed, named as in pytest's summary. None when not recorded.
+    passes: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -176,21 +179,180 @@ def _missing_import(output: str) -> tuple[str, str] | None:
     return "\n".join(keys), ", ".join(modules)
 
 
+def _totals(tool: str, check: Observation) -> TestTotals | None:
+    if check.excluded is not None:
+        return TestTotals(check.passed, check.excluded, check.failed)
+    return None if check.truncated else native_totals(tool, check.output)
+
+
+def recorded_totals(record: Mapping[str, Any]) -> TestTotals | None:
+    passed, excluded = record.get("passed_tests"), record.get("excluded_tests")
+    failed = record.get("failed_tests", 0)
+    if type(passed) is not int or type(excluded) is not int or type(failed) is not int:
+        return None
+    return TestTotals(passed, excluded, failed)
+
+
+def named(tests: Collection[str], limit: int = 3) -> str:
+    """Name a few tests in a sentence. Outcome labels are for comparison only."""
+    names = sorted({test.partition(" ")[2] or test for test in tests})
+    more = f" and {len(names) - limit} more" if len(names) > limit else ""
+    return ", ".join(names[:limit]) + more
+
+
+def counted(tests: Collection[str] | int, one: str = "", several: str = "") -> str:
+    """'1 test still fails', '5 tests still fail'."""
+    count = tests if isinstance(tests, int) else len({t.partition(" ")[2] or t for t in tests})
+    return f"{count} test{'' if count == 1 else 's'}" + (
+        f" {one if count == 1 else several or one}" if one else ""
+    )
+
+
+@dataclass(frozen=True)
+class Shift:
+    """How the failing tests moved between two runs of the same command."""
+
+    same: frozenset[str]
+    changed: frozenset[str]
+    new: frozenset[str]
+    cleared: frozenset[str]
+    lost: frozenset[str]
+
+
+def _shift(
+    before: dict[str, str],
+    after: dict[str, str],
+    prior: TestTotals | None,
+    now: TestTotals | None,
+    passes: frozenset[str] | None,
+) -> Shift:
+    """A failure is cleared only if that same test ran again and passed.
+
+    Deleting, renaming, skipping or no longer collecting it loses the evidence instead.
+    Without a list of passes, the totals have to account for every failure that is gone.
+    """
+
+    def test(failure: str) -> str:
+        return failure.partition(" ")[2]
+
+    common = before.keys() & after.keys()
+    changed = {k for k in common if before[k] and after[k] and before[k] != after[k]}
+    failed_before, failing = {test(k) for k in before}, {test(k) for k in after}
+    # An error and an assertion in the same test are different outcomes, not two tests.
+    changed |= {k for k in after.keys() - common if test(k) in failed_before}
+    new = {k for k in after if test(k) not in failed_before}
+    gone = {k for k in before if test(k) not in failing}
+    if passes is not None:
+        lost = {k for k in gone if test(k) not in passes}
+    elif (
+        prior
+        and now
+        and now.passed + len({test(k) for k in new}) >= prior.passed + len({test(k) for k in gone})
+        and now.excluded <= prior.excluded
+    ):
+        lost = set()
+    else:
+        lost = gone
+    return Shift(
+        *(frozenset(group) for group in (common - changed, changed, new, gone - lost, lost))
+    )
+
+
+def _cleared_by_totals(prior: TestTotals | None, now: TestTotals | None) -> int:
+    """How many failures the counts show as passing. A smaller suite shows none."""
+    if not prior or not now or now.excluded > prior.excluded:
+        return 0
+    fixed = prior.failed - now.failed
+    return fixed if fixed > 0 and now.passed >= prior.passed + fixed else 0
+
+
+def since_repair(
+    tool: str, current: Observation, before: Mapping[str, Any], info: Mapping[str, Any]
+) -> dict[str, Any]:
+    """What one repair changed in one check, against the attempt before it.
+
+    ``info`` is the comparison with the original revision. It decides when the previous
+    attempt named no tests, for example because it could not be collected.
+    """
+    old, new = before.get("failures"), _failed_tests(tool, current)
+    if new is not None and old is not None:
+        move = _shift(old, new, recorded_totals(before), _totals(tool, current), current.passes)
+        cleared, broke, lost = len(move.cleared), sorted(move.new)[:20], sorted(move.lost)[:20]
+    elif new is not None and any(info.get(key) for key in ("existing", "changed", "cleared")):
+        cleared = len(info.get("cleared", []))
+        broke, lost = info.get("new", []), info.get("lost", [])
+    else:
+        cleared = _cleared_by_totals(recorded_totals(before), _totals(tool, current))
+        broke, lost = [], []
+    if current.status == "PASS" and before.get("status") == "FAIL":
+        cleared = max(cleared, 1)  # a command that names no tests can still turn green
+    return {"cleared": cleared, "broke": broke, "lost": lost}
+
+
+def attempt_of(check: Mapping[str, Any]) -> dict[str, Any]:
+    """What the next attempt is compared with, from a check result or its logged event."""
+    keys = "status revision failures failed_tests passed_tests excluded_tests starting since_repair"
+    record = {key: check[key] for key in keys.split() if key in check}
+    if check["status"] == "PASS":
+        record["failures"] = {}
+    return record
+
+
+def stalled(attempts: Mapping[str, Mapping[str, Any]]) -> str:
+    """Why another repair must not start. Empty after progress, or before any repair.
+
+    Progress is that some failing tests now pass and nothing new broke.
+    """
+    moves = [one["since_repair"] for one in attempts.values() if "since_repair" in one]
+    if broke := [test for move in moves for test in move["broke"]]:
+        return f"the last repair broke {counted(broke)} ({named(broke)})"
+    if lost := [test for move in moves for test in move["lost"]]:
+        return f"after the last repair {counted(lost)} no longer ran ({named(lost)})"
+    if moves and not any(move["cleared"] for move in moves):
+        return "the last repair fixed none of them"
+    return ""
+
+
+def remaining(attempts: Mapping[str, Mapping[str, Any]]) -> tuple[str, str]:
+    """What still fails, and how far the failures from the start have come."""
+    tests: set[str] = set()
+    unnamed, other = 0, []
+    for name, one in attempts.items():
+        if one["status"] == "PASS":
+            continue
+        if one.get("failures"):
+            tests |= {test.partition(" ")[2] for test in one["failures"]}
+        elif one.get("failed_tests"):
+            unnamed += one["failed_tests"]
+        else:
+            other.append(name)
+    left = []
+    if tests or unnamed:
+        left.append(counted(len(tests) + unnamed, "still fails", "still fail"))
+    if tests:
+        left[-1] += f" ({named({'FAILED ' + test for test in tests})})"
+    if other:
+        left.append(f"{', '.join(other)} still {'fails' if len(other) == 1 else 'fail'}")
+    starts = [one["starting"] for one in attempts.values() if "starting" in one]
+    failed, cleared = (sum(one[key] for one in starts) for key in ("failed", "cleared"))
+    progress = ""
+    if failed > 1:
+        progress = f"{cleared or 'None'} of the {failed} tests that failed at the start now pass"
+    return " and ".join(left), progress
+
+
 def snapshot(tool: str, check: Observation) -> dict[str, Any]:
     """Keep the original evidence across retries and recovery, without storing test logs."""
     failures = _failed_tests(tool, check)
+    counts = _totals(tool, check)
     return {
         "status": check.status,
         "detail": check.detail,
         "blocked": check.blocked,
         "issue": environment_issue(check.output) if check.status == "FAIL" else "",
         "failures": failures,
-        **({"failed_tests": check.failed} if check.failed else {}),
-        **(
-            {"passed_tests": check.passed, "excluded_tests": check.excluded}
-            if check.excluded is not None
-            else {}
-        ),
+        **({"failed_tests": counts.failed} if counts and counts.failed else {}),
+        **({"passed_tests": counts.passed, "excluded_tests": counts.excluded} if counts else {}),
         "missing": list(_missing_import(check.output) or ())
         if check.status == "FAIL" and not check.truncated
         else [],
@@ -204,8 +366,14 @@ def compare(
     original: Observation | dict[str, Any] | None,
     *,
     targeted: bool = False,
+    related: bool = False,
 ) -> dict[str, Any]:
-    """Explain baseline overlap without blessing red tests or claiming causation."""
+    """Explain baseline overlap without blessing red tests or claiming causation.
+
+    ``targeted`` means the approved request covers the failures at the start. Then what is
+    left of them is work to finish, and one that vanished instead of passing is lost evidence.
+    ``related`` requests repair one thing. They cover those failures once some of them pass.
+    """
     info: dict[str, Any] = {}
     if current.excluded is not None:
         info["excluded_tests"] = current.excluded
@@ -259,36 +427,78 @@ def compare(
             info["evidence_lost"] = True
             blocked = "fewer tests ran and more were skipped or deselected. Check test discovery"
         elif before is not None and after is not None:
-            common = before.keys() & after.keys()
-            changed = {k for k in common if before[k] and after[k] and before[k] != after[k]}
-            same = common - changed
-            new, gone = after.keys() - before.keys(), before.keys() - after.keys()
-            shared = bool(same)
+            move = _shift(
+                before,
+                after,
+                recorded_totals(original),
+                _totals(tool, current),
+                current.passes,
+            )
+            shared = bool(move.same)
+            if before:
+                info["starting"] = {
+                    "failed": len({test.partition(" ")[2] for test in before}),
+                    "cleared": len({test.partition(" ")[2] for test in move.cleared}),
+                }
+            covered = targeted or (
+                related
+                and bool(move.lost if current.status == "PASS" else move.cleared and not move.new)
+            )
             parts = []
             for key, group, description in (
-                ("existing", same, "failed on both revisions"),
-                ("changed", changed, "failed with different diagnostics"),
-                ("new", new, "failed only on the candidate"),
-                ("cleared", gone, "failed only on the baseline"),
+                ("existing", move.same, "failed on both revisions"),
+                ("changed", move.changed, "failed with different diagnostics"),
+                ("new", move.new, "failed only on the candidate"),
+                ("cleared", move.cleared, "failed at the start and now pass"),
+                ("lost", move.lost, "failed at the start and did not run again"),
             ):
                 if group:
                     noun = "test" if len(group) == 1 else "tests"
                     parts.append(f"{len(group)} {noun} {description}")
                     info[key] = [name[:240] for name in sorted(group)[:20]]
             summary = ", ".join(parts) or "both passed"
-            if current.status == "FAIL" and same and not new and not changed:
-                if targeted and not (
-                    gone or blocked or issue or original["issue"] or current.truncated
-                ):
+            if covered and move.lost:
+                info["evidence_lost"] = True
+                blocked = blocked or (
+                    f"{counted(move.lost)} that failed at the start no longer "
+                    f"{'runs' if len(move.lost) == 1 else 'run'} ({named(move.lost)}). "
+                    "A missing test does not count as fixed"
+                )
+            elif current.status == "FAIL" and covered and (move.same or move.changed):
+                if not (blocked or issue or original["issue"]):
                     info["targeted_failure"] = True
-                else:
-                    blocked = blocked or "the same tests already fail on the original revision"
+            elif current.status == "FAIL" and move.same and not move.new and not move.changed:
+                blocked = blocked or (
+                    f"{counted(move.same, 'that still fails', 'that still fail')} already failed "
+                    f"before this run ({named(move.same)}). "
+                    + (
+                        "This change made none of them pass"
+                        if related
+                        else "Fixing old failures is not part of this request"
+                    )
+                )
         elif original["status"] == "PASS":
             summary = "baseline passed, candidate failed"
         elif current.status == "PASS":
             summary = "baseline failed, candidate passed"
+            was, now = recorded_totals(original), _totals(tool, current)
+            if was and was.failed:
+                info["starting"] = {"failed": was.failed, "cleared": was.failed}
+            if targeted and was and now and now.passed < was.passed + was.failed:
+                info["evidence_lost"] = True
+                blocked = blocked or (
+                    f"{was.passed + was.failed} tests ran at the start and only {now.passed} pass "
+                    "now. A missing test does not count as fixed"
+                )
         else:
             summary = "baseline failed, exact test overlap unknown"
+            was, now = recorded_totals(original), _totals(tool, current)
+            cleared = _cleared_by_totals(was, now)
+            if was and now and was.failed and now.failed:
+                summary += f", {was.failed} failed before and {now.failed} fail now"
+                info["starting"] = {"failed": was.failed, "cleared": cleared}
+            if (targeted or related and cleared) and not (blocked or issue or original["issue"]):
+                info["targeted_failure"] = True
             if current.status == "FAIL" and not current.truncated:
                 missing = _missing_import(current.output)
                 if missing and list(missing) == original["missing"]:
@@ -300,4 +510,5 @@ def compare(
             blocked = f"{issue} on both revisions"
     if blocked:
         info["repair_blocked"] = blocked
+        info.pop("targeted_failure", None)
     return info

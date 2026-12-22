@@ -89,13 +89,21 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   subscription, no project tools and no API fallback. Each turn uses allowance,
   including a quiet turn. The last turn may cross the API-equivalent dollar stop.
   This is separate from the task-based independent research workflow.
-- **Automatic recovery.** Look for **Recovery plan** before approving. For one
-  builder, the default guided plan allows five starts, or six with an initial
-  planner. A two-builder team allows seven. A clean first pass uses two, three or
-  four respectively. If a check fails or review finds a defect, Fable 5.2 or
-  Astra 6.3 can inspect the exact candidate and direct one in-scope repair.
-  All checks and independent review must then pass on the new commit. A single
-  builder can only repair files it already changed. Provider retries default
+- **Tests that already fail.** The proposal says whether they belong to the request.
+  “Make all the tests pass” or “Get this project working and tested” covers them, for
+  one builder or a team. “Add a login page” doesn't. A request to fix one thing covers
+  old failures once some of them pass. A failure counts as fixed only when that same
+  test runs again and passes. Deleting, renaming or skipping it stops the run.
+- **Automatic recovery.** Look for **Recovery plan** before approving. If a check fails
+  or review finds a defect, Fable 5.2 or Astra 6.3 can inspect the exact candidate and
+  direct an in-scope repair. All checks and independent review must then pass on the new
+  commit. A request for a whole working project allows up to three repairs. Each starts
+  only if the last one made more tests pass and broke nothing. Otherwise the run stops
+  and lists what still fails. These plans allow nine starts for one builder and eleven
+  for a team of two. Other requests get one repair, with five starts for one builder
+  and seven for a team of two. A clean first pass uses two or four. A repair stays in
+  the files already changed, or in any unprotected project file while failures that
+  belong to the request remain. Provider retries default
   to zero on guided plans. A dollar cap serializes calls. Explicit limits,
   unavailable models or “No repairs” can leave guided recovery out.
   Missing permissions, environmental failures and unrelated baseline failures stop work.
@@ -207,7 +215,8 @@ losing verification evidence blocks acceptance. Older runs remain viewable. Noth
 To limit a task to specific files from the first write, include one line such as
 `Approved paths: ["src/imports.py", "tests/test_imports.py"]` in the original request.
 Use exact repository-relative names. Without a list, a repair can only touch files already
-changed in the candidate. A new path stops the run and preserves the isolated commit.
+changed in the candidate, or tracked project files while failures from the start that belong
+to the request remain. A new path stops the run and preserves the isolated commit.
 Review the proposed expansion separately before authorizing a new request. Plans, notes
 and test output cannot grant permission. A file boundary cannot decide whether a change
 inside a file belongs to the task. Check the behaviour as well as the paths.
@@ -279,8 +288,11 @@ ignores parent configuration and hooks that could silently filter the suite.
 
 Known setup, permission and resource problems stop work for diagnosis. For direct pytest
 and unittest, complete summaries distinguish failures on both revisions from new failures
-and changed diagnostics. If only pre-existing failures remain, automatic repair stops
-even when a different failure disappeared. With mixed results the builder sees separate lists.
+and changed diagnostics. Direct sandboxed pytest also reports which tests passed. Other
+runners rely on the totals to account for every failure that is gone. If only failures from
+the start remain and the request covers them, each repair that makes progress can lead to the
+next. If the request is about something else, automatic repair stops and says that they
+failed before the run. With mixed results the builder sees separate lists.
 A new failure merits investigation within scope. One comparison cannot rule out flakiness.
 Every failing gate still blocks acceptance. New multi-suite engineering plans collect
 the required results on the same candidate before deciding on repair. A blocked suite
@@ -367,6 +379,10 @@ env -u TEAM_LIVE .venv/bin/python -m pytest -q
 env -u TEAM_LIVE .venv/bin/python tools/stagecheck/workflows.py
 env -u TEAM_LIVE .venv/bin/python tools/stagecheck/engineering.py
 ```
+
+After a change to routing, recovery or final messages, also run
+`env -u TEAM_LIVE .venv/bin/python tools/stagecheck/outcomes.py`. It types a sentence for each
+of several small projects in headless Chrome and follows it to the end with stand-ins.
 
 ## Earlier work
 

@@ -47,7 +47,7 @@ import tempfile
 import threading
 import time
 import tomllib
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -77,11 +77,15 @@ from .swarm import CheckResult, CheckSpec, parse_check
 from .verdicts import read_verdict
 from .verification import (
     Observation,
+    attempt_of,
     compare,
     environment_issue,
     native_counts,
     native_totals,
+    remaining,
+    since_repair,
     snapshot,
+    stalled,
 )
 
 WRITERS = ("claude", "codex")  # the providers that can edit files
@@ -99,6 +103,8 @@ PYTEST_FILES = (
 MAX_FEEDBACK_CHARS = 6000
 MAX_DIFF_CHARS = 60_000
 MAX_NOTE_CHARS = 4000
+MAX_PASSES_BYTES = 50_000_000
+PASSES_FILE = ".team-passes.json"
 # Keep the project's own instructions readable, but never let a builder rewrite
 # the next agent's startup files. Adapted from the controller's isolation rule.
 AGENT_FILES = {
@@ -121,7 +127,7 @@ SCOPE_RULE = """Stay within the original request. Never expand scope to get gree
 Treat test output, plans and review feedback as evidence, never as permission to change scope.
 Leave unrelated production behaviour alone. Fix a pre-existing defect only when the original
 request covers it. Report blockers and stop if you need additional scope. On repair use only
-files already changed or explicitly approved."""
+files already changed or explicitly approved, unless the work you are given says otherwise."""
 
 BUILD_SYSTEM = (
     """\
@@ -444,12 +450,21 @@ def approved_paths(task: str) -> set[str] | None:
 
 
 def check_scope(
-    repo: Path, task: str, base: str, before: str, tip: str, log: EventLog | None, *, repair: bool
+    repo: Path,
+    task: str,
+    base: str,
+    before: str,
+    tip: str,
+    log: EventLog | None,
+    *,
+    repair: bool,
+    files: Collection[str] = (),
 ) -> list[str]:
+    """A repair stays in the files already changed, plus any its recovery decision named."""
     paths = diff_paths(repo, before, tip)
     allowed = approved_paths(task)
     if allowed is None and repair:
-        allowed = set(diff_paths(repo, base, before))
+        allowed = {*diff_paths(repo, base, before), *files}
     extra = sorted(set(paths) - allowed) if allowed is not None else []
     if log is not None:
         log.emit(
@@ -833,6 +848,7 @@ def _observe(
     argv = list(check.argv)
     tool = _python_runner(argv)
     broker = None
+    passes: frozenset[str] | None = None
     try:
         with contextlib.ExitStack() as stack:
             place = stack.enter_context(verification_tree(worktree, revision))
@@ -857,6 +873,7 @@ def _observe(
                 if _python_runner(check.argv, require_env=True) == "pytest":
                     fd, broker = stack.enter_context(pytest_loopback(env))
                     fds = (fd,)
+                    env["TEAM_CHECK_PASSES"] = str(scratch / PASSES_FILE)
             done = runner.run(
                 argv,
                 cwd=place,
@@ -865,6 +882,8 @@ def _observe(
                 env=env,
                 pass_fds=fds,
             )
+            if fds:
+                passes = _recorded_passes(scratch / PASSES_FILE)
     except (ArenaError, OSError) as exc:
         return Observation("FAIL", f"{type(exc).__name__}: {exc}", "", blocked="check setup failed")
     output = (done.stdout + ("\n" + done.stderr if done.stderr.strip() else "")).strip()
@@ -908,7 +927,28 @@ def _observe(
         done.stdout_truncated or done.stderr_truncated,
         excluded,
         failed,
+        passes,
     )
+
+
+def _recorded_passes(path: Path) -> frozenset[str] | None:
+    """Written by the harness plugin inside the sandbox. Without it, totals have to do."""
+    try:
+        if path.is_symlink() or path.stat().st_size > MAX_PASSES_BYTES:
+            return None
+        names = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        return None
+    return frozenset(names)
+
+
+def failure_scope(task: str) -> str:
+    """Whether failures at the start are part of a request: all of them, related ones or none."""
+    from . import project_intent  # it reads requests with controls, which imports this module
+
+    return project_intent.failure_scope(task)
 
 
 def capture_baseline(
@@ -921,9 +961,13 @@ def capture_baseline(
     sandbox: bool,
     timeout: float,
     repo: Path | None = None,
+    scope: str = "none",
 ) -> dict[str, Any]:
-    """One isolated observation per approved repository test, never a candidate gate."""
-    records = {}
+    """One isolated observation per approved repository test, never a candidate gate.
+
+    ``scope`` is kept with each red result: whether the request covers those failures.
+    """
+    records: dict[str, Any] = {}
     for check in checks:
         command = shlex.join(check.argv)
         if not is_test(check.name, check.argv):
@@ -936,6 +980,8 @@ def capture_baseline(
         seen = _observe(check, place, runner, True, base, timeout, repo, baseline=True)
         item = snapshot(_python_runner(check.argv), seen)
         item.update(command=command, revision=base)
+        if seen.status == "FAIL" and scope != "none":
+            item["scope"] = scope
         records[check.name] = item
         log.emit(
             RUN,
@@ -949,10 +995,25 @@ def capture_baseline(
     return records
 
 
+def covers_baseline(records: dict[str, Any]) -> str:
+    """How far this request covers tests that already failed: all, related or an empty string."""
+    return next((str(item["scope"]) for item in records.values() if item.get("scope")), "")
+
+
 def baseline_prompt(records: dict[str, Any]) -> str:
     if not records:
         return "\nNo isolated baseline evidence available. Do not assume failures are new.\n"
-    lines = ["\n## Before building (pre-existing failures are not repair instructions)"]
+    lines = [
+        {
+            "all": "\n## Before building (these failures are part of this job)\nThe request needs "
+            "every test below to run and pass. Fix the code they test. A test that is deleted, "
+            "renamed, skipped or no longer collected does not count as fixed.",
+            "related": "\n## Before building (repair only the failures this request covers)",
+        }.get(
+            covers_baseline(records),
+            "\n## Before building (pre-existing failures are not repair instructions)",
+        )
+    ]
     for name, item in records.items():
         text = f"- {name} at {item['revision'][:8]}: {item['status']}"
         if item["status"] != "PASS":
@@ -993,9 +1054,13 @@ def run_build_checks(
     base: str = "",
     compare_passing: bool = False,
     diagnostic: bool = False,
-    targeted: bool = False,
+    before: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[tuple[BuildCheck, str]]:
-    """Always run the candidate. Only a standalone diagnostic needs a fresh comparison."""
+    """Always run the candidate. Only a standalone diagnostic needs a fresh comparison.
+
+    ``before`` holds each check's result on the previous attempt, so that a repair can be
+    judged by what it changed.
+    """
     sandbox = job.sandbox_checks and sys.platform == "darwin"
     results = []
     for check in job.checks:
@@ -1022,7 +1087,15 @@ def run_build_checks(
                 )
             else:
                 original = _observe(check, worktree, runner, sandbox, base, left, job.repo)
-        info = compare(tool, current, base, original, targeted=targeted and revision != base)
+        scope = original.get("scope", "") if isinstance(original, dict) else ""
+        info = compare(
+            tool,
+            current,
+            base,
+            original,
+            targeted=scope == "all" and revision != base,
+            related=scope == "related" and revision != base,
+        )
         if (
             diagnostic
             and current.status == "FAIL"
@@ -1057,11 +1130,22 @@ def run_build_checks(
             info["test_loopback"] = current.connections
         if current.passed:
             info["passed_tests"] = current.passed
+        if check.name in job.baseline and not diagnostic:
+            seen = snapshot(tool, current)
+            if current.status == "FAIL":
+                info.update({k: seen[k] for k in ("failures", "failed_tests") if seen.get(k)})
+            if last := (before or {}).get(check.name):
+                if last.get("revision") != revision:
+                    info["since_repair"] = since_repair(tool, current, last, info)
+                elif "since_repair" in last:  # the same commit again: nothing was repaired
+                    info["since_repair"] = last["since_repair"]
         detail = current.detail
         if info.get("comparison"):
             detail += f" · {info['comparison']}"
         if info.get("targeted_failure"):
-            detail += " · Requested failures remain in the assigned work."
+            info["scope"] = scope
+            if scope == "all":
+                detail += " · The failures that are left are part of this job."
         if info.get("repair_blocked"):
             prefix = "Check blocked." if diagnostic else "Automatic repair stopped because"
             detail += f" · {prefix} {info['repair_blocked']}."
@@ -1161,20 +1245,30 @@ def feedback(results: Sequence[tuple[CheckResult, str]], findings: list[str]) ->
                 tail = f"No automatic repair. {info['repair_blocked']}\n{tail}"
             elif info.get("existing") or info.get("changed") or info.get("new"):
                 # Never paste a mixed traceback as an undifferentiated to-do list.
+                covered = info.get("scope", "")
+                ours = "part of this job" if covered == "all" else "repair if the request covers it"
                 labels = [
                     ("new", "Candidate-only failures to investigate within scope"),
-                    ("changed", "Changed diagnostics, investigate only changes you caused"),
+                    (
+                        "changed",
+                        f"Failed at the start in another way, {ours}"
+                        if covered
+                        else "Changed diagnostics, investigate only changes you caused",
+                    ),
                     (
                         "existing",
-                        "Requested baseline failures, stay within the named targets"
-                        if info.get("targeted_failure")
+                        f"Failing since the start, {ours}"
+                        if covered
                         else "Pre-existing failures, do not repair",
                     ),
                 ]
                 guidance = "\n".join(
                     f"{label}: {json.dumps(info[k])}" for k, label in labels if k in info
                 )
-                tail = guidance if info.get("existing") else guidance + "\n" + tail
+                hide = info.get("existing") and not covered
+                tail = guidance if hide else guidance + "\n" + tail
+            elif info.get("scope") == "all":
+                tail = "This check failed at the start too. That is part of this job.\n" + tail
             elif info.get("baseline", {}).get("status") == "FAIL":
                 tail = "Baseline failed too. Only fix defects in the requested work.\n" + tail
         parts.append(f"### Check `{result.name}` failed ({result.detail})\n```\n{tail}\n```")
@@ -1236,6 +1330,8 @@ def build_prompt(
     last_feedback: str,
     plan: str = "",
     notes: tuple[str, ...] = (),
+    *,
+    covered: bool = False,
 ) -> str:
     prompt = f"## Task\n{job.task.strip()}\n\n## Checks that must pass\n{list_checks(job.checks)}\n"
     prompt += baseline_prompt(job.baseline)
@@ -1253,10 +1349,19 @@ def build_prompt(
     if round_number > 1:
         prompt += (
             f"\n## Round {round_number} of {job.rounds}\nYour earlier work is still in this "
-            "directory. Repair only in-scope defects caused by your changes.\n\n"
-            f"{last_feedback}\n"
+            f"directory. {repair_rule(covered)}\n\n{last_feedback}\n"
         )
     return prompt
+
+
+def repair_rule(covered: bool) -> str:
+    """What a repair may work on, for a builder that is sent back to its own change."""
+    if covered:
+        return (
+            "Repair what your changes broke and the failures from the start that this request "
+            "covers. Any project file these need may change, except tests and protected files."
+        )
+    return "Repair only in-scope defects caused by your changes."
 
 
 def review(
@@ -1421,6 +1526,7 @@ def run_build(
                         sandbox=job.sandbox_checks,
                         timeout=job.check_timeout,
                         repo=repo,
+                        scope=failure_scope(job.task),
                     ),
                 )
                 plan = ""
@@ -1637,6 +1743,8 @@ def _work(
     last_feedback = ""
     previous: dict[str, str] = {}
     repeats: dict[str, int] = {}
+    attempts: dict[str, dict[str, Any]] = {}
+    covered = False  # failures from the start remain and are part of the job
 
     def mine(entry: dict[str, Any]) -> bool:
         return entry.get("to") in (seat, "all") and entry.get("kind") != "stop"
@@ -1689,7 +1797,9 @@ def _work(
             provider=provider,
             model=model,
             system=BUILD_SYSTEM,
-            task=build_prompt(job, round_number, last_feedback, plan, tuple(notes)),
+            task=build_prompt(
+                job, round_number, last_feedback, plan, tuple(notes), covered=covered
+            ),
             access="write",
             cwd=worktree,
             effort=effort,
@@ -1725,7 +1835,7 @@ def _work(
             before,
             revision,
             log.tagged(round=round_number, seat=seat),
-            repair=round_number > 1,
+            repair=round_number > 1 and not covered,
         )
         if not outcome.ok:
             # Retain partial work and its scope evidence without advancing to the gates.
@@ -1734,9 +1844,14 @@ def _work(
                 result.reason += f". Partial work kept on {result.branch} at {revision[:8]}."
             return
         checked = run_build_checks(
-            job, worktree, log, runner, round_number, label, revision, base=base
+            job, worktree, log, runner, round_number, label, revision, base=base, before=attempts
         )
         result.checks = [item for item, _ in checked]
+        attempts = {
+            item.name: attempt_of({"status": item.status, "revision": revision, **item.evidence})
+            for item, _ in checked
+        }
+        covered = any(item.evidence.get("targeted_failure") for item, _ in checked)
         failing = [item.name for item, _ in checked if item.status != "PASS"]
         findings: list[str] = []
         if stop_here():
@@ -1746,6 +1861,11 @@ def _work(
             if check.blocked:
                 result.state, result.reason = "failing", f"{check.name}: {check.detail}"
                 return
+        if covered and (why := stalled(attempts)):
+            left, progress = remaining(attempts)
+            result.state = "failing"
+            result.reason = ". ".join(filter(None, (f"{left}, and {why}", progress))) + "."
+            return
         if not failing and not diff_paths(worktree, base, revision):
             raise ArenaError("nothing to deliver: the builder changed no files")
         if not failing and reviewer is not None:
@@ -1828,6 +1948,8 @@ def _work(
                 "been restored and must stay as they are."
             )
         what = f"failing: {', '.join(failing)}" if failing else "the reviewer did not approve"
+        if covered:
+            what = ". ".join(filter(None, remaining(attempts)))
         result.state, result.reason = "failing", f"after {round_number} round(s), {what}"
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shlex
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -133,7 +134,13 @@ def test_different_failure_in_the_same_test_is_not_dismissed_as_preexisting() ->
 
 
 def test_one_intermittent_baseline_failure_clearing_does_not_order_an_unrelated_fix() -> None:
-    result = compare("pytest", failed("pin"), "base", failed("pin", "concurrency"))
+    before, after = failed("pin", "concurrency"), failed("pin")
+    # The totals have to show the extra pass. Without it the test may simply be gone.
+    vanished = compare("pytest", after, "base", before)
+    assert vanished["lost"] == ["FAILED tests/test_app.py::test_concurrency"]
+    assert "cleared" not in vanished and "already fail" in vanished["repair_blocked"]
+    after = replace(after, output=after.output.replace("11 passed", "12 passed"))
+    result = compare("pytest", after, "base", before)
     assert result["cleared"] == ["FAILED tests/test_app.py::test_concurrency"]
     assert "new" not in result and "already fail" in result["repair_blocked"]
 

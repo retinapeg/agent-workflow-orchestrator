@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
-import re
+from collections.abc import Collection
 from pathlib import PurePosixPath
 from typing import Any
 
 from . import handoffs, project_intent
 from .errors import ArenaError
 from .replies import unique_fields
+
+MAX_FILES = 200
 
 PLAN = """
 Each part must list its own non-empty files array. Only assign files in scope.
@@ -32,28 +34,8 @@ Stage will enforce the file boundary, rerun every check and require independent 
 
 
 def red_checks(task: str, baseline: dict[str, Any]) -> list[str]:
-    """A request for a tested, working project can target its observed red checks."""
-    goal = project_intent.goal(task)
-    requested = (
-        project_intent.OUTCOME.match(goal)
-        and re.search(
-            r"\b(?:working[,]? (?:and )?(?:fully |well[- ])?tested|"
-            r"(?:all )?(?:tests?|test suite) (?:passing|to pass|green)|"
-            r"pass (?:all |the )*(?:tests?|test suite))\b",
-            task,
-            re.I,
-        )
-        or re.match(r"(?:fix|repair|resolve) (?:all |the )*(?:failing tests|test failures)\b", goal)
-    )
-    if not requested or re.search(
-        r"\b(?:only (?:fix|address) (?:new |the )?regressions|"
-        r"(?:do not|don['’]t|never|except|excluding|without|leave|ignore|avoid)"
-        r"(?: [\w-]+){0,5} (?:baseline|pre[- ]?existing|failures?|regressions?)|"
-        r"(?:do not|don['’]t|never|without|avoid) (?:fix|repair|resolve|fixing|repairing)"
-        r"(?: [\w-]+){0,3} tests?)\b",
-        task,
-        re.I,
-    ):
+    """A request for a tested, working project has to repair its observed red checks."""
+    if project_intent.failure_scope(task) != "all":
         return []
     return [name for name, result in baseline.items() if result["status"] == "FAIL"]
 
@@ -111,7 +93,21 @@ def decision(text: str) -> dict[str, Any]:
     return value
 
 
-def repair_part(decision: dict[str, Any], allowed: list[str]) -> handoffs.Part:
+def eligible(files: list[str], wider: list[str]) -> str:
+    """The files a repair may name. Those already part of the work come first."""
+    shown = [*files, *wider][:MAX_FILES]
+    text = f"\n## Only eligible repair files\n{json.dumps(shown)}\n"
+    if hidden := len(files) + len(wider) - len(shown):
+        text += f"{hidden} more tracked project files are eligible too.\n"
+    if wider:
+        text += (
+            "The failures from the start are part of this job, wherever in these files the fix "
+            "belongs. Choose the repair that makes the most of the remaining tests pass.\n"
+        )
+    return text
+
+
+def repair_part(decision: dict[str, Any], allowed: Collection[str]) -> handoffs.Part:
     """No salvage of ambiguous, empty or wider instructions."""
     if (
         set(decision) != {"action", "reason", "task", "files"}

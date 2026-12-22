@@ -84,6 +84,11 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
   captured before execution, reject late green reviews after repair advances the candidate, require a
   real deliverable (worker exit `0` alone cannot deliver) and report the first unmet requirement via
   `verdicts.py:primary_rejection_finding` even when `findings[0]` is positive.
+- **Decide from the request whether failures at the start are part of the job.**
+  `project_intent.failure_scope` answers `all`, `related` or `none` for single builds and teams.
+  A failure is cleared only if that same test runs again and passes. A deleted, renamed, skipped or
+  uncollected test is lost evidence. Another repair needs progress since the last one
+  (`verification.stalled`) and an approved allowance. A failing required check never passes.
 - **Order shared-out work only by recorded `depends_on` commits.** Unordered cross-part reads are
   flagged before builders run (`handoffs.py`), dependents start from accepted commits and the
   post-merge check gates delivery.

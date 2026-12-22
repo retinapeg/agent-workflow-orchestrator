@@ -486,8 +486,22 @@ def _order(start: str, edges: Sequence[Edge]) -> list[str]:
     return seen
 
 
+def recovery_calls(builders: int, repairs: int, *, planned: bool) -> int:
+    """A plan, the builders, a plan and a builder for each repair, and two reviews."""
+    return int(planned) + builders + 2 * repairs + 2
+
+
+def affordable_repairs(calls: int, builders: int, wanted: int, *, planned: bool) -> int:
+    """How many of the wanted repairs a call limit leaves room for, before a last review."""
+    return min(wanted, (calls - int(planned) - builders - 1) // 2)
+
+
 def _check_recovery(nodes: dict[str, Node], edges: list[Edge], start: str) -> None:
-    """One strong plan and one scoped repair, always back through every gate."""
+    """A read-only plan before each scoped repair, always back through every gate.
+
+    A failing check can be repaired as often as its edge says, each time only after progress.
+    A refused review is repaired once.
+    """
     checks = [n.id for n in nodes.values() if n.kind == "check"]
     split = "merge" in nodes and nodes["merge"].kind == "merge"
     planned = split or ("plan" in nodes and nodes["plan"].kind == "plan")
@@ -535,7 +549,9 @@ def _check_recovery(nodes: dict[str, Node], edges: list[Edge], start: str) -> No
         (a, b, "pass", None) for a, b in zip(forward, forward[1:], strict=False)
     }
     expected.update({("recover", "repair", "pass", None), ("repair", checks[0], "pass", None)})
-    expected.update((n, "recover", "fail", 1) for n in [*checks, "review"])
+    repairs = max((e.max or 0 for e in edges if e.target == "recover"), default=0)
+    expected.update((n, "recover", "fail", max(1, repairs)) for n in checks)
+    expected.add(("review", "recover", "fail", 1))
     if {(e.source, e.target, e.when, e.max) for e in edges} != expected:
         raise ArenaError("Recovery must return to all checks and independent review.")
 
@@ -677,7 +693,7 @@ def validate(spec: object, *, checks_pending: bool = False) -> Flow:
             raise ArenaError("Recovery requires the complete sandboxed check series.")
         # Only the edges into recovery count as a cycle. The validated return
         # through repair to the first check must not consume a second cycle.
-        bounds = {edge.key: edge.max for edge in edges}
+        bounds = {edge.key: edge.max and min(edge.max, limits.cycles) for edge in edges}
 
     def only(kind: str) -> str:
         found = [node.id for node in nodes.values() if node.kind == kind]

@@ -88,7 +88,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field, fields, replace
 from decimal import Decimal, InvalidOperation
@@ -96,7 +96,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from . import context as shared
-from . import handoffs, intent, research, team_mail, team_recovery, workflows
+from . import handoffs, intent, project_intent, research, team_mail, team_recovery, workflows
 from .agents import CLAUDE_SIGN_IN, STOPPED, AgentResult, AgentSpec, quota_refusal, run_agent
 from .ask import LivePrinter, format_usd, load_prices
 from .build import (
@@ -130,6 +130,7 @@ from .build import (
     probe_sandbox,
     protected_changes,
     protected_file,
+    repair_rule,
     report_acceptance,
     require_candidate,
     restore_protected,
@@ -172,6 +173,7 @@ from .verdicts import (
 from .verdicts import (
     read_verdict as _read_verdict,
 )
+from .verification import attempt_of, remaining, stalled
 from .version import implementation_stamp
 from .workflow import (
     GATES,
@@ -427,7 +429,9 @@ class Walker:
     taken: dict[str, int] = field(default_factory=dict)  # edge key -> times taken
     pending_edge: str = ""  # decided, but waiting for cycle allowance
     check_failures: list[dict[str, str]] = field(default_factory=list)
+    # checks with failures from the start that this request covers
     targeted_checks: list[str] = field(default_factory=list)
+    attempts: dict[str, dict[str, Any]] = field(default_factory=dict)  # check -> its last result
     tip: str = ""  # last recorded candidate on this lane
     gates: dict[str, str] = field(default_factory=dict)  # gate -> how it last came out
     notes: list[str] = field(default_factory=list)
@@ -534,6 +538,7 @@ class Engine:
         self._occurrences: dict[str, int] = {}
         self._checked: dict[str, dict[str, Any]] = {}
         self._first_checked: dict[str, str] = {}
+        self._in_scope: dict[str, str] = {}  # lane -> the last commit recorded as within scope
         self._baseline_stop = ""
         self._mail_seq = 0
         self._mail_warned = False
@@ -633,6 +638,8 @@ class Engine:
             lane = event.get("lane")
             if kind == "note" and event.get("what") in ("team_message", "team_read"):
                 self._mail_seq += 1  # journal position counts retrievals as well as sends
+            if kind == "note" and event.get("what") == "scope" and event.get("outside") == []:
+                self._in_scope[str(lane)] = str(event.get("revision"))
             if kind in ("agent_started", "agent_finished"):
                 self._writers.feed(event)
             if kind == "run_finished":
@@ -706,8 +713,17 @@ class Engine:
                 raise ArenaError(f"The recorded candidate for {lane} changed or is missing.")
             # A legacy checkpoint may already include a repair made before scope checks.
             first = self._first_checked.get(lane)
-            if first and first != actual:
-                check_scope(self.repo, self.flow.task, self.base, first, actual, None, repair=True)
+            if first and first != actual and self._in_scope.get(lane) != actual:
+                check_scope(
+                    self.repo,
+                    self.flow.task,
+                    self.base,
+                    first,
+                    actual,
+                    None,
+                    repair=self._has_recovery() or not w.targeted_checks,
+                    files=self.context.get("recovery", {}).get("files", ()),
+                )
             w.tip = actual
 
     def _open(self, strays: int) -> None:
@@ -881,6 +897,7 @@ class Engine:
                             sandbox=self.flow.sandbox_checks,
                             timeout=self._timeout(self.flow.nodes[check.name]),
                             repo=self.repo,
+                            scope=project_intent.failure_scope(self.flow.task),
                         )
                     )
                 if self.cancel.is_set() or self._over(dispatch=False):
@@ -1615,6 +1632,9 @@ class Engine:
                 ):
                     raise ArenaError("the candidate changed protected acceptance files")
                 repair = bool(w.feedback) or w.builds > 0
+                decided = w.files if node.id == "repair" and self._has_recovery() else []
+                if w.targeted_checks and not self._has_recovery():
+                    repair = False  # what is left of the job can be in any project file
                 outcome, detail = getattr(self, f"_do_{node.kind}")(
                     w, node, visit, self.log.tagged(**tags), model, effort
                 )
@@ -1632,6 +1652,7 @@ class Engine:
                         tip,
                         self.log.tagged(**tags),
                         repair=repair,
+                        files=decided,
                     )
                     if paths and outcome == "error":
                         detail += f". Partial work kept on {w.branch} at {tip[:8]}."
@@ -1859,13 +1880,20 @@ class Engine:
                         f"{node.id} stopped immediately on repeated objective conflict: {detail}"
                     )
                     return
+        if outcome == "fail" and node.kind == "check" and (why := self._no_progress(w, node)):
+            w.status, w.reason = "failed", why
+            return
         for edge in self.flow.edges:
             if (edge.source, edge.when) != (node.id, outcome):
                 continue
             if self.flow.nodes[edge.target].recovery:
-                if w.visits.get(edge.target):
+                used = w.visits.get(edge.target, 0)
+                into = [e.key for e in self.flow.edges if e.target == edge.target]
+                approved = max(self.flow.bounds[key] or 1 for key in into)
+                once = self.flow.bounds[edge.key] or 1
+                if used >= approved or w.taken.get(edge.key, 0) >= once:
                     w.status = "failed"
-                    w.reason = f"{node.id} failed after the one approved recovery: {detail}"
+                    w.reason = self._still_failing(w, node, detail, used)
                     return
                 if self.flow.limits.calls - self.spent["calls"] < 3:
                     w.status = "failed"
@@ -1889,6 +1917,30 @@ class Engine:
             w.reason = f"{node.id} was still failing after going back {times} time(s): {detail}"
         else:
             w.status, w.reason = "failed", f"{node.id} failed: {detail}"
+
+    def _attempts(self, w: Walker, node: Node) -> dict[str, dict[str, Any]]:
+        """The latest result of every check in the series this one belongs to."""
+        series = self.flow.check_group or (node.id,)
+        return {key: w.attempts[key] for key in series if key in w.attempts}
+
+    def _no_progress(self, w: Walker, node: Node) -> str:
+        """Why the last repair does not earn another. A plain loop over regressions counts only."""
+        if not w.targeted_checks and not self._has_recovery():
+            return ""
+        attempts = self._attempts(w, node)
+        why = stalled(attempts)
+        if not why:
+            return ""
+        left, progress = remaining(attempts)
+        return ". ".join(filter(None, (f"{node.id}: {left}, and {why}", progress))) + "."
+
+    def _still_failing(self, w: Walker, node: Node, detail: str, used: int) -> str:
+        """The approved repairs are used up. Say what is left of the work."""
+        spent = "the approved repair" if used == 1 else f"the {used} approved repairs"
+        if node.kind != "check":
+            return f"{node.id} still refused the change after {spent}: {detail}"
+        left, progress = remaining(self._attempts(w, node))
+        return ". ".join(filter(None, (f"{node.id}: {left} after {spent}", progress))) + "."
 
     def _follow(self, w: Walker, edge: Edge) -> None:
         """A completed gate has already chosen its edge. Resume that decision exactly once."""
@@ -2061,22 +2113,34 @@ class Engine:
             if w.lane == MERGED
             else changed
         )
-        if w.targeted_checks:
-            assigned &= {self.context["targets"][key] for key in w.targeted_checks}
-        allowed = sorted(
-            path
-            for path in assigned & (paths if paths is not None else changed)
-            if not protected_file(
-                path, self.flow.protect, self.flow.checks, added=not os.path.lexists(place / path)
+
+        def editable(files: Collection[str]) -> list[str]:
+            return sorted(
+                path
+                for path in files
+                if (paths is None or path in paths)
+                and not protected_file(
+                    path,
+                    self.flow.protect,
+                    self.flow.checks,
+                    added=not os.path.lexists(place / path),
+                )
             )
-        )
+
+        near = editable(assigned if paths is not None else assigned & changed)
+        wider: list[str] = []
+        if w.targeted_checks:
+            # What is left of the job can sit in a file that nobody has touched yet.
+            tracked = set(git(place, "ls-files", "-z").split("\0")[:-1])
+            wider = editable((tracked | assigned) - set(near))
+        allowed = {*near, *wider}
         if not allowed:
             return self._team_blocked(log, "No assigned files are eligible for automatic repair.")
         task = (
             self._brief(w, node)
             + self._review_evidence(w)
             + review_change(place, self.base, revision, self.context.get("baseline", {}))
-            + f"\n## Only eligible repair files\n{json.dumps(allowed)}\n"
+            + team_recovery.eligible(near, wider)
         )
         with verification_tree(place, revision) as clean:
             result = self._call(
@@ -2123,7 +2187,8 @@ class Engine:
             what="team_recovery",
             revision=revision,
             paths=w.files,
-            message=f"One repair in {', '.join(w.files)} · {reason}",
+            message=f"{f'Repair {visit}' if visit > 1 else 'One repair'} in "
+            f"{', '.join(w.files)} · {reason}",
         )
         return "pass", reason
 
@@ -2226,7 +2291,6 @@ class Engine:
                         raise ArenaError(
                             "A test or protected file cannot be the implementation fix."
                         )
-                    self.context["targets"] = targets
             except (ProviderError, ArenaError) as exc:
                 wrong = str(exc)
             else:
@@ -2458,7 +2522,7 @@ class Engine:
         if not recovering and (w.feedback.strip() or w.warned):
             prompt += (
                 f"\n## Why the work came back (visit {visit})\nYour earlier work is still in "
-                "this directory. Repair only in-scope defects caused by your changes.\n\n"
+                f"this directory. {repair_rule(bool(w.targeted_checks))}\n\n"
                 f"{w.feedback.strip()}\n{w.warned}"
             )
         elif w.builds:
@@ -2625,6 +2689,7 @@ class Engine:
                 or (previous["status"] == "PASS" and not has_test_evidence(argv, previous))
             ):
                 raise ArenaError("The completed check does not match the interrupted step.")
+            w.attempts[node.id] = attempt_of(previous)
             if previous["status"] == "PASS":
                 return "pass", previous["detail"]
             w.feedback = previous["feedback"]
@@ -2642,13 +2707,6 @@ class Engine:
             baseline=self.context.get("baseline", {}) if w.branch else {},
         )
         self.runners[w.lane].reset_cancellation()
-        target = self.context.get("targets", {}).get(node.id)
-        targeted = bool(
-            target
-            and w.lane == MERGED
-            and self._has_recovery()
-            and target in diff_paths(place, self.base, revision)
-        )
         checked = run_build_checks(
             job,
             place,
@@ -2659,11 +2717,14 @@ class Engine:
             revision,
             base=self.base if w.branch else "",
             diagnostic=self.flow.checks_only,
-            targeted=targeted,
+            before=w.attempts,
         )
         if self._stopping(w):
             return "stopped", ""
         result, _ = checked[0]
+        w.attempts[node.id] = attempt_of(
+            {"status": result.status, "revision": revision, **result.evidence}
+        )
         if result.status == "PASS":
             return "pass", result.detail
         w.feedback = feedback(checked, [])

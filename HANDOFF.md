@@ -29,6 +29,7 @@ approval checks. The shipping UI lives in `stage/`. Historical prototypes under
 | Agent logs and handoffs | `handoffs.py` ownership, `flow.py` commit checks and mail receipts, `stage/agent-log.mjs` per-agent replay | `test_handoffs.py`, `test_flow.py`, `js/agent-log.test.mjs` |
 | Task-free Research | `stage/research.mjs` → `/api/research` → `research.py` → `flow.py` _research_turn and `agents.py` | `test_research.py`, `test_eval_auth.py`, `js/research.test.mjs` |
 | Sandbox and baseline | `loopback.py`, `_check/team_check_loopback.py`, `verification.py` compare | `test_check_sandbox.py`, `test_verification.py` |
+| Failures at the start and progress | `project_intent.py` failure_scope → `build.py` capture_baseline, run_build_checks → `verification.py` stalled → `flow.py` _route | `test_starting_failures.py`, `tools/stagecheck/outcomes.py` |
 | Evaluation | `stage/evals.mjs`, `evals/` plans → worker → trial → isolation | `test_evals.py`, `test_eval_auth.py` |
 
 **Routing limits.** “Get the demo working” proposes work. “Run the tests” proposes
@@ -46,12 +47,18 @@ If a prerequisite stops, dependent work stays held until the prerequisite comple
 For a Python test command without a path, the planner and builder see the executable
 Stage found. A login shell may have a different PATH. Only the checks Stage runs on
 the merged revision count for acceptance.
-New team and single-builder proposals can include one read-only recovery plan,
-one repair and a full return through all checks and independent review. See
-`workflow.py:_check_recovery`. Single-builder repairs stay within the existing diff.
-All failure edges share the same recovery allowance. An explicit tested-state goal
-on a red baseline requires an assigned implementation target per failed suite.
-Only unchanged, identified failures in targeted work qualify for that narrow return.
+New team and single-builder proposals can include a read-only recovery plan before
+each repair and a full return through all checks and independent review. See
+`workflow.py:_check_recovery`. A request for a whole working project gets up to three
+repairs, other requests one, and a refused review one. All failure edges share the
+recovery allowance (`workflow.py:recovery_calls` sizes the calls for it).
+`project_intent.py:failure_scope` reads whether failures at the start belong to the
+request. The baseline record keeps that answer. `verification.py:compare` then separates
+cleared, remaining, new and lost tests. `stalled` ends the run after a repair without
+progress, and `remaining` words what is left. While covered failures remain, the recovery
+planner may name any tracked, unprotected file (`flow.py:_replan`). Otherwise repairs stay
+within the existing diff. A team request for a tested project on a red baseline still
+requires an assigned implementation target per failed suite.
 An owner reservation can stop the planner before builders start. Peers can exchange
 bounded run-local notes through the context MCP server. They confer no permissions.
 The mailbox records the first retrieval under the same lock as sends. The controller

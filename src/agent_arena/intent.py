@@ -29,7 +29,14 @@ from .build import destination
 from .errors import ArenaError
 from .history import History
 from .runs import EVENTS_FILE
-from .workflow import GATES, MAX_TAKES, TEAM_PLANNERS, Node
+from .workflow import (
+    GATES,
+    MAX_TAKES,
+    TEAM_PLANNERS,
+    Node,
+    affordable_repairs,
+    recovery_calls,
+)
 
 _STOPWORDS = frozenset(
     {
@@ -1819,8 +1826,38 @@ def _requests_recovery(task: str) -> bool:
     )
 
 
+# A request for a whole working project can need more than one repair. Each has to be progress.
+WHOLE_PROJECT_REPAIRS = 3
+
+
+def _guided_repairs(task: str, choices: controls.Controls) -> int:
+    """How many guided repairs to propose. Other requests keep a single one."""
+    if project_intent.failure_scope(task) != "all":
+        return 1
+    return choices.repairs or WHOLE_PROJECT_REPAIRS
+
+
+def _repair_limits(
+    limits: dict[str, Any],
+    choices: controls.Controls,
+    repairs: int,
+    builders: int,
+    *,
+    planned: bool,
+    default_calls: bool,
+) -> int:
+    """Set the calls these repairs need, or fit the repairs into the limits that were asked for."""
+    if default_calls:
+        limits["calls"] = recovery_calls(builders, repairs, planned=planned)
+    repairs = affordable_repairs(limits["calls"], builders, repairs, planned=planned)
+    repairs = min(repairs, choices.limits.get("cycles", repairs))
+    if repairs > 0 and "cycles" not in choices.limits:
+        limits["cycles"] = repairs
+    return repairs
+
+
 def _single_recovery(spec: dict[str, Any], models: list[str], choices: controls.Controls) -> None:
-    """Replace a direct retry with one guided repair on eligible new builds only."""
+    """Replace a direct retry with guided repairs on eligible new builds only."""
     nodes, limits = spec["nodes"], spec["limits"]
     build = next(n for n in nodes if n["kind"] == "build")
     review = next((n for n in nodes if n["kind"] == "review"), None)
@@ -1829,9 +1866,10 @@ def _single_recovery(spec: dict[str, Any], models: list[str], choices: controls.
     requested = _requests_recovery(task)
     if choices.repairs == 0:
         return
+    repairs = _guided_repairs(task, choices)
     if (
         choices.plan is False
-        or choices.repairs not in (None, 1)
+        or choices.repairs not in (None, repairs)
         or not review
         or review["model"].partition(":")[0] == build["model"].partition(":")[0]
     ):
@@ -1846,7 +1884,9 @@ def _single_recovery(spec: dict[str, Any], models: list[str], choices: controls.
         if requested or preferred:
             raise controls.Clarify("Which available planner can recover, Fable 5.2 or Astra 6.3?")
         return
-    minimum = 4 + int(bool(plan))  # writer, failure, read-only plan, repair, fresh review
+    planned = bool(plan)
+    # writer, failure, read-only plan, repair, fresh review
+    minimum = recovery_calls(1, 1, planned=planned) - 1
     if limits["calls"] < minimum:
         if requested:
             raise controls.Clarify(f"Guided recovery needs at least {minimum} calls.")
@@ -1854,13 +1894,14 @@ def _single_recovery(spec: dict[str, Any], models: list[str], choices: controls.
     if plan and "plan" not in choices.roles and team_followup.planner_role(task) != "recover":
         plan["model"] = planner
     review["independent"] = True
-    if "calls" not in choices.limits:
-        limits["calls"] = minimum + 1  # also cover a first review that rejected the candidate
-    for key, value in (("rounds", 1), ("cycles", 1), ("retries", 0)):
+    repairs = _repair_limits(
+        limits, choices, repairs, 1, planned=planned, default_calls="calls" not in choices.limits
+    )
+    for key, value in (("rounds", 1), ("retries", 0)):
         if key not in choices.limits:
             limits[key] = value
     spec["edges"] = [e for e in spec["edges"] if e.get("when") not in ("fail", "refused")]
-    _add_recovery(spec, planner, build)
+    _add_recovery(spec, planner, build, repairs)
 
 
 def _team_recovery(
@@ -1873,7 +1914,7 @@ def _team_recovery(
     adaptive: bool = False,
     recovery_only: bool = False,
 ) -> None:
-    """Reserve one plan, one in-scope repair and a second review in the proposal only."""
+    """Reserve one plan, the in-scope repairs and a second review in the proposal only."""
     nodes, limits = spec["nodes"], spec["limits"]
     build = next(n for n in nodes if n.get("require_files"))
     plan = next(n for n in nodes if n["id"] == "plan")
@@ -1891,21 +1932,27 @@ def _team_recovery(
         plan["model"] = planner
     if adaptive:
         build["adaptive"] = True
-    default = build["takes"] + 2
     if choices.repairs == 0:
         return
-    if default_calls:
-        limits["calls"] = default + 3
-    if limits["calls"] < default + 2:
+    repairs = _repair_limits(
+        limits,
+        choices,
+        _guided_repairs(spec["task"], choices),
+        build["takes"],
+        planned=True,
+        default_calls=default_calls,
+    )
+    if repairs < 1:
         if choices.repairs or needs_recovery:
+            minimum = recovery_calls(build["takes"], 1, planned=True) - 1
             raise controls.Clarify(
-                f"One team repair needs at least {default + 2} calls including verification review."
+                f"One team repair needs at least {minimum} calls including verification review."
             )
         return
-    _add_recovery(spec, planner, build)
+    _add_recovery(spec, planner, build, repairs)
 
 
-def _add_recovery(spec: dict[str, Any], planner: str, build: dict[str, Any]) -> None:
+def _add_recovery(spec: dict[str, Any], planner: str, build: dict[str, Any], repairs: int) -> None:
     nodes, edges = spec["nodes"], spec["edges"]
     checks = [n["id"] for n in nodes if n["kind"] == "check"]
     nodes.extend(
@@ -1918,9 +1965,8 @@ def _add_recovery(spec: dict[str, Any], planner: str, build: dict[str, Any]) -> 
             },
         ]
     )
-    edges.extend(
-        {"from": key, "to": "recover", "when": "fail", "max": 1} for key in [*checks, "review"]
-    )
+    edges.extend({"from": key, "to": "recover", "when": "fail", "max": repairs} for key in checks)
+    edges.append({"from": "review", "to": "recover", "when": "fail", "max": 1})
     edges.extend([{"from": "recover", "to": "repair"}, {"from": "repair", "to": checks[0]}])
 
 
@@ -2189,7 +2235,11 @@ def _engineering_proposal(
         if choices.repairs is not None
         else choices.limits.get("rounds", 1 if creating else 2)
     )
-    if choices.repairs and wants_split and (workers is None or choices.repairs > 1):
+    if (
+        choices.repairs
+        and wants_split
+        and (workers is None or choices.repairs > _guided_repairs(text, choices))
+    ):
         raise controls.Clarify(
             "Split builds cannot return to a single builder. Use one builder for repairs?"
         )
@@ -3190,6 +3240,18 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def failing_tests_note(task: str) -> str:
+    """Say before approval whether tests that already fail belong to this request."""
+    return {
+        "all": "Tests that already fail are part of this job. Another repair starts only if the "
+        "last one made more of them pass and broke nothing.",
+        "related": "If tests already fail, the agents repair those that this request covers. "
+        "Other old failures stop the run.",
+        "none": "Tests that already fail are not part of this job. If a required check still "
+        "fails, the run stops and says so.",
+    }[project_intent.failure_scope(task)]
+
+
 def enrich_checked_workflow(
     checked: dict[str, Any],
     *,
@@ -3214,4 +3276,7 @@ def enrich_checked_workflow(
     if repo and not head and Path(repo).expanduser().is_dir():
         raise ArenaError("Choose a Git project with a commit for this workflow.")
     out.update(proposal_stamp(req, head))
+    kinds = {node.get("kind") for node in spec.get("nodes") or []}
+    if effective_task.strip() and {"build", "check"} <= kinds:
+        out["failing_tests"] = failing_tests_note(effective_task)
     return out

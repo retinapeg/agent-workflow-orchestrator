@@ -36,7 +36,7 @@ def propose(source: Path, text: str = GOAL, *, models: list[str] | None = None) 
 
 
 @pytest.mark.parametrize("strong", [FABLE, ASTRA])
-def test_approved_team_previews_exact_planner_and_one_bounded_recovery(
+def test_approved_team_previews_exact_planner_and_bounded_recovery(
     repo: Path,
     strong: str,
     offline_cli: None,
@@ -46,8 +46,11 @@ def test_approved_team_previews_exact_planner_and_one_bounded_recovery(
     assert proposal["intent"] == "engineering"
     spec = proposal["spec"]
     assert spec["task"] == GOAL
-    assert spec["limits"]["calls"] == 7
-    assert spec["limits"]["cycles"] == 1 and spec["limits"]["retries"] == 0
+    # A whole project can need several repairs. Other team requests still get one.
+    assert spec["limits"]["calls"] == 11
+    assert spec["limits"]["cycles"] == 3 and spec["limits"]["retries"] == 0
+    other = propose(repo, "Use a team of agents to implement a client.", models=models)["spec"]
+    assert other["limits"]["calls"] == 7 and other["limits"]["cycles"] == 1
     checked = workflow.validate(spec)
     assert checked.nodes["plan"].model == checked.nodes["recover"].model == tuple(strong.split(":"))
     assert checked.nodes["build"].adaptive
@@ -56,7 +59,7 @@ def test_approved_team_previews_exact_planner_and_one_bounded_recovery(
     assert checked.nodes["repair"].model == checked.nodes["build"].model
     assert checked.bounds["repair>tests:pass"] is None
     assert {k: v for k, v in checked.bounds.items() if v} == {
-        "tests>recover:fail": 1,
+        "tests>recover:fail": 3,
         "review>recover:fail": 1,
     }
     assert not list(repo.parent.glob("*/events.jsonl"))
@@ -386,9 +389,10 @@ def test_unambiguous_decision_and_narrow_baseline_targets() -> None:
         assert team_recovery.red_checks(GOAL + " " + clause, red) == ["tests"]
     for clause in ["Do not repair the old failures.", "Leave existing test failures alone."]:
         assert not team_recovery.red_checks(GOAL + " " + clause, red)
-    assert not team_recovery.red_checks(
-        "Use a team to get this app running and run the tests.", red
-    )
+    running = "Use a team to get this app running and run the tests."
+    assert team_recovery.red_checks(running, red) == ["tests"]
+    for other in ["Use a team to implement a client.", "Use a team to fix the search in find.py."]:
+        assert not team_recovery.red_checks(other, red)
     left = "FAILED test_old.py::test_old - error"
     before = Observation(
         "FAIL", "", left + "\nFAILED test_new.py::test_new - error\n2 failed in 0.03s"
