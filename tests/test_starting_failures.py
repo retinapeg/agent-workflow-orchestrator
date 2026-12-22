@@ -8,6 +8,7 @@ tests that failed: a missing, skipped or renamed test proves nothing.
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -17,7 +18,8 @@ import pytest
 
 from agent_arena import build, cli, delivery, intent, project_intent, workflow
 from agent_arena.errors import ArenaError
-from agent_arena.verification import Observation, compare, snapshot
+from agent_arena.events import EventLog
+from agent_arena.verification import Observation, attempt_of, compare, remaining, snapshot, stalled
 
 from .test_flow import (  # noqa: F401
     PY,
@@ -33,6 +35,8 @@ pytestmark = pytest.mark.usefixtures("no_prices")
 MAC = pytest.mark.skipif(sys.platform != "darwin", reason="baselines need the macOS sandbox")
 FABLE, ASTRA = "claude:claude-fable-5-2", "codex:gpt-6.3-astra"
 NAMES = [f"tests/test_maths.py::test_{number}" for number in range(6)]
+ONE = "Make all the tests pass."
+TEAM = "Use a team of agents to get this project working and tested."
 
 
 def seen(
@@ -79,6 +83,7 @@ def seen(
         "sort this out overnight",
         "Use a team to get this app running and run the tests.",
         "Add a login page and make all the tests pass.",
+        "The tests are failing. Fix them, it's fine to change the code.",
     ],
 )
 def test_a_request_for_a_working_project_owns_the_failures_at_the_start(text: str) -> None:
@@ -108,6 +113,11 @@ def test_one_repair_owns_only_the_failures_it_starts_to_clear(text: str) -> None
         "Rename the button to Save.",
         "Get this app working. Do not repair the old failures.",
         "Make it work but leave existing test failures alone.",
+        "Add a login page. The failing tests are known, ignore them.",
+        "Add a login page. Three tests are failing, don't touch them.",
+        "The old tests are broken, leave them alone. Add a login page.",
+        "Add a login page. Some tests fail already, that's fine.",
+        "Add a status page that shows which checks are green.",
     ],
 )
 def test_other_work_never_takes_on_old_failures(text: str) -> None:
@@ -171,7 +181,7 @@ def test_the_sandbox_reports_which_tests_really_passed(tmp_path: Path) -> None:
     )
     check = build.CheckSpec("tests", (sys.executable, "-m", "pytest", "-q"))
     found = build._observe(check, tmp_path, build.ProcessRunner(), True, "", 30)
-    assert found.passes == {"test_app.py::test_row[1]"}, found.output
+    assert found.passes == {"test_app.py", "test_app.py::test_row[1]"}, found.output
     # A project folder with settings of its own: names still match pytest's own summary.
     (tmp_path / "pytest.ini").unlink()
     (tmp_path / "part").mkdir()
@@ -179,8 +189,238 @@ def test_the_sandbox_reports_which_tests_really_passed(tmp_path: Path) -> None:
     (tmp_path / "test_app.py").rename(tmp_path / "part/test_app.py")
     nested = build.CheckSpec("tests", (*check.argv, "part"))
     found = build._observe(nested, tmp_path, build.ProcessRunner(), True, "", 30)
-    assert found.passes == {"part/test_app.py::test_row[1]"}, found.output
+    assert found.passes == {"part/test_app.py", "part/test_app.py::test_row[1]"}, found.output
     assert "FAILED part/test_app.py::test_row[2]" in found.output
+
+
+# ------------------------------------------------------------- what each runner really prints
+
+PYTEST = (sys.executable, "-m", "pytest", "-q")
+UNITTEST = (sys.executable, "-m", "unittest")
+NODE = (shutil.which("node") or "", "--test")
+INI = "[pytest]\npythonpath = .\n"
+
+
+def rounds(
+    repo: Path, argv: tuple[str, ...], *versions: dict[str, str]
+) -> tuple[list[build.BuildCheck], dict[str, dict[str, Any]]]:
+    """Judge each version of a project as a run does. The first one is where the run starts.
+
+    A file without text is deleted.
+    """
+
+    def save(files: dict[str, str]) -> str:
+        for name, text in files.items():
+            path = repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text) if text else path.unlink()
+        sh(repo, "add", "-A")
+        sh(repo, "commit", "-qm", "next")
+        return sh(repo, "rev-parse", "HEAD").strip()
+
+    (repo / "tests/test_it.py").unlink()
+    check, runner = build.CheckSpec("tests", argv), build.ProcessRunner()
+    base = save(versions[0])
+    with EventLog(repo.parent / "rounds.jsonl") as log:
+        baseline = build.capture_baseline(
+            [check], repo, base, runner, log, sandbox=True, timeout=30, task=ONE
+        )
+    assert baseline["tests"]["status"] == "FAIL" and not build.baseline_blocker(baseline)
+    job = build.BuildJob(repo, "", ("scripted", "fixture"), (check,), baseline=baseline)
+    seen: list[build.BuildCheck] = []
+    attempts: dict[str, dict[str, Any]] = {}
+    for number, files in enumerate(versions[1:], 1):
+        revision = save(files)
+        ((result, _),) = build.run_build_checks(
+            job, repo, None, runner, number, revision=revision, base=base, before=attempts
+        )
+        record = {"status": result.status, "revision": revision, **result.evidence}
+        attempts["tests"] = attempt_of(record)
+        seen.append(result)
+    return seen, attempts
+
+
+def first(count: int) -> str:
+    """A module in which only the first few answers are right."""
+    return f"def f(i):\n    return i if i < {count} else -1\n"
+
+
+def only(count: int) -> str:
+    """A module in which only the first few functions exist."""
+    return "".join(f"def f{n}():\n    return {n}\n" for n in range(count)) + "#\n"
+
+
+LOOP = "for i in range(4):\n            with {}(i=i, name='a (b) c'):\n                "
+UNIT = "import m, unittest\nclass T(unittest.TestCase):\n"
+SUBTESTS = f"{UNIT}    def test_all(self):\n        {LOOP.format('self.subTest')}"
+SUBTESTS += "self.assertEqual(m.f(i), i)\n    def test_old(self): pass\n"
+CLASS = f"{UNIT}    @classmethod\n    def setUpClass(cls): m.start()\n"
+CLASS += "".join(f"    def test_{n}(self): self.assertEqual(m.f({n}), {n})\n" for n in range(2))
+READY = "def start():\n    pass\n"
+IMPORTS = {f"tests/test_{n}.py": f"from m import f{n}\ndef test_x(): f{n}()\n" for n in range(4)}
+EACH = "".join(f"def test_{n}(): assert m.f({n}) == {n}\n" for n in range(4))
+MODULES = {
+    f"test_{n}.py": f"from u{n} import go\n{UNIT}    def test_a(self): go()\n" for n in (0, 1)
+}
+SCRIPT = (
+    "import test from 'node:test'\nimport assert from 'node:assert'\nimport { f } from './m.mjs'\n"
+)
+SCRIPT += "for (const i of [0, 1]) test('f' + i, () => assert.equal(f(i), i))\n"
+# Every version after the first is closer to done than the one before it.
+CLOSER: dict[str, tuple[tuple[str, ...], list[dict[str, str]]]] = {
+    "unittest subtests": (
+        UNITTEST,
+        [{"test_m.py": SUBTESTS, "m.py": first(0)}, *({"m.py": first(n)} for n in (2, 3, 4))],
+    ),
+    "a unittest class that cannot start": (
+        UNITTEST,
+        [
+            {
+                "test_m.py": CLASS,
+                "test_n.py": f"{UNIT}    def test_n(self): pass\n",
+                "m.py": first(0) + READY.replace("pass", "raise ValueError"),
+            },
+            {"m.py": first(0) + READY.replace("pass", "raise KeyError")},
+            *({"m.py": first(n) + READY} for n in (0, 1, 2)),
+        ],
+    ),
+    "unittest modules that cannot be imported": (
+        UNITTEST,
+        [
+            {**MODULES, "m.py": "#\n", "u0.py": "#\n", "u1.py": "#\n"},
+            {"u0.py": "def go(): raise ValueError\n"},
+            {"u1.py": "def go(): raise ValueError\n"},
+            {"u0.py": "def go(): pass\n", "u1.py": "def go(): pass\n"},
+        ],
+    ),
+    "pytest subtests": (
+        PYTEST,
+        [
+            {
+                "pytest.ini": INI,
+                "m.py": first(0),
+                "test_m.py": "import m\ndef test_all(subtests):\n        "
+                + LOOP.format("subtests.test")
+                + "assert m.f(i) == i\ndef test_old(): pass\n",
+                "test_unit.py": SUBTESTS,
+            },
+            *({"m.py": first(n)} for n in (2, 3, 4)),
+        ],
+    ),
+    "pytest files that cannot be loaded": (
+        PYTEST,
+        [{"pytest.ini": INI, "m.py": only(0), **IMPORTS}, *({"m.py": only(n)} for n in (1, 2, 4))],
+    ),
+    "pytest files that load and then fail": (
+        PYTEST,
+        [
+            {"pytest.ini": INI, "m.py": only(0), **IMPORTS},
+            {"m.py": only(3)},
+            {"m.py": only(4).replace("return 3", "raise ValueError").replace("return 2", "1 / 0")},
+            {"m.py": only(4).replace("return 3", "raise ValueError")},
+            {"m.py": only(4)},
+        ],
+    ),
+    "pytest stops at the first failure": (
+        PYTEST,
+        [
+            {
+                "pytest.ini": f"{INI}addopts = -x\n",
+                "test_m.py": "import m\n" + EACH,
+                "m.py": first(0),
+            },
+            *({"m.py": first(n)} for n in (1, 2, 3, 4)),
+        ],
+    ),
+    "a node file that cannot be loaded": (
+        NODE,
+        [
+            {"m.test.mjs": SCRIPT, "m.mjs": "export const other = 1\n"},
+            {"m.mjs": "export const more = 1\n"},
+            *({"m.mjs": f"export const f = i => i < {n} ? i : -1\n"} for n in (0, 1, 2)),
+        ],
+    ),
+}
+
+
+@MAC
+@pytest.mark.parametrize("name", CLOSER)
+def test_every_step_closer_earns_the_next_repair(name: str, repo: Path) -> None:
+    argv, versions = CLOSER[name]
+    if not argv[0]:
+        pytest.skip("node is not installed")
+    seen, attempts = rounds(repo, argv, *versions)
+    told = [(one.detail, one.evidence.get("since_repair")) for one in seen]
+    assert [one.status for one in seen] == ["FAIL"] * (len(seen) - 1) + ["PASS"], told
+    assert not any(one.evidence.get("repair_blocked") for one in seen), told
+    moves = [one.evidence["since_repair"] for one in seen[1:]]
+    assert all(move["cleared"] and not move["broke"] for move in moves), told
+    assert stalled(attempts) == ""
+
+
+SKIPPED = "import pytest\npytestmark = pytest.mark.skip\ndef test_x(): pass\n"
+# A green suite that no longer holds the work it started with.
+GONE: dict[str, tuple[str, dict[str, str], str]] = {
+    "a test with subtests is deleted": (
+        "unittest subtests",
+        {"test_m.py": f"{UNIT}    def test_old(self): pass\n", "m.py": first(4)},
+        "1 test that failed at the start no longer runs (test_all (test_m.T.test_all))",
+    ),
+    "a class is deleted": (
+        "a unittest class that cannot start",
+        {"test_m.py": f"{UNIT}    pass\n"},
+        "1 test that failed at the start no longer runs (setUpClass (test_m.T))",
+    ),
+    "a file is deleted": (
+        "pytest files that cannot be loaded",
+        # The other files hold more tests than there were errors, so the totals add up.
+        {"m.py": only(4), "tests/test_3.py": "", "tests/test_0.py": EACH.replace("m.f", "int")},
+        "1 test file that could not be loaded at the start no longer runs (tests/test_3.py)",
+    ),
+    "a file is skipped": (
+        "pytest files that cannot be loaded",
+        {"m.py": only(4), "tests/test_3.py": SKIPPED},
+        "fewer tests ran and more were skipped or deselected",
+    ),
+}
+
+
+@MAC
+@pytest.mark.parametrize("name", GONE)
+def test_a_green_suite_without_the_failing_tests_is_lost_evidence(name: str, repo: Path) -> None:
+    start, files, words = GONE[name]
+    argv, versions = CLOSER[start]
+    (seen,), _ = rounds(repo, argv, versions[0], files)
+    assert seen.status == "FAIL" and seen.evidence["evidence_lost"], seen.detail
+    assert words in seen.evidence["repair_blocked"], seen.evidence["repair_blocked"]
+
+
+@MAC
+def test_a_repair_that_stops_a_suite_from_loading_or_passing_has_broken_it(repo: Path) -> None:
+    argv, versions = CLOSER["pytest files that cannot be loaded"]
+    _, attempts = rounds(repo, argv, versions[0], {"m.py": only(1)}, {"m.py": only(1) + "#\n"})
+    left, _ = remaining(attempts)
+    assert left == "3 test files still cannot be loaded (tests/test_1.py, tests/test_2.py, " + (
+        "tests/test_3.py)"
+    )
+    assert stalled(attempts) == "the last repair fixed none of them"
+
+
+@MAC
+def test_a_repair_that_breaks_loading_names_the_file(repo: Path) -> None:
+    failing = {"pytest.ini": INI, "m.py": first(0), "tests/test_m.py": "import m\n" + EACH}
+    _, attempts = rounds(repo, PYTEST, failing, {"m.py": first(3)}, {"m.py": "def f(:\n"})
+    assert stalled(attempts) == "the last repair broke 1 test file (tests/test_m.py)"
+
+
+@MAC
+def test_a_green_check_without_test_names_that_turns_red_ends_the_repairs(repo: Path) -> None:
+    argv, versions = CLOSER["a node file that cannot be loaded"]
+    if not argv[0]:
+        pytest.skip("node is not installed")
+    done = {"m.mjs": "export const f = i => i\n"}
+    _, attempts = rounds(repo, argv, versions[0], done, {"m.mjs": "export const f = i => -i\n"})
+    assert stalled(attempts) == "the last repair broke the tests check"
 
 
 # ----------------------------------------------------------------------- whole runs
@@ -263,10 +503,6 @@ def proposal(repo: Path, text: str) -> dict[str, Any]:
 
 def steps(result: dict[str, Any]) -> list[str]:
     return [e["step"] for e in events(result) if e["kind"] == "agent_started"]
-
-
-ONE = "Make all the tests pass."
-TEAM = "Use a team of agents to get this project working and tested."
 
 
 @MAC
@@ -392,6 +628,78 @@ def test_the_command_line_build_owns_the_same_failures(
     result = json.loads(capsys.readouterr().out)
     assert result["rounds"] == 3, result["reason"]  # 3, then 5, then no progress
     assert "1 test still fails" in result["reason"], result["reason"]
+
+
+@MAC
+def test_files_that_cannot_be_loaded_are_repaired_step_by_step(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """pytest runs no test at all while one file cannot be loaded."""
+    project(repo)
+    (repo / "tests/test_maths.py").unlink()
+    (repo / "maths.py").write_text("#\n")
+    for number in range(4):
+        (repo / f"tests/test_{number}.py").write_text(
+            f"from maths import f{number}\ndef test_x(): assert f{number}() == {number}\n"
+        )
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "unfinished")
+    only_done = "".join(["f'def f{n}(): return {n}", "\\n'"])
+    write = f"(work / 'maths.py').write_text(''.join({only_done} for n in range(done)) + '#')"
+    crew(tmp_path, monkeypatch, [1, 2, 3, 4], extra=write)
+    code, result = go(tmp_path, capsys, proposal(repo, ONE)["spec"])
+    assert code == 0 and steps(result).count("repair") == 3, result["reason"]
+
+
+MISSING = "from shop.cart import total\ndef test_total():\n    assert total([1, 2]) == 3\n"
+
+
+def shop(repo: Path, test: str = MISSING, **files: str) -> None:
+    (repo / "tests/test_it.py").unlink()
+    for name, text in {"tests/test_shop.py": test, "pytest.ini": INI, **files}.items():
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "unfinished")
+
+
+@MAC
+@pytest.mark.parametrize(
+    ("text", "files", "starts"),
+    [
+        ("Finish this project.", {"shop/__init__.py": ""}, True),
+        ("Create shop/cart.py with a total function.", {"shop/__init__.py": ""}, True),
+        # Other work, a package that is not here at all, and one that is only out of reach.
+        ("Add a login page.", {"shop/__init__.py": ""}, False),
+        ("Finish this project.", {}, False),
+        ("Finish this project.", {"lib/shop/cart.py": "total = sum\n"}, False),
+    ],
+)
+def test_a_module_that_is_not_written_yet_is_work_and_not_a_broken_environment(
+    text: str, files: dict[str, str], starts: bool, repo: Path
+) -> None:
+    shop(repo, **files)
+    check, base = build.CheckSpec("tests", PYTEST), sh(repo, "rev-parse", "HEAD").strip()
+    with EventLog(repo.parent / "baseline.jsonl") as log:
+        records = build.capture_baseline(
+            [check], repo, base, build.ProcessRunner(), log, sandbox=True, timeout=30, task=text
+        )
+    blocker = build.baseline_blocker(records)
+    assert ("" if starts else "could not import shop") in blocker, blocker
+    assert bool(blocker) is not starts, blocker
+
+
+@MAC
+def test_finishing_a_project_can_begin_with_a_module_that_is_missing(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    shop(repo, **{"shop/__init__.py": "", "maths.py": "#\n"})
+    write = '(work / "shop/cart.py").write_text("total = sum\\n")'
+    crew(tmp_path, monkeypatch, [1], extra=write)
+    code, result = go(tmp_path, capsys, proposal(repo, "Finish this project.")["spec"])
+    assert code == 0, result["reason"]
+    assert sh(repo, "show", result["revision"] + ":shop/cart.py") == "total = sum\n"
 
 
 def test_a_proposal_shows_the_repairs_and_the_failures_it_covers(

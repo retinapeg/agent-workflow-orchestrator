@@ -523,6 +523,34 @@ class App(unittest.TestCase):
 
 
 @darwin
+@pytest.mark.parametrize(
+    ("body", "issue"),
+    [
+        (
+            "subprocess.run(['ps'], check=True)",
+            "the check sandbox blocked access to the program ps (test_it)",
+        ),
+        (
+            "subprocess.run(['/bin/ps'], check=True)",
+            "the check sandbox blocked access to /bin/ps (test_it)",
+        ),
+        # A file that this user may not read is not the sandbox's doing, nor the code's.
+        (
+            "open('/etc/master.passwd').read()",
+            "access was denied to /etc/master.passwd (test_it)",
+        ),
+        ("assert str(1) == 'rm: /etc/hosts: Operation not permitted'", ""),
+    ],
+)
+def test_one_refusal_is_named_and_a_quoted_one_is_not(
+    tmp_path: Path, body: str, issue: str
+) -> None:
+    (tmp_path / "test_app.py").write_text(f"import subprocess\ndef test_it():\n    {body}\n")
+    seen = build._observe(job(tmp_path).checks[0], tmp_path, ProcessRunner(), True, "", 20)
+    assert (seen.status, seen.issue) == ("FAIL", issue), seen.output
+
+
+@darwin
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs Node")
 def test_a_mixed_node_suite_names_only_what_the_sandbox_blocked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

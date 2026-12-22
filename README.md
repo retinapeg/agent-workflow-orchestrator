@@ -94,7 +94,10 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   “Make all the tests pass” or “Get this project working and tested” covers them, for
   one builder or a team. “Add a login page” doesn't. A request to fix one thing covers
   old failures once some of them pass. A failure counts as fixed only when that same
-  test runs again and passes. Deleting, renaming or skipping it stops the run.
+  test runs again and passes. Deleting, renaming or skipping it stops the run. If the
+  tests import a module of your project that nobody has written yet, asking for the whole
+  project or naming that file makes it part of the work. A missing dependency still stops
+  the run before building.
 - **Code you keep for yourself.** Your project notes can say that you write certain
   functions. If the request needs them, a build or a team stops before any builder starts.
   The result names the file, the functions and the line in your notes. Write them yourself
@@ -308,20 +311,24 @@ ignores parent configuration and hooks that could silently filter the suite.
 
 Known setup, permission and resource problems stop work for diagnosis. For direct pytest
 and unittest, complete summaries distinguish failures on both revisions from new failures
-and changed diagnostics. Direct sandboxed pytest also reports which tests passed. Other
-runners rely on the totals to account for every failure that is gone. If only failures from
-the start remain and the request covers them, each repair that makes progress can lead to the
-next. If the request is about something else, automatic repair stops and says that they
-failed before the run. With mixed results the builder sees separate lists.
+and changed diagnostics. Direct sandboxed pytest also reports which tests passed and which
+test files loaded. Other runners rely on the totals to account for every failure that is gone.
+If only failures from the start remain and the request covers them, each repair that makes
+progress can lead to the next. A subtest that passes or a test file that loads again is
+progress. A test that only now gets to run was hidden before, so it doesn't count as broken.
+If the request is about something else, automatic repair stops and says that they failed
+before the run. With mixed results the builder sees separate lists.
 A new failure merits investigation within scope. One comparison cannot rule out flakiness.
 Every failing gate still blocks acceptance.
 
 Checks run in a sandbox. Tests can write only to the checkout and temporary folders, and
-only pytest can open local ports. When a test fails because of that, no agent is asked to
-repair it, even if other tests fail for real reasons. The run stops, names the folder or
-the network and the tests that needed it, and suggests what to change. Stage judges each
-pytest, unittest and Node test by the error that ended it. A `PermissionError` that a test
-raises itself, or one that only appears in a log, is an ordinary failure.
+only pytest can open local ports. A few system programs, such as `ps`, cannot start. When the
+error that ended a test names such a refusal, no agent is asked to repair it, even if other
+tests fail for real reasons. The run stops, names the folder, the program or the network and
+the tests that needed it, and suggests what to change. Stage judges each pytest, unittest and
+Node test by that error. A `PermissionError` that a test raises itself, one that only appears
+in a log and one that a test compares are ordinary failures. Some libraries hide the cause.
+SQLite only says “unable to open database file”, so Stage treats that as an ordinary failure.
 
 New multi-suite engineering plans collect
 the required results on the same candidate before deciding on repair. A blocked suite

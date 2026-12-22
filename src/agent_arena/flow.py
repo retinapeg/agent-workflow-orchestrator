@@ -101,7 +101,6 @@ from . import (
     handoffs,
     intent,
     owner,
-    project_intent,
     research,
     team_mail,
     team_recovery,
@@ -907,7 +906,7 @@ class Engine:
                             sandbox=self.flow.sandbox_checks,
                             timeout=self._timeout(self.flow.nodes[check.name]),
                             repo=self.repo,
-                            scope=project_intent.failure_scope(self.flow.task),
+                            task=self.flow.task,
                         )
                     )
                 if self.cancel.is_set() or self._over(dispatch=False):

@@ -66,9 +66,13 @@ request. The baseline record keeps that answer. `verification.py:compare` then s
 cleared, remaining, new and lost tests. `stalled` ends the run after a repair without
 progress, and `remaining` words what is left. While covered failures remain, the recovery
 planner may name any tracked, unprotected file (`flow.py:_replan`). Otherwise repairs stay
-within the existing diff. `verification.py:_sandbox_issue` judges each failing test by the
-error that ended it. If the check sandbox refused it, no repair is sent, even among real
-failures. Before building this stops the run without any call. The message names the path
+within the existing diff. A subtest belongs to its test, and a class or file that cannot
+start hides the tests inside it (`_listed_failures`, `_unloaded`). `since_repair` counts a
+file that loads again as progress and never calls a test broken that had not run before.
+A module that the tests import and nobody has written yet is work if the request covers it
+(`build.py:_unwritten`). `verification.py:_refusals` judges each failing test by the error
+that ended it. If the check sandbox refused it, no repair is sent, even among real failures.
+Before building this stops the run without any call. The message names the path, the program
 or the network and the tests. A team request for a tested project on a red baseline still
 requires an assigned implementation target per failed suite.
 Every new build starts with a planner unless the request refuses one or its call limit

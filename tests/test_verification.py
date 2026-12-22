@@ -333,6 +333,38 @@ def test_aggregate_counts_alone_do_not_prove_a_test_was_skipped(after: str) -> N
             ],
             "/outside/notes.txt",
         ),
+        # The library raises for a program that the sandbox does not let start.
+        (
+            [
+                ">   raise child_exception_type(errno_num, err_msg, err_filename)",
+                "E   PermissionError: {eperm}: 'ps'",
+            ],
+            "the program ps",
+        ),
+        (
+            [
+                ">   raise child_exception_type(errno_num, err_msg, err_filename)",
+                "E   PermissionError: {eperm}: '/bin/ps'",
+            ],
+            "/bin/ps",
+        ),
+        # A test that compares such a message was refused nothing.
+        (
+            [
+                "E   AssertionError: assert 'no' == 'rm: /etc/hosts: Operation not permitted'",
+                "E     - rm: /etc/hosts: Operation not permitted",
+                "E     + no",
+            ],
+            "",
+        ),
+        (
+            [
+                "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
+                "  - \"EPERM: operation not permitted, open '/etc/hosts'\"",
+                "    expected: \"EPERM: operation not permitted, open '/etc/hosts'\",",
+            ],
+            "",
+        ),
         # Raised by the test, an ordinary file mode, a folder deleted as a file, a logged refusal.
         (
             [

@@ -429,6 +429,24 @@ _LEAVE_FAILURES = re.compile(
 )
 
 
+# The same said with a pronoun, or as a remark, after the failing tests were mentioned.
+_LEAVE_THEM = re.compile(
+    r"\b(?:(?<!n't )(?<!not )(?<!never )(?:ignore|skip|leave)"
+    r"|(?:do not|don't|never) (?:fix|repair|mind|worry about|bother (?:with|fixing)))"
+    rf" {_PRONOUN}\b"
+)
+_LEFT_ALONE = re.compile(
+    rf"\b(?:do not|don't|never|without) (?:touch|chang)(?:e|ing)? {_PRONOUN}\b"
+    r"|(?:^|[.,;!] |\b(?:and|but|which) )(?:that's|that is|is|are) (?:fine|ok|okay)\b(?! to\b)"
+    r"|\b(?:are|they're|that's) (?:known|expected|intentional|unrelated|"
+    r"not (?:related|important|part of this|your (?:job|problem)))\b"
+)
+# "A page that shows which checks are green" describes a page.
+_DESCRIBED = re.compile(
+    r"\b(?:show|display|list|report|tell|say|indicate)(?:s|ing)?\b|\b(?:whether|which|if)\b"
+)
+
+
 def failure_scope(text: str) -> str:
     """Which failures at the start belong to a request for work: all, related or none.
 
@@ -436,8 +454,11 @@ def failure_scope(text: str) -> str:
     thing, so a failure counts once the work starts to clear them. ``none`` is other work, or
     a request that leaves old failures alone. A pronoun refers to the clause before it.
     """
-    if _LEAVE_FAILURES.search(_words(text)):
+    words = _words(text)
+    red = _SUITE_FAILS.search(words)
+    if _LEAVE_FAILURES.search(words) or (red and _LEAVE_THEM.search(words, red.start())):
         return "none"
+    left_alone = red and _LEFT_ALONE.search(words, red.start())
     found: list[str] = []
     last = "all"
     for clause in _requests(text):
@@ -446,9 +467,15 @@ def failure_scope(text: str) -> str:
         if other and re.match(rf"^\w+ {_PRONOUN}{_LINK}(?: |$)", request):
             other = None  # "make it work" and "change this until it runs" name no new thing
         pronoun = re.search(rf"\b{_PRONOUN}{_LINK} (?:{_GOOD}|{_BAD})\b", request)
+        passes = _SUITE_PASSES.search(request)
+        if passes and other and _DESCRIBED.search(request[: passes.start()]):
+            passes = None
+        fails = not other and _SUITE_FAILS.search(request)
+        if fails and left_alone and not re.search(rf"\b{_MEND}\b", request):
+            continue  # a remark about failures that he wants left alone
         if (
-            _SUITE_PASSES.search(request)
-            or (not other and _SUITE_FAILS.search(request))
+            passes
+            or fails
             or re.search(rf"\b(?:everything|the rest){_LINK} (?:{_GOOD}|{_BAD})\b", request)
         ):
             scope = "all"

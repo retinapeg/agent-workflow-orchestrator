@@ -14,6 +14,18 @@ SANDBOX_HELP = (
     "Point the blocked tests at a temporary folder or a local stand-in, "
     "or leave them out of the test command, then start again"
 )
+# How each runner lists a failing subtest, and a test file that it could not load.
+_SUBTEST = {
+    "pytest": re.compile(r"(?P<kind>SUBFAILED)(?P<label>.*[\])]) (?P<test>\S.*)"),
+    "unittest": re.compile(r"(?P<kind>FAIL|ERROR) (?P<test>\S+ \([^()]*\))(?: (?P<label>.+))"),
+}
+_UNLOADED = {
+    "pytest": r"^ERROR ([^:]+?\.py)(?: - .+)?$",
+    "unittest": r"^ERROR: (\S+) \(unittest\.loader\._FailedTest",
+    "node": r"^✖ (\S+\.[cm]?[jt]sx?) \([\d.]+ms\)$",
+}
+# A class or module that could not start hides its tests. It is not a test itself.
+_FIXTURE = re.compile(r"(?:setUp|tearDown)(?:Class|Module) \(")
 # Where each runner starts its report on one failing test, with that test's name.
 _REPORTS = (
     r"(?m)^_+ (?!_ )(?:ERROR (?:at \w+ of|collecting) )?(.+?) _+$",  # pytest
@@ -33,7 +45,7 @@ class Observation:
     truncated: bool = False
     excluded: int | None = None
     failed: int = 0
-    # Tests that ran and passed, named as in pytest's summary. None when not recorded.
+    # Tests that passed and files that loaded, named as in pytest's summary. None if not recorded.
     passes: frozenset[str] | None = None
     issue: str = ""  # what the environment refused, when that is why the check failed
 
@@ -45,8 +57,36 @@ class TestTotals:
     failed: int
 
 
+def _listed_failures(tool: str, text: str) -> list[tuple[str, str]]:
+    """Each failure that a runner lists, as 'KIND test' with its diagnostic.
+
+    A subtest is part of a test. Its label joins the kind, so that the test keeps one name.
+    """
+    rows = []
+    listed = (
+        r"^(?:FAIL|ERROR): .+$" if tool == "unittest" else r"^(?:FAILED |ERROR |SUBFAILED\W).+$"
+    )
+    for line in re.findall(listed, text, re.M):
+        if tool == "unittest":
+            failure, diagnostic = line.replace(": ", " ", 1), ""
+        else:
+            failure, _, diagnostic = line.partition(" - ")
+        if part := _SUBTEST[tool].fullmatch(failure):
+            label = re.sub(r"\s", "\u00a0", part["label"])
+            failure = f"{part['kind']}{label} {part['test']}"
+        rows.append((failure, diagnostic))
+    return rows
+
+
+def _test(failure: str) -> str:
+    return failure.partition(" ")[2]
+
+
 def native_totals(runner: str, output: str) -> TestTotals | None:
-    """Read complete runner summaries, including a red baseline's executed tests."""
+    """Read complete runner summaries, including a red baseline's executed tests.
+
+    A test counts once, however many of its subtests fail.
+    """
     text = re.sub(r"\x1b\[[0-9;]*m", "", output).strip()
     if runner == "node":
         # A package script may chain several Node invocations. Every suite
@@ -85,6 +125,11 @@ def native_totals(runner: str, output: str) -> TestTotals | None:
                 skipped += int(count[2])
             elif count[1] in {"failures", "errors"}:
                 failed += int(count[2])
+        rows = _listed_failures(runner, text)
+        if failed and failed == len(rows):
+            tests = {_test(failure) for failure, _ in rows}
+            passed += failed - sum(not _FIXTURE.match(test) for test in tests)
+            failed = len(tests)
         if passed < 0 or bool(failed) != (match[2] == "FAILED"):
             return None
         return TestTotals(passed, skipped, failed)
@@ -97,7 +142,9 @@ def native_totals(runner: str, output: str) -> TestTotals | None:
     passed = skipped = failed = 0
     for item in summary[1].split(", "):
         outcome = re.fullmatch(
-            r"(\d{1,9}) (passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?)", item
+            r"(\d{1,9}) (passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?|"
+            r"subtests \w+|reruns?)",
+            item,
         )
         if not outcome:
             return None
@@ -107,6 +154,12 @@ def native_totals(runner: str, output: str) -> TestTotals | None:
             skipped += int(outcome[1])
         elif outcome[2] in {"failed", "error", "errors"}:
             failed += int(outcome[1])
+    rows = _listed_failures(runner, text)
+    if failed == len(rows):
+        parts = [_test(failure) for failure, _ in rows if failure.startswith("SUBFAILED")]
+        # pytest can call a test passed although one of its subtests failed.
+        hidden = set(parts) - {_test(f) for f, _ in rows if not f.startswith("SUBFAILED")}
+        passed, failed = passed - len(hidden), failed - len(parts) + len(hidden)
     return TestTotals(passed, skipped, failed)
 
 
@@ -131,15 +184,10 @@ def _failed_tests(tool: str, check: Observation) -> dict[str, str] | None:
         if not re.fullmatch(r".+ in [\d.]+s(?: \([\d:]+\))?", tail):
             return None
         count = sum(int(n) for n in re.findall(r"\b(\d{1,9}) (?:failed|errors?)\b", tail))
-        lines = re.findall(r"^(FAILED|ERROR) (.+)$", text, re.M)
-        failures = {}
-        for kind, failure in lines:
-            name, _, diagnostic = failure.partition(" - ")
-            failures[f"{kind} {name}"] = diagnostic
         # pytest also uses ' - ' inside parameter IDs. Never compare a cut-off ID.
         if any(
             "::" not in item or item.endswith("...") or item.count("[") != item.count("]")
-            for item in failures
+            for item, _ in _listed_failures(tool, text)
         ):
             return None
     else:
@@ -148,9 +196,20 @@ def _failed_tests(tool: str, check: Observation) -> dict[str, str] | None:
         ):
             return None
         count = sum(int(n) for n in re.findall(r"(?:failures|errors)=(\d{1,9})", tail))
-        lines = re.findall(r"^(FAIL|ERROR): (.+)$", text, re.M)
-        failures = {f"{kind} {s}": "" for kind, s in lines}
-    return failures if count and count == len(lines) == len(failures) else None
+    rows = _listed_failures(tool, text)
+    failures = dict(rows)
+    if not count or not count == len(rows) == len(failures):
+        return None
+    # The subtests that failed are listed themselves. Their test adds nothing to that.
+    return {k: v for k, v in failures.items() if not re.match(r"contains \d+ failed subtest", v)}
+
+
+def _unloaded(tool: str, check: Observation) -> frozenset[str]:
+    """Test files that the runner could not even load. They hide the tests inside them."""
+    if check.status == "PASS" or check.truncated or check.blocked:
+        return frozenset()
+    text = re.sub(r"\x1b\[[0-9;]*m", "", check.output)
+    return frozenset(re.findall(_UNLOADED[tool or "node"], text, re.M))
 
 
 def _listed(names: Sequence[str]) -> str:
@@ -158,25 +217,38 @@ def _listed(names: Sequence[str]) -> str:
     return " and ".join(part for part in (", ".join(shown[:-1]), shown[-1]) if part)
 
 
-def _refused(evidence: str, allowed: Sequence[Path]) -> str:
+# Lines that show what a test compared, not what stopped it.
+_COMPARED = re.compile(
+    r"(?:E\s+)?[-+?] |E\s+assert |\s*[-+] |\s*(?:expected|actual): |.*AssertionError"
+)
+
+
+def _refused(evidence: str, allowed: Sequence[Path], code: int = 1) -> str:
     """What one failing test was refused, or nothing when its own code failed.
 
-    The sandbox refuses a path outside `allowed`, a socket call or a name lookup. An error that
-    Python code raised by hand proves nothing.
+    The sandbox refuses a path outside `allowed`, a program, a socket call or a name lookup.
+    An error that Python code raised by hand proves nothing. A closed file has code 13.
     """
     statement = ""
     for line in evidence.splitlines():
         if re.match(r'>|  File "|\S+:\d+: in ', line):
             statement = ""
         statement += line + "\n"
+        by_hand = re.search(r"\braise (?!child_exception_type\b)", statement)
+        if code != 1:
+            closed = re.match(rf"(?:E\s+)?PermissionError: \[Errno {code}\] .*'([^']+)'", line)
+            if closed and not by_hand and (place := _outside(closed[1], allowed)):
+                return place
+            continue
         if re.match(
             r"(?:E\s+)?socket\.gaierror: |.*(?:\b(?:listen|connect) EPERM\b|getaddrinfo ENOTFOUND)",
             line,
         ):
             return "the network"
         error = re.match(r"(?:E\s+)?(?:PermissionError|OSError): \[Errno 1\] ", line)
-        if not error and not re.search(
-            r": Operation not permitted$|\bEPERM: operation not permitted, ", line
+        if not error and (
+            _COMPARED.match(line)
+            or not re.search(r": Operation not permitted$|\bEPERM: operation not permitted, ", line)
         ):
             continue
         paths = [p for p in re.split(r"\s*['\":]+\s*", line) if p.startswith(("/", "../"))]
@@ -185,17 +257,29 @@ def _refused(evidence: str, allowed: Sequence[Path]) -> str:
                 r"\.(?:bind|connect|listen|sendto|sendmsg)\(|bind on address", statement
             ):
                 return "the network"
-        elif not (error and re.search(r"\braise\b", statement)):
+            if "child_exception_type" in statement and (name := re.search(r"'([^']+)'$", line)):
+                return f"the program {name[1]}"
+        elif not (error and by_hand):
             for path in reversed(paths if error else paths[-1:]):
-                full = Path(os.path.realpath(allowed[0] / path))
-                if not any(full.is_relative_to(folder.resolve()) for folder in allowed):
-                    home = str(Path.home())
-                    return "~" + path[len(home) :] if path.startswith(home + "/") else path
+                if place := _outside(path, allowed):
+                    return place
     return ""
 
 
-def _sandbox_issue(output: str, allowed: Sequence[Path]) -> str:
-    """Judge each failing test by the error that ended it, never by a log it printed."""
+def _outside(path: str, allowed: Sequence[Path]) -> str:
+    """The path as he would write it, or nothing when a check may use it."""
+    full = Path(os.path.realpath(allowed[0] / path))
+    if any(full.is_relative_to(folder.resolve()) for folder in allowed):
+        return ""
+    home = str(Path.home())
+    return "~" + path[len(home) :] if path.startswith(home + "/") else path
+
+
+def _refusals(output: str, allowed: Sequence[Path], code: int = 1) -> tuple[str, int]:
+    """Judge each failing test by the error that ended it, never by a log it printed.
+
+    Returns what was refused with the tests that needed it, and how many tests failed otherwise.
+    """
     text = re.sub(r"\x1b\[[0-9;]*m", "", output).rpartition("\n✖ failing tests:\n")[2]
     parts: list[str] = next(
         (found for report in _REPORTS if len(found := re.split(report, text)) > 1), ["", "", text]
@@ -206,18 +290,12 @@ def _sandbox_issue(output: str, allowed: Sequence[Path]) -> str:
         own, *printed = re.split(r"(?m)^(?:-+ Captured .+|Std(?:out|err):|={3,}.*)$", body)
         if name and "CalledProcessError" not in own:
             printed = []
-        if place := _refused("\n".join([own, *printed]), allowed):
+        if place := _refused("\n".join([own, *printed]), allowed, code):
             blocked.setdefault(place, []).append(name)
         elif own.strip():
             others += 1
-    if not blocked:
-        return ""
-    issue = SANDBOX_BLOCKED + _listed(
-        [f"{place} ({_listed(names)})" if names[0] else place for place, names in blocked.items()]
-    )
-    if others:
-        issue += f", while {others} other test{'s' * (others > 1)} failed for another reason"
-    return issue
+    listed = [f"{p} ({_listed(names)})" if names[0] else p for p, names in blocked.items()]
+    return _listed(listed) if listed else "", others
 
 
 def environment_issue(output: str, allowed: Sequence[Path] = ()) -> str:
@@ -227,8 +305,11 @@ def environment_issue(output: str, allowed: Sequence[Path] = ()) -> str:
     """
     if re.search(r"(?m)^(?:sandbox-exec:|.*: No module named (?:pytest|unittest)$)", output):
         return "test runner could not start"
-    if allowed and (issue := _sandbox_issue(output, allowed)):
-        return issue
+    for code, issue in ((1, SANDBOX_BLOCKED), (13, "access was denied to ")):
+        refused, others = _refusals(output, allowed, code) if allowed else ("", 0)
+        if refused:
+            rest = f", while {others} other test{'s' * (others > 1)} failed for another reason"
+            return issue + refused + (rest if others else "")
     # Without a traceback (`--tb=no`) nothing tells a refusal from a defect, so stop as before.
     judged = allowed and re.search(r"(?m)^(?:E  |\s*Traceback )", output)
     if not judged and re.search(r"(?:PermissionError|OSError): \[Errno (?:1|13)\] ", output):
@@ -289,11 +370,38 @@ def named(tests: Collection[str], limit: int = 3) -> str:
     return ", ".join(names[:limit]) + more
 
 
-def counted(tests: Collection[str] | int, one: str = "", several: str = "") -> str:
+def counted(
+    tests: Collection[str] | int, one: str = "", several: str = "", *, what: str = "test"
+) -> str:
     """'1 test still fails', '5 tests still fail'."""
     count = tests if isinstance(tests, int) else len({t.partition(" ")[2] or t for t in tests})
-    return f"{count} test{'' if count == 1 else 's'}" + (
+    return f"{count} {what}{'' if count == 1 else 's'}" + (
         f" {one if count == 1 else several or one}" if one else ""
+    )
+
+
+def _old(related: bool) -> str:
+    if related:
+        return "This change made none of them pass"
+    return "Fixing old failures is not part of this request"
+
+
+def still_unloaded(now: Mapping[str, Any], start: Mapping[str, Any]) -> str:
+    """Why test files that could not be loaded at the start, and still cannot, end a run."""
+    files = [f"ERROR {f}" for f in now.get("unloaded", ()) if f in start.get("unloaded", ())]
+    if not files:
+        return ""
+    return (
+        f"{counted(files, 'that still cannot be loaded', what='test file')} already failed "
+        f"before this run ({named(files)}). {_old(start.get('scope') == 'related')}"
+    )
+
+
+def _absent(names: Collection[str], what: str, why: str) -> str:
+    run = "runs" if len({_test(name) for name in names}) == 1 else "run"
+    return (
+        f"{counted(names, what=what)} that {why} no longer {run} ({named(names)}). "
+        "A missing test does not count as fixed"
     )
 
 
@@ -306,6 +414,7 @@ class Shift:
     new: frozenset[str]
     cleared: frozenset[str]
     lost: frozenset[str]
+    eased: frozenset[str]  # of a test that still fails, but in fewer ways than before
 
 
 def _shift(
@@ -319,32 +428,26 @@ def _shift(
 
     Deleting, renaming, skipping or no longer collecting it loses the evidence instead.
     Without a list of passes, the totals have to account for every failure that is gone.
+    Without totals either, nothing shows that a test is missing.
     """
-
-    def test(failure: str) -> str:
-        return failure.partition(" ")[2]
-
     common = before.keys() & after.keys()
     changed = {k for k in common if before[k] and after[k] and before[k] != after[k]}
-    failed_before, failing = {test(k) for k in before}, {test(k) for k in after}
+    failed_before, failing = {_test(k) for k in before}, {_test(k) for k in after}
     # An error and an assertion in the same test are different outcomes, not two tests.
-    changed |= {k for k in after.keys() - common if test(k) in failed_before}
-    new = {k for k in after if test(k) not in failed_before}
-    gone = {k for k in before if test(k) not in failing}
+    changed |= {k for k in after.keys() - common if _test(k) in failed_before}
+    new = {k for k in after if _test(k) not in failed_before}
+    gone = {k for k in before if _test(k) not in failing}
+    worse = {_test(k) for k in after.keys() - common}
+    eased = {k for k in before.keys() - common if _test(k) in failing - worse}
+    lost: set[str] = set()
     if passes is not None:
-        lost = {k for k in gone if test(k) not in passes}
-    elif (
-        prior
-        and now
-        and now.passed + len({test(k) for k in new}) >= prior.passed + len({test(k) for k in gone})
-        and now.excluded <= prior.excluded
-    ):
-        lost = set()
-    else:
-        lost = gone
-    return Shift(
-        *(frozenset(group) for group in (common - changed, changed, new, gone - lost, lost))
-    )
+        lost = {k for k in gone if _test(k) not in passes}
+    elif prior and now:
+        ran = now.passed + len({_test(k) for k in new})
+        if ran < prior.passed + len({_test(k) for k in gone}) or now.excluded > prior.excluded:
+            lost = gone
+    groups = (common - changed, changed, new, gone - lost, lost, eased)
+    return Shift(*(frozenset(group) for group in groups))
 
 
 def _cleared_by_totals(prior: TestTotals | None, now: TestTotals | None) -> int:
@@ -364,23 +467,44 @@ def since_repair(
     attempt named no tests, for example because it could not be collected.
     """
     old, new = before.get("failures"), _failed_tests(tool, current)
+    was, now = recorded_totals(before), _totals(tool, current)
+    cleared, passing = 0, 0
+    broke: Collection[str] = []
+    lost: Collection[str] = []
     if new is not None and old is not None:
-        move = _shift(old, new, recorded_totals(before), _totals(tool, current), current.passes)
-        cleared, broke, lost = len(move.cleared), sorted(move.new)[:20], sorted(move.lost)[:20]
+        move = _shift(old, new, was, now, current.passes)
+        cleared, broke, lost = len(move.cleared) + len(move.eased), move.new, move.lost
+        passing = len({_test(k) for k in move.cleared if not _FIXTURE.match(_test(k))})
     elif new is not None and any(info.get(key) for key in ("existing", "changed", "cleared")):
         cleared = len(info.get("cleared", []))
         broke, lost = info.get("new", []), info.get("lost", [])
     else:
-        cleared = _cleared_by_totals(recorded_totals(before), _totals(tool, current))
-        broke, lost = [], []
+        cleared = _cleared_by_totals(was, now)
+    if was and now and now.passed >= was.passed + passing:
+        broke = []  # every test that passed still does: these failures were hidden before
+    shut, still = set(before.get("unloaded", ())), _unloaded(tool, current)
+    opened = shut - still
+    if current.passes is not None:
+        opened &= current.passes
+    elif not was or not now or now.passed + now.failed < was.passed + was.failed:
+        opened = set()  # fewer tests ran, so the file may be gone
     if current.status == "PASS" and before.get("status") == "FAIL":
         cleared = max(cleared, 1)  # a command that names no tests can still turn green
-    return {"cleared": cleared, "broke": broke, "lost": lost}
+    moved: dict[str, Any] = {
+        "cleared": max(cleared, len(opened)),
+        "broke": sorted(broke)[:20],
+        "lost": sorted(lost)[:20],
+    }
+    if closed := sorted(still - shut):
+        moved["unloaded"] = closed[:20]
+    elif new is None and before.get("status") == "PASS" and current.status == "FAIL":
+        moved["red"] = True
+    return moved
 
 
 def attempt_of(check: Mapping[str, Any]) -> dict[str, Any]:
     """What the next attempt is compared with, from a check result or its logged event."""
-    keys = "status revision failures failed_tests passed_tests excluded_tests starting"
+    keys = "status revision failures unloaded failed_tests passed_tests excluded_tests starting"
     keys += " since_repair repair_blocked"
     record = {key: check[key] for key in keys.split() if key in check}
     if check["status"] == "PASS":
@@ -396,6 +520,10 @@ def stalled(attempts: Mapping[str, Mapping[str, Any]]) -> str:
     moves = [one["since_repair"] for one in attempts.values() if "since_repair" in one]
     if broke := [test for move in moves for test in move["broke"]]:
         return f"the last repair broke {counted(broke)} ({named(broke)})"
+    if files := [f"ERROR {file}" for move in moves for file in move.get("unloaded", [])]:
+        return f"the last repair broke {counted(files, what='test file')} ({named(files)})"
+    if red := [name for name, one in attempts.items() if one.get("since_repair", {}).get("red")]:
+        return f"the last repair broke the {' and '.join(red)} check{'s' * (len(red) > 1)}"
     if lost := [test for move in moves for test in move["lost"]]:
         return f"after the last repair {counted(lost)} no longer ran ({named(lost)})"
     if moves and not any(move["cleared"] for move in moves):
@@ -406,12 +534,15 @@ def stalled(attempts: Mapping[str, Mapping[str, Any]]) -> str:
 def remaining(attempts: Mapping[str, Mapping[str, Any]]) -> tuple[str, str]:
     """What still fails, and how far the failures from the start have come."""
     tests: set[str] = set()
+    files: set[str] = set()
     unnamed, other = 0, []
     for name, one in attempts.items():
         if one["status"] == "PASS":
             continue
         if one.get("failures"):
-            tests |= {test.partition(" ")[2] for test in one["failures"]}
+            tests |= {_test(failure) for failure in one["failures"]}
+        elif one.get("unloaded"):
+            files |= {f"ERROR {file}" for file in one["unloaded"]}
         elif one.get("failed_tests"):
             unnamed += one["failed_tests"]
         else:
@@ -421,6 +552,10 @@ def remaining(attempts: Mapping[str, Mapping[str, Any]]) -> tuple[str, str]:
         left.append(counted(len(tests) + unnamed, "still fails", "still fail"))
     if tests:
         left[-1] += f" ({named({'FAILED ' + test for test in tests})})"
+    if files:
+        left.append(
+            counted(files, "still cannot be loaded", what="test file") + f" ({named(files)})"
+        )
     if other:
         left.append(f"{', '.join(other)} still {'fails' if len(other) == 1 else 'fail'}")
     starts = [one["starting"] for one in attempts.values() if "starting" in one]
@@ -441,6 +576,7 @@ def snapshot(tool: str, check: Observation) -> dict[str, Any]:
         "blocked": check.blocked,
         "issue": check.issue,
         "failures": failures,
+        **({"unloaded": sorted(files)[:200]} if (files := _unloaded(tool, check)) else {}),
         **({"failed_tests": counts.failed} if counts and counts.failed else {}),
         **({"passed_tests": counts.passed, "excluded_tests": counts.excluded} if counts else {}),
         "missing": list(_missing_import(check.output) or ())
@@ -552,23 +688,14 @@ def compare(
             summary = ", ".join(parts) or "both passed"
             if covered and move.lost:
                 info["evidence_lost"] = True
-                blocked = blocked or (
-                    f"{counted(move.lost)} that failed at the start no longer "
-                    f"{'runs' if len(move.lost) == 1 else 'run'} ({named(move.lost)}). "
-                    "A missing test does not count as fixed"
-                )
+                blocked = blocked or _absent(move.lost, "test", "failed at the start")
             elif current.status == "FAIL" and covered and (move.same or move.changed):
                 if not (blocked or issue or original["issue"]):
                     info["targeted_failure"] = True
             elif current.status == "FAIL" and move.same and not move.new and not move.changed:
                 blocked = blocked or (
                     f"{counted(move.same, 'that still fails', 'that still fail')} already failed "
-                    f"before this run ({named(move.same)}). "
-                    + (
-                        "This change made none of them pass"
-                        if related
-                        else "Fixing old failures is not part of this request"
-                    )
+                    f"before this run ({named(move.same)}). {_old(related)}"
                 )
         elif original["status"] == "PASS":
             summary = "baseline passed, candidate failed"
@@ -577,7 +704,17 @@ def compare(
             was, now = recorded_totals(original), _totals(tool, current)
             if was and was.failed:
                 info["starting"] = {"failed": was.failed, "cleared": was.failed}
-            if targeted and was and now and now.passed < was.passed + was.failed:
+            absent = [
+                f"ERROR {file}"
+                for file in original.get("unloaded", ())
+                if current.passes is not None
+                and not any(name.startswith(f"{file}::") for name in current.passes)
+            ]
+            if absent and (targeted or related):
+                info["evidence_lost"] = True
+                why = "could not be loaded at the start"
+                blocked = blocked or _absent(absent, "test file", why)
+            elif targeted and was and now and now.passed < was.passed + was.failed:
                 info["evidence_lost"] = True
                 blocked = blocked or (
                     f"{was.passed + was.failed} tests ran at the start and only {now.passed} pass "
@@ -589,7 +726,8 @@ def compare(
             cleared = _cleared_by_totals(was, now)
             if was and now and was.failed and now.failed:
                 summary += f", {was.failed} failed before and {now.failed} fail now"
-                info["starting"] = {"failed": was.failed, "cleared": cleared}
+                if not original.get("unloaded"):  # those are files, and tests are still hidden
+                    info["starting"] = {"failed": was.failed, "cleared": cleared}
             if (targeted or related and cleared) and not (blocked or issue or original["issue"]):
                 info["targeted_failure"] = True
             if current.status == "FAIL" and not current.truncated:

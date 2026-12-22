@@ -89,6 +89,7 @@ from .verification import (
     since_repair,
     snapshot,
     stalled,
+    still_unloaded,
 )
 
 WRITERS = ("claude", "codex")  # the providers that can edit files
@@ -962,6 +963,26 @@ def failure_scope(task: str) -> str:
     return project_intent.failure_scope(task)
 
 
+def _unwritten(place: Path, module: str, task: str) -> bool:
+    """Whether a module that the tests import is missing work, not a missing dependency.
+
+    The request has to name it, or ask for the whole project while its package is here.
+    """
+    *package, name = module.split(".")
+    roots = (place, place / "src")
+    if any(
+        root.joinpath(*package, name).is_dir() or root.joinpath(*package, f"{name}.py").is_file()
+        for root in roots
+    ):
+        return False  # it is written, so the tests only cannot reach it
+    if not package:
+        file = rf"\b{re.escape(name)}(?:\.py\b| (?:module|package)\b)"
+        return bool(re.search(file, task))
+    here = any((root / package[0]).is_dir() for root in roots)
+    named = re.search(rf"\b{re.escape(name)}\b", task)
+    return here and (bool(named) or failure_scope(task) == "all")
+
+
 def capture_baseline(
     checks: Sequence[CheckSpec],
     place: Path,
@@ -972,13 +993,14 @@ def capture_baseline(
     sandbox: bool,
     timeout: float,
     repo: Path | None = None,
-    scope: str = "none",
+    task: str = "",
 ) -> dict[str, Any]:
     """One isolated observation per approved repository test, never a candidate gate.
 
-    ``scope`` is kept with each red result: whether the request covers those failures.
+    Each red result keeps whether the request in ``task`` covers those failures.
     """
     records: dict[str, Any] = {}
+    scope = failure_scope(task) if task else "none"
     for check in checks:
         command = shlex.join(check.argv)
         if not is_test(check.name, check.argv):
@@ -993,6 +1015,9 @@ def capture_baseline(
         item.update(command=command, revision=base)
         if seen.status == "FAIL" and scope != "none":
             item["scope"] = scope
+        absent = item["missing"][1].split(", ") if item["missing"] else []
+        if all(_unwritten(place, module, task) for module in absent):
+            item["missing"] = []
         records[check.name] = item
         log.emit(
             RUN,
@@ -1109,11 +1134,8 @@ def run_build_checks(
             targeted=scope == "all" and revision != base,
             related=scope == "related" and revision != base,
         )
-        if (
-            diagnostic
-            and current.status == "FAIL"
-            and (issue := _environment_blocker(snapshot(tool, current)))
-        ):
+        seen = snapshot(tool, current)
+        if diagnostic and current.status == "FAIL" and (issue := _environment_blocker(seen)):
             info.setdefault("repair_blocked", issue)
         if check.name in job.baseline and current.status == "FAIL":
             if info.get("environment"):
@@ -1129,7 +1151,8 @@ def run_build_checks(
                 and not info.get("new")
                 and not info.get("changed")
             ):
-                info.setdefault("repair_blocked", "no new regression could be isolated")
+                files = still_unloaded(seen, job.baseline[check.name])
+                info.setdefault("repair_blocked", files or "no new regression could be isolated")
         if base and revision == base and current.status == "FAIL":
             if (
                 info.get("baseline", {}).get("status") == "PASS"
@@ -1144,9 +1167,10 @@ def run_build_checks(
         if current.passed:
             info["passed_tests"] = current.passed
         if check.name in job.baseline and not diagnostic:
-            seen = snapshot(tool, current)
             if current.status == "FAIL":
-                info.update({k: seen[k] for k in ("failures", "failed_tests") if seen.get(k)})
+                keys = ("failures", "unloaded", "failed_tests")
+                info.update({k: seen[k] for k in keys if seen.get(k)})
+                info.update({k: seen[k] for k in ("passed_tests", "excluded_tests") if k in seen})
             if last := (before or {}).get(check.name):
                 if last.get("revision") != revision:
                     info["since_repair"] = since_repair(tool, current, last, info)
@@ -1553,7 +1577,7 @@ def run_build(
                         sandbox=job.sandbox_checks,
                         timeout=job.check_timeout,
                         repo=repo,
-                        scope=failure_scope(job.task),
+                        task=job.task,
                     ),
                 )
                 plan = kept = ""

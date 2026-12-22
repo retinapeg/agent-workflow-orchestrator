@@ -46,9 +46,19 @@ _NEXT = (
     ("nknown cost", "Start again without a dollar limit, or with a model that Stage can price."),
     ("dollar limit", "Start again without a dollar limit, or with a model that Stage can price."),
     ("exited with code", "Check that this agent works in a terminal, then start again."),
+    (
+        "could not import",
+        "Install what is missing where the tests run. "
+        "If an agent should write it, name its file in the request.",
+    ),
     ("environment", _SETUP),
     ("baseline was unavailable", _SETUP),
+    ("access was denied", _SETUP),
+    ("port is already in use", _SETUP),
+    ("host resource was exhausted", _SETUP),
+    ("runner could not start", _SETUP),
 )
+_NAMES = re.compile(r"\S*(?:::|/|\btest_)\S*")  # a test or a file says nothing about the cause
 # Some causes already end with their own next step.
 _OWN_NEXT = re.compile(
     r"(?:Stopped before building\. )?(?P<what>.+?[.)]) (?P<next>(?:Write (?:it|them) yourself|"
@@ -129,7 +139,8 @@ def stop(cause: str, where: str, advice: str = "", *, usual: str = AGAIN) -> dic
         cause = f"This part changed {', '.join(json.loads(outside[1]))} outside its assignment"
     if own := _OWN_NEXT.fullmatch(cause.strip()):
         cause, advice = own["what"], advice or own["next"]
-    advice = advice or next((step for phrase, step in _NEXT if phrase in cause), usual)
+    said = _NAMES.sub("", cause)
+    advice = advice or next((step for phrase, step in _NEXT if phrase in said), usual)
     return {"what": sentence(cause), "where": where, "next": sentence(advice)}
 
 

@@ -242,6 +242,14 @@ for who, text, start, merged, part in (
     }
 
 
+def test_a_name_in_the_cause_never_chooses_the_next_step() -> None:
+    for name in ("tests/test_environment.py::test_it", "test_environment (tests.test_env.Case)"):
+        assert ending.stop(f"1 test still fails ({name})", "Here.")["next"] == NEW_PLAN
+    assert ending.stop("the environment is broken", "Here.")["next"] == (
+        "Fix the test environment, then start again."
+    )
+
+
 @pytest.fixture
 def bench(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Bench:
     return Bench(repo, tmp_path, monkeypatch)

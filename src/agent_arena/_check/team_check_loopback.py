@@ -2,7 +2,7 @@
 
 Only synchronous TCP on a fresh loopback port is delegated. Listen, accept and
 data transfer use real kernel sockets. Other operations retain the OS policy.
-It also lists the tests that ran and passed, which pytest's own summary leaves out.
+It also lists the tests that passed and the files that loaded, which pytest's summary leaves out.
 This module has no dependencies on the orchestrator or the project under test.
 """
 
@@ -20,6 +20,13 @@ from typing import Any
 
 _passes = ""
 _outcomes: dict[str, bool] = {}
+_loaded: list[str] = []
+
+
+def pytest_collectreport(report: Any) -> None:
+    """A test file that loads. One that cannot be loaded keeps every other test from running."""
+    if report.passed and report.result and report.nodeid.endswith(".py"):
+        _loaded.append(report.nodeid)
 
 
 def pytest_runtest_logreport(report: Any) -> None:
@@ -38,7 +45,7 @@ def pytest_sessionfinish(session: Any) -> None:
     try:
         start, root = str(config.invocation_params.dir), str(config.rootpath)
         names = []
-        for name in (test for test, passed in _outcomes.items() if passed):
+        for name in [*_loaded, *(test for test, passed in _outcomes.items() if passed)]:
             path, separator, test = name.partition("::")
             if start != root:
                 path = os.path.relpath(os.path.join(root, path), start)
