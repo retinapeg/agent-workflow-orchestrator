@@ -2933,13 +2933,6 @@ async function submit(override = "", rediscover = false, fromFailure = "", readi
   const liveRun = mode === "live" ? S.run : null;
   const target = liveRun && sayTarget(S.graph);
   if (liveRun && (!target || S.stopAsked)) return;
-  if (liveRun && (S.advanced || !canAdjustTeam(liveRun.meta?.spec))) {
-    input.value = "";
-    S.follow = true;
-    await sendSteering(liveRun, target.to, text);
-    draw();
-    return;
-  }
   const currentRoom = S.room;
   const draftSnap = mode === "draft" ? S.draft : null;
   if (draftSnap && !settleLimits()) return;
@@ -2959,7 +2952,7 @@ async function submit(override = "", rediscover = false, fromFailure = "", readi
       ...(liveRun ? { live_steering: true } : {}),
       ...(fromFailure ? { from_failure: fromFailure } : {}),
       ...(reading ? { reading: reading.reading } : {}),
-      conversational: rediscover || !S.advanced,
+      conversational: rediscover || !S.advanced || Boolean(liveRun),
       room: currentRoom,
       selected_run: currentRoom.kind === "run" ? currentRoom.name : "",
       models: draftSnap?.models?.length && (!draftSnap.automatic || draftSnap.continues) ? draftSnap.models : readyModels(),
@@ -3005,7 +2998,7 @@ async function submit(override = "", rediscover = false, fromFailure = "", readi
     if (!draftSnap && local) S.questions.set(currentRoom.name, turns);
 
     if (decision.intent === "conversation" || decision.intent === "clarify") {
-      S.intentCard = { kind: decision.intent, ...decision, pendingText: text };
+      S.intentCard = { kind: decision.intent, ...decision, pendingText: text, to: target?.to };
       draw();
       return;
     }
@@ -3496,6 +3489,7 @@ root.addEventListener("click", (event) => {
   else if (action === "clarify-choice") {
     const choice = S.intentCard?.choices?.[Number(button.dataset.index)];
     const pendingText = S.intentCard?.pendingText || "";
+    const to = S.intentCard?.to;
     if (choice?.act === "preview-local") {
       if (S.room.kind !== "draft" || S.draft?.repo !== choice.path || S.draft.text ||
           S.draft.flow || S.resolving || S.busy || S.advanced) return;
@@ -3516,7 +3510,8 @@ root.addEventListener("click", (event) => {
       openDraft({ repo: choice.path });
       $("input").value = pendingText;
       hint("Describe the change you want in this project.");
-    } else if (choice.act === "mode-engineering") chooseMode("engineering");
+    } else if (choice.act === "send-note") sendSteering(S.run, to, pendingText).then(draw);
+    else if (choice.act === "mode-engineering") chooseMode("engineering");
     else if (choice.act === "mode-swarm") chooseMode("swarm");
     else if (choice.act === "load-flow") workflowPicker($("actions")?.querySelector("[data-do=load-flow]") || button);
   }

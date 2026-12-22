@@ -166,9 +166,7 @@ export function feed(run, event) {
       // The run's answer to something left in its inbox: received, answered, read, applied, refused or missed.
       // Older builds copied the step summary to every note. Only a dedicated
       // reply is an answer. The step itself already carries the builder's output.
-      const builder = event.evidence?.type === "build";
-      const explicit = builder && event.raw && jsonIn(event.raw);
-      const summary = builder && event.state === "answered" && !explicit?.reply;
+      const summary = event.state === "answered" && !(event.raw && jsonIn(event.raw)?.reply);
       const by = String(event.by || "");
       run.receipts.set(`${event.re}|${event.seat || ""}`, {
         seq: event.seq,

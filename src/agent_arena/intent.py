@@ -2108,7 +2108,7 @@ def _reconfigure_team(
         selected = [n for n in (plan, original) if n and (not role or role == n["id"])]
         if selected and all(n["model"] == preferred for n in selected):
             raise controls.Clarify(
-                "Planning already uses the preferred model. Which role should change?"
+                "Planning already uses the strongest model available, so nothing was changed."
             )
         if plan and role != "recover":
             plan["model"] = preferred
@@ -2908,15 +2908,16 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             return proposal
         return _failure_plan(root, previous, str(body["from_failure"]), models)
     if body.get("live_steering") and chat:
-        if (
-            team_followup.control_like(text)
-            or controls.limit_edit(text)
-            or project_intent.repository_action(text)
-            or controls.parse(text, models).explicit
-        ):
-            raise controls.Clarify(
-                "Model, team and limit changes need a new approval. Request one change at a time."
-            )
+        if why := team_followup.undeliverable(text):
+            raise controls.Clarify(why)
+        if team_followup.about_run(text, models):
+            return {
+                "intent": "clarify",
+                "mutate_draft": False,
+                "question": "A run keeps the models, team, limits and steps you approved, "
+                "so this was not sent.",
+                "choices": [{"act": "send-note", "label": "Send it to the agents as a note"}],
+            }
         return {"intent": "steer", "mutate_draft": False}
     if chat and project_intent.repository_action(text):
         project = str(draft.get("repo") or "")

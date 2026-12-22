@@ -1324,8 +1324,8 @@ def test_a_note_and_an_edit_sent_while_it_works_are_acted_on_and_answered(
         receipts[sent["bad"]][0] == "refused" and "takes cannot change" in receipts[sent["bad"]][1]
     )
     assert receipts[sent["edge"]] == ("applied", "tests to build: at most 1 times")
-    assert note_events[0] == ("received", "Use lower case.", "build", "codex:default")
-    assert note_events[1][0] == "answered" and note_events[1][2] == "build"
+    # The builder read it. Its own report is not an answer to it.
+    assert note_events == [("received", "Use lower case.", "build", "codex:default")]
     builds = [e for e in log if e["kind"] == "agent_started" and ".build-" in e["agent"]]
     assert [e["effort"] for e in builds] == ["high", "high"]
     assert "Use lower case." in builds[0]["task"]

@@ -1,4 +1,4 @@
-"""Pure verdict parsing, rejection finding selection, and live-note reply formatting."""
+"""Pure verdict parsing, rejection finding selection, and replies to live notes."""
 
 from __future__ import annotations
 
@@ -7,9 +7,7 @@ import re
 from collections.abc import Sequence
 
 from .agents import AgentResult
-from .errors import ProviderError
-from .replies import extract_json_object, unique_fields
-from .swarm import extract_final
+from .replies import unique_fields
 
 _POSITIVE_FINDING_RE = re.compile(
     r"\b(correct|accurate|right|valid|sound|clean|good|well[- ]structured|passes|passed|"
@@ -88,43 +86,13 @@ def read_verdict(
     return data["approved"], findings
 
 
-def format_note_reply(raw_text: str, detail: str, outcome: str) -> tuple[str, str]:
-    """Extract ``(readable_reply, raw_json)`` from a responder step's output."""
-    text = raw_text.strip()
-    if text:
-        try:
-            data = extract_json_object(text)
-        except ProviderError:
-            data = None
-        if isinstance(data, dict):
-            raw_json = json.dumps(data, indent=2)
-            if "approved" in data and outcome not in ("pass", "fail"):
-                return detail or "No valid verdict.", raw_json
-            explicit_reply = str(data.get("reply") or data.get("answer") or "").strip()
-            if explicit_reply:
-                return explicit_reply[:600], raw_json
-            raw_findings = data.get("findings")
-            findings = (
-                [str(item).strip() for item in raw_findings if str(item).strip()]
-                if isinstance(raw_findings, list)
-                else []
-            )
-            if findings:
-                if data.get("approved") is False:
-                    return primary_rejection_finding(findings)[:600], raw_json
-                return "; ".join(findings)[:600], raw_json
-            if isinstance(data.get("approved"), bool):
-                verdict_word = "Approved." if data["approved"] else "Did not approve."
-                combined = f"{verdict_word} {detail}".strip() if detail else verdict_word
-                return combined[:600], raw_json
-            return (detail or first_nonempty_line(text, 400)), raw_json
-        final = extract_final(text)
-        if final:
-            return final[:600], ""
-        prose = re.sub(r"```[\s\S]*?```", "", text).strip()
-        if prose:
-            first_para = prose.split("\n\n")[0].strip()
-            return " ".join(first_para.split())[:600], ""
-    if detail:
-        return detail[:600], ""
-    return ("Completed step." if outcome == "pass" else f"Step ended ({outcome})."), ""
+def note_reply(raw_text: str) -> tuple[str, str]:
+    """A judge's own ``reply`` to a note, with the JSON it came in. Nothing else is an answer."""
+    try:
+        data = json.loads(raw_text)
+    except (ValueError, RecursionError):
+        return "", ""
+    reply = data.get("reply") if isinstance(data, dict) else None
+    if not isinstance(reply, str) or not reply.strip():
+        return "", ""
+    return reply.strip()[:600], json.dumps(data, indent=2)

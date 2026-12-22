@@ -67,8 +67,8 @@ function note(logs, e) {
       paths.length > 6 ? files + "\n…" : files);
   } else if (e.re && (e.state === "received" || e.state === "answered")) {
     const reply = e.state === "answered";
-    if (reply && e.evidence?.type === "build") {
-      // Historical workers repeated the build summary for every steering note.
+    if (reply) {
+      // Historical workers repeated the step's own report for every steering note.
       try { if (!JSON.parse(clip(e.raw, 16000))?.reply) return; } catch { return; }
     }
     append(forStep(logs, lane, step, visit), e, reply ? "Replied to your note" :

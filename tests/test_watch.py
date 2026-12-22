@@ -1108,7 +1108,7 @@ def test_pause_finishes_current_step_and_resumes_with_pending_mail(server: str, 
     events = progress["events"]
     assert [e["step"] for e in events if e["kind"] == "agent_started"] == ["answer", "second"]
     assert events[-1]["calls"] == 2
-    assert any(e.get("state") == "answered" and e["step"] == "second" for e in events)
+    assert [(e["state"], e["step"]) for e in events if e.get("re")] == [("received", "second")]
 
 
 def test_a_workflow_is_checked_and_its_steps_placed_before_it_is_started(server: str) -> None:

@@ -37,9 +37,7 @@ _TEAM = re.compile(
     r"|(?:a )?(?:swarm|team)(?: of (?:coding )?agents?)?)"
     r"(?: working)?(?: on (?:this(?: work)?|it))?(?: together)?(?: as a swarm)?"
 )
-_UNSAFE = (
-    "That team cannot be copied safely. Start a new project task with the desired constraints."
-)
+_UNSAFE = "This plan cannot be changed that way, so start a new task that asks for it."
 
 
 def _words(text: str) -> str:
@@ -69,6 +67,38 @@ def control_like(text: str) -> bool:
             words,
         )
     )
+
+
+# What a run is made of. Agents at work can change none of it.
+_RUN = re.compile(r"\b(?:agents?|builders?|reviewers?|planner|models?|effort|budget)\b", re.I)
+_HALT = re.compile(
+    r"(?:stop|pause|cancel)"
+    r"(?: (?:the|this|that|it|run|team|everything|after|current|step|now|here))*"
+)
+
+
+def undeliverable(text: str) -> str:
+    """One sentence for a message no agent can ever act on, whichever route it came by."""
+    if _HALT.fullmatch(_words(text)):
+        return "A note cannot stop a run, so use Pause or Stop above instead."
+    if project_intent.repository_action(text):
+        return "Agents cannot push, merge or switch branches, so this was not sent."
+    if requested(text):
+        return "A run keeps the models and team you approved, so this was not sent."
+    return ""
+
+
+def about_run(text: str, models: list[str]) -> bool:
+    """Whether a message is about the run itself. A project task or question in it goes through."""
+    names = {word for model in models for word in re.findall(r"[a-z]{4,}", model.lower())}
+    named = _RUN.search(text) or names & set(re.findall(r"[a-z]+", text.lower()))
+    if named and not project_intent.goal(text):
+        return True
+    try:
+        explicit = controls.parse(text, models).explicit
+    except controls.Clarify:
+        explicit = True
+    return explicit or control_like(text) or controls.limit_edit(text)
 
 
 def requested_model(text: str) -> str:
@@ -196,7 +226,7 @@ def _original(start: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
 def _steering(message: str) -> None:
     if not requested(message):
         raise controls.Clarify(
-            "The original run has additional instructions. Include those constraints in a new task."
+            "This run was given extra notes, so start a new task that includes them instead."
         )
 
 
@@ -329,6 +359,10 @@ def adjust(spec: dict[str, Any], text: str, models: list[str]) -> str:
         build = nodes["build"]
         count = size["count"] or "optimal number of"
         adaptive = count.endswith("number of")
+        if adaptive and build.get("adaptive"):
+            raise controls.Clarify(
+                "This team already picks how many agents it needs, so nothing was changed."
+            )
         if adaptive:
             takes = build.get("takes", 2)
         else:

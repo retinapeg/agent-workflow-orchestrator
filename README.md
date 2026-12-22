@@ -138,7 +138,10 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   not `main`. It also says how many commits the saved `origin/main` has that this checkout
   lacks. Stage reads only local Git data and never fetches, so there may be more.
 - **Follow the work.** The timeline shows agent activity, test failures, repairs and
-  reviews. Steering notes reach the next eligible agent step. **Pause** finishes active
+  reviews. Steering notes reach the next eligible agent step. If the run ends before a
+  builder could act on one, the note says so. A message about models, team size or limits,
+  such as “upgrade to smarter models”, is not passed on as a note. Stage opens a new plan
+  for you to approve, or says in one sentence why nothing changed. **Pause** finishes active
   workflow steps and saves a checkpoint. **Stop** cancels active work. **Resume** is
   available on eligible workflow checkpoints. A paused queued run also holds the queue.
   If shutdown cannot be confirmed, inspect the retained checkout before resuming.

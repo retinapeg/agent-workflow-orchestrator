@@ -73,7 +73,7 @@ test("operator receipts go to their own step and visit and builder summaries sta
   const inbox = { seat: "b1", step: "review", visit: 1, re: "m" };
   const review = "b1.review-1";
   const logs = fold(start(first), note({ ...inbox, state: "received", message: "Confirm this" }),
-    start(review, { step: "review" }), note({ ...inbox, state: "answered", message: "Confirmed" }),
+    start(review, { step: "review" }), note({ ...inbox, state: "answered", raw: '{"reply":"Confirmed"}', message: "Confirmed" }),
     note({ ...inbox, state: "answered", step: "build", evidence: { type: "build" }, message: "Generic" }),
     note({ ...inbox, state: "answered", step: "build", evidence: { type: "build" },
       raw: '{"reply":"On it","hidden":"PRIVATE"}', message: "On it" }),

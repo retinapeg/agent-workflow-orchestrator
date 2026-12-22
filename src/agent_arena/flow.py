@@ -174,7 +174,7 @@ from .verdicts import (
     first_nonempty_line as _first_line,
 )
 from .verdicts import (
-    format_note_reply as format_note_reply,
+    note_reply as note_reply,
 )
 from .verdicts import (
     primary_rejection_finding as primary_rejection_finding,
@@ -1441,22 +1441,28 @@ class Engine:
         with self._lock:
             for entry in read_inbox(self.run_dir):
                 kind, to = entry.get("kind"), str(entry.get("to") or "")
+                if kind != "note":
+                    continue
                 value = str(entry.get("value") or "").strip()
-                if kind == "note" and to in (w.lane or "trunk", "all"):
-                    key = f"{w.lane}|{entry['id']}"
-                    if key not in self.mail:
-                        self.mail.add(key)
+                key = f"{w.lane}|{entry['id']}"
+                if to in (w.lane or "trunk", "all") and key not in self.mail:
+                    self.mail.add(key)
+                    if value not in w.notes:  # a take starts with what the planner was told
                         w.notes.append(value)
-                        picked.append(entry)
-                        self._receipt(
-                            entry,
-                            w.lane or "trunk",
-                            "received",
-                            value,
-                            step=node.id,
-                            visit=visit,
-                            by=responder,
-                        )
+                    picked.append(entry)
+                    self._receipt(
+                        entry,
+                        w.lane or "trunk",
+                        "received",
+                        value,
+                        step=node.id,
+                        visit=visit,
+                        by=responder,
+                        evidence={"type": node.kind},
+                    )
+                # A repair or a take is also given what its walk was told earlier.
+                if node.kind == "build" and {key, f"|{entry['id']}"} & self.mail:
+                    self.mail.add(f"built:{key}")
         return picked
 
     def _answer_notes(
@@ -1469,19 +1475,25 @@ class Engine:
         detail: str,
         received: list[dict[str, Any]],
     ) -> None:
-        """Emit ``answered`` receipts once the receiving step finishes (or roll back on stop)."""
+        """Pass on a reviewer's own reply to a note, or roll the note back on stop.
+
+        ``received`` already says who read it. A step's report is not an answer to a note.
+        """
         if not received:
             return
         with self._lock:
             if outcome == "stopped":
                 for entry in received:
-                    self.mail.discard(f"{w.lane}|{entry['id']}")
+                    self.mail -= {f"{w.lane}|{entry['id']}", f"built:{w.lane}|{entry['id']}"}
                     val = str(entry.get("value") or "").strip()
                     if val in w.notes:
                         w.notes.remove(val)
                 return
-            raw_output = self._last_output.get(w.lane, "") or w.said
-            reply_text, raw_json = format_note_reply(raw_output, detail, outcome)
+            if node.kind not in GATES or outcome not in ("pass", "fail"):
+                return
+            reply, raw_json = note_reply(self._last_output.get(w.lane, ""))
+            if not reply:
+                return
             responder = model_name(model)
             rev = self._revision(w)
             evidence = {
@@ -1495,18 +1507,19 @@ class Engine:
                 "detail": detail[:240],
             }
             for entry in received:
+                self.mail.add(f"reply:{w.lane}|{entry['id']}")
                 self._receipt(
                     entry,
                     w.lane or "trunk",
                     "answered",
-                    reply_text,
+                    reply,
                     step=node.id,
                     visit=visit,
                     by=responder,
                     outcome=outcome,
                     revision=rev,
                     evidence=evidence,
-                    **({"raw": raw_json} if raw_json else {}),
+                    raw=raw_json,
                 )
 
     def _read_mail(self, w: Walker) -> None:
@@ -1577,14 +1590,25 @@ class Engine:
             self._receipt(entry, to, "applied", said)
 
     def _missed_mail(self) -> None:
-        """Say so for anything left for the run that it never came to."""
-        answered = {key.partition("|")[2] for key in self.mail}
+        """Say so for anything left for the run that no step could act on."""
+        builds = any(node.kind == "build" for node in self.flow.nodes.values())
         for entry in read_inbox(self.run_dir):
-            if entry.get("kind") in ("note", "edit") and entry["id"] not in answered:
-                self.mail.add(f"|{entry['id']}")
-                self._receipt(
-                    entry, str(entry.get("to") or ""), "missed", "not used: the run had finished"
-                )
+            ident, kind = entry["id"], entry.get("kind")
+            by_builder = builds and kind == "note"
+            # A reviewer can read a note without anyone being left to carry it out.
+            enough = ("built:", "reply:", "missed:") if by_builder else ("",)
+            if kind not in ("note", "edit") or any(
+                key.startswith(enough) and key.partition("|")[2] == ident for key in self.mail
+            ):
+                continue
+            self.mail.add(f"missed:|{ident}")
+            who = "a builder could act on it" if by_builder else "another step could use it"
+            self._receipt(
+                entry,
+                str(entry.get("to") or ""),
+                "missed",
+                f"Not used: the run ended before {who}",
+            )
 
     # ------------------------------------------------------------------ one step
 
@@ -2530,6 +2554,11 @@ class Engine:
             )
             if w.files:
                 prompt += f"Files assigned to you: {json.dumps(w.files)}\n"
+                if w.notes:
+                    prompt += (
+                        "A note above cannot add to these files. Leave out anything that needs "
+                        "another file and say so in your report.\n"
+                    )
         if w.said.strip() and not w.builds:
             prompt += f"\n## From the step before\n{w.said.strip()}\n"
         if not recovering and (w.feedback.strip() or w.warned):
@@ -2771,7 +2800,9 @@ class Engine:
         has_new_notes = bool(self._active_notes.get(w.lane))
         note_hint = (
             '\n\nA note from the user appears under "Asked for since". Include a concise '
-            'plain-text "reply" field in addition to the required verdict fields.'
+            'plain-text "reply" field in addition to the required verdict fields. Answer each note '
+            'in it. If the change should have followed a note and did not, put that in "findings" '
+            "and do not approve."
             if has_new_notes
             else ""
         )

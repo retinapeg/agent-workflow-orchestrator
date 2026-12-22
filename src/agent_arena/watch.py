@@ -74,6 +74,7 @@ from . import (
     registry,
     research,
     sessions,
+    team_followup,
     workflows,
 )
 from . import context as shared
@@ -265,6 +266,10 @@ def tell(run_dir: Path, summary: dict[str, Any], body: dict[str, Any]) -> dict[s
     """
     if summary.get("state") != "running":
         raise ArenaError("this run has finished, so there is nobody to tell")
+    if str(body.get("kind") or "note") == "note" and (
+        why := team_followup.undeliverable(str(body.get("value") or ""))
+    ):
+        raise ArenaError(why)
     if summary.get("mode") == "flow":
         return {"entry": tell_flow(run_dir, body)}
     if summary.get("mode") != "build":

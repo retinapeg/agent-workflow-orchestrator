@@ -216,6 +216,14 @@ try {
   await shot("repair");
   await submit("Check the century rule.");
   await has(main, "Steering note");
+  // A request about the run itself is declined in one sentence, and no agent receives it.
+  await submit("upgrade to smarter models");
+  await has(main, "This plan cannot be changed that way");
+  await submit("set effort to high");
+  await has(main, "so this was not sent.");
+  await has(main, "Send it to the agents as a note");
+  await shot("not-sent");
+  assert.equal(readFileSync(join(folder, "runs", workflow, "inbox.jsonl"), "utf8").trim().split("\n").length, 1);
   await press("pause");
   await has(main, "Pausing");
   await shot("pausing");

@@ -86,6 +86,9 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
   captured before execution, reject late green reviews after repair advances the candidate, require a
   real deliverable (worker exit `0` alone cannot deliver) and report the first unmet requirement via
   `verdicts.py:primary_rejection_finding` even when `findings[0]` is positive.
+- **Apply a message to a running run, or decline it in one sentence.** Models, team and limits
+  never change through a note: `team_followup.py` opens a new plan or says why not. Only a
+  reviewer's own `reply` counts as `answered`. A step's report never does.
 - **Decide from the request whether failures at the start are part of the job.**
   `project_intent.failure_scope` answers `all`, `related` or `none` for single builds and teams.
   A failure is cleared only if that same test runs again and passes. A deleted, renamed, skipped or

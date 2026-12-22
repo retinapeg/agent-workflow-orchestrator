@@ -601,7 +601,7 @@ test("paused work retains pending guidance and never promises a complete answer"
   const partial = resultHTML(run,{resumable:true},null,{},"","Plan only");
   assert.match(partial,/Partial work/);
   assert.doesNotMatch(partial,/View answer|Accept changes/);
-  feedAll(run,[event("run_resumed",{}),event("note",{re:"n",seat:"b1",state:"answered",message:"Acknowledged"})]);
+  feedAll(run,[event("run_resumed",{}),event("note",{re:"n",seat:"b1",state:"answered",raw:'{"reply":"Acknowledged"}',message:"Acknowledged"})]);
   assert.match(timelineHTML(run,pending,true),/Paused.*Resumed from checkpoint.*Acknowledged/s);
 });
 
@@ -636,9 +636,8 @@ test("timeline describes test attempts and steering replies without internal lab
     event("note",{state:"answered",re:"note",by:"claude:fixture",seat:"b1",step:"review",outcome:"pass",evidence:{type:"review"},message:"Approved. approved"}));
   const html = timelineHTML(run,[{id:"note",kind:"note",to:"all",value:"Check that input."}],false);
   assert.match(html,/Tests · Failed/);
-  assert.match(html,/Replied to your note/);
-  assert.doesNotMatch(html,/b1\.tests|Approved\. approved/);
-  assert.match(html,/The reviewer approved the change/);
+  assert.match(html,/Received your note/);
+  assert.doesNotMatch(html,/b1\.tests|Approved\. approved|Replied to your note/);
 });
 
 test("answer formatting keeps code literal and never fetches or inserts model HTML", () => {

@@ -354,9 +354,11 @@ export function timelineHTML(run, said, live) {
   const deliveries = new Map();
   for (const note of said.filter((n) => n.kind === "note")) {
     const receipts = [...run.receipts].filter(([key]) => key.startsWith(note.id + "|")).map(([,value]) => value);
-    add(note, promptHTML(note.value, join(["Steering note", note.to !== "all" && note.to,
-      receipts.length ? "" : live || run.end?.paused ? "Sent" : "No receipt"])));
+    const missed = receipts.find((receipt) => receipt.state === "missed");
+    add(note, promptHTML(note.value, join(["Steering note", note.to !== "all" && note.to, missed ? missed.message :
+      receipts.length ? "" : live || run.end?.paused ? "Sent as guidance. It cannot change models, team, limits or steps" : "No receipt"])));
     for (const receipt of receipts) {
+      if (receipt === missed) continue;
       if (receipt.state === "received" && receipt.evidence?.type === "build") {
         const key = JSON.stringify([receipt.seat, receipt.step, receipt.visit, receipt.revision]);
         const group = deliveries.get(key) || { receipt, count: 0 };
@@ -365,12 +367,11 @@ export function timelineHTML(run, said, live) {
         continue;
       }
       const state = ({ answered: "Replied to your note", received: "Received your note",
-        read: "Read your note", missed: "Note not used" })[receipt.state] || receipt.state;
+        read: "Read your note" })[receipt.state] || receipt.state;
       const title = join([nameOf(receipt.by) || stepName(receipt.step || receipt.seat), state]);
-      const reply = receipt.state === "answered" || receipt.state === "missed" ? receipt.message : "";
-      const approved = receipt.evidence?.type === "review" && receipt.outcome === "pass";
-      const body = approved && /^approved[.:]\s*approved\.?$/i.test(reply) ? "The reviewer approved the change." : reply;
-      add(receipt, entry("note", title, body, details("Reply evidence", receipt.raw), receipt.seq));
+      const replied = receipt.state === "answered";
+      add(receipt, entry("note", title, replied ? receipt.message : "",
+        replied ? details("Reply evidence", receipt.raw) : "", receipt.seq));
     }
   }
   for (const {receipt, count} of deliveries.values()) {

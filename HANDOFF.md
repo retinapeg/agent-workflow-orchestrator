@@ -94,7 +94,11 @@ Only Claude Code currently meets the tool-free requirement here.
 
 The automatic path uses the approved graph. Switching a guided build to a team or
 reconfiguring a team from its run needs fresh approval and revalidates the original
-checkout. A live source run continues. Only plans with `suggested_limits` can
+checkout. A live source run continues. `team_followup.py` undeliverable and about_run
+decline other messages about the run itself in one sentence, on the page and in
+`watch.py:tell`. In `flow.py`, `received` says which step read a note. Only a reviewer's own
+`reply` field counts as `answered`. A note that no builder could act on ends as `missed`
+(`test_live_messages.py`). Only plans with `suggested_limits` can
 automatically resize new guided proposals. The Limits form clears that flag. When
 reopening an older split without recovery, its former default can be recognised
 by builder count and original request. Stage shows the change before approval.
