@@ -477,6 +477,7 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
     <div class="chat-result-head"><strong>${ok || kept ? ICON.check : ""}${esc(label)}</strong><small>${esc(info)}</small></div>
     ${stop ? `<p>${esc(stop.what)}</p><p class="chat-meta">${esc(stop.where)}</p><p>${esc(stop.next)}</p>` :
       why && !ok && !kept ? `<p>${esc(why)}</p>` : ""}
+    ${Object.entries(end?.night || {}).map(([name, said]) => `<p><strong>${esc(name)}</strong> · ${esc(said)}</p>`).join("")}
     ${canAllow ? "<p>Allow for one run opens a new plan with your permission in the request. Nothing starts until you approve.</p>" : ""}
     ${canRecover ? "<p>Preview recovery opens a new plan for the original task. The saved run stays intact. Nothing starts until you approve.</p>" : ""}
     ${planWork ? "<p>This answer was read-only. Preview the work and checks for your original request. Nothing starts until you approve.</p>" : ""}

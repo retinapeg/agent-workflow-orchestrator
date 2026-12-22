@@ -49,6 +49,7 @@ class Observation:
     # Tests that passed and files that loaded, named as in pytest's summary. None if not recorded.
     passes: frozenset[str] | None = None
     issue: str = ""  # what the environment refused, when that is why the check failed
+    refused: tuple[str, ...] = ()  # the tests that needed what was refused
 
 
 @dataclass(frozen=True)
@@ -286,7 +287,9 @@ def _outside(path: str, allowed: Sequence[Path]) -> str:
     return "~" + path[len(home) :] if path.startswith(home + "/") else path
 
 
-def _refusals(output: str, allowed: Sequence[Path], code: int = 1) -> tuple[str, int]:
+def _refusals(
+    output: str, allowed: Sequence[Path], code: int = 1
+) -> tuple[dict[str, list[str]], int]:
     """Judge each failing test by the error that ended it, never by a log it printed.
 
     Returns what was refused with the tests that needed it, and how many tests failed otherwise.
@@ -305,8 +308,7 @@ def _refusals(output: str, allowed: Sequence[Path], code: int = 1) -> tuple[str,
             blocked.setdefault(place, []).append(name)
         elif own.strip():
             others += 1
-    listed = [f"{p} ({_listed(names)})" if names[0] else p for p, names in blocked.items()]
-    return _listed(listed) if listed else "", others
+    return blocked, others
 
 
 def environment_issue(output: str, allowed: Sequence[Path] = ()) -> str:
@@ -317,10 +319,11 @@ def environment_issue(output: str, allowed: Sequence[Path] = ()) -> str:
     if re.search(r"(?m)^(?:sandbox-exec:|.*: No module named (?:pytest|unittest)$)", output):
         return "test runner could not start"
     for code, issue in ((1, SANDBOX_BLOCKED), (13, "access was denied to ")):
-        refused, others = _refusals(output, allowed, code) if allowed else ("", 0)
+        refused, others = _refusals(output, allowed, code) if allowed else ({}, 0)
         if refused:
+            places = [f"{p} ({_listed(names)})" if names[0] else p for p, names in refused.items()]
             rest = f", while {others} other test{'s' * (others > 1)} failed for another reason"
-            return issue + refused + (rest if others else "")
+            return issue + _listed(places) + (rest if others else "")
     # Without a traceback (`--tb=no`) nothing tells a refusal from a defect, so stop as before.
     judged = allowed and re.search(r"(?m)^(?:E  |\s*Traceback )", output)
     if not judged and re.search(r"(?:PermissionError|OSError): \[Errno (?:1|13)\] ", output):
@@ -332,6 +335,20 @@ def environment_issue(output: str, allowed: Sequence[Path] = ()) -> str:
     if re.search(r"OSError: \[Errno (?:24|28)\] (?:Too many open files|No space left)", output):
         return "a host resource was exhausted"
     return ""
+
+
+def refused_tests(output: str, allowed: Sequence[Path]) -> tuple[str, ...]:
+    """The failing tests that needed something which the sandbox or the system refused."""
+    for code in (1, 13):
+        blocked, _ = _refusals(output, allowed, code)
+        if names := [name for names in blocked.values() for name in names if name]:
+            return tuple(names)
+    return ()
+
+
+def partly_blocked(issue: str) -> bool:
+    """Whether other tests failed by themselves. A repair can still make those pass."""
+    return issue.endswith(" failed for another reason")
 
 
 def _missing_import(output: str) -> tuple[str, str] | None:
@@ -558,7 +575,7 @@ def _stopped_early(check: Observation) -> bool:
 def attempt_of(check: Mapping[str, Any]) -> dict[str, Any]:
     """What the next attempt is compared with, from a check result or its logged event."""
     keys = "status revision failures unloaded failed_tests passed_tests excluded_tests starting"
-    keys += " since_repair repair_blocked printed"
+    keys += " since_repair repair_blocked printed evidence_lost cleared blocked_tests environment"
     record = {key: check[key] for key in keys.split() if key in check}
     if check["status"] == "PASS":
         record["failures"] = {}
@@ -641,6 +658,7 @@ def snapshot(tool: str, check: Observation) -> dict[str, Any]:
         ),
         **({"failed_tests": counts.failed} if counts and counts.failed else {}),
         **({"passed_tests": counts.passed, "excluded_tests": counts.excluded} if counts else {}),
+        **({"blocked_tests": sorted(check.refused)} if partly_blocked(check.issue) else {}),
         "missing": list(_missing_import(check.output) or ())
         if check.status == "FAIL" and not check.truncated
         else [],
@@ -669,6 +687,10 @@ def compare(
         info["excluded_tests"] = current.excluded
     blocked = current.blocked
     issue = current.issue
+    if partly_blocked(issue):
+        # The tests that can run are still worth repairing. The check itself stays red.
+        info["partly_blocked"], info["blocked_tests"] = issue, sorted(current.refused)
+        issue = ""
     if issue in {
         "test runner could not start",
         "a host resource was exhausted",
@@ -678,6 +700,8 @@ def compare(
         info["environment"] = issue
     if isinstance(original, Observation):
         original = snapshot(tool, original)
+    if original is not None and partly_blocked(original["issue"]):
+        original = {**original, "issue": ""}
     if original is not None:
         info["baseline"] = {
             "revision": base,

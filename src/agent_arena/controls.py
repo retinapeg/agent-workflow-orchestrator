@@ -211,6 +211,15 @@ class Controls:
                         "Independent review needs another provider. Which reviewer can I use?"
                     )
                 node["model"] = other
+        for node in nodes:
+            # The other tool of an overnight step has to be another one, and allowed.
+            second = node.get("other_tool")
+            own = [str(m).partition(":")[0] for m in node.get("models") or [node.get("model")]]
+            if second and (
+                all(second.partition(":")[0] == name for name in own)
+                or (self.restricted and second not in self.restricted)
+            ):
+                del node["other_tool"]
 
 
 def answer_model_edit(text: str, models: list[str]) -> list[str] | None:

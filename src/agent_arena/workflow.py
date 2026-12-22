@@ -58,7 +58,7 @@ RESERVED = re.compile(r"all|run|trunk|m|b[0-9]+")
 _COMMON = {"model", "effort", "instructions", "role", "timeout", "script"}
 PROTOCOLS = ("divide", "independent")
 OPTIONS: dict[str, frozenset[str]] = {
-    "plan": frozenset(_COMMON | {"escalate", "recovery"}),
+    "plan": frozenset(_COMMON | {"escalate", "recovery", "other_tool"}),
     "agent": frozenset(_COMMON | {"escalate", "access"}),
     "swarm": frozenset(
         {
@@ -86,10 +86,11 @@ OPTIONS: dict[str, frozenset[str]] = {
             "split",
             "require_files",
             "adaptive",
+            "other_tool",
         }
     ),
     "check": frozenset({"command", "timeout"}),
-    "review": frozenset(_COMMON | {"escalate", "independent"}),
+    "review": frozenset(_COMMON | {"escalate", "independent", "other_tool"}),
     "verify": frozenset(_COMMON | {"escalate", "access", "command"}),
     "merge": frozenset(),
     "deliver": frozenset(),
@@ -148,7 +149,17 @@ class Node:
     protocol: str = "divide"  # swarm: "divide" or "independent"
     command: tuple[str, ...] = ()  # check, verify
     escalate: tuple[Escalation, ...] = ()
+    # Overnight: another provider's model. It plans or builds once if this step's own got nowhere.
+    # On a review it judges too once both providers have written part of the work.
+    other_tool: tuple[str, str] | None = None
     script: tuple[str, ...] = ()  # the scripted provider's reply for each visit (tests)
+
+    @property
+    def every_model(self) -> tuple[tuple[str, str], ...]:
+        """Every model that this step can call."""
+        rules = (rule.model for rule in self.escalate)
+        named = (self.model, *self.models, *self.workers, *rules, self.other_tool)
+        return tuple(model for model in named if model)
 
 
 @dataclass(frozen=True)
@@ -259,13 +270,8 @@ def budget_issue(flow: Flow, prices: PriceTable | None) -> str:
     """Use the same preflight for Stage and the engine, including every escalation."""
     if flow.limits.usd is not None:
         for node in flow.nodes.values():
-            for model in (
-                node.model,
-                *node.models,
-                *node.workers,
-                *(r.model for r in node.escalate),
-            ):
-                if model and not priceable(*model, prices):
+            for model in node.every_model:
+                if not priceable(*model, prices):
                     return (
                         f"Unknown cost for {model_name(model)}. "
                         "No call made under the dollar limit."
@@ -428,6 +434,12 @@ def _node(raw: object) -> tuple[Node, dict[str, Any]]:
         order = sorted(range(len(rules)), key=lambda index: rules[index].after)
         fields["escalate"] = tuple(rules[index] for index in order)
         out["escalate"] = [listed[index] for index in order]
+    if raw.get("other_tool"):
+        other = parse_agent(_words(raw["other_tool"], f"{where}: other_tool"), where, WRITERS)
+        own = fields.get("models") or (fields["model"],)
+        if all(other[0] == name[0] for name in own):
+            raise ArenaError(f"{where}: other_tool names a model from another provider")
+        fields["other_tool"], out["other_tool"] = other, model_name(other)
     return Node(id=node_id, kind=kind, **fields), out
 
 
@@ -501,8 +513,9 @@ def _check_recovery(
 ) -> None:
     """A read-only plan before each scoped repair, always back through every gate.
 
-    A failing check can be repaired as often as its edge says, each time only after progress.
-    Overnight the edge may leave the number out. A refused review is repaired once.
+    A failing check can be repaired as often as its edge says, each time only after progress. A
+    refused review is repaired once. Overnight both may leave the number out, and another
+    provider can take over a repair. Then that provider's reviews need a second reviewer.
     """
     checks = [n.id for n in nodes.values() if n.kind == "check"]
     split = "merge" in nodes and nodes["merge"].kind == "merge"
@@ -531,6 +544,10 @@ def _check_recovery(
         or model_name(nodes["recover"].model) not in TEAM_PLANNERS
         or nodes["recover"].escalate
         or nodes["repair"].escalate
+        or (
+            nodes["recover"].other_tool
+            and model_name(nodes["recover"].other_tool) not in TEAM_PLANNERS
+        )
         or nodes["repair"].model not in (nodes["build"].models or (nodes["build"].model,))
     ):
         raise ArenaError(
@@ -545,6 +562,11 @@ def _check_recovery(
         for model in (reviewer.model, *(rule.model for rule in reviewer.escalate))
     ):
         raise ArenaError("Recovery requires a reviewer independent of every builder.")
+    others = [nodes[key].other_tool for key in ("build", "repair")]
+    if any(other and reviewer.model and other[0] == reviewer.model[0] for other in others) and (
+        not reviewer.other_tool
+    ):
+        raise ArenaError("A reviewer whose own provider can repair needs an other_tool.")
     forward = (["plan"] if planned else []) + ["build"] + (["merge"] if split else [])
     forward.extend([*checks, "review", "deliver"])
     expected: set[tuple[str, str, str, int | None]] = {
@@ -555,7 +577,8 @@ def _check_recovery(
     endless = overnight and bool(into) and not any(into)
     repairs = None if endless else max(1, *(most or 0 for most in into)) if into else 1
     expected.update((n, "recover", "fail", repairs) for n in checks)
-    expected.add(("review", "recover", "fail", 1))
+    refused = [e.max for e in edges if (e.source, e.target) == ("review", "recover")]
+    expected.add(("review", "recover", "fail", None if endless and refused == [None] else 1))
     if {(e.source, e.target, e.when, e.max) for e in edges} != expected:
         raise ArenaError("Recovery must return to all checks and independent review.")
 
@@ -678,6 +701,8 @@ def validate(spec: object, *, checks_pending: bool = False) -> Flow:
     if "overnight" in spec and not isinstance(spec["overnight"], bool):
         raise ArenaError("overnight must be true or false")
     overnight = bool(spec.get("overnight"))
+    if not overnight and any(node.other_tool for node in nodes.values()):
+        raise ArenaError("other_tool needs an overnight run")
     met = {name: place for place, name in enumerate(_order(start, edges))}
     bounds = {
         edge.key: edge.max
@@ -944,6 +969,9 @@ def describe(flow: Flow) -> list[str]:
             extra.append(f"{len(node.workers)} workers")
         if node.escalate:
             extra.append("escalates")
+        if node.other_tool:
+            why = "reviews its own repairs with it" if node.kind == "review" else "gets one try"
+            extra.append(f"{model_name(node.other_tool)} {why}")
         lines.append(f"  {node.id:<14} {node.kind:<8} {' · '.join([who, *extra]).strip(' ·')}")
     for edge in flow.edges:
         gate = flow.nodes[edge.source].kind in GATES

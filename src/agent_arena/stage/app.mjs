@@ -892,7 +892,7 @@ function chooseMode(name) {
     <label class="st-wfield">Git project<div class="st-wrow"><input class="st-field" name="repo" list="projects" value="${esc(draft.repo)}" placeholder="~/Projects/name" spellcheck="false">${browseBtn}</div></label>
     <datalist id="projects">${rows}</datalist>
     <label class="st-wfield">Checks · one name=command per line<textarea class="st-field is-code" name="checks" rows="4" spellcheck="false" placeholder="Discovered automatically, or enter tests=python3 -m unittest">${esc(lines.join("\n"))}</textarea></label>
-    <p class="st-icap">Each command must exit 0. Work starts from the last commit. Inspect the steps and change any model before starting.${name === "continuous" ? " Continuous uses bounded retries and overnight supervision. Keep this Mac awake and powered on." : ""}</p>
+    <p class="st-icap">Each command must exit 0. Work starts from the last commit. Inspect the steps and change any model before starting.${name === "continuous" ? " Continuous goes on for as long as repairs help, up to its time limit. Keep this Mac plugged in with the lid open." : ""}</p>
     <p class="st-bad" role="alert"></p><div class="st-prow"><button class="st-btn is-main" data-do="prepare" data-name="${name}">Show workflow</button></div>`, { narrow: true });
   const repo = $("sheet").querySelector("[name=repo]");
   const checks = $("sheet").querySelector("[name=checks]");

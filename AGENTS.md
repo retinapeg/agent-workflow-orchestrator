@@ -75,6 +75,10 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
   and `launch.py`/`flow.py` (with explicit `Retain`, `Edit` or `Remove` for ambiguous instructions).
 - **Only the request makes a run overnight.** `project_intent.overnight` reads it from the words,
   and the plan shows the hours and calls before approval. A feature for the night is ordinary work.
+- **Overnight, a failure gets two tries and never holds up the rest.** `night.py` decides. A try
+  without progress is undone by a new commit, the other tool gets one, and then the failure is
+  set aside until the code changes. A failing check never passes. The last message says what
+  works and what is left.
 - **Bind launch to the exact proposal revision.** `/api/propose`, `/api/workflows/prepare`,
   `/api/flow/check`, `/api/start` and `/api/queue` bind `revision` and `repo_head` across task, graph,
   roles, checks, protected paths and limits. Queue execution, resume and live edits re-verify conflicts.
@@ -95,7 +99,8 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
   `project_intent.failure_scope` answers `all`, `related` or `none` for single builds and teams.
   A failure is cleared only if that same test runs again and passes. A deleted, renamed, skipped or
   uncollected test is lost evidence. Another repair needs progress since the last one
-  (`verification.stalled`) and an approved allowance. A failing required check never passes.
+  (`verification.stalled`) and an approved allowance. A failing required check never passes. A
+  test that the check sandbox blocks is left out of repairs and never counts as passed.
 - **Say what stopped a run, where and what to do next, in that order.** `flow.py:_stopped_by`
   records it and `ending.py` words it once for the page, the terminal and the history. Resume
   says what would be different. If nothing would, it is not the main action. Stage does not start
@@ -110,6 +115,10 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
   post-merge check gates delivery.
 - **One process owns a run, and whoever judges did not build it.** Runs take an exclusive file lock;
   reviews by any provider that modified the candidate are labelled a second look, not independent.
+  Only overnight may both tools write a change. Then both have to approve it, so each part is
+  approved by the tool that did not write it.
+- **A build needs a branch.** With a detached HEAD it is refused in the plan, at launch and in the
+  terminal (`build.require_branch`). Questions and plans of checks are not.
 - **Account before dispatch and respect stops.** Missing tools and unpriced models under `limits.usd`
   fail before spending. Nested calls and retries share the parent budget; unknown or interrupted USD
   charges halt across resume; unknown costs never render as `$0`. Only supervised runs replace a lost
@@ -126,7 +135,7 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
 | `watch.py` | Local `127.0.0.1` HTTP server, strict `STAGE_POLICY`, intent/proposal/queue/run APIs and live workflow mail (`tell_flow`). |
 | `intent.py`, `recipe.py`, `workflows.py`, `workflows/` | Zero-probe local intent routing, role-conflict detection, revision hashing, build/answer proposals and workflow templates. |
 | `workflow.py`, `launch.py`, `jobs.py`, `detached.py`, `awake.py` | Workflow schema and budget checks, revision-bound subprocess launch/resume, persistent queue worker and overnight supervision. |
-| `flow.py`, `verdicts.py`, `handoffs.py`, `owner.py`, `ending.py` | Graph execution engine, candidate-bound gate judging, rejection summaries, `sent`/`received`/`answered` mail, dependency handoffs, code kept for the owner and the last words of a run. |
+| `flow.py`, `night.py`, `verdicts.py`, `handoffs.py`, `owner.py`, `ending.py` | Graph execution engine, overnight repair rules, candidate-bound gate judging, rejection summaries, `sent`/`received`/`answered` mail, dependency handoffs, code kept for the owner and the last words of a run. |
 | `swarm.py`, `build.py`, `ask.py` | Divided and `--protocol independent` swarms, isolated Git worktree builders with protected paths, and direct/continued Q&A. |
 | `verification.py`, `loopback.py`, `_check/` | Baseline comparison, environment diagnostics and sandboxed localhost integration tests. |
 | `evals/` | Isolated comparisons, authentication, budgets and local results. See [evaluation protocol](docs/EVALS.md). |

@@ -146,7 +146,8 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   If the project moves to a new commit or switches branch, review the refreshed plan before
   approving again. Apply or discard pending command edits first.
 - **Check the branch.** Before you approve, the plan says when the checked-out branch is
-  not `main`. It also says how many commits the saved `origin/main` has that this checkout
+  not `main`. A build cannot start while no branch is checked out, because its result would
+  have nowhere to go. The plan also says how many commits the saved `origin/main` has that this checkout
   lacks. Stage reads only local Git data and never fetches, so there may be more.
 - **Follow the work.** The timeline shows agent activity, test failures, repairs and
   reviews. Steering notes reach the next eligible agent step. If the run ends before a
@@ -203,9 +204,15 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   such as “for 5 hours”, “until 7am”, “at most 60 calls” or “at most 5 repairs”. “Do it
   overnight” and “not overnight” change an open plan. “Add an overnight shipping option” is
   ordinary work. Stage reads only the words, so check that first line.
-- **Continuous** starts a supervised build with up to 480 minutes and 60 calls. Other
-  workflows can opt in under Limits. It ends on success, an unrecovered failure, a stop or
-  a limit. The worker runs independently of the window. Its supervisor requests macOS
+- **Repairs at night** have no fixed number. They go on while they make progress. One that
+  makes none is undone, and the other tool, Claude or Codex, gets one try. If that fails too,
+  the run sets that failure aside and goes on with the rest. It returns to it once more if the
+  code has changed since. The run ends when every check passes, when nothing is left that
+  agents can repair, or at its limits. A failing check never passes. The last message says
+  what works now, what is left and which branch holds the work. If both tools wrote part of
+  the change, both have to approve it. With one tool installed there is no second try.
+- **Continuous** starts a supervised build with up to 480 minutes and 240 calls. Other
+  workflows can opt in under Limits. It ends like any overnight run. The worker runs independently of the window. Its supervisor requests macOS
   idle-sleep prevention and replaces a lost worker at most twice within the same deadline.
   Keep the Mac powered on. Forced sleep suspends work and shutdown ends it. After an
   interruption, use **Resume** on the workflow to continue from the last checkpoint.
@@ -347,16 +354,17 @@ Every failing gate still blocks acceptance.
 
 Checks run in a sandbox. Tests can write only to the checkout and temporary folders, and
 only pytest can open local ports. A few system programs, such as `ps`, cannot start. When the
-error that ended a test names such a refusal, no agent is asked to repair it, even if other
-tests fail for real reasons. The run stops, names the folder, the program or the network and
-the tests that needed it, and suggests what to change. Stage judges each pytest, unittest and
+error that ended a test names such a refusal, no agent is asked to repair that test. Repairs go
+on for the tests that fail for other reasons. A blocked test never counts as passed, so the run
+then stops, names the folder, the program or the network and the tests that needed it, and
+suggests what to change. Stage judges each pytest, unittest and
 Node test by that error. A `PermissionError` that a test raises itself, one that only appears
 in a log and one that a test compares are ordinary failures. Some libraries hide the cause.
 SQLite only says “unable to open database file”, so Stage treats that as an ordinary failure.
 
 New multi-suite engineering plans collect
-the required results on the same candidate before deciding on repair. A blocked suite
-prevents an automatic repair even when another suite reveals a regression. Inspect both.
+the required results on the same candidate before deciding on repair. A suite that cannot run
+at all prevents an automatic repair even when another suite reveals a regression. Inspect both.
 An empty change or a failed writer cannot advance to paid review or acceptance.
 
 Use `team flow --resume RUN --verify-only` on macOS for one candidate stopped at

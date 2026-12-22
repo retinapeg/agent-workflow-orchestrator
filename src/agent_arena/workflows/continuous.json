@@ -1,21 +1,68 @@
 {
   "name": "Continuous",
   "overnight": true,
-  "about": "Run engineering under supervision for up to eight hours. Stop on success, exhausted retries or a limit.",
+  "about": "Run engineering under supervision for up to eight hours. Repairs go on while they make progress. If one does not, the other tool gets one try. Then that failure is set aside.",
   "nodes": [
-    {"id": "plan", "kind": "plan", "model": "$planner"},
-    {"id": "build", "kind": "build", "model": "$builder"},
-    {"id": "tests", "kind": "check", "command": "$checks"},
-    {"id": "review", "kind": "review", "model": "$reviewer"},
-    {"id": "deliver", "kind": "deliver"}
+    {
+      "id": "plan",
+      "kind": "plan",
+      "model": "$planner",
+      "other_tool": "$builder"
+    },
+    {
+      "id": "build",
+      "kind": "build",
+      "model": "$builder",
+      "other_tool": "$reviewer"
+    },
+    {
+      "id": "tests",
+      "kind": "check",
+      "command": "$checks"
+    },
+    {
+      "id": "review",
+      "kind": "review",
+      "model": "$reviewer",
+      "other_tool": "$builder"
+    },
+    {
+      "id": "deliver",
+      "kind": "deliver"
+    }
   ],
   "edges": [
-    {"from": "plan", "to": "build"},
-    {"from": "build", "to": "tests"},
-    {"from": "tests", "to": "review", "when": "pass"},
-    {"from": "tests", "to": "build", "when": "fail", "max": 6},
-    {"from": "review", "to": "deliver", "when": "approved"},
-    {"from": "review", "to": "build", "when": "refused", "max": 4}
+    {
+      "from": "plan",
+      "to": "build"
+    },
+    {
+      "from": "build",
+      "to": "tests"
+    },
+    {
+      "from": "tests",
+      "to": "review",
+      "when": "pass"
+    },
+    {
+      "from": "tests",
+      "to": "build",
+      "when": "fail"
+    },
+    {
+      "from": "review",
+      "to": "deliver",
+      "when": "approved"
+    },
+    {
+      "from": "review",
+      "to": "build",
+      "when": "refused"
+    }
   ],
-  "limits": {"minutes": 480, "calls": 60}
+  "limits": {
+    "minutes": 480,
+    "calls": 240
+  }
 }

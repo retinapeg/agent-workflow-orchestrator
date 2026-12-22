@@ -27,7 +27,7 @@ from . import (
     workflows,
 )
 from .ask import folder_identity, format_usd
-from .build import destination, git, offline_git
+from .build import NO_BRANCH, destination, git, offline_git
 from .errors import ArenaError
 from .history import History
 from .runs import EVENTS_FILE
@@ -541,7 +541,9 @@ def proposal_stamp(request: dict[str, Any], head: str) -> dict[str, str]:
         branch = ref.removeprefix("refs/heads/") or "detached HEAD"
         stamp.update(repo_head=head, repo_branch=branch)
         folder = _project(request)
-        if folder and (notice := branch_notice(Path(folder).expanduser(), head, branch)):
+        if why := no_branch(request, head):
+            stamp["no_branch"] = why
+        elif folder and (notice := branch_notice(Path(folder).expanduser(), head, branch)):
             stamp["branch_notice"] = notice
     return stamp
 
@@ -560,10 +562,27 @@ def bind_proposal(proposal: dict[str, Any]) -> dict[str, Any]:
     return {**proposal, **stamp, "repo_head": head, "request": bound_request}
 
 
+def builds(request: dict[str, Any]) -> bool:
+    """Whether this request writes a change that has to be kept on a branch."""
+    steps = _as_dict(request.get("spec")).get("nodes") or []
+    made = any(_as_dict(step).get("kind") == "build" for step in steps)
+    return request.get("mode") == "build" or (request.get("mode") == "flow" and made)
+
+
+def no_branch(request: dict[str, Any], head: str) -> str:
+    """Why a build cannot start from here. Without a branch its result could not be kept."""
+    if not head or not builds(request):
+        return ""
+    target = _as_dict(canonical_proposal_payload(request, head)["destination"])
+    return "" if target.get("ref") else NO_BRANCH
+
+
 def verify_bound_request(request: dict[str, Any]) -> dict[str, Any]:
     """Reject stale requests and return the same snapshot for the worker to check."""
     repo = _project(request)
     head = repo_head_of(repo)
+    if why := no_branch(request, head):
+        raise ArenaError(why)
     if request.get("repo_head") and request["repo_head"] != head:
         raise ArenaError(
             "The target repository moved to a new commit since this proposal was approved. "
@@ -1622,10 +1641,12 @@ def _set_overnight(
         limits.update(_night_limits(text, named, builders))
         limits["retries"] = max(1, limits.get("retries") or 0)
         for edge in back:
-            if choices.repairs is None and not (guided and edge["from"] == "review"):
+            if choices.repairs is None:
                 edge.pop("max", None)
         return
     spec.pop("overnight")
+    for node in nodes:
+        node.pop("other_tool", None)
     repairs = WHOLE_PROJECT_REPAIRS if guided else 2
     if guided and project_intent.failure_scope(earlier) != "all":
         repairs = 1
@@ -1633,7 +1654,32 @@ def _set_overnight(
     limits.update(minutes=90, calls=calls, cycles=repairs, retries=0 if guided else 1)
     limits.update(named)
     for edge in back:
-        edge.setdefault("max", repairs)
+        edge.setdefault("max", 1 if guided and edge["from"] == "review" else repairs)
+
+
+def _other_tools(spec: dict[str, Any], models: list[str]) -> None:
+    """Overnight, name the other tool for each step that can get stuck. The plan shows it.
+
+    It gets one try after a plan or repair that got nowhere. A review names it as well, because
+    by then both tools can have written part of the work.
+    """
+    nodes = [n for n in spec.get("nodes") or [] if n.get("kind") in ("plan", "build", "review")]
+    team = any(n.get("require_files") for n in nodes)
+    writing = [m for n in nodes if n["kind"] == "build" for m in n.get("models") or [n["model"]]]
+    judging = [n["model"] for n in nodes if n["kind"] == "review"]
+    planning = [m for m in TEAM_PLANNERS if m in models]
+    for node in nodes:
+        node.pop("other_tool", None)
+        own = {m.partition(":")[0] for m in node.get("models") or [node["model"]]}
+        pool = {"build": judging + models, "review": writing + models}.get(node["kind"], planning)
+        if node["kind"] == "plan" and not (team or node.get("recovery")):
+            pool = planning + writing + models
+        other = next(
+            (m for m in pool if m.partition(":")[0] in {"claude", "codex"} - own and m in models),
+            "",
+        )
+        if other and spec.get("overnight"):
+            node["other_tool"] = other
 
 
 def _modify_workflow(
@@ -1871,6 +1917,8 @@ def _modify_workflow(
     spec["nodes"] = nodes
     spec["edges"] = edges
     spec["limits"] = limits
+    if spec.get("overnight"):
+        _other_tools(spec, choices.restricted or models)
 
     repo = str(spec.get("repo") or "")
     checked = workflows.check(spec, str(spec.get("task") or ""), repo)
@@ -2133,9 +2181,9 @@ def _add_recovery(
             },
         ]
     )
-    most = {"max": repairs} if repairs else {}
+    most, once = ({"max": repairs}, {"max": 1}) if repairs else ({}, {})
     edges.extend({"from": key, "to": "recover", "when": "fail", **most} for key in checks)
-    edges.append({"from": "review", "to": "recover", "when": "fail", "max": 1})
+    edges.append({"from": "review", "to": "recover", "when": "fail", **once})
     edges.extend([{"from": "recover", "to": "repair"}, {"from": "repair", "to": checks[0]}])
 
 
@@ -2226,6 +2274,8 @@ def _reconfigure_team(
         )
     if team:
         _team_budget(build["takes"], spec["limits"])
+    if spec.get("overnight"):
+        _other_tools(spec, eligible)
     checked = workflows.check(spec, task, repo)
     if (new_calls := spec["limits"]["calls"]) != old_calls:
         notice += f" This proposal changes the maximum from {old_calls} to {new_calls} calls."
@@ -2452,13 +2502,13 @@ def _engineering_proposal(
 
     # Integrated whole-project test gate(s).
     check_ids: list[str] = []
+    most = {} if endless else {"max": repairs}
     # Missing commands become empty, unlaunchable fields after graph validation below.
     for step in workflows.check_nodes(checks or ["tests=true"], reserved={"recover", "repair"}):
         cid = step["id"]
         nodes.append(step)
         edges.append({"from": prev, "to": cid, **({"when": "pass"} if prev in check_ids else {})})
         if repairs > 0 and not (wants_split and takes > 1):
-            most = {} if endless else {"max": repairs}
             edges.append({"from": cid, "to": "build", "when": "fail", **most})
         check_ids.append(cid)
         prev = cid
@@ -2467,7 +2517,7 @@ def _engineering_proposal(
         nodes.append({"id": "review", "kind": "review", "model": reviewer})
         edges.append({"from": prev, "to": "review", "when": "pass"})
         if repairs > 0 and not (wants_split and takes > 1):
-            edges.append({"from": "review", "to": "build", "when": "refused", "max": repairs})
+            edges.append({"from": "review", "to": "build", "when": "refused", **most})
         prev = "review"
 
     nodes.append({"id": "deliver", "kind": "deliver"})
@@ -2535,6 +2585,8 @@ def _engineering_proposal(
             effort = _as_dict(settings.get("efforts")).get(seat, settings.get("effort"))
             if effort:
                 node["effort"] = effort
+    if night:
+        _other_tools(spec, models)
     checked = workflows.check(spec, task, resolved_repo, checks_pending=not checks)
     # If checks were missing, remove the temporary 'true' command so Stage blocks honestly until
     # the user gives a real test command!
@@ -3492,9 +3544,10 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def failing_tests_note(task: str, repairs: int) -> str:
+def failing_tests_note(task: str, repairs: int, night: bool = False) -> str:
     """Say before approval whether tests that already fail belong to this request."""
     again = " Another repair starts only if the last one made more of them pass and broke nothing."
+    repairs = 1 if night else repairs  # the plan itself says how an overnight run goes on
     return {
         "all": f"Tests that already fail are part of this job.{again if repairs > 1 else ''}",
         "related": "If tests already fail, the agents repair those that this request covers. "
@@ -3536,5 +3589,7 @@ def enrich_checked_workflow(
             for edge in spec.get("edges") or []
             if edge.get("when") == "fail" and kinds.get(edge.get("from")) == "check"
         ]
-        out["failing_tests"] = failing_tests_note(effective_task, min(most, max(back, default=0)))
+        out["failing_tests"] = failing_tests_note(
+            effective_task, min(most, max(back, default=0)), spec.get("overnight") is True
+        )
     return out

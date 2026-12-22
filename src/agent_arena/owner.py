@@ -172,6 +172,11 @@ def blocker(value: object) -> str:
     return "The planner reported a blocker without a usable reason."
 
 
+def keeps(reason: str) -> bool:
+    """Whether a blocker is about code kept for the owner. No other agent may overrule that."""
+    return bool(re.search(r"\b(?:owner|reserved|kept (?:for|by)|keeps?|by hand)\b", reason, re.I))
+
+
 def reserved(text: str, task: str) -> list[dict[str, Any]]:
     """The kept code that a planner's reply says the request needs, less what it allows."""
     claim = _claim(text)

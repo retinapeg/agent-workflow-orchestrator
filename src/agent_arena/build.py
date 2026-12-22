@@ -85,6 +85,8 @@ from .verification import (
     environment_issue,
     native_counts,
     native_totals,
+    partly_blocked,
+    refused_tests,
     remaining,
     since_repair,
     snapshot,
@@ -93,6 +95,10 @@ from .verification import (
 )
 
 WRITERS = ("claude", "codex")  # the providers that can edit files
+NO_BRANCH = (
+    "No branch is checked out in this project, so there would be nowhere to keep a finished "
+    "change. Check out a branch first, then open this plan again."
+)
 CHECK_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "VIRTUAL_ENV")
 # Precedence is shared by discovery, protected files and the check sandbox.
 PYTEST_FILES = (
@@ -382,6 +388,12 @@ def destination(repo: Path) -> dict[str, str]:
     }
 
 
+def require_branch(target: Mapping[str, str] | None) -> None:
+    """A finished change goes onto the branch it started from, so a build needs one."""
+    if target is not None and not target.get("ref"):
+        raise ArenaError(NO_BRANCH)
+
+
 def approval(content: object, base: str, target: dict[str, str] | None) -> str:
     """Pin the file a queued or detached worker actually reads and its destination."""
     stamp = json.dumps([content, base, target], sort_keys=True, separators=(",", ":"))
@@ -419,6 +431,11 @@ class WriterEvidence:
             self.errors[key] = event.get("error") or (
                 "" if event.get("ok") is True else "writer failed"
             )
+
+    def put_back(self, lane: str, authors: Collection[str]) -> None:
+        """An overnight run undid a try, so only ``authors`` wrote what is left in this lane."""
+        self.providers[lane] = set(authors)
+        self.errors = {key: "" if key[0] == lane else why for key, why in self.errors.items()}
 
     def require_success(self, lane: str | None, visits: dict[str, int] | None = None) -> None:
         for (source, step, visit), error in self.errors.items():
@@ -902,6 +919,7 @@ def _observe(
     last = output.splitlines()[-1][:300] if output else ""
     detail = last if done.ok else f"exit {done.exit_code}: {last}"
     issue = "" if done.ok else environment_issue(output, (place, scratch) if sandbox else ())
+    refused = refused_tests(output, (place, scratch)) if issue and sandbox else ()
     if done.timed_out:
         detail = f"timed out after {timeout:g}s"
         blocked = "check timed out"
@@ -922,7 +940,7 @@ def _observe(
             detail = f"No passing tests confirmed by {summary}. Check discovery and output."
     elif tool == "pytest" and done.exit_code in {4, 5}:
         blocked = issue or "check invocation or test discovery failed"
-    elif not done.ok and (not tool or not sandbox):
+    elif not done.ok and (not tool or not sandbox) and not partly_blocked(issue):
         blocked = issue
     if status == "FAIL" and not blocked and summary and done.exit_code == 1:
         counts = native_totals(summary, done.stderr if summary == "unittest" else done.stdout)
@@ -940,6 +958,7 @@ def _observe(
         failed,
         passes,
         issue,
+        refused,
     )
 
 
@@ -1058,25 +1077,32 @@ def baseline_prompt(records: dict[str, Any]) -> str:
                 sample = sorted(failures)[:20]
                 text += f" ({len(sample)} of {len(failures)}): {json.dumps(sample)}"
         lines.append(text)
+        if item.get("blocked_tests"):
+            shown = json.dumps(item["blocked_tests"][:20])
+            lines.append(f"  The check sandbox stops these, not the code. Leave them: {shown}")
+        elif cannot_run(item):
+            lines.append(f"  This Mac cannot run {name}. Leave it and repair the others.")
     return "\n".join(lines)[:MAX_FEEDBACK_CHARS] + "\n"
 
 
-def _environment_blocker(item: dict[str, Any]) -> str:
+def cannot_run(item: dict[str, Any]) -> str:
+    """Why this check gives no result here that agents could work with."""
     return str(
         item["blocked"]
-        or item["issue"]
+        or (not partly_blocked(item["issue"]) and item["issue"])
         or (f"collection could not import {item['missing'][1]}" if item["missing"] else "")
     )
 
 
 def baseline_blocker(records: dict[str, Any]) -> str:
-    for name, item in records.items():
-        if reason := _environment_blocker(item):
-            if reason.startswith(SANDBOX_BLOCKED):
-                return f"Baseline {name} blocked before building: {reason}. {SANDBOX_HELP}."
-            return (
-                f"Baseline {name} blocked before building ({reason}). Check the test environment."
-            )
+    """Why building cannot start. Failures in another check that can run are still work to do."""
+    blocked = {name: why for name, item in records.items() if (why := cannot_run(item))}
+    if any(item.get("scope") and name not in blocked for name, item in records.items()):
+        return ""
+    for name, reason in blocked.items():
+        if reason.startswith(SANDBOX_BLOCKED):
+            return f"Baseline {name} blocked before building: {reason}. {SANDBOX_HELP}."
+        return f"Baseline {name} blocked before building ({reason}). Check the test environment."
     return ""
 
 
@@ -1101,11 +1127,12 @@ def run_build_checks(
     compare_passing: bool = False,
     diagnostic: bool = False,
     before: Mapping[str, Mapping[str, Any]] | None = None,
+    every: bool = False,
 ) -> list[tuple[BuildCheck, str]]:
     """Always run the candidate. Only a standalone diagnostic needs a fresh comparison.
 
     ``before`` holds each check's result on the previous attempt, so that a repair can be
-    judged by what it changed.
+    judged by what it changed. ``every`` does this for commands that run no tests too.
     """
     sandbox = job.sandbox_checks and sys.platform == "darwin"
     results = []
@@ -1145,7 +1172,7 @@ def run_build_checks(
             edited=_edited(job.repo, base, revision, shut) if shut and revision else (),
         )
         seen = snapshot(tool, current)
-        if diagnostic and current.status == "FAIL" and (issue := _environment_blocker(seen)):
+        if diagnostic and current.status == "FAIL" and (issue := cannot_run(seen)):
             info.setdefault("repair_blocked", issue)
         if check.name in job.baseline and current.status == "FAIL":
             if info.get("environment"):
@@ -1176,7 +1203,7 @@ def run_build_checks(
             info["test_loopback"] = current.connections
         if current.passed:
             info["passed_tests"] = current.passed
-        if check.name in job.baseline and not diagnostic:
+        if (check.name in job.baseline or every) and not diagnostic:
             if current.status == "FAIL":
                 keys = ("failures", "unloaded", "failed_tests", "printed")
                 info.update({k: seen[k] for k in keys if seen.get(k)})
@@ -1189,6 +1216,8 @@ def run_build_checks(
         detail = current.detail
         if info.get("comparison"):
             detail += f" · {info['comparison']}"
+        if info.get("partly_blocked"):
+            detail += f" · Left out of repairs: {info['partly_blocked']}."
         if info.get("targeted_failure"):
             info["scope"] = scope
             if scope == "all":
@@ -1517,6 +1546,7 @@ def run_build(
     repo = Path(git(job.repo, "rev-parse", "--show-toplevel").strip())
     base = git(repo, "rev-parse", "HEAD").strip()
     target = destination(repo)
+    require_branch(target)
     if approved is not None and approval(job.task.strip(), base, target) != approved:
         raise ArenaError("The approved task or destination changed. Validate again.")
     if len({check.name for check in job.checks}) != len(job.checks):

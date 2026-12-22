@@ -197,6 +197,12 @@ export function duration(minutes) {
 export function endless(spec) {
   return Boolean(spec?.overnight && spec.edges?.some((e) => e.when === "fail" && e.max == null));
 }
+// What happens when a check fails at night, with the tool that gets the second try.
+export function nightRepairs(spec) {
+  const second = spec.nodes.findLast((n) => n.kind === "build")?.other_tool;
+  const stuck = second ? `If one makes no progress, ${person(second).name} gets one try. If that fails too, ` : "If one makes no progress, ";
+  return `Repairs go on while they make progress. ${stuck}the run sets that failure aside and goes on with the rest. A failing check never passes.`;
+}
 export function limitSummary(limits, builder) {
   if (!limits) return "";
   if (limits.calls === 0) return `${limits.minutes} min · No model calls`;
@@ -279,7 +285,7 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
     ${stageLabel(title)}
     ${night ? `<p class="chat-night"><strong>Overnight run</strong> · up to ${esc(duration(limits.minutes))} · up to ${plural(limits.calls, "agent call")}</p>` : ""}
     ${note ? `<p>${esc(note)}</p>` : ""}
-    ${recovery ? `<p>If checks fail or review finds a defect, the planner can guide ${goesOn ? "more repairs while they make progress" : repairs > 1 ? `up to ${repairs} repairs` : "one repair"}. The revised change must pass checks and review.</p>` : ""}
+    ${goesOn ? `<p>${esc(nightRepairs(spec))}</p>` : recovery ? `<p>If checks fail or review finds a defect, the planner can guide ${repairs > 1 ? `up to ${repairs} repairs` : "one repair"}. The revised change must pass checks and review.</p>` : ""}
     ${lacksReview ? '<p class="chat-warning">You can inspect the changes. Acceptance requires a review from a different provider.</p>' : ""}
     ${python ? '<p class="chat-warning">Workers may run Python.</p>' : ""}
     ${spec?.sandbox_checks === false && commands.length ? '<p class="chat-warning">These commands will run outside the sandbox.</p>' : ""}

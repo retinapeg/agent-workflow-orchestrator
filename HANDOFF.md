@@ -34,6 +34,7 @@ approval checks. The shipping UI lives in `stage/`. Historical prototypes under
 | Code kept for the owner | `owner.py` → `flow.py` _do_plan, `build.py` kept_for_owner → `intent.py` _ask_owner, _failure_plan → `stage/timeline.mjs` | `test_owner_code.py`, `tools/stagecheck/outcomes.py` |
 | How a run ends, and Resume | `flow.py` _stopped_by → `ending.py` → `history.py` as_dict → `stage/timeline.mjs` resultHTML, `launch.py` resume | `test_endings.py`, `js/endings.test.mjs`, `tools/stagecheck/outcomes.py` |
 | Overnight runs | `project_intent.py` overnight → `intent.py` _night_limits, _set_overnight → `workflow.py` validate → `detached.py` | `test_overnight.py`, `test_detached.py`, `js/overnight.test.mjs` |
+| Repairs at night | `intent.py` _other_tools → `flow.py` _carry_on, _put_back, _morning → `night.py` | `test_night.py` |
 | Evaluation | `stage/evals.mjs`, `evals/` plans → worker → trial → isolation | `test_evals.py`, `test_eval_auth.py` |
 
 **Routing limits.** “Get the demo working” proposes work. “Run the tests” proposes
@@ -50,8 +51,15 @@ not part of the approved revision, so a fetch while a plan is open changes nothi
 work or what the project does. It looks at the verb that leads the clause and at the words on
 both sides. `_words` then drops an accepted phrase, so “keep going all night until it works”
 routes like “keep going until it works”. `tests/test_overnight.py` holds a list of each kind.
-An overnight plan has `overnight: true`, its own hours and calls, and no `max` on the edge
-that sends a failed check back. `workflow.py` accepts a missing `max` there only overnight.
+An overnight plan has `overnight: true`, its own hours and calls, and no `max` on the edges
+that send a refused result back. `workflow.py` accepts a missing `max` there only overnight.
+`other_tool` on a step names the second tool. `flow.py:_carry_on` judges each try, which is one
+plan with its repair or one build, against the best version so far. `night.py` holds the rules
+as plain data in `Walker.night`, so a restart goes on from the same decision. `_put_back`
+undoes a try that helped nothing with a commit of its own and never rewrites history. A try
+that fixed one thing and broke another is kept for the second tool. `_morning` writes what
+works and what is left into the last event. If both tools wrote part of the change,
+`_do_review` needs both approvals and `delivery.py` checks both.
 For an automatic split with review, `controls.py` reserves a reviewer outside all
 merged parts. Competing attempts are judged individually. Explicit roles take priority.
 `project_intent.py:action` reads a message as a question, as work or as neither. Neither
@@ -89,8 +97,9 @@ start hides the tests inside it (`_listed_failures`, `_unloaded`). `since_repair
 file that loads again as progress and never calls a test broken that had not run before.
 A module that the tests import and nobody has written yet is work if the request covers it
 (`build.py:_unwritten`). `verification.py:_refusals` judges each failing test by the error
-that ended it. If the check sandbox refused it, no repair is sent, even among real failures.
-Before building this stops the run without any call. The message names the path, the program
+that ended it. If the check sandbox refused it, no repair is sent for that test
+(`blocked_tests`). The others are still repaired, before building as well as after. When only
+blocked tests are left, or nothing else failed, the run stops. The message names the path, the program
 or the network and the tests. A team request for a tested project on a red baseline still
 requires an assigned implementation target per failed suite.
 Every new build starts with a planner unless the request refuses one or its call limit

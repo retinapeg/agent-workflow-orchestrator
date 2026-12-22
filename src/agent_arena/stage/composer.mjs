@@ -18,6 +18,7 @@ export const KINDS = {
 const gate = (step) => ["check", "verify", "review"].includes(step.kind);
 const callsAgent = (step) => !["merge", "deliver", "check"].includes(step.kind) && !("command" in step);
 const pass = (step) => gate(step) ? "pass" : "always";
+const provider = (model) => String(model || "").split(":")[0];
 const failure = (edge) => ["refused", "fail"].includes(edge.when);
 
 export function addStep(spec, kind, model, after = "") {
@@ -175,9 +176,10 @@ export function flowProposal(checked, models, requireCheck = false) {
     problems.push(`Saved instruction in ${item.source} requires confirmation: retain as role guidance, edit, or remove.`);
   }
   if (needs_repo && !spec.repo) problems.push("Choose a Git project at the top left.");
+  if (checked.no_branch) problems.push(checked.no_branch);
   if (requireCheck && !spec.nodes.some((node) => node.kind === "check")) problems.push("This mode requires a project check. Add a check step and connect it.");
   for (const step of spec.nodes) {
-    const used = [step.model, ...(step.models || []), ...(step.workers || []), ...(step.escalate || []).map((rule) => rule.model)];
+    const used = [step.model, ...(step.models || []), ...(step.workers || []), ...(step.escalate || []).map((rule) => rule.model), step.other_tool];
     const missing = used.find((model) => model && !models.includes(model));
     if (missing) problems.push(`Choose an available model for ${step.id}. ${missing} is unavailable.`);
   }
@@ -291,6 +293,11 @@ export function inspector(spec, step, models, effortsOf) {
           <div class="st-wrow">${select("model", rule.model || "", [["", "Same model"], ...choices], attr)}${select("effort", rule.effort || "", levels(rule.model || step.model), attr)}</div>`;
       }
       body += '<button class="st-more" data-do="add-rule">+ Change model or effort on a later visit</button>';
+      if (spec.overnight && ["plan", "build", "review"].includes(step.kind)) {
+        const others = choices.filter((id) => provider(id) !== provider(step.model) && /^(codex|claude):/.test(id));
+        body += label("Other tool", select("other_tool", step.other_tool || "", [["", "None"], ...others]));
+        body += `<p class="st-icap">${step.kind === "review" ? "Reviews too once both tools have written part of the change." : "Gets one try when this step makes no progress."}</p>`;
+      }
     }
   }
   if (callsAgent(step) || "command" in step) body += label("Timeout in seconds", input("timeout", step.timeout, 'type="number" min="10" max="86400" placeholder="Default"'));
@@ -327,6 +334,20 @@ export function limitsHTML(limits, resume = false, context = "selective", diagno
   return `<div class="st-wlimits">${inputs}</div><p class="st-icap">A USD limit runs one call at a time and stops on unknown cost. The last call can exceed the limit. Amounts use API prices, separate from subscription allowances.</p>${records}`;
 }
 
+// Overnight, a step that gets nowhere hands over to the other tool once. A plan that becomes
+// overnight here takes the models it already has. Only a model that plans here may plan again.
+export function nameOtherTools(spec, overnight = true) {
+  const steps = spec.nodes.filter((n) => ["plan", "build", "review"].includes(n.kind) && n.model);
+  const own = (n) => n.models?.length ? n.models : [n.model];
+  const from = (kind, not) => steps.filter((n) => n.kind === kind).flatMap(own)
+    .find((m) => /^(claude|codex):/.test(m) && !not.some((o) => provider(o) === provider(m)));
+  const picks = steps.map((n) => from({ build: "review", review: "build" }[n.kind] || "plan", own(n)));
+  steps.forEach((n, i) => {
+    delete n.other_tool;
+    if (overnight && picks[i]) n.other_tool = picks[i];
+  });
+}
+
 export function commitPendingLimits(flow, pending, hasBuild = false, selected = "") {
   if (!flow?.spec || !pending) return { ok: true, applied: false };
   const next = checksOnly(flow.spec) ? { ...flow.spec.limits, calls: 0 } : {};
@@ -359,9 +380,11 @@ export function commitPendingLimits(flow, pending, hasBuild = false, selected = 
     // plan needs a number again.
     for (const edge of flow.spec.edges || []) {
       if (edge.when !== "fail" && edge.when !== "refused") continue;
-      if (!overnight) edge.max ??= 3;
-      else if (edge.when === "fail" && edge.from !== "review") delete edge.max;
+      const guided = (id) => flow.spec.nodes.some((n) => n.id === id && n.recovery);
+      if (overnight) delete edge.max;
+      else edge.max ??= edge.from === "review" && guided(edge.to) ? 1 : 3;
     }
+    nameOtherTools(flow.spec, overnight);
   }
   flow.spec.overnight = overnight;
   return { ok: true, applied: true };

@@ -19,7 +19,15 @@ import pytest
 from agent_arena import build, cli, delivery, intent, project_intent, workflow
 from agent_arena.errors import ArenaError
 from agent_arena.events import EventLog
-from agent_arena.verification import Observation, attempt_of, compare, remaining, snapshot, stalled
+from agent_arena.verification import (
+    SANDBOX_HELP,
+    Observation,
+    attempt_of,
+    compare,
+    remaining,
+    snapshot,
+    stalled,
+)
 
 from .test_flow import (  # noqa: F401
     PY,
@@ -647,6 +655,74 @@ def test_a_repair_without_progress_stops_and_says_what_is_left(
     assert "tests/test_maths.py::test_4" in result["reason"]
     assert "4 of the 6 tests that failed at the start now pass" in result["reason"]
     assert "original revision" not in result["reason"]
+
+
+@MAC
+@pytest.mark.parametrize("text", [ONE, TEAM])
+def test_tests_that_the_sandbox_blocks_do_not_hold_back_the_others(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, text: str
+) -> None:
+    """Six tests can be repaired. The seventh writes to the home folder, which no repair may."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    project(repo)
+    (repo / "tests/test_home.py").write_text(
+        "from pathlib import Path\ndef test_home():\n    (Path.home() / '.notes-app').mkdir()\n"
+    )
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "more tests")
+    crew(tmp_path, monkeypatch, [3, 5, 6, 6])
+    code, result = go(tmp_path, capsys, proposal(repo, text)["spec"])
+    # Two repairs clear the rest. The blocked test buys no third one and never counts as passed.
+    assert code == 1 and steps(result).count("repair") == 2, result["reason"]
+    blocked = "the check sandbox blocked access to ~/.notes-app (test_home)"
+    assert f"{blocked}. {SANDBOX_HELP}" in result["reason"], result["reason"]
+    checks = [e for e in events(result) if e["kind"] == "check"]
+    assert [e.get("blocked_tests") for e in checks] == [["test_home"]] * 2 + [None]
+    prompts = [e["task"] for e in events(result) if e["kind"] == "agent_started"]
+    assert any('not the code. Leave them: ["test_home"]' in prompt for prompt in prompts)
+
+
+@MAC
+@pytest.mark.parametrize("text", [ONE, TEAM])
+def test_a_suite_that_cannot_run_at_all_does_not_hold_back_another(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, text: str
+) -> None:
+    """The home suite needs a folder that the sandbox closes. The maths suite can be repaired."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    project(repo)
+    (repo / "home").mkdir()
+    (repo / "home/test_home.py").write_text(
+        "from pathlib import Path\n(Path.home() / '.notes-app').mkdir()\ndef test_home(): pass\n"
+    )
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "a second suite")
+    crew(tmp_path, monkeypatch, [3, 6, 6, 6])
+    checks = [f"tests={PY} -m pytest -q tests", f"home={PY} -m pytest -q home"]
+    body = {"text": text, "conversational": True, "models": [ASTRA, FABLE]}
+    found = intent.resolve(repo.parent, {**body, "draft": {"repo": str(repo), "checks": checks}})
+    code, result = go(tmp_path, capsys, found["spec"])
+    # One repair clears the maths suite. The home suite buys no other and never passes.
+    assert code == 1 and steps(result).count("repair") == 1, result["reason"]
+    assert result["gates"] == {"tests": "pass", "home": "fail", "review": "not run"}
+    assert "the check sandbox blocked access to ~/.notes-app" in result["reason"]
+    prompts = [e["task"] for e in events(result) if e["kind"] == "agent_started"]
+    assert any("This Mac cannot run home. Leave it" in prompt for prompt in prompts)
+
+
+@MAC
+def test_a_suite_that_cannot_run_stops_a_request_for_something_else(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    red = {"status": "FAIL", "blocked": "", "issue": "", "missing": None}
+    shut = {**red, "blocked": "the check sandbox blocked access to ~/.notes-app"}
+    assert "home blocked before building" in build.baseline_blocker({"maths": red, "home": shut})
+    covered = {**red, "scope": "all"}
+    assert not build.baseline_blocker({"maths": covered, "home": {**shut, "scope": "all"}})
+    assert build.baseline_blocker({"home": {**shut, "scope": "all"}})
 
 
 @MAC

@@ -288,6 +288,9 @@ def test_running_the_tests_overnight_is_still_only_a_check(tmp_path: Path, proje
 def test_only_an_overnight_plan_may_leave_repairs_open(tmp_path: Path, project: Path) -> None:
     spec = ask(tmp_path, project, "Get this project working overnight.")["spec"]
     day = {k: v for k, v in spec.items() if k != "overnight"}
+    with pytest.raises(workflow.ArenaError, match="other_tool needs an overnight run"):
+        workflow.validate(day)
+    day["nodes"] = [{k: v for k, v in n.items() if k != "other_tool"} for n in day["nodes"]]
     with pytest.raises(workflow.ArenaError, match="Recovery must return"):
         workflow.validate(day)
     words = "\n".join(workflow.describe(workflow.validate(spec)))

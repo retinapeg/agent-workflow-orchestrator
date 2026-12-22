@@ -30,6 +30,10 @@ _OUTSIDE = re.compile(r"Scope approval required outside this part: (\[.*\])", re
 
 # The next useful step for each cause. The first phrase found in the cause decides.
 _NEXT = (
+    (
+        "could not repair",
+        "Repair what is left yourself, or say how it should work and send a new request.",
+    ),
     (SANDBOX_BLOCKED, f"{SANDBOX_HELP}."),
     (
         "already failed before this run",

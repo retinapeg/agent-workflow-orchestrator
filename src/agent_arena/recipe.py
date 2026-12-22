@@ -807,8 +807,7 @@ def propose(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         decision = intent._engineering_proposal(root, text, body["repo"], models, settings=body)
         spec, checked = decision["spec"], decision["checked"]
         problems = decision["prerequisites"][:]
-        if checked.get("budget_issue"):
-            problems.append(checked["budget_issue"])
+        problems += [checked[key] for key in ("budget_issue", "no_branch") if checked.get(key)]
         return {
             **checked,
             "request": {"mode": "flow", "text": text, "repo": decision["repo"], "spec": spec},
@@ -830,6 +829,8 @@ def propose(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         stamp["failing_tests"] = intent.failing_tests_note(text, repairs)
     if plan["kind"] == "build" and not plan["request"].get("plan"):
         stamp["no_planner"] = owner.NO_PLANNER
+    if stamp.get("no_branch"):
+        plan["problems"].append(stamp["no_branch"])
     return {**plan, "models": models, "ready": not plan["problems"], **stamp}
 
 

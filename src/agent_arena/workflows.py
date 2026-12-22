@@ -127,9 +127,12 @@ def fill(
 
     nodes = [node for node in out.get("nodes") or [] if isinstance(node, dict)]
     for node in nodes:
-        for key in ("model", "models", "workers"):
+        for key in ("model", "models", "workers", "other_tool"):
             if key in node:
                 node[key] = played(node[key])
+        second = str(node.get("other_tool") or "").partition(":")[0]
+        if second and second == str(node.get("model") or "").partition(":")[0]:
+            del node["other_tool"]  # only one tool is ready on this Mac
         if isinstance(node.get("models"), list) and "takes" in node:
             node["takes"] = max(int(node["takes"]), len(dict.fromkeys(node["models"])))
     if checks is not None:

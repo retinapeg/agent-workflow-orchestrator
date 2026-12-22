@@ -12,7 +12,7 @@ import pytest
 
 from agent_arena import delivery, flow, intent, team_recovery, workflow
 from agent_arena.errors import ArenaError
-from agent_arena.verification import SANDBOX_HELP, Observation, compare
+from agent_arena.verification import Observation, compare
 
 # ruff: noqa: F811
 from .test_flow import PY, events, go, install_codex, no_prices, repo, resume, sh  # noqa: F401
@@ -562,7 +562,7 @@ def test_recovery_model_must_be_priceable_before_first_call(repo: Path, offline_
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS check sandbox")
 @pytest.mark.parametrize("before", [0, 2])
 @pytest.mark.parametrize(("text", "lane"), [(GOAL, "m"), (SINGLE, "b1")])
-def test_a_sandbox_denial_among_real_failures_never_buys_a_repair(
+def test_a_sandbox_denial_does_not_stop_the_repair_of_other_tests(
     repo: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -571,7 +571,10 @@ def test_a_sandbox_denial_among_real_failures_never_buys_a_repair(
     lane: str,
     before: int,
 ) -> None:
-    """One ordinary failure and one denial, already on the base (0) or only on the candidate (2)."""
+    """One ordinary failure and one denial, already on the base (0) or only on the candidate (2).
+
+    The test that saves is refused only while the calculation is wrong, so one repair clears both.
+    """
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -587,11 +590,17 @@ def test_a_sandbox_denial_among_real_failures_never_buys_a_repair(
     code, result = go(tmp_path, capsys, propose(repo, text)["spec"])
     log = events(result)
     started = [e["agent"] for e in log if e["kind"] == "agent_started"]
-    assert code == 1 and bool(started) == (before == 2)
-    assert not any("recover" in name or "repair" in name for name in started)
-    assert [e["lane"] for e in log if e["kind"] == "check"] == [lane] * (before == 2)
+    assert started, "the blocked test does not stop the work"
+    first = next(e for e in log if e["kind"] in ("baseline", "check") and e["status"] == "FAIL")
     blocked = "~/.notes-app (test_save), while 1 other test failed for another reason"
-    assert f"the check sandbox blocked access to {blocked}. {SANDBOX_HELP}" in result["reason"]
+    assert f"the check sandbox blocked access to {blocked}" in json.dumps(first, ensure_ascii=False)
+    red = [e for e in log if e["kind"] == "check" and e["status"] == "FAIL"]
+    if text == SINGLE and not before:  # old failures belong to it only once it clears some
+        assert code == 1 and "This change made none of them pass" in result["reason"]
+        return
+    assert code == 0, result["reason"]
+    assert any("repair" in name for name in started) == bool(red)
+    assert {e["lane"] for e in log if e["kind"] == "check"} == {lane}
     assert not (home / ".notes-app").exists()
 
 

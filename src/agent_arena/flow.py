@@ -100,6 +100,7 @@ from . import (
     ending,
     handoffs,
     intent,
+    night,
     owner,
     research,
     team_mail,
@@ -125,6 +126,7 @@ from .build import (
     baseline_blocker,
     baseline_prompt,
     build_prompt,
+    cannot_run,
     capture_baseline,
     changed_paths,
     check_scope,
@@ -141,6 +143,7 @@ from .build import (
     protected_file,
     repair_rule,
     report_acceptance,
+    require_branch,
     require_candidate,
     restore_protected,
     review_change,
@@ -213,6 +216,8 @@ STATE_FILE = FLOW_STATE_FILE
 PAUSE_REASON = "Paused between workflow steps."
 CHILDREN_FILE = "children.json"
 TIMEOUTS = {"build": 1800, "check": 900, "verify": 900}  # seconds for one go; the rest get 600
+# A larger job gets longer goes. One that is cut off at night is undone, not looked at.
+NIGHT_TIMEOUTS = {"build": 3600, "plan": 1800, "review": 1800}
 _UNITS = {"calls": "agent call", "cycles": "loop cycle"}  # what a repair uses up
 EDITABLE = ("model", "effort", "instructions", "role", "timeout", "escalate")  # while a run works
 
@@ -447,6 +452,9 @@ class Walker:
     gates: dict[str, str] = field(default_factory=dict)  # gate -> how it last came out
     notes: list[str] = field(default_factory=list)
     objective_conflicts: int = 0
+    # overnight: the best version so far, the failure being worked on, who has tried it and what
+    # was set aside (see night.py)
+    night: dict[str, Any] = field(default_factory=dict)
 
 
 def _decisions(text: str) -> list[str]:
@@ -555,6 +563,8 @@ class Engine:
         self._mail_warned = False
         self._commits: dict[str, dict[str, str]] = saved.get("commits", {})
         self._writers = WriterEvidence()
+        self.night = bool(flow.spec.get("overnight"))
+        self._down: set[tuple[str, bool]] = set()  # tools that could not run, and if they write
         self._ending: dict[str, dict[str, Any]] = {}
         self._unpublished = saved.get("unpublished")
         # A dollar ceiling allows just one in-flight price. Otherwise several
@@ -655,6 +665,9 @@ class Engine:
                 self._in_scope[str(lane)] = str(event.get("revision"))
             if kind in ("agent_started", "agent_finished"):
                 self._writers.feed(event)
+            if kind == "note" and event.get("what") == "put_back":
+                self._in_scope[str(lane)] = str(event.get("revision"))
+                self._writers.put_back(str(lane), event["authors"])
             if kind == "run_finished":
                 if event.get("state") in ("passed", "unverified"):
                     raise ArenaError("This run already finished. There is nothing to carry on.")
@@ -725,6 +738,15 @@ class Engine:
             # Only what the unfinished step had saved by itself. ``_open`` leaves it out.
             if actual and actual == w.left:
                 actual = expected
+            if w.night.get("put_back") and actual and actual != expected:
+                # Cut off between undoing a try and saving that. The commit has to hold exactly
+                # the files of the best version, on top of that try.
+                best = f"{w.night['good']['revision']}^{{tree}}"
+                files = git(self.repo, "rev-parse", best).strip()
+                if git(self.repo, "show", "-s", "--format=%P %T", actual).strip() == (
+                    f"{expected} {files}"
+                ):
+                    expected = self._in_scope[lane] = actual
             if not actual or actual != expected:
                 raise ArenaError(f"The recorded candidate for {lane} changed or is missing.")
             # A legacy checkpoint may already include a repair made before scope checks.
@@ -835,6 +857,8 @@ class Engine:
                 required = flow.merge or self.result.get("winner") == lane
                 if not lane or (not required and walker.status not in ("running", "parked")):
                     continue
+                if walker.night.get("put_back"):
+                    continue  # the writer that failed is undone before anything else happens
                 try:
                     self._writers.require_success(lane, walker.visits)
                 except ArenaError as exc:
@@ -1029,6 +1053,8 @@ class Engine:
     def _advance(self, w: Walker) -> None:
         """Do this walk's steps until it ends, or has to wait for the others."""
         while w.status == "running" and not self._pause_at_boundary():
+            if w.night.get("put_back"):
+                self._put_back(w)
             if w.cursor is None:
                 w.status = "done"
                 break
@@ -1090,6 +1116,11 @@ class Engine:
                     ),
                     candidate_rev,
                 )
+            if self.night and node.kind in ("plan", "build"):
+                w.night["by"] = model_name(step_model)
+                if node.kind == "build":
+                    w.night["step"] = node.id
+                    w.night.setdefault("good", self._snapshot(w, "", candidate_rev))
             with self._lock:
                 self._inflight[w.lane] = asdict(w)
                 self._last_output.pop(w.lane, None)
@@ -1114,6 +1145,8 @@ class Engine:
                     self._inflight.pop(w.lane, None)
                     self._active_notes.pop(w.lane, None)
                     self._candidate_revs.pop(w.lane, None)
+        if w.night.get("put_back") and not self._stopping(w):
+            self._put_back(w)  # the branch ends at its best version, not at a failed try
         self._save()
 
     def _halted(self, w: Walker, node: Node) -> bool:
@@ -1182,7 +1215,8 @@ class Engine:
 
     def _timeout(self, node: Node) -> int:
         """Seconds one go at this step may take: its own limit, or what is left of the run's."""
-        usual = node.timeout or TIMEOUTS.get(node.kind, 600)
+        times = {**TIMEOUTS, **NIGHT_TIMEOUTS} if self.night else TIMEOUTS
+        usual = node.timeout or times.get(node.kind, 600)
         left = self.flow.limits.minutes * 60 - self._elapsed()
         return int(max(1, min(usual, left)))
 
@@ -1683,7 +1717,21 @@ class Engine:
         for rule in node.escalate:
             if visit > rule.after:
                 model, effort = rule.model or model, rule.effort or effort
+        if self.night and model is not None:
+            wrote = {name.partition(":")[0] for name in w.built_by}
+            if node.kind == "review":
+                other = node.other_tool
+                if other and model[0] in wrote and other[0] not in wrote:
+                    return other, None
+            elif w.night.get("tried") and (other := self._other(node, model[0])):
+                return other, None
         return model, effort
+
+    def _other(self, node: Node, provider: str) -> tuple[str, str] | None:
+        """The other tool for a step that plans or builds, if this plan has one."""
+        if node.kind not in ("plan", "build") or not provider:
+            return None
+        return next((m for m in (node.other_tool, *node.models) if m and m[0] != provider), None)
 
     def _step(self, w: Walker, node: Node) -> tuple[str, str]:
         visit = w.visits.get(node.id, 0) + 1
@@ -1907,13 +1955,22 @@ class Engine:
         now_rev = self._revision(w)
         bound_rev = candidate_rev or now_rev
         group = self.flow.check_group if node.kind == "check" else ()
+        goes_on = self.night and (
+            (node.kind == "check" and bool(w.branch))
+            or node.kind in ("plan", "build")
+            or (node.kind == "review" and outcome == "fail")
+        )
         if outcome == "error" and not group:
-            w.status, w.reason = "failed", f"{node.id}: {detail}"
             if node.kind in GATES:
                 w.gates[node.id] = "fail"
                 w.judged[node.id] = bound_rev
-            return
-        if node.kind in GATES:
+            following = self._carry_on(w, node, detail, bound_rev) if goes_on else None
+            if following is None:
+                if not goes_on:
+                    w.status, w.reason = "failed", f"{node.id}: {detail}"
+                return
+            node, outcome, goes_on = following, "fail", False
+        elif node.kind in GATES:
             w.judged[node.id] = bound_rev
             if (outcome == "pass" or group) and candidate_rev and now_rev != candidate_rev:
                 w.gates[node.id] = "stale"
@@ -1944,15 +2001,20 @@ class Engine:
                     w.cursor = group[index + 1]
                     return
                 if w.check_failures:
-                    # A blocked environment or unchanged baseline never becomes
-                    # repairable because a different suite reported a regression.
+                    # An unchanged baseline never becomes repairable because a different
+                    # suite reported a regression. A suite that this Mac cannot run does
+                    # not hold back the repair of another. It still never passes.
                     failures, w.check_failures = w.check_failures, []
-                    first = next((f for f in failures if f["outcome"] == "error"), failures[0])
+                    stuck = [f for f in failures if f["outcome"] == "error"]
+                    others = [f for f in failures if f["outcome"] == "fail"]
+                    if all(w.attempts.get(f["id"], {}).get("environment") for f in stuck):
+                        stuck = [] if others else stuck
+                    first = (stuck or others)[0]
                     w.cursor = first["id"]
                     node = self.flow.nodes[w.cursor]
                     w.feedback = "\n\n".join(f["feedback"] for f in failures)
                     detail = "\n".join(f"{f['id']}: {f['detail']}" for f in failures)
-                    if first["outcome"] == "error":
+                    if first["outcome"] == "error" and not goes_on:
                         w.status, w.reason = "failed", detail
                         return
                     outcome = "fail"
@@ -1977,13 +2039,24 @@ class Engine:
                     intent.check_step_conflict(self.flow.task, other, decisions) is not None
                     for other in self.flow.nodes.values()
                 )
-                if has_role_conflict or w.objective_conflicts >= 2:
+                # Overnight the number of findings shows whether the reviews get anywhere.
+                if has_role_conflict or (w.objective_conflicts >= 2 and not goes_on):
                     w.status = "failed"
                     w.reason = (
                         f"{node.id} stopped immediately on repeated objective conflict: {detail}"
                     )
                     return
-        if outcome == "fail" and node.kind == "check" and (why := self._no_progress(w, node)):
+        if outcome == "fail" and goes_on:
+            following = self._carry_on(w, node, detail, bound_rev)
+            if following is None:
+                return
+            node = following
+        elif (
+            outcome == "fail"
+            and node.kind == "check"
+            and not self.night
+            and (why := self._no_progress(w, node))
+        ):
             w.status, w.reason = "failed", why
             return
         for edge in self.flow.edges:
@@ -2022,10 +2095,159 @@ class Engine:
         else:
             w.status, w.reason = "failed", f"{node.id} failed: {detail}"
 
-    def _attempts(self, w: Walker, node: Node) -> dict[str, dict[str, Any]]:
+    def _attempts(
+        self, w: Walker, node: Node, results: dict[str, dict[str, Any]] | None = None
+    ) -> dict[str, dict[str, Any]]:
         """The latest result of every check in the series this one belongs to."""
-        series = self.flow.check_group or (node.id,)
-        return {key: w.attempts[key] for key in series if key in w.attempts}
+        series, results = self.flow.check_group or (node.id,), results or w.attempts
+        return {key: results[key] for key in series if key in results}
+
+    # ------------------------------------------------------------------ overnight
+
+    def _snapshot(self, w: Walker, gate: str, revision: str, detail: str = "") -> dict[str, Any]:
+        """This version of the work with all that is known about it."""
+        kept = ("attempts", "gates", "judged", "targeted_checks", "feedback", "built_by")
+        known = {key: getattr(w, key) for key in (*kept, "part", "files")}
+        extra = {"gate": gate, "revision": revision, "detail": detail}
+        extra["findings"] = w.night.get("findings", 1)
+        return dict(json.loads(json.dumps({**known, **extra})))
+
+    def _carry_on(self, w: Walker, node: Node, detail: str, revision: str) -> Node | None:
+        """Overnight: judge the last try, then choose what is tried next and by which tool.
+
+        A try is one plan with its repair, or one build. It counts if it made progress on the
+        best version so far. Returns the gate whose repair comes next. None means that the walk
+        goes on elsewhere or has ended, which is set here.
+        """
+        state, gate = w.night, node.kind in GATES
+        good: dict[str, Any] = state.get("good") or {}
+        settled = state.pop("settled", False)  # a decision that no second try may override
+        results = self._attempts(w, node) if node.kind == "check" else {}
+        if node.kind == "check" and any(r.get("revision") != revision for r in results.values()):
+            return self._end(w, node, detail)  # it never judged this version
+        why = detail
+        if gate:
+            why = self._setback(w, node) if good and revision != good["revision"] else ""
+        if not why:  # the first failure, or progress. No earlier version was better
+            changed = not good or revision != good["revision"]
+            state["version"] = state.get("version", 0) + changed
+            state.update(good=self._snapshot(w, node.id, revision, detail), tried=[], mixed=False)
+            return node if self._aim(w) else self._end(w, node, detail)
+        writer = self.flow.nodes[state["step"]] if gate else node
+        tried = state.setdefault("tried", [])
+        own = str(state.get("by") or "").partition(":")[0]
+        down = not gate and (own, node.kind == "build") in self._down
+        said = ending.sentence(why)[:600]
+        tried.append({"by": state.get("by") or "", "why": said, "down": down})
+        other = self._other(writer, own) if len(tried) == 1 and not settled else None
+        # A repair that cleared some failures and caused others is worth finishing.
+        state["mixed"] = bool(other and results and night.partly(results))
+        state["put_back"] = bool(w.branch) and not state["mixed"]
+        if other:
+            self._tell(w, "second_try", f"{tried[-1]['why']} {night.tool(other[0])} gets one try.")
+            if state["mixed"]:
+                return node
+            if not good.get("gate"):
+                w.cursor = writer.id  # nothing was judged yet, so the same step starts again
+                return None
+            return self.flow.nodes[good["gate"]]
+        if not good.get("gate") or all(one["down"] for one in tried):
+            return self._end(w, node, detail)  # neither tool can run, so nothing else would help
+        record = night.set_aside(state)
+        self._tell(
+            w,
+            "set_aside",
+            f"{night.tools(record['by'])} could not repair {state['focus']}, so it is set aside. "
+            f"{record['why']}",
+        )
+        judge = self.flow.nodes[good["gate"]]
+        return judge if self._aim(w) else self._end(w, judge, good["detail"])
+
+    def _setback(self, w: Walker, node: Node) -> str:
+        """Why the last repair was no progress. Empty if it was."""
+        good = w.night["good"]
+        if node.kind == "check":
+            return night.setback(w.night, self._attempts(w, node))
+        if good["gate"] != node.id:
+            return ""  # the checks that failed before pass now
+        now = w.night.get("findings", 1)
+        more = f"{node.id} still refuses the change with {now} finding{'s' if now > 1 else ''}"
+        return "" if now < good["findings"] else more
+
+    def _aim(self, w: Walker) -> bool:
+        """Choose the failure to work on next. False if nothing is left to try."""
+        good = w.night["good"]
+        judge = self.flow.nodes[good["gate"]]
+        names = [judge.id]
+        if judge.kind == "check":
+            names = night.left(self._attempts(w, judge, good["attempts"]))
+        return night.aim(w.night, names)
+
+    def _end(self, w: Walker, node: Node, detail: str) -> Node | None:
+        """Nothing is left that an agent may repair. Say so on the best version."""
+        good = w.night.get("good") or {}
+        judge = self.flow.nodes.get(good.get("gate") or "")
+        w.status, w.reason = "failed", f"{node.id}: {detail}"
+        if judge is None:
+            return None
+        w.cursor = judge.id  # Resume can judge this version again
+        aside = w.night.get("aside") or {}
+        if not aside:
+            return None
+        w.night["over"] = True
+        who = night.tools({by for one in aside.values() for by in one["by"]})
+        if judge.kind != "check":
+            times = w.visits.get(judge.id, 1)
+            w.reason = (
+                f"{judge.id} refused the change {times} time{'s' if times != 1 else ''} and "
+                f"{who} could not repair it: {good['detail']}"
+            )
+            return None
+        left, progress = remaining(self._attempts(w, judge, good["attempts"]))
+        them = "it" if left.startswith("1 ") else "them"
+        said = f"{judge.id}: {left}, and {who} could not repair {them}"
+        w.reason = ". ".join(filter(None, (said, progress))) + "."
+        return None
+
+    def _tell(self, w: Walker, what: str, message: str, **facts: Any) -> None:
+        self.log.emit(RUN, "note", what=what, lane=w.lane, message=message, **facts)
+
+    def _put_back(self, w: Walker) -> None:
+        """Undo a try that helped nothing, with a commit of its own. No history is rewritten."""
+        assert self.repo is not None
+        good, place = w.night["good"], self._dir(w.lane)
+        best, now = good["revision"], self._revision(w)
+        files = git(self.repo, "rev-parse", f"{best}^{{tree}}").strip()
+        if git(self.repo, "rev-parse", f"{now}^{{tree}}").strip() != files:
+            git(place, "add", "-A")
+            git(place, "read-tree", "--reset", "-u", best)
+            git(place, "commit", "-q", "-m", "team flow: undo a try that did not help")
+            now = self._revision(w)
+            if git(self.repo, "rev-parse", f"{now}^{{tree}}").strip() != files:
+                raise ArenaError("The last try could not be undone.")
+        require_candidate(place, w.branch, now)
+        with self._lock:
+            state = json.loads(json.dumps(good))
+            for key in ("attempts", "gates", "targeted_checks", "feedback", "built_by"):
+                setattr(w, key, state[key])
+            w.part, w.files, w.tip = state["part"], state["files"], now
+            # The same files under a new commit, so what was found out about them still holds.
+            w.judged = {k: now if rev == best else rev for k, rev in state["judged"].items()}
+            w.check_failures = []
+            w.night["put_back"] = False
+            w.night["good"] = {**good, "revision": now, "judged": dict(w.judged)}
+            for one in w.night["good"]["attempts"].values():
+                one["revision"] = now if one.get("revision") == best else one.get("revision")
+            w.attempts = json.loads(json.dumps(w.night["good"]["attempts"]))
+        self._tell(
+            w,
+            "put_back",
+            f"Undid the last try. {now[:8]} has the same files as {best[:8]} again.",
+            revision=now,
+            same_as=best,
+            authors=sorted({name.partition(":")[0] for name in w.built_by}),
+        )
+        self._save()
 
     def _no_progress(self, w: Walker, node: Node) -> str:
         """Why the last repair does not earn another. A plain loop over regressions counts only."""
@@ -2101,6 +2323,12 @@ class Engine:
             if not self._another(w, f"{spec.agent_id}.try{attempt + 1}"):
                 break
             log.emit(RUN, "note", message=f"{spec.agent_id} failed ({result.error}); trying again.")
+        # A tool that ends in an error could not work at all. A slow one may still do better.
+        job = (spec.provider, spec.access == "write")
+        if not result.ok and "timed out" not in (result.error or ""):
+            self._down.add(job)
+        else:
+            self._down.discard(job)
         return result
 
     def _another(self, w: Walker, key: str) -> bool:
@@ -2211,8 +2439,22 @@ class Engine:
     def _has_recovery(self) -> bool:
         return any(n.recovery for n in self.flow.nodes.values())
 
-    def _team_blocked(self, log: EventLog, reason: str, **facts: Any) -> tuple[str, str]:
+    def _team_blocked(
+        self, log: EventLog, reason: str, *, settles: Walker | None = None, **facts: Any
+    ) -> tuple[str, str]:
+        """``settles`` is the walk for which no other planner may decide differently."""
+        if settles is not None:
+            settles.night["settled"] = True
         log.emit(RUN, "note", what="team_blocked", message=reason, **facts)
+        return "error", reason
+
+    def _no_repair(
+        self, w: Walker, log: EventLog, reason: str, *, settled: bool = False
+    ) -> tuple[str, str]:
+        """No repair came of this try. Overnight that is not the end of the run."""
+        if not self.night:
+            return self._team_blocked(log, reason)
+        w.night["settled"] = settled
         return "error", reason
 
     def _replan(
@@ -2258,12 +2500,15 @@ class Engine:
             wider = editable((tracked | assigned) - set(near))
         allowed = {*near, *wider}
         if not allowed:
-            return self._team_blocked(log, "No assigned files are eligible for automatic repair.")
+            return self._no_repair(
+                w, log, "No assigned files are eligible for automatic repair.", settled=True
+            )
         task = (
             self._brief(w, node)
             + self._review_evidence(w)
             + review_change(place, self.base, revision, self.context.get("baseline", {}))
             + team_recovery.eligible(near, wider)
+            + self._where_to_start(w)
         )
         with verification_tree(place, revision) as clean:
             result = self._call(
@@ -2293,14 +2538,14 @@ class Engine:
         try:
             decision = team_recovery.decision(result.text)
             if decision.get("action") == "blocked":
-                return self._team_blocked(
-                    log,
-                    "Recovery planner reported: " + owner.blocker(decision.get("reason")),
+                why = owner.blocker(decision.get("reason"))
+                return self._no_repair(
+                    w, log, f"Recovery planner reported: {why}", settled=owner.keeps(why)
                 )
             part = team_recovery.repair_part(decision, allowed)
             self._check_assignments(place, [part])
         except (ProviderError, ArenaError) as exc:
-            return self._team_blocked(log, f"Recovery stopped. {exc}")
+            return self._no_repair(w, log, f"Recovery stopped. {exc}")
         w.part, w.files = _part_text(part.as_dict()), list(part.files)
         self.context["recovery"] = {"revision": revision, "files": w.files}
         reason = decision["reason"].strip()[:600]
@@ -2331,7 +2576,9 @@ class Engine:
             system += owner.PLAN
         if fork and fork.require_files:
             if adaptive or model_name(model) in TEAM_PLANNERS or self._has_recovery():
-                checks = team_recovery.red_checks(self.flow.task, self.context.get("baseline", {}))
+                before = self.context.get("baseline", {})
+                can = {name: item for name, item in before.items() if not cannot_run(item)}
+                checks = team_recovery.red_checks(self.flow.task, can)
             system += team_recovery.PLAN + team_recovery.target_prompt(checks)
         if self.store is not None:
             system += DECISIONS_NOTE
@@ -2390,9 +2637,10 @@ class Engine:
                 break
             try:
                 if fork and (code := owner.reserved(result.text, self.flow.task)):
-                    return self._team_blocked(log, owner.message(code, place), owner=code)
+                    said = owner.message(code, place)
+                    return self._team_blocked(log, said, settles=w, owner=code)
                 if fork and (why := owner.refusal(result.text)):
-                    return self._team_blocked(log, f"Planner reported: {why}")
+                    return self._team_blocked(log, f"Planner reported: {why}", settles=w)
                 if not split:
                     kept = (result.text, [])
                     break
@@ -2400,9 +2648,8 @@ class Engine:
                 # reads what another writes should say whether it needs the new version.
                 answer = extract_json_object(result.text)
                 if fork and fork.require_files and answer.get("blocked") is not None:
-                    return self._team_blocked(
-                        log, "Planner reported: " + owner.blocker(answer["blocked"])
-                    )
+                    why = owner.blocker(answer["blocked"])
+                    return self._team_blocked(log, f"Planner reported: {why}", settles=w)
                 raw = answer.get("parts")
                 size = (
                     len(raw)
@@ -2435,7 +2682,7 @@ class Engine:
                 log.emit(RUN, "note", message=f"The plan was sent back to its planner: {wrong}")
         if kept is None:
             if checks:
-                return self._team_blocked(log, f"The plan could not be used. {wrong}")
+                return self._no_repair(w, log, f"The plan could not be used. {wrong}")
             return "error", f"the plan could not be used: {wrong}"
         text, parts = kept
         self.context["plan"] = text
@@ -2667,6 +2914,7 @@ class Engine:
                 f"\n## Visit {visit}\nYour earlier work is still in this directory, and what "
                 "was checked passed. Stay within the original scope.\n"
             )
+        prompt += self._where_to_start(w)
         guidance = "\n\n".join(part for part in (node.role, node.instructions) if part)
         system = BUILD_SYSTEM + (f"\n\n{guidance}" if guidance else "")
         box = None
@@ -2711,7 +2959,7 @@ class Engine:
         if not result.ok:
             return "error", result.error or "the agent failed"
         if recovering and not changed:
-            return self._team_blocked(log, self._idle_repair(w))
+            return self._no_repair(w, log, self._idle_repair(w))
         if node.require_files:
             w.said = shared.redact(result.text)[:1000]
         w.builds += 1
@@ -2783,17 +3031,33 @@ class Engine:
                 self._journal_spend()
         return count
 
-    def _independent(self, w: Walker, node: Node, model: tuple[str, str], log: EventLog) -> None:
+    def _where_to_start(self, w: Walker) -> str:
+        """Overnight, the failure to work on first and what has been tried."""
+        return night.brief(w.night) if self.night else ""
+
+    def _independent(
+        self, w: Walker, node: Node, model: tuple[str, str], log: EventLog
+    ) -> tuple[str, str] | None:
         """Say so when whoever judges the work is from the provider that built some of it.
 
         Every model that changed the work counts, not only the last: a provider that wrote an
-        earlier part of a change shares its assumptions.
+        earlier part of a change shares its assumptions. If both tools wrote part of an
+        overnight run, this returns the second reviewer that has to approve it too.
         """
         built = {name.partition(":")[0] for name in w.built_by}
         independent = model[0] not in built
         self.result.setdefault("independent", {})[f"{w.lane}.{node.id}" if w.lane else node.id] = (
             independent
         )
+        if not independent and self.night and node.other_tool and node.other_tool[0] in built:
+            both = night.tools(w.built_by)
+            log.emit(
+                RUN,
+                "note",
+                message=f"{both} both wrote part of this work, so both have to approve it. "
+                "That way each part is approved by a tool that did not write it.",
+            )
+            return node.other_tool
         if not independent:
             if node.independent:
                 raise ArenaError(
@@ -2806,6 +3070,7 @@ class Engine:
                 f"({', '.join(w.built_by)}): a second look, not an independent one.",
                 warning="review",
             )
+        return None
 
     def _command(
         self, w: Walker, node: Node, visit: int, log: EventLog, place: Path, argv: tuple[str, ...]
@@ -2854,7 +3119,8 @@ class Engine:
             revision,
             base=self.base if w.branch else "",
             diagnostic=self.flow.checks_only,
-            before=w.attempts,
+            before=(w.night.get("good") or {}).get("attempts") or w.attempts,
+            every=self.night and bool(w.branch),
         )
         if self._stopping(w):
             return "stopped", ""
@@ -2889,9 +3155,10 @@ class Engine:
         task: str,
         place: Path,
         access: str,
+        seat: str = "",
     ) -> tuple[str, str]:
         """An unreadable verdict never passes. Retry only within the user's allowance."""
-        name = self._agent_id(w, node, visit)
+        name = self._agent_id(w, node, visit) + seat
         verdict = None
         guidance = "\n\n".join(part for part in (node.role, node.instructions) if part)
         has_new_notes = bool(self._active_notes.get(w.lane))
@@ -2950,6 +3217,8 @@ class Engine:
             return "pass", "approved"
         listed = "\n".join(f"- {finding}" for finding in findings)
         w.feedback = f"### {node.id} did not approve\n{listed}"
+        if self.night:
+            w.night["findings"] = max(1, len(findings))
         return "fail", primary_rejection_finding(findings)[:300]
 
     def _diff(self, place: Path, w: Walker) -> str:
@@ -3005,7 +3274,7 @@ class Engine:
         self, w: Walker, node: Node, visit: int, log: EventLog, model: Any, effort: str | None
     ) -> tuple[str, str]:
         place = self._dir(w.lane)
-        self._independent(w, node, model, log)
+        second = self._independent(w, node, model, log)
         task = (
             f"## Task that was set\n{self.flow.task.strip()}\n{self._asked_since(w)}\n"
             f"{self._told.get(w.lane, '')}\n"
@@ -3014,7 +3283,16 @@ class Engine:
                 place, self.base, self._candidate_revs[w.lane], self.context.get("baseline", {})
             )
         )
-        return self._judge(w, node, visit, log, model, effort, REVIEW_SYSTEM, task, place, "read")
+        outcome, detail = self._judge(
+            w, node, visit, log, model, effort, REVIEW_SYSTEM, task, place, "read"
+        )
+        if second and outcome == "pass":
+            outcome, detail = self._judge(
+                w, node, visit, log, second, None, REVIEW_SYSTEM, task, place, "read", ".other"
+            )
+            if outcome == "pass":
+                self.result["independent"][f"{w.lane}.{node.id}"] = True
+        return outcome, detail
 
     def _do_verify(
         self, w: Walker, node: Node, visit: int, log: EventLog, model: Any, effort: str | None
@@ -3715,6 +3993,7 @@ class Engine:
         most = None if None in into else max((n or 1 for n in into), default=None)
         if (
             not red  # it never gave a result that counts
+            or w.night.get("over")  # both tools have tried all that is left
             or not repairs
             or any(one.get("repair_blocked") for one in red)
             or self._no_progress(w, node)
@@ -3783,6 +4062,38 @@ class Engine:
             (extract_final(text) or "") + "\n", encoding="utf-8"
         )
 
+    def _morning(self, state: str) -> dict[str, str]:
+        """After a night: what works now and what is left, from the best version judged."""
+        winner = self.result.get("winner")
+        w = self.walkers[winner] if winner else self._culprit(state)
+        good = w.night.get("good") or {}
+        if state == "passed" or not good.get("gate"):
+            good = {
+                "revision": self._revision(w),
+                **{key: getattr(w, key) for key in ("attempts", "gates", "judged")},
+            }
+        revision = good["revision"]
+        judged = {gate for gate, seen in good["judged"].items() if seen == revision}
+        passing = [g for g in self.flow.gates if g in judged and good["gates"].get(g) == "pass"]
+        tests = [c.name for c in self.flow.checks]
+        results = {key: good["attempts"][key] for key in tests if key in good["attempts"]}
+        if not judged:
+            return {}
+        names = night.left(results)
+        said = {"Works now": night.works(remaining(results)[1], passing)}
+        if state == "passed":
+            return {**said, "Left": "Nothing."}
+        refused = good.get("gate") and self.flow.nodes[good["gate"]].kind != "check"
+        blocked = [one["repair_blocked"] for one in results.values() if one.get("repair_blocked")]
+        blocked += [one["partly_blocked"] for one in results.values() if one.get("partly_blocked")]
+        objection = f"the reviewer's objection ({good.get('detail', '').rstrip('.')})"
+        rest = objection if refused else blocked[0].rstrip(".") if blocked else ""
+        said["Left"] = night.unfinished(names, w.night.get("aside") or {}, rest)
+        said["Left"] = said["Left"] or "The steps after the checks."
+        if w.branch and revision != self.base:
+            said["Branch"] = f"The work so far is on {w.branch} at {revision[:8]}."
+        return said
+
     def _resumable(self, state: str) -> bool:
         if self.flow.limits.usd is not None and self.spent["unpriced"]:
             return False  # Even a larger limit cannot resolve an unknown charge.
@@ -3836,6 +4147,8 @@ class Engine:
         if not paused:
             self._missed_mail()
         gates = self._gates()
+        morning = self._morning(state) if self.night else {}
+        facts += [f"{name}: {said}" for name, said in morning.items() if name != "Branch"]
         resumable = paused if "research" in self.flow.spec else self._resumable(state)
         ended = self._stopped_by(state, reason, resumable)
         resume = ended.get("resume") or {}
@@ -3845,6 +4158,8 @@ class Engine:
             final = f"{state}: {reason} · branch {branch}"
         else:
             final = extract_final(trunk.said) or _first_line(trunk.said) or f"{state}: {reason}"
+        if morning:
+            final += "".join(f" {name}: {said}" for name, said in morning.items())
         outcome = {
             "ok": state == "passed",
             "stopped": state in ("stopped", "out of budget"),
@@ -3865,6 +4180,7 @@ class Engine:
             "summary": words,
             "resumable": resumable,
             **ended,
+            **({"night": morning} if morning else {}),
             "lanes": [
                 {
                     "lane": lane,
@@ -4157,9 +4473,8 @@ def missing(flow: Flow) -> list[str]:
         return ["isolated project checks require the macOS sandbox"]
     wanted: dict[str, list[str]] = {}
     for node in flow.nodes.values():
-        models = [node.model, *node.models, *node.workers, *(rule.model for rule in node.escalate)]
-        for model in models:
-            if model is not None and node.id not in wanted.setdefault(model[0], []):
+        for model in node.every_model:
+            if node.id not in wanted.setdefault(model[0], []):
                 wanted[model[0]].append(node.id)
     keys = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
     problems = []
@@ -4603,6 +4918,8 @@ def run(
             repo = Path(git(flow.repo, "rev-parse", "--show-toplevel").strip())
             base = git(repo, "rev-parse", "HEAD").strip()
             target = destination(repo)
+            if flow.fork:
+                require_branch(target)
         if args.approved is not None and approval(flow.spec, base, target) != args.approved:
             raise ArenaError("The approved workflow or destination changed. Validate again.")
     lacking = missing(flow)

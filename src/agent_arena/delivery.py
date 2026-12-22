@@ -101,9 +101,10 @@ def recorded(folder: Path) -> Delivery:
     assignments = {}
     steps = {}
     reviews = {}
-    dispatched = {}
-    answers = {}
+    dispatched: dict[Any, Any] = {}
+    answers: dict[Any, Any] = {}
     writers = WriterEvidence()
+    overnight = False
     missing = ArenaError("Missing or inconsistent verification evidence. Run the gates again.")
     for seq, event in enumerate(read_events(log), 1):
         if event.get("seq") != seq:
@@ -115,19 +116,23 @@ def recorded(folder: Path) -> Delivery:
                 if seq != 1:
                     raise missing
                 start = event
+                overnight = (event.get("spec") or {}).get("overnight") is True
             elif kind == "check":
                 checks[event.get("name")] = event
             elif kind == "step_started":
                 assignments[event.get("lane"), event.get("step")] = event
             elif kind == "step_finished":
                 steps[event.get("lane"), event.get("step")] = event
+            elif overnight and kind == "note" and event.get("what") == "put_back":
+                writers.put_back(event["lane"], event["authors"])
         elif kind in ("agent_started", "agent_finished"):
             writers.feed(event)
             key = (event.get("lane"), event.get("step")) if "step" in event else event["agent"]
             if kind == "agent_started":
                 dispatched[key] = event, assignments.get(key)
+                dispatched[key, f"{event['provider']}:{event['model']}"] = dispatched[key]
             else:
-                answers[key] = event
+                answers[key] = answers[key, event["agent"]] = event
         elif kind == "review":
             reviews[event.get("agent")] = event
     if (
@@ -163,9 +168,12 @@ def recorded(folder: Path) -> Delivery:
             and has_test_evidence(shlex.split(command), evidence)
         )
 
-    def approved(key: str | tuple[str, str], visit: int, verdict: dict[str, Any]) -> bool:
-        sent, assignment = dispatched.get(key, (None, None))
-        response = answers.get(key)
+    def approved(
+        key: str | tuple[str, str], visit: int, verdict: dict[str, Any], seat: str = ""
+    ) -> bool:
+        """``seat`` is the model of one of two reviewers. Otherwise the last one counts."""
+        sent, assignment = dispatched.get((key, seat) if seat else key, (None, None))
+        response = answers.get((key, sent["agent"]) if seat and sent else key)
         if (
             not sent
             or not response
@@ -188,7 +196,7 @@ def recorded(folder: Path) -> Delivery:
                 or sent["dispatch"] < 1
             ):
                 return False
-            expected_model = assignment.get("model")
+            expected_model = seat or assignment.get("model")
         else:
             expected_model = verdict.get("model")
         if expected_model != f"{sent['provider']}:{sent['model']}":
@@ -202,14 +210,20 @@ def recorded(folder: Path) -> Delivery:
     first_branch = f"team/{folder.name}"
     independent = False
 
-    def separate_provider(lane: str, reviewer: str) -> bool:
+    def authors_of(lane: str) -> set[str]:
+        if lane == "m":
+            return set().union(*writers.providers.values())
+        return writers.providers.get(lane, set())
+
+    def separate_provider(lane: str, *reviewers: str) -> bool:
+        """Every provider that wrote part of this has an approval from another provider."""
         writers.require_success(None if lane == "m" else lane)
-        authors = (
-            set().union(*writers.providers.values())
-            if lane == "m"
-            else writers.providers.get(lane, set())
+        authors = authors_of(lane)
+        return (
+            bool(authors)
+            and "scripted" not in reviewers
+            and all(set(reviewers) - {author} for author in authors)
         )
-        return bool(authors) and reviewer not in authors and reviewer != "scripted"
 
     if start.get("mode") == "flow":
         lane = last.get("winner")
@@ -253,14 +267,21 @@ def recorded(folder: Path) -> Delivery:
                     or evidence.get("visit") != gate["visit"]
                 ):
                     raise missing
-            elif not approved((lane, name), gate["visit"], gate):
-                raise missing
-            elif (
-                node["kind"] == "review"
-                and last.get("independent", {}).get(f"{lane}.{name}") is True
-                and separate_provider(lane, dispatched[lane, name][0]["provider"])
-            ):
-                independent = True
+            else:
+                # Overnight both tools can have written part of the change. Then both approve it.
+                first = str(assignments.get((lane, name), {}).get("model"))
+                both = overnight and node.get("other_tool")
+                both = both and first.partition(":")[0] in authors_of(lane)
+                seats = [first, str(node["other_tool"])] if both else [""]
+                if not all(approved((lane, name), gate["visit"], gate, seat) for seat in seats):
+                    raise missing
+                judges = [seat or dispatched[lane, name][0]["provider"] for seat in seats]
+                if (
+                    node["kind"] == "review"
+                    and last.get("independent", {}).get(f"{lane}.{name}") is True
+                    and separate_provider(lane, *(judge.partition(":")[0] for judge in judges))
+                ):
+                    independent = True
             if (
                 node.get("independent")
                 and last.get("independent", {}).get(f"{lane}.{name}") is not True
