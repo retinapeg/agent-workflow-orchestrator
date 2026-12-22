@@ -34,6 +34,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, TextIO
 
+from . import ending
 from .agents import CLAUDE_SIGN_IN, PROVIDERS, AgentError, AgentResult, AgentSpec, run_agent
 from .ask import LivePrinter, format_usd, load_prices
 from .coderun import CodeRunner, extract_run_block, tool_instructions
@@ -146,6 +147,7 @@ class SwarmResult:
     final: str | None
     results: list[AgentResult]
     checks: list[CheckResult]
+    stop: dict[str, str] = field(default_factory=dict)  # why it did not pass, where, what next
 
     @property
     def cost_usd(self) -> str | None:
@@ -1089,12 +1091,26 @@ def execute(
             result.checks.extend(
                 run_checks(list(checks), run_dir, log, runner, settings.check_timeout)
             )
+        if red := [item for item in result.checks if item.status != "PASS"]:
+            result.stop = ending.stop(
+                " and ".join(
+                    f"the {item.name} check did not pass"
+                    + (f" ({item.detail})" if item.detail else "")
+                    for item in red
+                ),
+                "It stopped at the checks, after the answer was written.",
+                "Read the answer and what the check printed, then ask again",
+            )
+        elif not result.ok and not result.stopped:
+            lost = [(item.agent_id, item.error) for item in result.results if not item.ok]
+            result.stop = ending.unanswered(lost or [("the lead", None)])
         log.emit(
             RUN,
             "run_finished",
             ok=result.ok,
             stopped=result.stopped,
-            final=result.final,
+            **({"stop": result.stop} if result.stop else {}),
+            final=result.final or ending.message(result.stop) or None,
             failed_agents=sum(not item.ok for item in result.results),
             checks={item.name: item.status for item in result.checks},
             cost_usd=result.cost_usd,
@@ -1178,6 +1194,8 @@ def _report(result: SwarmResult, run_dir: Path, out: TextIO, *, as_json: bool) -
     for check in result.checks:
         detail = f" · {check.detail}" if check.detail else ""
         print(f"Check {check.name}: {check.status}{detail}", file=out)
+    if result.stop:
+        print(ending.message(result.stop), file=out)
     print(f"Full answer: {run_dir / 'answer.md'}", file=out)
     print(f"Event log:   {run_dir / EVENTS_FILE}", file=out)
     print(f"Watch it:    team watch {run_dir}", file=out)

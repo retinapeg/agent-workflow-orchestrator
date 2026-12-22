@@ -32,6 +32,7 @@ approval checks. The shipping UI lives in `stage/`. Historical prototypes under
 | Sandbox and baseline | `loopback.py`, `_check/team_check_loopback.py`, `verification.py` compare | `test_check_sandbox.py`, `test_verification.py` |
 | Failures at the start and progress | `project_intent.py` failure_scope → `build.py` capture_baseline, run_build_checks → `verification.py` stalled → `flow.py` _route | `test_starting_failures.py`, `tools/stagecheck/outcomes.py` |
 | Code kept for the owner | `owner.py` → `flow.py` _do_plan, `build.py` kept_for_owner → `intent.py` _ask_owner, _failure_plan → `stage/timeline.mjs` | `test_owner_code.py`, `tools/stagecheck/outcomes.py` |
+| How a run ends, and Resume | `flow.py` _stopped_by → `ending.py` → `history.py` as_dict → `stage/timeline.mjs` resultHTML, `launch.py` resume | `test_endings.py`, `js/endings.test.mjs`, `tools/stagecheck/outcomes.py` |
 | Evaluation | `stage/evals.mjs`, `evals/` plans → worker → trial → isolation | `test_evals.py`, `test_eval_auth.py` |
 
 **Routing limits.** “Get the demo working” proposes work. “Run the tests” proposes
@@ -136,6 +137,14 @@ copies without dispatch or acceptance and preserves the checkpoint. It replays t
 group if all commands are direct pytest or unittest. Missing baseline evidence cannot pass. Ordinary
 Resume can spend remaining calls. Unknown charges block dollar-limited runs. Pause lets
 active steps finish. A held queue resumes separately. Stop cancels active work.
+
+**Endings.** `run_finished` records `stop` with `what`, `where` and `next`, and `resume` with
+`same`, `say` and any `limit` to raise. `ending.py` words both once for the page, the terminal
+and the history, also for runs recorded before this. `reason` keeps the engine's own words.
+Stage refuses to resume a run while the limit that stopped it is unchanged. The page makes
+Resume the main action only if something would be different. `test_endings.py` resumes each
+kind of ending unchanged and compares it with what Resume had said.
+
 If worker shutdown is unconfirmed, check the process ledger and preserve the worktree
 before manual recovery. The supervisor checks for strays without replacing that worker.
 

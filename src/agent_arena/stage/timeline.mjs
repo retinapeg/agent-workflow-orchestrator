@@ -404,7 +404,10 @@ function gateLabel(run, name, status) {
   return `${label} passed`;
 }
 
-export const recheckWarning = "Recheck reruns the saved checks on the same candidate. Later steps may use remaining agent calls. Completed calls still count.";
+// Resume is only the main action when it would do something different.
+export function resumeLabel(resume) {
+  return resume?.limit ? "Raise the limit" : resume?.same ? "Recheck" : "Resume";
+}
 
 export function resultHTML(run, summary, change, totals, busy, answer) {
   const end = run.end;
@@ -432,8 +435,12 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
       !check.repairBlocked && !check.environment && ["PASS", "FAIL"].includes(check.status);
   }) && Object.values(end.gates || {}).includes("fail");
   const label = diagnostic && end?.ok ? "Checks passed" : diagnostic && end?.state === "failed" ? "Checks failed"
-    : owned ? "Needs your decision" : teamBlock(run) ? "Team blocked" : baseline || failure ? "Blocked by existing failures" :
+    : owned ? "Needs your decision" : teamBlock(run) ? "Team blocked" :
       kept ? "Changes accepted" : ok ? "Ready to accept" : state;
+  const again = summary?.resumable && summary.resume;
+  // The same request from the current commit, when no more specific button fits.
+  const canPlanAgain = canReopen && !diagnostic && !owned && !canRecover && !baseline && !again?.limit &&
+    run.mode === "flow" && run.meta.spec.nodes.some((node) => node.kind === "build");
   const planWork = run.mode === "ask" && run.canPlan && end?.ok && !end.stopped;
   const gates = Object.entries(end?.gates || {}).map(([name, status]) =>
     `<span class="chat-gate${status === "pass" ? " is-pass" : status === "fail" ? " is-fail" : ""}">${esc(gateLabel(run, name, status))}</span>`).join("");
@@ -446,16 +453,18 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
     step.detail && reason?.includes(step.detail));
   const blocked = end?.state === "failed" && run.checks?.findLast((c) =>
     c.repairBlocked && c.status === "FAIL" && reason?.includes(c.repairBlocked));
-  const why = diagnostic ? end?.ok ? "Tested in isolation. No project files were changed."
-    : blocked?.repairBlocked || reason :
-    teamBlock(run)?.message || failure || baseline || (blocked ? `${stepName(blocked.step || blocked.name)} ${blocked.environment ? `stopped because ${blocked.repairBlocked}` : "must pass before this change can be accepted"}.` :
-    run.mode === "ask" && end?.ok ? "" :
-    rejection ? `The reviewer requested changes. ${rejection.detail}` : scopeStop(run)?.message || reason);
+  // What the recorded steps say about a run from before the engine worded its own ending.
+  const known = teamBlock(run)?.message || failure || baseline || (blocked ? `${stepName(blocked.step || blocked.name)} ${blocked.environment ? `stopped because ${blocked.repairBlocked}` : "must pass before this change can be accepted"}.` :
+    rejection ? `The reviewer requested changes. ${rejection.detail}` : scopeStop(run)?.message);
+  const why = diagnostic ? end?.ok ? "Tested in isolation. No project files were changed." : blocked?.repairBlocked || reason :
+    known || (run.mode === "ask" && end?.ok ? "" : reason);
+  const stop = !ok && !kept && (end?.stop || summary?.stop && { ...summary.stop, ...(known ? { what: known } : {}) });
   const target = run.meta.repo?.split("/").at(-1);
   const location = join([target, ref]);
   return `${answerBlock}<section class="chat-result${ok || kept ? " is-good" : ""}">
     <div class="chat-result-head"><strong>${ok || kept ? ICON.check : ""}${esc(label)}</strong><small>${esc(info)}</small></div>
-    ${why && !ok && !kept ? `<p>${esc(why)}</p>` : ""}
+    ${stop ? `<p>${esc(stop.what)}</p><p class="chat-meta">${esc(stop.where)}</p><p>${esc(stop.next)}</p>` :
+      why && !ok && !kept ? `<p>${esc(why)}</p>` : ""}
     ${canAllow ? "<p>Allow for one run opens a new plan with your permission in the request. Nothing starts until you approve.</p>" : ""}
     ${canRecover ? "<p>Preview recovery opens a new plan for the original task. The saved run stays intact. Nothing starts until you approve.</p>" : ""}
     ${planWork ? "<p>This answer was read-only. Preview the work and checks for your original request. Nothing starts until you approve.</p>" : ""}
@@ -466,15 +475,13 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
     ${ok ? `<p>Apply this commit locally to <b>${esc(location)}</b>. Nothing will be pushed.</p>` :
       kept ? `<p>The current checkout contains this commit.</p>` :
       end?.branch && change && !change.error ? '<p>Available for inspection. Acceptance requires passing tests, independent scope review and a clean, unchanged destination.</p>' : ""}
-    ${summary?.resumable ? failure ? `<p>${recheckWarning}</p>` : diagnostic ?
-      "<p>Resume rechecks the saved commit without using model calls.</p>" : baseline ?
-      "<p>Resume rechecks the saved commit and may use more calls. To test another branch, start a new task in that checkout.</p>" : blocked ?
-      "<p>Resume reruns the saved check and may use your remaining agent calls. Completed calls still count.</p>" :
-      "<p>Resume from the saved checkpoint. Completed calls count towards your limits. An unfinished step can repeat.</p>" : ""}
+    ${canPlanAgain ? "<p>Open a new plan makes a fresh plan for the same request from the current commit. Nothing starts until you approve.</p>" : ""}
+    ${again ? `<p class="chat-meta">${esc(again.say)}</p>` : ""}
     <div class="chat-actions">
       ${canAllow ? `<button class="st-btn is-main" data-do="preview-owner" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Allow for one run</button>` : ""}
       ${canRecover ? `<button class="st-btn is-main" data-do="preview-recovery" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview recovery</button>` :
         baseline && canReopen ? `<button class="st-btn is-main" data-do="preview-local" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview local task</button>` : ""}
+      ${canPlanAgain ? `<button class="st-btn is-main" data-do="plan-again" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Open a new plan</button>` : ""}
       ${canFix ? `<button class="st-btn is-main" data-do="preview-fix" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview a fix</button>` : ""}
       ${planWork ? `<button class="st-btn is-main" data-do="plan-work" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview engineering plan</button>` : ""}
       ${end?.branch ? `<button class="st-btn" data-do="change">${ICON.code} View changes</button>` : ""}

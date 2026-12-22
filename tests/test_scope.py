@@ -78,7 +78,8 @@ def test_builder_reporting_success_without_edits_keeps_the_original_failed_gate(
     folder = Path(result["run_dir"])
     saved = History(folder.parent).get(folder.name)
     assert saved and saved["resumable"] and not saved["revision"]
-    assert "1 test already failed" in saved["baseline_failure"]
+    assert "1 test still fails on main" in saved["baseline_failure"]
+    assert saved["stop"]["what"].startswith("1 test ") and "original" not in saved["final"]
     with pytest.raises(ArenaError):
         delivery.recorded(folder)
 

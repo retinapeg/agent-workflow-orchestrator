@@ -380,7 +380,8 @@ def since_repair(
 
 def attempt_of(check: Mapping[str, Any]) -> dict[str, Any]:
     """What the next attempt is compared with, from a check result or its logged event."""
-    keys = "status revision failures failed_tests passed_tests excluded_tests starting since_repair"
+    keys = "status revision failures failed_tests passed_tests excluded_tests starting"
+    keys += " since_repair repair_blocked"
     record = {key: check[key] for key in keys.split() if key in check}
     if check["status"] == "PASS":
         record["failures"] = {}

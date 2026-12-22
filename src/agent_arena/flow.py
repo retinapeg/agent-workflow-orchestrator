@@ -97,6 +97,7 @@ from typing import Any, TextIO
 
 from . import context as shared
 from . import (
+    ending,
     handoffs,
     intent,
     owner,
@@ -3430,6 +3431,139 @@ class Engine:
             f"{minutes}m {seconds}s",
         ]
 
+    def _culprit(self) -> Walker:
+        """The walk whose own step ended the run, never one that only waited for another."""
+        down = ("failed", "broke", "stopped")
+        own = [
+            w
+            for lane, w in self.walkers.items()
+            if lane != TRUNK
+            and w.status in down
+            and not any(self.walkers[need].status in down for need in w.needs)
+        ]
+        return next((w for w in own if w.lane == MERGED), own[0] if own else self.walkers[TRUNK])
+
+    def _stopped_by(self, state: str, reason: str, resumable: bool) -> dict[str, Any]:
+        """What stopped the run, where and what to do next, and what Resume would change."""
+        if state in ("passed", "unverified"):
+            return {}
+        w = self._culprit()
+        said = w.reason or reason
+        red = next((gate for gate, how in self._gates().items() if how == "fail"), "")
+        # A merge fails while the trunk is still at the builders, so trust the step it names.
+        named = re.split(r"[:\s]", said, maxsplit=1)[0]
+        node = self.flow.nodes.get(named) or self.flow.nodes.get(w.cursor or red)
+        started = self.spent["calls"] or any(one.visits for one in self.walkers.values())
+        step = node.id if node and started else ""
+        cause, advice, commit, before = said, "", "", False
+        resume = {"same": False, "say": f"Resume goes on from {ending.at(step)}."}
+        if state == "stopped":
+            cause = "The run was stopped before it finished"
+            advice = "Resume to go on from there" if resumable else ""
+        elif state == "out of budget":
+            cause = reason
+            if limit := ending.limit_reached(reason):
+                advice = ending.RAISE
+                resume = {"same": True, "limit": limit[0], "say": ending.still(limit[1])}
+        elif self._baseline_stop:
+            step, cause = ending.baseline_stop(reason)
+            commit, before = self.base, True
+            resume = self._replay(step, commit)
+        elif node:
+            cause, spent = ending.detail_of(node.id, said)
+            before = node.kind == "plan" and not node.recovery and bool(self.flow.fork)
+            if node.kind in GATES:
+                commit = w.judged.get(node.id, "")
+            if node.command:
+                cause, advice, resume = self._red(w, node, cause, spent, commit)
+            elif node.kind in GATES and w.gates.get(node.id) == "fail" and w.feedback:
+                who = "reviewer" if node.kind == "review" else f"{node.id} step"
+                what = "change" if self.flow.fork else "answer"
+                what += f" after {spent}" if spent else ""
+                cause, advice = f"The {who} refused the {what}: {cause}", ending.SETTLE
+        if "research" in self.flow.spec and not resumable:
+            advice = "Start a new session"
+        limits = self.flow.limits
+        if state == "failed" and self._elapsed() > limits.minutes * 60 - 1:
+            # Less than the shortest go is left, so resuming would only stop again.
+            amount = f"{limits.minutes} minutes"
+            resume = {"same": True, "limit": "minutes", "say": ending.still(amount)}
+            if "timed out" in cause:
+                cause = f"The limit of {amount} was reached while {step} was running"
+                advice = ending.RAISE
+        part, rivals = "", 0
+        if len(self.flow.lanes) > 1 and w.lane not in (TRUNK, MERGED):
+            split = any(one.split for one in self.flow.nodes.values())
+            rivals = 0 if split else len(self.flow.lanes)
+            part = f"part {w.name or w.lane}" if split else f"attempt {w.lane[1:]}"
+        where = ending.place(
+            step,
+            part=part,
+            merged=w.lane == MERGED,
+            before=before,
+            commit=commit if self.repo else "",
+            done=bool(started),
+        )
+        stop = ending.stop(cause, where, advice)
+        if rivals and state == "failed":
+            stop["what"] = f"None of the {rivals} attempts passed. A{part[1:]}: {stop['what']}"
+        return {
+            **({} if self._paused else {"stop": stop}),
+            **({"resume": resume} if resumable else {}),
+        }
+
+    def _replay(self, step: str, commit: str) -> dict[str, Any]:
+        on = f" on the same commit {commit[:8]}" if commit and self.repo else ""
+        free = ", without model calls" if self.flow.checks_only else ""
+        return {
+            "same": True,
+            "say": "Nothing in this run has changed since it stopped. "
+            f"Resume would run {step} again{on}{free}.",
+        }
+
+    def _red(
+        self, w: Walker, node: Node, cause: str, spent: str, commit: str
+    ) -> tuple[str, str, dict[str, Any]]:
+        """A failed command: what is left, what to do, and whether Resume could repair it."""
+        tried, replay = self._attempts(w, node), self._replay(node.id, commit)
+        red = [one for one in tried.values() if one["status"] != "PASS"]
+        if blocked := next((one["repair_blocked"] for one in red if one.get("repair_blocked")), ""):
+            return blocked, "", replay
+        if not red:  # it never gave a result that counts
+            return cause, "", replay
+        left, progress = remaining(tried)
+        if not any(one.get("failures") or one.get("failed_tests") for one in red):
+            left = f"the {node.id} command fails ({cause.partition(' · ')[0].rstrip(': ')})"
+        if not cause.startswith(left):  # the engine already worded a repair that ran out
+            if not spent and not any("since_repair" in one for one in red):
+                left = left.replace("still fail", "fail")
+            left += f" after {spent}" if spent else ""
+            cause = ". ".join(filter(None, (left, progress)))
+        if self.flow.checks_only:
+            return cause, "Ask for this to be fixed, or fix it yourself", replay
+        repairs = [e for e in self.flow.edges if (e.source, e.when) == (node.id, "fail")]
+        guided = next((e.target for e in repairs if self.flow.nodes[e.target].recovery), "")
+        into = [self.flow.bounds[e.key] or 1 for e in self.flow.edges if e.target == guided]
+        if not repairs or stalled(tried) or (guided and w.visits.get(guided, 0) >= max(into)):
+            return cause, "", replay
+        limit, need = self.flow.limits.calls, 3 if guided else 1
+        spare = limit - self.spent["calls"]
+        if spare < need:
+            least = self.spent["calls"] + need
+            calls = "1 more agent call" if need == 1 else f"{need} more agent calls"
+            return (
+                f"{cause}. Another repair needs {calls}, and {spare} of {limit} are left",
+                f"Raise the limit to at least {least} agent calls, then resume",
+                {
+                    "same": True,
+                    "limit": "calls",
+                    "least": least,
+                    "say": ending.still(f"{limit} agent calls", least),
+                },
+            )
+        again = f"Resume runs {node.id} again on commit {commit[:8]}."
+        return cause, "", {"same": False, "say": f"{again} If it still fails, a repair can start."}
+
     def _write_answer(self, text: str) -> None:
         (self.run_dir / "answer.md").write_text(text, encoding="utf-8")
         (self.run_dir / "final.txt").write_text(
@@ -3441,7 +3575,7 @@ class Engine:
             return False  # Even a larger limit cannot resolve an unknown charge.
         if state != "failed":
             return state in ("stopped", "out of budget")
-        if self._baseline_stop or not self.flow.fork:
+        if self._baseline_stop or self.flow.checks_only:
             return True
         # Waking the waiting trunk alone cannot advance the work.
         # _open can resume interrupted parts or retry a failed command, never a refusal.
@@ -3478,7 +3612,12 @@ class Engine:
         if not paused:
             self._missed_mail()
         gates = self._gates()
-        if branch:
+        resumable = paused if "research" in self.flow.spec else self._resumable(state)
+        ended = self._stopped_by(state, reason, resumable)
+        resume = ended.get("resume") or {}
+        if ended.get("stop"):
+            final = ending.message(ended["stop"])
+        elif branch:
             final = f"{state}: {reason} · branch {branch}"
         else:
             final = extract_final(trunk.said) or _first_line(trunk.said) or f"{state}: {reason}"
@@ -3500,7 +3639,8 @@ class Engine:
             "gates": gates,
             "facts": facts,
             "summary": words,
-            "resumable": paused if "research" in self.flow.spec else self._resumable(state),
+            "resumable": resumable,
+            **ended,
             "lanes": [
                 {
                     "lane": lane,
@@ -3519,7 +3659,7 @@ class Engine:
             "independent": self.result.get("independent") or {},
         }
         self.log.emit(RUN, "run_finished", **outcome)
-        self._save({"state": state, "reason": reason, "paused": paused})
+        self._save({"state": state, "reason": reason, "paused": paused, "resume": resume})
         (self.run_dir / PAUSE_FILE).unlink(missing_ok=True)
         return {**outcome, "run_dir": str(self.run_dir), "answer": "" if branch else trunk.said}
 
@@ -4145,8 +4285,11 @@ def _verify_only(folder: Path, saved: dict[str, Any], flow: Flow) -> dict[str, A
 
 
 def report(result: dict[str, Any], out: TextIO) -> None:
-    print(f"\n{result['state'].upper()} · {result['reason']}", file=out)
-    for line in result["facts"][1:]:
+    stop = result.get("stop") or {"what": result["reason"]}
+    print(f"\n{result['state'].upper()} · {stop['what']}", file=out)
+    for line in (stop.get("where"), stop.get("next"), *result["facts"][1:]):
+        if not line:
+            continue
         print(f"  {line}", file=out)
     if result.get("summary"):
         print(f"\n{result['summary']}\n", file=out)
@@ -4157,7 +4300,10 @@ def report(result: dict[str, Any], out: TextIO) -> None:
     elif result.get("answer"):
         print(f"  Answer: {Path(result['run_dir']) / 'answer.md'}", file=out)
     if result["resumable"]:
-        print(f"  Carry on: team flow --resume {result['run_dir']}", file=out)
+        print(f"  Resume: {result['resume']['say']}", file=out)
+        key = result["resume"].get("limit")
+        more = f" --limit {key}=N" if key else ""
+        print(f"  Carry on: team flow --resume {result['run_dir']}{more}", file=out)
     print(f"  Watch:  team watch {result['run_dir']}", file=out)
 
 
@@ -4210,6 +4356,8 @@ def run(
                     file=stream,
                 )
             return 0 if diagnostic["status"] == "PASS" else 1
+        if not (args.json or args.quiet):
+            print(ending.before_resume(saved, flow.spec["limits"]), file=stream)
         repo = Path(saved["repo"]) if saved.get("repo") else None
         base = str(saved.get("base") or "")
     else:

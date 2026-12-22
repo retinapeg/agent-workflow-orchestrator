@@ -367,8 +367,8 @@ try {
   await has(".chat-event.is-fail p", "1990");
   await has(main, "4 tests passed");
   await has(".chat-result", "Failed");
-  await has(".chat-result", "The reviewer requested changes.");
-  await has(".chat-result", "1990");
+  await has(".chat-result", "The reviewer refused the change: The helper incorrectly treats 1990");
+  await has(".chat-result", "It stopped at the review step, on commit ");
   assert.ok(!await shown(action("keep")));
   assert.ok(!await shown(action("resume")));
   assert.equal(calls(), 8);
@@ -714,9 +714,9 @@ try {
   await resize(860,851);
   await page.goto(url + "#" + unchanged);
   await page.send("Page.reload",{ignoreCache:true});
-  await has(".chat-result","23 tests already failed on main");
+  await has(".chat-result","No files changed, so 23 tests still fail on main");
   await has(".chat-result","Review · not run");
-  await has(".chat-result","saved commit");
+  await has(".chat-result","Nothing in this run has changed since it stopped.");
   assert.doesNotMatch(await text(main),/Changed in|Updated the code|Changes accepted|Accept changes/);
   assert.ok(!(await shown(action("keep"))));
   await shot("unchanged");

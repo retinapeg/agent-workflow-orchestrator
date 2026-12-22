@@ -5,7 +5,7 @@
 
 import { contextUsage, createRun, draftRun, feedAll, flatNodes, graphOf, transcript } from "./graph.mjs";
 import { canAdjustTeam, canApprove, limitSummary, projectName, promptHTML, proposalHTML, sidebarHTML, stageLabel, stageMark, startedRun, stateLabel, titleOf, welcomeHTML } from "./conversation.mjs";
-import { askHTML, canAccept, canContinue, currentChange, recheckWarning, resultHTML, timelineHTML, usageLabel } from "./timeline.mjs";
+import { askHTML, canAccept, canContinue, currentChange, resultHTML, resumeLabel, timelineHTML, usageLabel } from "./timeline.mjs";
 import { diffHTML, queueSheetHTML, summarizeQueue, terminalDiffHTML, usageSheetHTML } from "./panels.mjs";
 import { mountEvals } from "./evals.mjs";
 import { mountResearch, researchHTML } from "./research.mjs";
@@ -1109,7 +1109,7 @@ function settleLimits() {
 
 function limitsPopover(anchor, resume = false) {
   const run = S.room.name;
-  const recheck = resume && summaryOf(run)?.team_failure;
+  const again = resume ? summaryOf(run)?.resume : null;
   const spec = resume ? S.run.meta.spec : S.draft.flow.spec;
   const baseLimits = resume ? spec.limits : S.draft.proposal?.request.spec.limits || spec.limits;
   const pending = !resume ? S.draft.pendingLimits : null;
@@ -1125,15 +1125,21 @@ function limitsPopover(anchor, resume = false) {
   const extra = resume ? "<p>Leave blanks to keep the current limits. Supply new totals to extend a budget.</p>" :
     `${protect}<label class="st-wtick"><input type="checkbox" name="overnight"${shownOvernight ? " checked" : ""}> Overnight supervision</label><p>Keep the Mac awake. Sleep interrupts work and shutdown ends the process.</p>`;
   const discardBtn = !resume ? `<button class="st-btn" data-do="discard"${pending?.dirty ? "" : " hidden"}>Discard</button>` : "";
-  const el = popover(anchor, `<b>${recheck ? "Recheck saved candidate" : resume ? "Resume from checkpoint" : "Run limits"}</b>${recheck ? `<p>${recheckWarning}</p>` : ""}${limitsHTML(shownLimits, resume, shownContext, checksOnly(spec))}${extra}
+  const el = popover(anchor, `<b>${resume ? resumeLabel(again) : "Run limits"}</b>${again ? `<p>${esc(again.say)}</p>` : ""}${limitsHTML(shownLimits, resume, shownContext, checksOnly(spec))}${extra}
     <p class="st-bad" data-el="limerr" role="alert"></p>
-    <div class="st-prow"><button class="st-btn is-main" data-do="apply">${recheck ? "Recheck" : resume ? "Resume" : "Apply"}</button>${discardBtn}</div>`, {
+    <div class="st-prow"><button class="st-btn is-main" data-do="apply">${!resume ? "Apply" : again?.same && !again.limit ? "Recheck" : "Resume"}</button>${discardBtn}</div>`, {
     apply: () => {
       if (resume) {
         const next = {};
         for (const field of el.querySelectorAll("input[type=number]")) {
           if (!field.reportValidity()) return "stay";
           if (field.value) next[field.name] = field.name === "usd" ? field.value.trim() : field.valueAsNumber;
+        }
+        const old = Number(baseLimits?.[again?.limit]);
+        if (again?.limit && !(Number(next[again.limit]) > old && Number(next[again.limit]) >= (again.least || 0))) {
+          el.querySelector("[data-el=limerr]").textContent = again.least ? `Enter at least ${again.least}.` : `Enter more than ${baseLimits[again.limit]}.`;
+          el.querySelector(`[name=${again.limit}]`)?.focus();
+          return "stay";
         }
         resumeRun(run, next);
         return null;
@@ -1631,9 +1637,8 @@ function paintBar(graph) {
     if (summary?.can_pause || S.pauseAsked) main += `<button class="st-btn" data-do="pause" title="Finish active workflow steps and pause at a checkpoint"${S.pauseAsked || S.stopAsked ? " disabled" : ""}>${ICON.pause}${S.pauseAsked ? "Pausing…" : "Pause"}</button>`;
     main += `<button class="st-btn is-stop" data-do="stop"${S.stopAsked ? " disabled" : ""}>${ICON.stop} Stop</button>`;
   } else if (summary?.resumable && graph.mode === "flow" && S.run.meta?.spec) {
-    const label = summary.team_failure ? (S.busy === "resume" ? "Rechecking…" : "Recheck") :
-      (S.busy === "resume" ? "Resuming…" : "Resume");
-    main = `<button class="st-btn${summary.team_failure ? "" : " is-main"}" data-do="resume"${S.busy || S.resolving ? " disabled" : ""}>${label}</button>`;
+    const label = S.busy === "resume" ? "Resuming…" : resumeLabel(summary.resume);
+    main = `<button class="st-btn${label === "Recheck" ? "" : " is-main"}" data-do="resume"${S.busy || S.resolving ? " disabled" : ""}>${label}</button>`;
   } else if (S.advanced) main = '<button class="st-btn" data-do="again">Ask again</button>';
   if (S.advanced && graph.mode === "flow" && S.run.end?.facts?.length) main = '<button class="st-btn" data-do="summary">Summary</button>' + main;
   const logs = S.run.logs.size && !S.run.meta?.spec?.research ?
@@ -3383,13 +3388,14 @@ root.addEventListener("click", (event) => {
     } else setProject(button.dataset.path, true);
     return;
   }
-  if (["preview-local", "preview-fix", "preview-recovery", "preview-owner"].includes(action)) {
+  if (["preview-local", "preview-fix", "preview-recovery", "preview-owner", "plan-again"].includes(action)) {
     const run = S.run;
     if (S.room.kind !== "run" || button.dataset.run !== run?.name || run.end?.state !== "failed" ||
         isLive() || S.resolving || S.busy || S.advanced) return;
     if ($("input").value.trim()) return hint("Send or clear your follow-up before opening a new plan.");
     if (action === "preview-recovery") return submit("Preview recovery", false, "team");
     if (action === "preview-owner") return submit("Allow for one run", false, "owner");
+    if (action === "plan-again") return submit("Open a new plan", false, "again");
     const local = action === "preview-local";
     return submit(local ? "Preview local task" : "Preview a fix", false, local ? "local" : "fix");
   }

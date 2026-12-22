@@ -49,6 +49,11 @@ async function enter() {
   await page.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
   await sleep(150);
 }
+async function fill(field, value) {
+  await click(field);
+  await page.eval(`${item(field)}.select()`);
+  await insert(value);
+}
 async function shot(name) {
   console.log("Checking " + name);
   await sleep(230);
@@ -70,7 +75,12 @@ async function ends(name, parts, accept) {
   await visible(".chat-result", 60000);
   await until(async () => (await text(".chat-result")).includes(parts[0]), parts[0], 60000);
   const result = await text(".chat-result");
-  for (const part of parts) assert.ok(result.includes(part), `${part} missing in ${result}`);
+  let from = 0;  // the parts have to come in this order
+  for (const part of parts) {
+    const at = result.indexOf(part, from);
+    assert.ok(at >= 0, `${part} missing or out of order in ${result}`);
+    from = at + part.length;
+  }
   await shot(name + "-result");
   if (!accept) return assert.ok(!await shown(action("keep")), "A red result cannot be accepted");
   await click(action("keep"));
@@ -103,9 +113,36 @@ try {
     if (test.ask) assert.ok((await text(thread)).includes(test.say), "The request keeps its words");
     await shot(test.folder + "-plan");
     if (!test.end) continue;
+    if (test.calls) {
+      await click(action("limits"));
+      await fill(".st-pop [name=calls]", test.calls);
+      await click(".st-pop " + action("apply"));
+      await until(async () => (await text(".chat-plan")).includes(test.calls + " calls"), "the lower limit");
+      await visible(action("start"));
+    }
     await click(action("start"));
     for (const part of test.during) await has(part, 60000);
     await ends(test.folder, test.end, test.accept);
+    if (test.resume) assert.equal(await text(action("resume")), test.resume);
+    if (test.raise) {
+      const [low, enough] = test.raise;
+      await click(action("resume"));
+      await fill(".st-pop [name=calls]", low);
+      await click(".st-pop " + action("apply"));
+      await until(async () => (await text(".st-pop [role=alert]")).includes(`Enter at least ${enough}.`), "the refusal");
+      await shot(test.folder + "-raise");
+      await fill(".st-pop [name=calls]", enough);
+      await click(".st-pop " + action("apply"));
+      await has("Resumed from checkpoint", 60000);
+      await ends(test.folder + "-resumed", ["Ready to accept"], true);
+    }
+    if (test.again) {
+      await click(action("plan-again"));
+      await visible(action("start"));
+      assert.ok((await text(".chat-plan")).includes("part of this job"));
+      assert.ok((await text(thread)).includes(test.say), "The new plan keeps the request");
+      await shot(test.folder + "-again");
+    }
     if (test.type) {
       // Words such as "go ahead" are not permission. The page asks, and he can refuse.
       await say(test.type);

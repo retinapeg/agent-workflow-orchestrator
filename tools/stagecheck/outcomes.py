@@ -46,7 +46,8 @@ The owner writes `double`, `triple` and `square` in numbers_kit.py. Agents do th
 KEPT_WORDS = "double(), triple() and square() in numbers_kit.py"
 STOP = [
     "Needs your decision",
-    f"Stopped before building. HANDOFF.md (line 3) keeps {KEPT_WORDS} for you.",
+    f"HANDOFF.md (line 3) keeps {KEPT_WORDS} for you.",
+    "It stopped at the plan step, before building.",
     "Write them yourself and send the task again, or allow the agents to write them for one run.",
 ]
 SAVES = """import unittest
@@ -130,8 +131,30 @@ CASES: list[dict[str, Any]] = [
             "2 tests still fail",
             "the last repair fixed none of them",
             "4 of the 6 tests that failed at the start now pass",
+            "It stopped at the tests step, on commit ",
+            "Open a new plan to try again, or finish the rest yourself.",
+            "Nothing in this run has changed since it stopped. Resume would run tests again",
         ],
         "accept": False,
+        "resume": "Recheck",
+        "again": True,
+    },
+    {
+        "folder": "limited",
+        "steps": "3 5 6",
+        "say": "Get this project working and tested.",
+        "calls": "5",
+        "plan": ["part of this job"],
+        "during": [],
+        "end": [
+            "1 test still fails",
+            "Another repair needs 3 more agent calls, and 1 of 5 are left.",
+            "It stopped at the tests step, on commit ",
+            "Raise the limit to at least 7 agent calls, then resume.",
+        ],
+        "accept": False,
+        "resume": "Raise the limit",
+        "raise": ["6", "7"],
     },
     {
         "folder": "stuck",
@@ -176,7 +199,7 @@ CASES: list[dict[str, Any]] = [
         "plan": ["part of this job"],
         "during": [],
         "end": [
-            "the check sandbox blocked access to ~/.numbers-kit (test_save)",
+            "The check sandbox blocked access to ~/.numbers-kit (test_save)",
             "while 6 other tests failed for another reason",
             "Point the blocked tests at a temporary folder",
             "or leave them out of the test command, then start again",
@@ -246,6 +269,7 @@ def exercise(home: Path, shots: Path | None) -> None:
     assert {name: len(runs) for name, runs in results.items()} == {
         "progress": 1,
         "stuck": 1,
+        "limited": 1,
         "owned": 2,
         "owned_team": 1,
         "refused": 1,
@@ -264,6 +288,12 @@ def exercise(home: Path, shots: Path | None) -> None:
     assert "original revision" not in log[-1]["reason"]
     assert git(home / "stuck", "rev-parse", "HEAD") == bases["stuck"]
 
+    # Too few calls for the next repair. The same run went on once its limit was raised.
+    [(saved, log)] = results["limited"]
+    assert [e["state"] for e in log if e["kind"] == "run_finished"] == ["failed", "passed"]
+    assert saved["spent"]["calls"] == 7
+    assert saved["result"]["revision"] == git(home / "limited", "rev-parse", "HEAD")
+
     # Code kept for the owner. One planner ran, nothing was built, and only the button allowed it.
     stopped, allowed = results["owned"]
     for saved, log in (stopped, *results["owned_team"]):
@@ -281,7 +311,8 @@ def exercise(home: Path, shots: Path | None) -> None:
     for name in bases:
         assert git(home / name, "status", "--porcelain") == ""
     print("Offline outcomes passed. A red project was finished, one without progress stopped,")
-    print("an unclear sentence got one question first, code kept for the owner was left alone, and")
+    print("one out of calls went on after its limit was raised, an unclear sentence got one")
+    print("question first, code kept for the owner was left alone, and")
     print("a failure that only the check sandbox caused was never sent for repair.")
 
 

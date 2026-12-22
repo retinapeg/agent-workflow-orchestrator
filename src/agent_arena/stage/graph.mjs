@@ -329,6 +329,11 @@ export function nowLines(agent) {
   return lines.slice(-3);
 }
 
+// Why a run ended, in the engine's own wording when it recorded one.
+function endedBy(end) {
+  return end.stop ? `${end.stop.what} ${end.stop.where} ${end.stop.next}` : String(end.reason || "");
+}
+
 function firstWords(text, limit = 220) {
   const clean = plainMaths(String(text || "").replace(/```[\s\S]*?```/g, " "))
     .replace(/[#*`>]/g, "")
@@ -1069,7 +1074,7 @@ function flowGraph(run, live, said) {
     if (run.end) {
       const state = lane ? (ending ? ending.state : run.end.paused ? "paused" : mine.length ? "stopped" : "planned")
         : run.end.paused ? "paused" : run.end.state;
-      why = lane ? (ending ? ending.reason : "") : String(run.end.reason || "");
+      why = lane ? (ending ? ending.reason : "") : endedBy(run.end);
       phase = { paused: "paused", parked: "passed", merged: "passed", done: "passed", passed: "passed", unverified: "passed", lost: "beaten", failed: "failing", stopped: "stopped", broke: "stopped", held: "stopped", "out of budget": "stopped", planned: "planned" }[state] || "stopped";
     } else if (!meta.draft) {
       if (!live) phase = mine.length ? "stopped" : "planned";
@@ -1283,7 +1288,7 @@ function flowGraph(run, live, said) {
     const tried = chosen || takes.find((one) => one.round);
     const heads = { unverified: "Finished, not verified", "out of budget": "Out of budget", stopped: "Stopped", failed: delivered ? "Delivered, but not passing" : "Nothing passed" };
     let why = "";
-    if (run.end) why = String(run.end.reason || "");
+    if (run.end) why = endedBy(run.end);
     else if (over) why = "It was cut short before it finished. It can be carried on from where it was.";
     columns.push([
       {
@@ -1445,7 +1450,7 @@ export function graphOf(run, live = false, said = []) {
     final: run.end ? String(run.end.final || "") : "",
     // How a workflow ended, in the engine's own five words, and why.
     outcome: run.end ? String(run.end.state || "") : "",
-    reason: run.end ? String(run.end.reason || "") : "",
+    reason: run.end ? endedBy(run.end) : "",
   };
 }
 

@@ -162,12 +162,13 @@ test("one builder can change teams and recover after review without claiming a m
 test("failed file-scoped teams distinguish approving recovery from rechecking saved work", () => {
   const run = fold(start("flow",{spec:structuredClone(teamSpec),destination:{checkout:"project"}}),
     event("run_finished",{state:"failed",ok:false,revision:"1234",branch:"saved"}));
-  const summary = {team_failure:"The same tests failed before and after the merge.",resumable:true};
+  const summary = {team_failure:"The same tests failed before and after the merge.",resumable:true,
+    resume:{same:true,say:"Nothing in this run has changed since it stopped. Resume would run tests again on the same commit 1234."}};
   const html = resultHTML(run,summary,null,{},false);
   assert.match(html,/The same tests failed before and after the merge/);
   assert.match(html,/data-do="preview-recovery" data-run="sample"[^>]*>Preview recovery/);
-  assert.match(html,/Recheck.*saved.*remaining.*calls/);
-  assert.doesNotMatch(html,/Resume|data-do="keep"|data-do="preview-local"/);
+  assert.match(html,/Nothing in this run has changed since it stopped/);
+  assert.doesNotMatch(html,/data-do="keep"|data-do="preview-local"|data-do="plan-again"/);
   assert.match(resultHTML(run,{},null,{},false), /Preview recovery/);
   assert.match(resultHTML(run,summary,null,{},"start"), /data-do="preview-recovery"[^>]*disabled/);
   run.meta.spec.nodes[1].require_files = false;
@@ -429,17 +430,18 @@ test("a builder response is not evidence of a change, including in older logs", 
   assert.doesNotMatch(html,/Updated the code|Changed in|Against aaaaaaaa/);
   assert.doesNotMatch(run.notes[0].message,/Changed in/);
   assert.match(html,/Same commit as baseline/);
-  const summary = {state:"failed",resumable:true,baseline_failure:"No files changed. 23 tests already failed on practice."};
+  const summary = {state:"failed",resumable:true,baseline_failure:"No files changed, so 23 tests still fail on practice.",
+    resume:{same:true,say:"Nothing in this run has changed since it stopped. Resume would run tests again on the same commit aaaaaaaa."}};
   const result = resultHTML(run,summary,null,{});
-  assert.match(result,/23 tests already failed on practice/);
+  assert.match(result,/23 tests still fail on practice/);
   assert.match(result,/Review · not run/);
-  assert.match(result,/saved commit/);
+  assert.match(result,/Resume would run tests again on the same commit/);
   assert.doesNotMatch(result,/this change can be accepted|Accept changes/);
   assert.doesNotMatch(result,/preview-local/);
   run.meta.destination = {ref:"refs/heads/practice",checkout:"9:1"};
   run.meta.spec = {nodes:[{id:"build",kind:"build"}]};
   assert.match(resultHTML(run,summary,null,{}),/data-do="preview-local"/);
-  assert.match(stateLabel(summary),/Baseline failed/);
+  assert.equal(stateLabel(summary),"Failed");
 });
 
 test("a diagnostic offers a fresh proposal only for complete, isolated test failures", () => {
@@ -449,12 +451,12 @@ test("a diagnostic offers a fresh proposal only for complete, isolated test fail
     const run = fold(start("flow",{base,spec,destination:{checkout:"9:1"}}),
       event("check",{name:"tests",revision:base,sandboxed:true,status:ok?"PASS":"FAIL",...overrides}),
       event("run_finished",{state:ok?"passed":"failed",ok,gates:{tests:ok?"pass":"fail"},calls:0,final:"done"}));
-    return resultHTML(run,{resumable:!ok},null,{});
+    return resultHTML(run,{resumable:!ok,resume:{same:true,say:"Resume would run tests again, without model calls."}},null,{});
   };
   const failed = results(false);
   assert.match(failed,/Checks failed/);
   assert.match(failed,/preview-fix/);
-  assert.match(failed,/without using model calls/);
+  assert.match(failed,/without model calls/);
   assert.doesNotMatch(failed,/remaining agent calls|Accept changes|Cost unknown/);
   for (const changes of [{revision:"other"},{sandboxed:false},{repair_blocked:"missing dependency"},
     {environment:"network"},{name:"wrong"}]) assert.doesNotMatch(results(false,changes),/preview-fix/);
@@ -708,7 +710,8 @@ test("the failed test shows its baseline and why no agent repaired it", () => {
   assert.equal(html.match(/class="chat-event /g)?.length,1);
   assert.equal(canAccept(run),false);
   run.end = {state:"failed",ok:false,reason:"access was denied on both revisions"};
-  const summary = resultHTML(run, {resumable:true}, null, {});
-  assert.match(summary,/Resume reruns the saved check and may use your remaining agent calls/);
+  const say = "Nothing in this run has changed since it stopped. Resume would run tests again on the same commit bbbbbbbb.";
+  const summary = resultHTML(run, {resumable:true, resume:{same:true, say}}, null, {});
+  assert.ok(summary.includes(say));
   assert.doesNotMatch(summary,/Accept changes/);
 });

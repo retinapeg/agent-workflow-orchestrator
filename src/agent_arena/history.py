@@ -19,6 +19,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from . import ending
 from .events import RUN, being_written
 from .runs import EVENTS_FILE, FLOW_STATE_FILE, stop_requested
 
@@ -89,6 +90,7 @@ class Summary:
         self.pid: int | None = None
         self.ended: dict[str, Any] | None = None
         self.can_pause = False
+        self._at = ""  # the last step that began
         self.project: dict[str, str] | None = None
         self.continues: str | None = None
         self.branch = ""
@@ -178,6 +180,8 @@ class Summary:
                     or event.get("before") != self.base
                     or event.get("revision") != self.base
                 )
+            elif kind == "step_started":
+                self._at = str(event.get("step") or "")
             elif kind == "step_finished" and event.get("type") == "merge":
                 self._merged = event.get("outcome") == "pass"
                 self._merged_checks.clear()
@@ -319,7 +323,8 @@ class Summary:
         count = sum(n for _, n, _ in checks.values())
         tests = "1 test" if count == 1 else f"{count} tests"
         explanation = (
-            f"{tests} failed on both the original {self.base[:8]} and the merged candidate."
+            f"{tests} that failed at the start ({self.base[:8]}) still "
+            f"{'fails' if count == 1 else 'fail'} after the parts were merged."
         )
         if self._only_file and self._only_file.replace(".", "").isalnum():
             explanation += f" The only recorded file change was {self._only_file}."
@@ -449,11 +454,17 @@ class Summary:
                 tests = (
                     ("1 test" if count == 1 else f"{count} tests") if count else "Required tests"
                 )
-                explanation = (
-                    f"No files changed. {tests} already failed on {target}. "
-                    "The same tests failed again on that commit."
-                )
+                fail = "fails" if count == 1 else "fail"
+                explanation = f"No files changed, so {tests.lower()} still {fail} on {target}."
         team = self._team_failure(ended) if state == "failed" and ended else ""
+        stop = None
+        over = state in ("failed", "stopped", "interrupted")
+        if self.mode == "flow" and over and not (ended or {}).get("paused"):
+            stop = ending.recorded(ended, self._at, team or explanation)
+        # A workflow keeps a checkpoint, so one that did not finish can be carried on.
+        resumable = self.mode == "flow" and (
+            state == "interrupted" or bool(ended and ended.get("resumable"))
+        )
         return {
             "name": self.name,
             **({"baseline_failure": explanation} if explanation else {}),
@@ -465,9 +476,9 @@ class Summary:
             "outcome": self._outcome(state),
             "reason": (ended or {}).get("reason"),
             "paused": bool(ended and ended.get("paused")),
-            # A workflow keeps a checkpoint, so one that did not finish can be carried on.
-            "resumable": self.mode == "flow"
-            and (state == "interrupted" or bool(ended and ended.get("resumable"))),
+            "resumable": resumable,
+            **({"resume": ending.outlook(ended)} if resumable else {}),
+            **({"stop": stop} if stop else {}),
             "ok": bool(ended and ended.get("ok")),
             "started": self.started,
             "finished": ended.get("time") if ended else None,

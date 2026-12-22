@@ -146,6 +146,12 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   available on eligible workflow checkpoints. A paused queued run also holds the queue.
   If shutdown cannot be confirmed, inspect the retained checkout before resuming.
   Overnight supervision will not automatically replace that writer.
+- **When a run stops short.** The result says what stopped it, where, and what you can do
+  next, in that order. It also says what **Resume** would change. If a limit stopped the run,
+  the button reads **Raise the limit** and asks for a high enough number. If nothing has
+  changed, it reads **Recheck**, because resuming would only run the same check on the same
+  commit again. **Open a new plan** then plans the same request from the current commit.
+  A permission you gave for one run is not carried over.
 - **Review the result.** Open **View changes** and **Summary**. **Accept changes**
   applies the verified commit to the clean original local branch. Ask about a completed
   check to open its exact failure output without calling a model. A failed review
@@ -328,7 +334,9 @@ supported direct runner. Stage validates the saved commands, journal, limits and
 Git refs before testing both commits in a disposable local clone. A missing baseline
 cannot produce a passing comparison. Only replay commands you trust. The run,
 spending ledger and approvals stay unchanged. Ordinary **Resume** reruns the required
-checks and may dispatch agents within the remaining limits.
+checks and may dispatch agents within the remaining limits. In a terminal it first prints
+what would be different. A run that reached a limit needs a higher one, such as
+`team flow --resume RUN --limit calls=12`.
 
 A swarm step with `"layers": [1, 2, 4]` has one lead, two sub-leads and four leaves under
 `"protocol": "divide"` (the default). With `"protocol": "independent"`, researchers answer the

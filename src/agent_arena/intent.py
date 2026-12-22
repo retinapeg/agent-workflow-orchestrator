@@ -17,6 +17,7 @@ from typing import Any
 from . import (
     catalog,
     controls,
+    ending,
     events,
     owner,
     project_intent,
@@ -999,6 +1000,8 @@ def _answer_from_run(root: Path, run_summary: dict[str, Any], question: str) -> 
         ]
         if state in ("stopped", "out of budget", "interrupted") and reason:
             display = reason
+        if finished.get("stop"):
+            display = ending.message(finished["stop"])
         for failed in reversed(failures[-3:]):
             command = failed.get("kind") == "check"
             stype = "check" if command else str(failed.get("type") or "step")
@@ -1045,6 +1048,7 @@ def _answer_from_run(root: Path, run_summary: dict[str, Any], question: str) -> 
                     "detail": detail,
                 }
             )
+        display = display or ending.message(run_summary.get("stop") or {})
         if reason and not any(reason in line for line in lines):
             lines.append(f"Run `{name}` ended `{state}`: {reason.rstrip('.')}.")
     else:
@@ -1077,7 +1081,7 @@ def _answer_from_run(root: Path, run_summary: dict[str, Any], question: str) -> 
         if re.search(r"\b(?:app|demo|server|running|available)\b", q_low):
             display += " There is no verified running service in the recorded checks."
         if run_summary.get("resumable"):
-            display += " Resume rechecks the saved commit and may use more calls."
+            display += f" {ending.outlook(finished)['say']}"
         lines.insert(0, display)
     elif not baseline_failure and (branch or asking_diff):
         if branch:
@@ -2584,7 +2588,7 @@ def _diagnostics_response(
             "name": r["name"],
             "title": r["title"],
             "outcome": r["outcome"],
-            "reason": r.get("reason") or "",
+            "reason": ending.message(r.get("stop") or {}) or r.get("reason") or "",
         }
         for r in recent_runs
         if r.get("state") in ("failed", "interrupted")
@@ -2611,7 +2615,7 @@ def _diagnostics_response(
         last_f = recent_failures[0]
         findings.append(
             f"Most recent failed run `{last_f['name']}` ({last_f['title']}): {last_f['outcome']}"
-            + (f" — {last_f['reason']}" if last_f["reason"] else "")
+            + (f" — {last_f['reason'].rstrip('.')}" if last_f["reason"] else "")
             + "."
         )
     if not conflicts and not missing_names:
@@ -2861,6 +2865,17 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
 
     def reading(repo: str) -> str:
         return chosen or project_intent.action(text, repo)
+
+    if body.get("from_failure") == "again":
+        # The same request from the current commit, as if typed again. Any permission that was
+        # given for one run is left out.
+        ended = next((r for r in runs if r["name"] == selected_run), None)
+        if not chat or ended is None or ended["state"] == "running":
+            raise controls.Clarify("Select the original failed conversation.")
+        task = _run_task(root, ended)
+        if not task:
+            raise controls.Clarify("That run kept no request. Start a new task in the project.")
+        return _resolve(root, {**body, "from_failure": "", "text": task, "reading": "change"})
 
     target_text = (
         project_intent.REQUEST_PREFIX.sub("", text.lower().replace("’", "'")) if chat else text

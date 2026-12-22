@@ -56,7 +56,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, TextIO
 
-from . import owner
+from . import ending, owner
 from .agents import PROVIDERS, AgentResult, AgentSpec, run_agent
 from .ask import LivePrinter, format_usd, load_prices
 from .coderun import SANDBOX_EXEC, sandbox_profile
@@ -250,6 +250,7 @@ class BuildResult:
     attempts: list[BuildResult] = field(default_factory=list)  # every builder, when several ran
     revision: str = ""  # exact commit checked in the winning round
     tested: bool = False
+    stop: dict[str, str] = field(default_factory=dict)  # why it did not pass, where, what next
 
     @property
     def cost_usd(self) -> str | None:
@@ -1641,12 +1642,16 @@ def run_build(
                     result.reason = f"none of {count} builders passed · " + result.reason
             spent = planning + [item for _, _, one in attempts for item in one.agent_results]
             total = BuildResult(name, False, "", "", 0, "", base, run_dir, agent_results=spent)
+            result.stop = {} if result.ok else _ended_by(result, job.rounds)
             log.emit(
                 RUN,
                 "run_finished",
                 ok=result.ok,
                 stopped=result.state == "stopped",
-                final=f"{result.state}: {result.reason} · branch {result.branch}",
+                **({"stop": result.stop} if result.stop else {}),
+                final=ending.message(result.stop)
+                if result.stop
+                else f"{result.state}: {result.reason} · branch {result.branch}",
                 state=result.state,
                 rounds=result.rounds_used,
                 branch=result.branch,
@@ -2107,9 +2112,22 @@ def report_acceptance(folder: Path, out: TextIO) -> None:
         print(f"  Accept: {command}", file=out)
 
 
+def _ended_by(result: BuildResult, rounds: int) -> dict[str, str]:
+    """What stopped a direct build, where and what to do next."""
+    cause = re.sub(r"after (\d+) round\(s\), (.+)", r"\2, after \1 round(s)", result.reason)
+    where = f"It stopped in round {result.rounds_used} of {rounds}"
+    if not result.rounds_used:
+        where = "It stopped before the first round"
+    where += f", on branch {result.branch}." if result.branch else "."
+    return ending.stop(cause, where, usual="Start again, or finish the rest yourself.")
+
+
 def report(result: BuildResult, repo: Path, out: TextIO) -> None:
     mark = "PASSED" if result.ok else result.state.upper().replace("_", " ")
-    print(f"\n{result.name}: {mark} · {result.reason}", file=out)
+    print(f"\n{result.name}: {mark} · {result.stop.get('what') or result.reason}", file=out)
+    for line in (result.stop.get("where"), result.stop.get("next")):
+        if line:
+            print(f"  {line}", file=out)
     for check in result.checks:
         print(f"  check {check.name}: {check.status}", file=out)
     print(

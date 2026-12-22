@@ -22,6 +22,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, TextIO
 
+from . import ending
 from .agents import PROVIDERS, AgentError, AgentResult, AgentSpec, run_agents
 from .errors import ArenaError
 from .events import RUN, EventLog, being_written, read_events
@@ -398,12 +399,17 @@ def run(args: argparse.Namespace, out: TextIO | None = None) -> int:
             finally:
                 pool.shutdown()
             stopped = cancel.is_set()
-        log.emit(RUN, "run_finished", ok=all(result.ok for result in results), stopped=stopped)
-    _report(results, run_dir, stream, as_json=args.json)
+        lost = [(result.agent_id, result.error) for result in results if not result.ok]
+        stop = ending.unanswered(lost) if lost and not stopped else None
+        ended = {"stop": stop, "final": ending.message(stop)} if stop else {}
+        log.emit(RUN, "run_finished", ok=not lost, stopped=stopped, **ended)
+    _report(results, run_dir, stream, as_json=args.json, said=ended.get("final"))
     return 0 if all(result.ok for result in results) else 3
 
 
-def _report(results: list[AgentResult], run_dir: Path, out: TextIO, *, as_json: bool) -> None:
+def _report(
+    results: list[AgentResult], run_dir: Path, out: TextIO, *, as_json: bool, said: Any = None
+) -> None:
     if as_json:
         payload = {
             "run_dir": str(run_dir),
@@ -428,5 +434,7 @@ def _report(results: list[AgentResult], run_dir: Path, out: TextIO, *, as_json: 
             cost += f" ({result.cost_missing[0]})"
         state = "ok" if result.ok else f"FAILED ({result.error})"
         print(f"{result.agent_id}: {state} · {result.duration_seconds}s · {cost}", file=out)
+    if said:
+        print(said, file=out)
     print(f"Event log: {run_dir / EVENTS_FILE}", file=out)
     print(f"Watch it:  team watch {run_dir}", file=out)

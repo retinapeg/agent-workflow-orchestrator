@@ -31,7 +31,6 @@ export function canApprove(state, pendingText) {
 
 export function stateLabel(run) {
   if (run.paused) return "Paused";
-  if (run.state === "failed" && run.baseline_failure) return "Baseline failed";
   if (run.state === "done" && run.outcome === "failed") return "Checks failed";
   if (run.outcome === "out of budget") return "Limit reached";
   if (run.state === "done" && run.mode === "ask") return "Answered";
