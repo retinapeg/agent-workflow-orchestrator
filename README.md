@@ -302,7 +302,16 @@ the start remain and the request covers them, each repair that makes progress ca
 next. If the request is about something else, automatic repair stops and says that they
 failed before the run. With mixed results the builder sees separate lists.
 A new failure merits investigation within scope. One comparison cannot rule out flakiness.
-Every failing gate still blocks acceptance. New multi-suite engineering plans collect
+Every failing gate still blocks acceptance.
+
+Checks run in a sandbox. Tests can write only to the checkout and temporary folders, and
+only pytest can open local ports. When a test fails because of that, no agent is asked to
+repair it, even if other tests fail for real reasons. The run stops, names the folder or
+the network and the tests that needed it, and suggests what to change. Stage judges each
+pytest, unittest and Node test by the error that ended it. A `PermissionError` that a test
+raises itself, or one that only appears in a log, is an ordinary failure.
+
+New multi-suite engineering plans collect
 the required results on the same candidate before deciding on repair. A blocked suite
 prevents an automatic repair even when another suite reveals a regression. Inspect both.
 An empty change or a failed writer cannot advance to paid review or acceptance.

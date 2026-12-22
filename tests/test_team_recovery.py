@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,7 @@ import pytest
 
 from agent_arena import delivery, flow, intent, team_recovery, workflow
 from agent_arena.errors import ArenaError
-from agent_arena.verification import Observation, compare
+from agent_arena.verification import SANDBOX_HELP, Observation, compare
 
 # ruff: noqa: F811
 from .test_flow import PY, events, go, install_codex, no_prices, repo, resume, sh  # noqa: F401
@@ -555,3 +556,64 @@ def test_recovery_model_must_be_priceable_before_first_call(repo: Path, offline_
     assert checked.nodes["build"].model == ("codex", "builder")
     assert ASTRA in workflow.budget_issue(checked, PriceTable({"builder": price}))
     assert not list(repo.parent.glob("*/events.jsonl"))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS check sandbox")
+@pytest.mark.parametrize("before", [0, 2])
+@pytest.mark.parametrize(("text", "lane"), [(GOAL, "m"), (SINGLE, "b1")])
+def test_a_sandbox_denial_among_real_failures_never_buys_a_repair(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+    text: str,
+    lane: str,
+    before: int,
+) -> None:
+    """One ordinary failure and one denial, already on the base (0) or only on the candidate (2)."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    sample(repo, value=before)
+    (repo / "tests/test_it.py").write_text(
+        "from pathlib import Path\nfrom core import value\n"
+        "def test_value(): assert value() == 2\n"
+        "def test_save():\n"
+        "    if value() != 2: (Path.home() / '.notes-app').mkdir()\n"
+    )
+    sh(repo, "commit", "-qam", "Save notes")
+    team(tmp_path, monkeypatch)
+    code, result = go(tmp_path, capsys, propose(repo, text)["spec"])
+    log = events(result)
+    started = [e["agent"] for e in log if e["kind"] == "agent_started"]
+    assert code == 1 and bool(started) == (before == 2)
+    assert not any("recover" in name or "repair" in name for name in started)
+    assert [e["lane"] for e in log if e["kind"] == "check"] == [lane] * (before == 2)
+    blocked = "~/.notes-app (test_save), while 1 other test failed for another reason"
+    assert f"the check sandbox blocked access to {blocked}. {SANDBOX_HELP}" in result["reason"]
+    assert not (home / ".notes-app").exists()
+
+
+@pytest.mark.parametrize(("text", "calls"), [(GOAL, 6), (SINGLE, 5)])
+@pytest.mark.parametrize(
+    "defect",
+    ["os.remove(tmp_path)", "raise PermissionError(1, 'Operation not permitted', '/etc/hosts')"],
+)
+def test_a_permission_error_without_a_denial_still_gets_its_repair(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+    text: str,
+    calls: int,
+    defect: str,
+) -> None:
+    sample(repo, value=2)
+    (repo / "tests/test_it.py").write_text(
+        "import os\nfrom core import value\n"
+        f"def test_it(tmp_path):\n    if value() != 2:\n        {defect}\n"
+    )
+    sh(repo, "commit", "-qam", "Handle folders")
+    team(tmp_path, monkeypatch)
+    code, result = go(tmp_path, capsys, propose(repo, text)["spec"])
+    assert code == 0 and result["calls"] == calls, result["reason"]

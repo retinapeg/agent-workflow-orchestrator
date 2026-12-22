@@ -11,6 +11,8 @@ import pytest
 
 from agent_arena import build
 from agent_arena.verification import (
+    SANDBOX_BLOCKED,
+    SANDBOX_HELP,
     Observation,
     compare,
     environment_issue,
@@ -86,12 +88,12 @@ def test_unknown_is_not_preexisting_or_new() -> None:
 
 
 def test_shared_denials_and_unrelated_errors() -> None:
-    denied = "PermissionError: [Errno 1] Operation not permitted"
-    info = compare("pytest", failed("p", "q", error=denied), "abc", failed("p", error=denied))
-    assert info["repair_blocked"] == "access was denied on both revisions" and info["new"]
-    other = compare("pytest", failed("q", error=denied), "abc", failed("p", error=denied))
-    assert other["new"] and "repair_blocked" not in other
-    assert environment_issue("self.socket.bind(addr)\n" + denied) == "socket access was denied"
+    issue = SANDBOX_BLOCKED + "~/.app (test_p)"
+    denied = replace(failed("p", "q"), issue=issue)
+    info = compare("pytest", denied, "abc", replace(failed("p"), issue=issue))
+    assert info["repair_blocked"] == f"{issue}. {SANDBOX_HELP}" and info["new"]
+    info = compare("pytest", denied, "abc", Observation("PASS", "2 passed", "", 2))
+    assert info["repair_blocked"] == f"{issue}. {SANDBOX_HELP}" and info["environment"] == issue
     assert not environment_issue("assert PermissionError in replies")
     assert not environment_issue("AssertionError: failed to bind")
     assert not environment_issue("PermissionError: expected a denial")
@@ -312,3 +314,58 @@ def test_aggregate_counts_alone_do_not_prove_a_test_was_skipped(after: str) -> N
     before = green("pytest", "6 passed, 2 skipped in 0.3s")
     info = compare("pytest", green("pytest", after), "base", before)
     assert "evidence_lost" not in info and "repair_blocked" not in info
+
+
+@pytest.mark.parametrize(
+    ("lines", "blocked"),
+    [
+        (
+            [">   open(path, 'w')", "E   PermissionError: {eperm}: '/outside/notes.txt'"],
+            "/outside/notes.txt",
+        ),
+        ([">   server.bind(address)", "E   PermissionError: {eperm}"], "the network"),
+        (["E   socket.gaierror: [Errno 8] nodename nor servname provided"], "the network"),
+        (
+            [
+                "E   subprocess.CalledProcessError: Command 'sh' returned non-zero exit status 1.",
+                "----- Captured stderr call -----",
+                "sh: /outside/notes.txt: Operation not permitted",
+            ],
+            "/outside/notes.txt",
+        ),
+        # Raised by the test, an ordinary file mode, a folder deleted as a file, a logged refusal.
+        (
+            [
+                ">   raise PermissionError(1, 'x', '/etc/hosts')",
+                "E   PermissionError: {eperm}: '/etc/hosts'",
+            ],
+            "",
+        ),
+        (
+            [
+                ">   path.read_text()",
+                "E   PermissionError: [Errno 13] Permission denied: '/tmp-check/a'",
+            ],
+            "",
+        ),
+        ([">   os.remove(folder)", "E   PermissionError: {eperm}: '/tmp-check/old'"], ""),
+        ([">   os.remove('build')", "E   PermissionError: {eperm}: 'build'"], ""),
+        (
+            [
+                "E   assert 0 == 2",
+                "---- Captured log call ----",
+                "PermissionError: {eperm}: '/outside/a'",
+            ],
+            "",
+        ),
+    ],
+)
+def test_only_the_error_that_ended_a_test_is_a_sandbox_denial(
+    lines: list[str], blocked: str
+) -> None:
+    allowed = (Path("/checkout"), Path("/tmp-check"))
+    eperm = "[Errno 1] Operation not permitted"
+    test = "\n".join(["____ test_a ____", *lines]).replace("{eperm}", eperm)
+    other = "____ test_b ____\n>   assert 1 == 2\nE   assert 1 == 2"
+    expected = f"{SANDBOX_BLOCKED}{blocked} (test_a), while 1 other test failed for another reason"
+    assert environment_issue(f"{test}\n{other}", allowed) == (expected if blocked else "")

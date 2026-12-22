@@ -2,10 +2,24 @@
 
 from __future__ import annotations
 
+import os
 import re
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+
+SANDBOX_BLOCKED = "the check sandbox blocked access to "
+SANDBOX_HELP = (
+    "Point the blocked tests at a temporary folder or a local stand-in, "
+    "or leave them out of the test command, then start again"
+)
+# Where each runner starts its report on one failing test, with that test's name.
+_REPORTS = (
+    r"(?m)^_+ (?!_ )(?:ERROR (?:at \w+ of|collecting) )?(.+?) _+$",  # pytest
+    r"(?m)^={70}\n(?:ERROR|FAIL): (\S+).*$",  # unittest
+    r"(?m)^✖ (.+?) \([\d.]+ms\)$",  # node
+)
 
 
 @dataclass(frozen=True)
@@ -21,6 +35,7 @@ class Observation:
     failed: int = 0
     # Tests that ran and passed, named as in pytest's summary. None when not recorded.
     passes: frozenset[str] | None = None
+    issue: str = ""  # what the environment refused, when that is why the check failed
 
 
 @dataclass(frozen=True)
@@ -138,11 +153,85 @@ def _failed_tests(tool: str, check: Observation) -> dict[str, str] | None:
     return failures if count and count == len(lines) == len(failures) else None
 
 
-def environment_issue(output: str) -> str:
-    """Require concrete OS diagnostics, not a word like PermissionError in a test."""
+def _listed(names: Sequence[str]) -> str:
+    shown = [*names[:2], f"{len(names) - 2} more"][: min(len(names), 3)]
+    return " and ".join(part for part in (", ".join(shown[:-1]), shown[-1]) if part)
+
+
+def _refused(evidence: str, allowed: Sequence[Path]) -> str:
+    """What one failing test was refused, or nothing when its own code failed.
+
+    The sandbox refuses a path outside `allowed`, a socket call or a name lookup. An error that
+    Python code raised by hand proves nothing.
+    """
+    statement = ""
+    for line in evidence.splitlines():
+        if re.match(r'>|  File "|\S+:\d+: in ', line):
+            statement = ""
+        statement += line + "\n"
+        if re.match(
+            r"(?:E\s+)?socket\.gaierror: |.*(?:\b(?:listen|connect) EPERM\b|getaddrinfo ENOTFOUND)",
+            line,
+        ):
+            return "the network"
+        error = re.match(r"(?:E\s+)?(?:PermissionError|OSError): \[Errno 1\] ", line)
+        if not error and not re.search(
+            r": Operation not permitted$|\bEPERM: operation not permitted, ", line
+        ):
+            continue
+        paths = [p for p in re.split(r"\s*['\":]+\s*", line) if p.startswith(("/", "../"))]
+        if error and not paths:
+            if "team_check_loopback.py" in evidence or re.search(
+                r"\.(?:bind|connect|listen|sendto|sendmsg)\(|bind on address", statement
+            ):
+                return "the network"
+        elif not (error and re.search(r"\braise\b", statement)):
+            for path in reversed(paths if error else paths[-1:]):
+                full = Path(os.path.realpath(allowed[0] / path))
+                if not any(full.is_relative_to(folder.resolve()) for folder in allowed):
+                    home = str(Path.home())
+                    return "~" + path[len(home) :] if path.startswith(home + "/") else path
+    return ""
+
+
+def _sandbox_issue(output: str, allowed: Sequence[Path]) -> str:
+    """Judge each failing test by the error that ended it, never by a log it printed."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", output).rpartition("\n✖ failing tests:\n")[2]
+    parts: list[str] = next(
+        (found for report in _REPORTS if len(found := re.split(report, text)) > 1), ["", "", text]
+    )
+    blocked: dict[str, list[str]] = {}
+    others = 0
+    for name, body in zip(parts[1::2], parts[2::2], strict=True):
+        own, *printed = re.split(r"(?m)^(?:-+ Captured .+|Std(?:out|err):|={3,}.*)$", body)
+        if name and "CalledProcessError" not in own:
+            printed = []
+        if place := _refused("\n".join([own, *printed]), allowed):
+            blocked.setdefault(place, []).append(name)
+        elif own.strip():
+            others += 1
+    if not blocked:
+        return ""
+    issue = SANDBOX_BLOCKED + _listed(
+        [f"{place} ({_listed(names)})" if names[0] else place for place, names in blocked.items()]
+    )
+    if others:
+        issue += f", while {others} other test{'s' * (others > 1)} failed for another reason"
+    return issue
+
+
+def environment_issue(output: str, allowed: Sequence[Path] = ()) -> str:
+    """Require concrete OS diagnostics, not a word like PermissionError in a test.
+
+    `allowed` holds the folders a sandboxed check may write to, its own checkout first.
+    """
     if re.search(r"(?m)^(?:sandbox-exec:|.*: No module named (?:pytest|unittest)$)", output):
         return "test runner could not start"
-    if re.search(r"(?:PermissionError|OSError): \[Errno (?:1|13)\] ", output):
+    if allowed and (issue := _sandbox_issue(output, allowed)):
+        return issue
+    # Without a traceback (`--tb=no`) nothing tells a refusal from a defect, so stop as before.
+    judged = allowed and re.search(r"(?m)^(?:E  |\s*Traceback )", output)
+    if not judged and re.search(r"(?:PermissionError|OSError): \[Errno (?:1|13)\] ", output):
         if re.search(r"\.(?:bind|listen|connect)\(|socketserver\.py:", output):
             return "socket access was denied"
         return "access was denied"
@@ -349,7 +438,7 @@ def snapshot(tool: str, check: Observation) -> dict[str, Any]:
         "status": check.status,
         "detail": check.detail,
         "blocked": check.blocked,
-        "issue": environment_issue(check.output) if check.status == "FAIL" else "",
+        "issue": check.issue,
         "failures": failures,
         **({"failed_tests": counts.failed} if counts and counts.failed else {}),
         **({"passed_tests": counts.passed, "excluded_tests": counts.excluded} if counts else {}),
@@ -378,8 +467,11 @@ def compare(
     if current.excluded is not None:
         info["excluded_tests"] = current.excluded
     blocked = current.blocked
-    issue = environment_issue(current.output) if current.status == "FAIL" else ""
-    if issue in {"test runner could not start", "a host resource was exhausted"}:
+    issue = current.issue
+    if issue in {
+        "test runner could not start",
+        "a host resource was exhausted",
+    } or issue.startswith(SANDBOX_BLOCKED):
         blocked = blocked or issue
     if issue:
         info["environment"] = issue
@@ -504,11 +596,12 @@ def compare(
                 if missing and list(missing) == original["missing"]:
                     blocked = f"both revisions could not import {missing[1]} during collection"
                 if issue and issue == original["issue"]:
-                    blocked = "access to the test environment needs investigation"
+                    blocked = blocked or "access to the test environment needs investigation"
         info["comparison"] = f"Against {base[:8]} · {summary}"
-        if shared and issue and issue == original["issue"]:
+        if shared and issue and issue == original["issue"] and issue != blocked:
             blocked = f"{issue} on both revisions"
     if blocked:
-        info["repair_blocked"] = blocked
+        help = f". {SANDBOX_HELP}" if blocked.startswith(SANDBOX_BLOCKED) else ""
+        info["repair_blocked"] = blocked + help
         info.pop("targeted_failure", None)
     return info

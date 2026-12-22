@@ -897,7 +897,7 @@ def test_split_baseline_and_budget_blocks_remain_resumable(
 ) -> None:
     install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
     ready = tmp_path / "fixture-ready"
-    probe = f"if not Path({str(ready)!r}).exists(): raise PermissionError(1, 'Unavailable')"
+    probe = f"if not Path({str(ready)!r}).exists(): Path({str(tmp_path / 'outside')!r}).touch()"
     spec = split_spec(repo, f'{PY} -c "from pathlib import Path\n{probe}"')
     spec["limits"] = {"calls": 1}
     code, blocked = go(tmp_path, capsys, spec)
@@ -2444,7 +2444,7 @@ def test_blocked_test_does_not_spend_a_repair_and_resume_keeps_candidate(
         "        import pytest\n"
         "        pytest.skip('missing baseline fixture')\n"
         f"    if not Path({str(ready)!r}).exists():\n"
-        "        raise PermissionError(1, 'Operation not permitted')\n"
+        "        raise OSError(48, 'Address already in use')\n"
     )
     sh(repo, "add", "-A")
     sh(repo, "commit", "-qm", "Requires a local fixture")
@@ -2459,11 +2459,11 @@ def test_blocked_test_does_not_spend_a_repair_and_resume_keeps_candidate(
     (check,) = [e for e in events(result) if e["kind"] == "check"]
     assert check["status"] == "FAIL"
     if sys.platform == "darwin":
-        assert "access was denied" in check["repair_blocked"]
+        assert "the port is already in use" in check["repair_blocked"]
         assert check["new"] == ["FAILED tests/test_it.py::test_access"]
         assert check["baseline"]["revision"] == base and check["baseline"]["status"] == "PASS"
     else:
-        assert check["repair_blocked"] == "access was denied" and "baseline" not in check
+        assert check["repair_blocked"] == "the port is already in use" and "baseline" not in check
     folder = Path(result["run_dir"])
     checkpoint = json.loads((folder / flow.STATE_FILE).read_text())
     assert checkpoint["spent"]["cycles"] == 0
@@ -2493,7 +2493,7 @@ def test_blocked_test_does_not_spend_a_repair_and_resume_keeps_candidate(
             assert cli.main(command) == 1
             evidence = json.loads(capsys.readouterr().out)
             assert evidence["status"] == "FAIL" and evidence["agent_calls"] == 0
-            assert evidence["repair_blocked"] == "access was denied on both revisions"
+            assert evidence["repair_blocked"] == "the port is already in use on both revisions"
             assert evidence["existing"] == ["FAILED tests/test_it.py::test_access"]
             assert evidence["revision"] == tip and evidence["baseline"]["revision"] == base
             ready.touch()
@@ -2599,7 +2599,7 @@ def test_recovered_blocked_check_cannot_turn_into_a_paid_repair(
     install_codex(tmp_path, monkeypatch, RIGHT_AT_ONCE)
     spec = build_spec(repo)
     spec["nodes"][2]["command"] = (
-        f"{PY} -c \"open('answer.txt'); raise PermissionError(1, 'Operation not permitted')\""
+        f"{PY} -c \"open('answer.txt'); raise OSError(48, 'Address already in use')\""
     )
     original = flow.Engine._route
 

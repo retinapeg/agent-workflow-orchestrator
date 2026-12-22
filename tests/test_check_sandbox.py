@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import socket
 import sys
 import threading
@@ -380,6 +381,7 @@ def test_flat_editable_install_cannot_supply_a_missing_module_or_shadow_a_script
     (project / "widget_fixture.py").write_text("value = 7\n")
     (candidate / "tools").mkdir(parents=True)
     (candidate / "tools/smoke.py").write_text("""
+import shutil
 import sys
 from pathlib import Path
 import widget_fixture
@@ -472,3 +474,88 @@ def test_isolated_smoke_command_does_not_inherit_candidate_path(tmp_path: Path, 
     env: dict[str, str] = {}
     build._python_sources(command, tmp_path, tmp_path, env)
     assert "PYTHONPATH" not in env
+
+
+@darwin
+@pytest.mark.parametrize("runner", ["pytest", "unittest"])
+def test_a_mixed_suite_names_only_what_the_sandbox_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runner: str
+) -> None:
+    home, project = tmp_path / "home", tmp_path / "project"
+    home.mkdir()
+    project.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    (project / "test_app.py").write_text("""
+import os, socket, tempfile, unittest
+from pathlib import Path
+
+class App(unittest.TestCase):
+    def test_file_mode(self):
+        path = Path(tempfile.mkdtemp()) / "notes"
+        path.write_text("x")
+        path.chmod(0)
+        path.read_text()
+    def test_lookup(self):
+        socket.getaddrinfo("service.invalid", 80)
+    def test_raised_by_hand(self):
+        raise PermissionError(1, "Operation not permitted", "/etc/hosts")
+    def test_remove_folder(self):
+        os.remove(tempfile.mkdtemp())
+    def test_save(self):
+        (Path.home() / ".notes-app").mkdir()
+    def test_serve(self):
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 48123))
+    def test_sum(self):
+        self.assertEqual(1, 2)
+""")
+    check = build.CheckSpec("tests", (sys.executable, "-m", runner, "-q"))
+    seen = build._observe(check, project, ProcessRunner(), True, "", 20)
+    lookup, save, serve = (
+        ("App." if runner == "pytest" else "") + name
+        for name in ("test_lookup", "test_save", "test_serve")
+    )
+    assert seen.issue == (
+        f"the check sandbox blocked access to the network ({lookup} and {serve}) and "
+        f"~/.notes-app ({save}), while 4 other tests failed for another reason"
+    ), seen.output
+    assert not (home / ".notes-app").exists()
+
+
+@darwin
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs Node")
+def test_a_mixed_node_suite_names_only_what_the_sandbox_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Servers in JavaScript tests always need a port, and the sandbox gives them none."""
+    home, project = tmp_path / "home", tmp_path / "project"
+    home.mkdir()
+    project.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    (project / "app.test.mjs").write_text("""
+import { test } from "node:test";
+import assert from "node:assert";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+const notes = os.homedir() + "/.notes-app";
+test("serves", () => new Promise((done, fail) =>
+  http.createServer().on("error", fail).listen(0, "127.0.0.1", done)));
+test("saves", () => fs.mkdirSync(notes));
+test("looks up", () => fetch("http://service.invalid/"));
+test("logs a refusal and adds", () => {
+  try { fs.mkdirSync(notes); } catch (error) { console.error(error); }
+  assert.equal(1, 2);
+});
+test("removes a folder", () => fs.unlinkSync(fs.mkdtempSync(os.tmpdir() + "/x")));
+test("passes", () => {});
+""")
+    node = str(shutil.which("node"))
+    seen = build._observe(
+        build.CheckSpec("tests", (node, "--test")), project, ProcessRunner(), True, "", 40
+    )
+    assert seen.issue == (
+        "the check sandbox blocked access to the network (serves and looks up) and "
+        "~/.notes-app (saves), while 2 other tests failed for another reason"
+    ), seen.output
+    assert not (home / ".notes-app").exists()

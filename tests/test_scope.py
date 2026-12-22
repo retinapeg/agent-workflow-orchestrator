@@ -146,13 +146,13 @@ def test_environment_blocks_even_planning_and_can_be_rechecked(
     ready = tmp_path / "ready"
     (repo / "tests/test_it.py").write_text(
         "from pathlib import Path\ndef test_access():\n"
-        f"    if not Path({str(ready)!r}).exists(): raise PermissionError(13, 'Denied')\n"
+        f"    if not Path({str(ready)!r}).exists(): Path({str(tmp_path / 'outside')!r}).touch()\n"
     )
     sh(repo, "commit", "-qam", "requires fixture")
     install_codex(tmp_path, monkeypatch, IMPORT)
     code, result = go(tmp_path, capsys, spec)
     assert code == 1 and result["calls"] == 0 and result["resumable"]
-    assert "access was denied" in result["reason"] and "before building" in result["reason"]
+    assert "sandbox blocked access" in result["reason"] and "before building" in result["reason"]
     assert not any(e["kind"] in ("agent_started", "check") for e in events(result))
     ready.touch()
     code, again = resume(tmp_path, capsys, result["run_dir"])

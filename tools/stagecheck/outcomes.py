@@ -49,6 +49,14 @@ STOP = [
     f"Stopped before building. HANDOFF.md (line 3) keeps {KEPT_WORDS} for you.",
     "Write them yourself and send the task again, or allow the agents to write them for one run.",
 ]
+SAVES = """import unittest
+from pathlib import Path
+
+
+class SaveTests(unittest.TestCase):
+    def test_save(self):
+        (Path.home() / ".numbers-kit").mkdir()
+"""
 # steps.txt says how many functions the builder has finished after each of its turns.
 PROVIDERS = (
     f"""
@@ -160,6 +168,21 @@ CASES: list[dict[str, Any]] = [
         "type": "go ahead",
         "asks": f"Allow the agents to write {KEPT_WORDS} for one run?",
     },
+    {
+        "folder": "refused",
+        "steps": "6",
+        "files": {"tests/test_save.py": SAVES},
+        "say": "Get this project working and tested.",
+        "plan": ["part of this job"],
+        "during": [],
+        "end": [
+            "the check sandbox blocked access to ~/.numbers-kit (test_save)",
+            "while 6 other tests failed for another reason",
+            "Point the blocked tests at a temporary folder",
+            "or leave them out of the test command, then start again",
+        ],
+        "accept": False,
+    },
 ]
 
 
@@ -225,6 +248,7 @@ def exercise(home: Path, shots: Path | None) -> None:
         "stuck": 1,
         "owned": 2,
         "owned_team": 1,
+        "refused": 1,
     }
 
     [(saved, log)] = results["progress"]
@@ -249,10 +273,16 @@ def exercise(home: Path, shots: Path | None) -> None:
     assert allowed[0]["result"]["revision"] == git(home / "owned", "rev-parse", "HEAD")
     assert original_tests(home / "owned", env).returncode == 0
     assert git(home / "owned_team", "rev-parse", "HEAD") == bases["owned_team"]
+
+    # Six real failures and one that only the sandbox caused. No agent was asked to repair it.
+    [(saved, log)] = results["refused"]
+    assert not [e for e in log if e["kind"] == "agent_started"] and saved["spent"]["calls"] == 0
+    assert not (home / ".numbers-kit").exists()
     for name in bases:
         assert git(home / name, "status", "--porcelain") == ""
     print("Offline outcomes passed. A red project was finished, one without progress stopped,")
-    print("an unclear sentence got one question first, and code kept for the owner was left alone.")
+    print("an unclear sentence got one question first, code kept for the owner was left alone, and")
+    print("a failure that only the check sandbox caused was never sent for repair.")
 
 
 if __name__ == "__main__":

@@ -192,7 +192,7 @@ function checkEntry(check, diagnostic) {
     check.feedback || check.detail,
   ].filter(Boolean).join("\n\n");
   const more = details(pass ? "Test details" : "Failure output", evidence);
-  return entry(pass ? "pass" : "fail", label, line, (reason ? `<p class="chat-reply">${esc(brief(reason))}</p>` : "") + more, check.seq);
+  return entry(pass ? "pass" : "fail", label, line, (reason ? `<p class="chat-reply">${esc(check.repairBlocked ? reason : brief(reason))}</p>` : "") + more, check.seq);
 }
 
 function stepEntry(step, agents, live, end, scope, split, recovery) {
@@ -447,7 +447,7 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
     c.repairBlocked && c.status === "FAIL" && reason?.includes(c.repairBlocked));
   const why = diagnostic ? end?.ok ? "Tested in isolation. No project files were changed."
     : blocked?.repairBlocked || reason :
-    teamBlock(run)?.message || failure || baseline || (blocked ? `${stepName(blocked.step || blocked.name)} must pass before this change can be accepted.` :
+    teamBlock(run)?.message || failure || baseline || (blocked ? `${stepName(blocked.step || blocked.name)} ${blocked.environment ? `stopped because ${blocked.repairBlocked}` : "must pass before this change can be accepted"}.` :
     run.mode === "ask" && end?.ok ? "" :
     rejection ? `The reviewer requested changes. ${rejection.detail}` : scopeStop(run)?.message || reason);
   const target = run.meta.repo?.split("/").at(-1);

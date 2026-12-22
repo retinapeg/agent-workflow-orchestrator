@@ -77,6 +77,8 @@ from .runs import (
 from .swarm import CheckResult, CheckSpec, parse_check
 from .verdicts import read_verdict
 from .verification import (
+    SANDBOX_BLOCKED,
+    SANDBOX_HELP,
     Observation,
     attempt_of,
     compare,
@@ -146,7 +148,9 @@ If one part is blocked, finish the independent work within scope.
 Report what you actually ran, what worked and what remains blocked. Do not hand routine \
 commands back to the user, invent edits or claim a service is running without checking it.
 - Do not commit, push, or change Git configuration. Your changes are committed for you.
-- The required checks run after you stop. Passing tests alone cannot establish correctness.
+- The required checks run after you stop, in a sandbox. Tests there can write only to this \
+checkout and temporary folders and cannot reach the network. Passing tests alone cannot \
+establish correctness.
 - Do not make a check pass by weakening it: do not delete, skip or loosen tests, and do not \
 edit the check commands' own files unless the task tells you to.
 - Prefer finishing what exists over adding new things. Keep the change as small as the task \
@@ -895,12 +899,13 @@ def _observe(
     status = "PASS" if done.ok else "FAIL"
     last = output.splitlines()[-1][:300] if output else ""
     detail = last if done.ok else f"exit {done.exit_code}: {last}"
+    issue = "" if done.ok else environment_issue(output, (place, scratch) if sandbox else ())
     if done.timed_out:
         detail = f"timed out after {timeout:g}s"
         blocked = "check timed out"
     elif broker is not None and not broker.ready:
         status = "FAIL"
-        blocked = environment_issue(output) or "the isolated pytest socket service did not start"
+        blocked = issue or "the isolated pytest socket service did not start"
     elif done.exit_code in {126, 127} and re.search(
         r"(?im)^[^\n]+: (?:(?:command )?not found|permission denied|no such file or directory)$",
         output,
@@ -914,9 +919,9 @@ def _observe(
             status, blocked = "FAIL", "no confirmed test passes"
             detail = f"No passing tests confirmed by {summary}. Check discovery and output."
     elif tool == "pytest" and done.exit_code in {4, 5}:
-        blocked = "check invocation or test discovery failed"
+        blocked = issue or "check invocation or test discovery failed"
     elif not done.ok and (not tool or not sandbox):
-        blocked = environment_issue(output)
+        blocked = issue
     if status == "FAIL" and not blocked and summary and done.exit_code == 1:
         counts = native_totals(summary, done.stderr if summary == "unittest" else done.stdout)
         if counts and counts.failed:
@@ -932,6 +937,7 @@ def _observe(
         excluded,
         failed,
         passes,
+        issue,
     )
 
 
@@ -1040,6 +1046,8 @@ def _environment_blocker(item: dict[str, Any]) -> str:
 def baseline_blocker(records: dict[str, Any]) -> str:
     for name, item in records.items():
         if reason := _environment_blocker(item):
+            if reason.startswith(SANDBOX_BLOCKED):
+                return f"Baseline {name} blocked before building: {reason}. {SANDBOX_HELP}."
             return (
                 f"Baseline {name} blocked before building ({reason}). Check the test environment."
             )

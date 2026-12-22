@@ -831,6 +831,9 @@ def _check_explanation(
     failed: dict[str, Any], checks: list[dict[str, Any]], end: dict[str, Any], reviewed: bool
 ) -> str:
     """Quote the most relevant diagnostic, then report a verified result if one exists."""
+    if not failed.get("repair_blocked"):  # one blocked suite stops the repair of every other
+        same = {c.get("step"): c for c in checks if c.get("revision") == failed.get("revision")}
+        failed = next((c for c in same.values() if c.get("repair_blocked")), failed)
     label = str(failed.get("step") or failed.get("name") or "Check")
     label = re.sub(r"^b\d+\.", "", label).replace("_", " ")
     attempt = failed.get("round") or failed.get("visit")
@@ -995,7 +998,7 @@ def _answer_from_run(root: Path, run_summary: dict[str, Any], question: str) -> 
                 }
             )
         if reason and not any(reason in line for line in lines):
-            lines.append(f"Run `{name}` ended `{state}`: {reason}.")
+            lines.append(f"Run `{name}` ended `{state}`: {reason.rstrip('.')}.")
     else:
         headline = (
             f"Run `{name}` ({run_summary.get('title') or run_summary.get('mode')}) ended `{state}`"
