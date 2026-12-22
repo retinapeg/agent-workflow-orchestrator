@@ -325,6 +325,38 @@ def test_aggregate_counts_alone_do_not_prove_a_test_was_skipped(after: str) -> N
         ),
         ([">   server.bind(address)", "E   PermissionError: {eperm}"], "the network"),
         (["E   socket.gaierror: [Errno 8] nodename nor servname provided"], "the network"),
+        (["curl: (6) Could not resolve host: api.weather.test"], "the network"),
+        # A test that plays a lost network itself was refused nothing.
+        ([">   raise socket.gaierror('no network')", "E   socket.gaierror: no network"], ""),
+        (
+            [
+                "  Error: getaddrinfo ENOTFOUND api.weather.test",
+                "      at GetAddrInfoReqWrap.onlookupall [as oncomplete] (node:dns:122:26)",
+            ],
+            "the network",
+        ),
+        (
+            [
+                "  Error: getaddrinfo ENOTFOUND api.weather.test",
+                "      at offline (file:///work/app.test.mjs:4:39)",
+            ],
+            "",
+        ),
+        # SQLite does not name the file. The call that opened it does.
+        (
+            [
+                ">   assert save('/opt/shop.db') == 1",
+                "E   sqlite3.OperationalError: unable to open database file",
+            ],
+            "/opt/shop.db",
+        ),
+        (
+            [
+                ">   assert save('data/shop.db') == 1",
+                "E   sqlite3.OperationalError: unable to open database file",
+            ],
+            "",
+        ),
         (
             [
                 "E   subprocess.CalledProcessError: Command 'sh' returned non-zero exit status 1.",

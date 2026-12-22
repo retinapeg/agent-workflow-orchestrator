@@ -75,14 +75,6 @@ def targets(plan: dict[str, Any], parts: list[handoffs.Part], checks: list[str])
     return dict(mapping)
 
 
-def blocker(value: object) -> str:
-    if isinstance(value, dict):
-        value = value.get("reason")
-    if isinstance(value, str) and value.strip():
-        return value.strip()[:1200]
-    return "The planner reported a blocker without a usable reason."
-
-
 def decision(text: str) -> dict[str, Any]:
     """A recommendation to spend another call must be unambiguous."""
     try:

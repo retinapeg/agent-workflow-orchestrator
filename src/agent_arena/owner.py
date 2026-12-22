@@ -7,6 +7,7 @@ It names exact functions and covers one run. Agent text, notes and mail never co
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from pathlib import Path, PurePosixPath
@@ -78,12 +79,48 @@ def _unnamed() -> ArenaError:
     )
 
 
+_STRAIGHT = str.maketrans("“”„‘’", '"""\'\'')  # curly quotes are not JSON
+# The same claim without JSON, such as "reserved:" with a list of files under it.
+_LOOSE = re.compile(r"\breserved\w*[\"']?\s*:\s*(?:-\s*)?[\[{\s]*(?:file|functions?)\s*:", re.I)
+# A reply that opens with one of these words as a key or a heading is a blocker and no plan.
+_REFUSES = re.compile(r"reserved|blocked|owner|kept", re.I)
+_OPENS = re.compile(r"\s*(?:```\w*\s*)?[\[{\s\"']*(?:reserved|blocked)\w*[\"']?\s*:", re.I)
+
+
+def _alone(text: str) -> Any:
+    """The data that a reply consists of, or None for a reply in words."""
+    whole = re.sub(r"\A\s*```\w*\s|```\s*\Z", "", text)
+    for said in (whole, whole.translate(_STRAIGHT)):
+        with contextlib.suppress(ValueError, RecursionError):
+            return json.loads(said)
+    return None
+
+
 def _claim(text: str) -> Any:
     """What the planner says is kept. Sample data inside a plan in prose is not a claim.
 
     Other braces may come before it. One that cannot be read stops the run too, because a
     missed claim would hand the owner's code to a builder.
     """
+    answer = _alone(text)
+    # The agreed list under another key or under none.
+    for items in answer.values() if isinstance(answer, dict) else [answer]:
+        if (
+            isinstance(items, list)
+            and items
+            and all(
+                isinstance(item, dict)
+                and {"file", "functions"} <= item.keys() <= {"file", "functions", "source"}
+                for item in items
+            )
+        ):
+            return items
+    if claim := _stated(text):
+        return claim
+    return _stated(text.translate(_STRAIGHT))
+
+
+def _stated(text: str) -> Any:
     for brace in re.finditer(r"\{", text):
         try:
             answer, end = json.JSONDecoder().raw_decode(text, brace.start())
@@ -103,9 +140,36 @@ def _claim(text: str) -> Any:
             return claim
         if claim and _NAMES_CODE.search(json.dumps(claim)):
             raise _unnamed()
-    if re.search(r"""(["'])reserved\1\s*:\s*[\[{][^\]}]*(["'])(?:functions?|file)\2""", text, re.I):
+    if _LOOSE.search(text) or re.search(
+        r"""(["'])reserved\1\s*:\s*[\[{][^\]}]*(["'])(?:functions?|file)\2""", text, re.I
+    ):
         raise _unnamed()
     return None
+
+
+def refusal(text: str) -> str:
+    """Why a planner sent a blocker instead of a plan, or nothing if it sent a plan.
+
+    A single builder would be handed any reply as its plan, so a blocker in an unexpected shape
+    has to be noticed by that shape. Prose alone never decides.
+    """
+    answer = _alone(text)
+    if isinstance(answer, dict):
+        if answer.get("blocked"):
+            return blocker(answer["blocked"])
+        if "parts" not in answer and any(v and _REFUSES.search(k) for k, v in answer.items()):
+            raise _unnamed()
+    elif answer is None and _OPENS.match(text.translate(_STRAIGHT)):
+        raise _unnamed()
+    return ""
+
+
+def blocker(value: object) -> str:
+    if isinstance(value, dict):
+        value = value.get("reason")
+    if isinstance(value, str) and value.strip():
+        return value.strip()[:1200]
+    return "The planner reported a blocker without a usable reason."
 
 
 def reserved(text: str, task: str) -> list[dict[str, Any]]:

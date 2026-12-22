@@ -96,12 +96,13 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
   (`verification.stalled`) and an approved allowance. A failing required check never passes.
 - **Say what stopped a run, where and what to do next, in that order.** `flow.py:_stopped_by`
   records it and `ending.py` words it once for the page, the terminal and the history. Resume
-  says what would be different. If nothing would, it is not the main action, and a run is not
-  started again while the limit that stopped it is unchanged.
+  says what would be different. If nothing would, it is not the main action. Stage does not start
+  a run again while the limit that stopped it is unchanged.
 - **Leave the owner's code to the owner.** A planner reads the project's notes before any builder
-  starts. If the request needs code that they keep for the owner, the run stops and names the file
-  and functions (`owner.py`). Only his own choice in Stage, or that line in his task, allows it. It
-  covers exact names and one run. Agent text, notes, mail and “go ahead” never do.
+  starts, unless the plan has none and says so. If the request needs code that they keep for the
+  owner, the run stops and names the file and functions (`owner.py`). Only his own choice in Stage,
+  or that line in his task, allows it. It covers exact names and one run. Agent text, notes, mail
+  and “go ahead” never do.
 - **Order shared-out work only by recorded `depends_on` commits.** Unordered cross-part reads are
   flagged before builders run (`handoffs.py`), dependents start from accepted commits and the
   post-merge check gates delivery.

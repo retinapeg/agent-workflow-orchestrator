@@ -112,7 +112,7 @@ def team(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    plan: dict[str, Any] = PLAN,
+    plan: dict[str, Any] | str = PLAN,
     recovery: dict[str, Any] = FIX,
     initial: int = 0,
     repair: int = 2,
@@ -150,7 +150,8 @@ elif "## Scope check" in task:
     reply = {{"approved":ok, "scope_ok":True, "findings":[] if ok else ["Correct the calculation"]}}
 else:
     reply = {plan!r}
-print(json.dumps({{"type":"result", "result":json.dumps(reply), "is_error":False}}))
+said = reply if isinstance(reply, str) else json.dumps(reply)
+print(json.dumps({{"type":"result", "result":said, "is_error":False}}))
 """)
     script.chmod(0o700)
 

@@ -13,7 +13,8 @@ Its original tests then pass in the destination. In another the builder stops ma
 so the page has to say what stopped the run, where and what to do next, offer nothing to accept
 and open a new plan for the same request. A third has too few calls for its last repair. The page
 asks for a higher limit, refuses one that is still too low and then finishes the same run. Two sentences are neither
-clearly a question nor clearly work, so the page has to ask before it proposes anything. Two
+clearly a question nor clearly work, so the page has to ask before it proposes anything. An
+open plan takes a polite addition and survives an unclear message. Two
 projects keep functions for their owner. Both stop before a builder starts, “go ahead” only
 opens the question, and the allowed run is accepted. The last project has a test that only the
 check sandbox fails, so the run stops before any agent and names the folder it needed. The

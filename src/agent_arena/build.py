@@ -1080,6 +1080,14 @@ def baseline_blocker(records: dict[str, Any]) -> str:
     return ""
 
 
+def _edited(repo: Path, base: str, revision: str, paths: Sequence[str]) -> list[str]:
+    """Which of these files differ between two commits. A deleted one does."""
+    found = git(
+        repo, "--literal-pathspecs", "diff", "--name-only", "-z", base, revision, "--", *paths
+    )
+    return found.split("\0")[:-1]
+
+
 def run_build_checks(
     job: BuildJob,
     worktree: Path,
@@ -1126,6 +1134,7 @@ def run_build_checks(
             else:
                 original = _observe(check, worktree, runner, sandbox, base, left, job.repo)
         scope = original.get("scope", "") if isinstance(original, dict) else ""
+        shut = original.get("unloaded", ()) if isinstance(original, dict) else ()
         info = compare(
             tool,
             current,
@@ -1133,6 +1142,7 @@ def run_build_checks(
             original,
             targeted=scope == "all" and revision != base,
             related=scope == "related" and revision != base,
+            edited=_edited(job.repo, base, revision, shut) if shut and revision else (),
         )
         seen = snapshot(tool, current)
         if diagnostic and current.status == "FAIL" and (issue := _environment_blocker(seen)):
@@ -1168,7 +1178,7 @@ def run_build_checks(
             info["passed_tests"] = current.passed
         if check.name in job.baseline and not diagnostic:
             if current.status == "FAIL":
-                keys = ("failures", "unloaded", "failed_tests")
+                keys = ("failures", "unloaded", "failed_tests", "printed")
                 info.update({k: seen[k] for k in keys if seen.get(k)})
                 info.update({k: seen[k] for k in ("passed_tests", "excluded_tests") if k in seen})
             if last := (before or {}).get(check.name):
@@ -1365,10 +1375,14 @@ def kept_for_owner(job: BuildJob, plan: str, worktree: Path, log: EventLog) -> s
     """Why no builder may start: the plan names code that the project keeps for its owner."""
     code: list[dict[str, Any]] = []
     try:
-        if not (code := owner.reserved(plan, job.task)):
+        if code := owner.reserved(plan, job.task):
+            line = owner.allow(job.task, code).splitlines()[-1]
+            reason = owner.message(code, worktree)
+            reason += f" To allow it, add this line to the task: {line}"
+        elif why := owner.refusal(plan):
+            reason = f"Stopped before building. Planner reported: {why}"
+        else:
             return ""
-        line = owner.allow(job.task, code).splitlines()[-1]
-        reason = f"{owner.message(code, worktree)} To allow it, add this line to the task: {line}"
     except ArenaError as exc:
         reason = f"Stopped before building. {exc}"
     log.emit(RUN, "note", what="team_blocked", message=reason, owner=code)

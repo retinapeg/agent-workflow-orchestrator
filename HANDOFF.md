@@ -39,7 +39,9 @@ approval checks. The shipping UI lives in `stage/`. Historical prototypes under
 isolated checks without a writer. “How do I get the demo working?” stays read-only.
 “Take this over the finish line” is neither clearly a question nor clearly work. With a
 project selected, `intent.py:_ask_reading` asks once whether to change the project or just
-answer. `tests/test_work_or_question.py` holds a list of each kind.
+answer. `tests/test_work_or_question.py` holds a list of each kind. An open plan is closed only
+by `project_intent.py:clear_question`, which is stricter than `action`: “maybe a captcha?” adds
+to the plan or gets that question.
 `intent.py:branch_notice` adds one sentence to every project proposal when the branch is
 not `main` or lacks commits saved from `origin/main`. It never fetches or blocks, and it is
 not part of the approved revision, so a fetch while a plan is open changes nothing.
@@ -70,7 +72,10 @@ recovery allowance (`workflow.py:recovery_calls` sizes the calls for it).
 `project_intent.py:failure_scope` reads whether failures at the start belong to the
 request. The baseline record keeps that answer. `verification.py:compare` then separates
 cleared, remaining, new and lost tests. `stalled` ends the run after a repair without
-progress, and `remaining` words what is left. While covered failures remain, the recovery
+progress, and `remaining` words what is left. If a command names no tests, only a repair that
+changed its output earns the next one. A test file that could not be loaded at the start and
+that the project then skips itself is judged by its name (`_runs`), so it does not hold back
+finished work unless the change touched it. While covered failures remain, the recovery
 planner may name any tracked, unprotected file (`flow.py:_replan`). Otherwise repairs stay
 within the existing diff. A subtest belongs to its test, and a class or file that cannot
 start hides the tests inside it (`_listed_failures`, `_unloaded`). `since_repair` counts a
@@ -84,8 +89,10 @@ requires an assigned implementation target per failed suite.
 Every new build starts with a planner unless the request refuses one or its call limit
 leaves no room. If the request needs code that the project's notes keep for the owner, the
 planner names it and `flow.py:_do_plan` stops before any builder. `owner.py` checks the
-claim against the notes and words the stop. A claim that it cannot read stops the run too, as
-does one that names code in another shape.
+claim against the notes and words the stop. A claim that it cannot read stops the run too.
+`owner.refusal` notices a blocker by the shape of the reply, never by its prose, because one
+builder would be handed any reply as its plan. A reservation given only in prose is missed.
+Then just the builder's and the reviewer's own instructions protect the code.
 Permission is one line in the approved request
 with exact functions. **Allow for one run** writes it, and a request copied from that run
 loses it, on the page too (`composer.mjs:withdrawn`). A direct build checks this only when it
@@ -165,9 +172,10 @@ finds a needed part that failed for good. Such a run ends as failed and is not r
 `_ready` finds work that passed every step but was not delivered. Resume delivers it without an
 agent. `Walker.left` marks what a builder had committed by itself before it was cut off. Resume
 starts that step again without it. For a lost worker, `ending.cut_short` reads the checkpoint.
-Stage refuses to resume a run while a limit that stopped it is unchanged. The page makes
-Resume the main action only if something would be different. `test_endings.py` resumes each
-kind of ending unchanged and compares it with what Resume had said.
+Stage refuses to resume a run while a limit that stopped it is unchanged. `team flow --resume`
+does not. The page makes Resume the main action only if something would be different.
+`test_endings.py` takes each kind of ending that offers Resume, resumes it unchanged and
+compares the result with what Resume had said.
 
 If worker shutdown is unconfirmed, check the process ledger and preserve the worktree
 before manual recovery. The supervisor checks for strays without replacing that worker.
@@ -192,7 +200,7 @@ was called. In Chrome, one typed sentence on a project with failing tests led th
 repeated repairs to an accepted commit. The same exercise covered a stop without progress, a
 run that went on after its limit was raised, code kept for the owner with and without
 permission, and a failure that only the check sandbox caused
-(`tools/stagecheck/outcomes.py`). All offline gates passed, with 1,605 Python tests, 20
+(`tools/stagecheck/outcomes.py`). All offline gates passed, with 1,719 Python tests, 20
 opt-in skips and 119 tests under each Node command. Unverified: whether a real planner finds
 a reservation in ordinary notes, whether real builders keep making progress over three
 repairs and whether a real reviewer answers notes.

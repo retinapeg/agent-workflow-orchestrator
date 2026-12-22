@@ -152,6 +152,19 @@ def test_live_messages_about_the_run_are_declined_in_one_sentence_with_a_way_thr
             "once the tests pass push it",
             "make a PR",
             "commit this",
+            "make a new branch for this",
+            "put this on a new branch",
+            "tag a release",
+            "commit the changes",
+            "deploy it",
+            "opus please",
+            "let codex handle the css",
+            "the reviewer should be opus",
+            "I want two reviewers",
+            "effort should be high",
+            "make the agents faster",
+            "finish by 5pm",
+            "you can stop now",
         ):
             reply = intent.resolve(root, {**body, "text": text})
             assert reply["intent"] == "clarify", text
@@ -175,6 +188,14 @@ def test_live_messages_about_the_run_are_declined_in_one_sentence_with_a_way_thr
             "it should call claude not openai",
             "use the colours from styles/theme.css",
             "copy the steps from .github/workflows/ci.yml",
+            "add a team page with everyone's photo",
+            "if two people have the same email merge them",
+            "load the images from static/img",
+            "copy the footer from main.html",
+            "refresh every 5 minutes",
+            "sessions should last 20 minutes",
+            "add a branch picker to the settings page",
+            "use the team colours",
         ):
             assert intent.resolve(root, {**body, "text": text})["intent"] == "steer", text
 

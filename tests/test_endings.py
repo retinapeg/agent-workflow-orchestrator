@@ -721,6 +721,22 @@ def test_an_interrupted_call_under_a_dollar_limit_says_why_the_run_cannot_go_on(
     assert not result["resumable"] and result["cost_usd"] is None
 
 
+def test_stopping_the_builder_under_a_dollar_limit_says_why_the_run_cannot_go_on(
+    bench: Bench, tmp_path: Path
+) -> None:
+    folder = tmp_path / "runs/stopped"
+    folder.mkdir(parents=True)
+
+    def listen(event: dict[str, Any]) -> None:
+        if event["kind"] == "agent_started" and event.get("step") == "build":
+            threading.Timer(1, lambda: post(folder, "stop", "b1")).start()
+
+    spec = flow.validate(bench.alone(paid("time.sleep(30)")))
+    base = sh(bench.repo, "rev-parse", "HEAD").strip()
+    result = flow.execute(spec, folder, repo=bench.repo, base=base, listener=listen)
+    assert result["stop"]["next"] == ending.UNPRICED and not result["resumable"], result["stop"]
+
+
 @pytest.mark.parametrize("how", ["calls", "minutes", "quota", "pause", "stop"])
 def test_a_part_that_already_failed_is_named_and_never_offered_again(
     how: str, bench: Bench, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -892,7 +908,128 @@ if "You are planning a change" not in prompt:
     assert code == 0 and done["state"] == "passed", done["reason"]
     assert sh(bench.repo, "diff", "--name-only", base, done["branch"]).split() == ["core.py"]
     notes = [e["message"] for e in events(done) if e["kind"] == "note"]
-    assert any(left[:8] in note and "starts again without it" in note for note in notes)
+    kept = f"{branch}-left-{left[:8]}"
+    assert any("starts again without it" in note and kept in note for note in notes)
+    assert sh(bench.repo, "rev-parse", kept).strip() == left  # nothing is thrown away
+
+
+def test_a_stop_that_lands_as_the_builder_finishes_can_be_resumed(
+    bench: Bench, tmp_path: Path, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first build is committed but its step is not over. It must not count as a repair."""
+    folder = tmp_path / "runs/late-stop"
+    folder.mkdir(parents=True)
+    spec, commit = bench.guided(SINGLE, start=2), flow.Engine._commit
+
+    def then_stop(engine: Any, walker: Any, node: Any, *rest: Any) -> Any:
+        changed = commit(engine, walker, node, *rest)
+        request_stop(folder)
+        while not engine._stopping(walker):
+            time.sleep(0.01)
+        return changed
+
+    base = sh(bench.repo, "rev-parse", "HEAD").strip()
+    with monkeypatch.context() as patch:
+        patch.setattr(flow.Engine, "_commit", then_stop)
+        result = flow.execute(flow.validate(spec), folder, repo=bench.repo, base=base)
+    assert result["state"] == "stopped" and result["resumable"]
+    code, after = resume(tmp_path, capsys, str(folder))
+    assert code == 0 and after["state"] == "passed", after["reason"]
+
+
+def test_a_builder_that_its_allowance_cut_off_starts_again_without_what_it_left(
+    bench: Bench, tmp_path: Path, capsys: Any
+) -> None:
+    refused = (
+        'print(json.dumps({"type": "error", "message": "You\'ve hit your usage limit"})); '
+        "sys.exit(1)"
+    )
+    codex = f"""
+seen = work.parent / "seen"
+if not seen.exists():
+    seen.touch()
+    (work / "core.py").write_text("def value(): retur")
+    (work / "half.py").write_text("unfinished")
+    {refused}
+(work / "core.py").write_text("def value(): return 2\\n")
+"""
+    _, result = go(tmp_path, capsys, bench.guided(SINGLE, codex=codex))
+    assert result["stop"] == {
+        "what": "Codex usage limit reached.",
+        "where": "It stopped at the build step.",
+        "next": "Resume after the allowance resets.",
+    }
+    code, after = resume(tmp_path, capsys, result["run_dir"])
+    assert code == 0 and after["state"] == "passed", after["reason"]
+    assert sh(bench.repo, "diff", "--name-only", "HEAD", after["branch"]).split() == ["core.py"]
+    assert sh(bench.repo, "show", after["branch"] + ":core.py") == "def value(): return 2\n"
+
+
+def test_the_part_that_failed_is_named_and_not_the_one_that_waited_for_it(
+    bench: Bench, tmp_path: Path, capsys: Any
+) -> None:
+    """The plan lists a part before the one that it needs."""
+    plan = {**PLAN, "parts": PLAN["parts"][::-1]}
+    _, result = go(tmp_path, capsys, bench.guided(GOAL, codex=BOOM, plan=plan))
+    assert result["stop"] == {
+        "what": "Codex exited with code 3: boom.",
+        "where": "It stopped at the build step of part core.",
+        "next": TRY_AGENT,
+    }
+
+
+@pytest.mark.parametrize(
+    ("said", "cause"),
+    [
+        ("Not logged in · Please run /login", "Claude Code sign-in failed"),
+        ("You've hit your limit · resets 3am", "Claude usage limit reached"),
+    ],
+)
+def test_a_finished_attempt_is_delivered_although_the_other_agent_was_refused(
+    said: str, cause: str, bench: Bench, tmp_path: Path, capsys: Any
+) -> None:
+    """Codex makes the first attempt and it passes. Claude, which makes the second, may not run."""
+    install_codex(bench.tmp, bench.patch, '(work / "answer.txt").write_text("right")')
+    reply = {"type": "result", "result": said, "is_error": True, "subtype": "error"}
+    claude = bench.tmp / "bin/claude"
+    claude.write_text(
+        f"#!{PY}\nimport json, sys, time\n"
+        'if "--help" in sys.argv:\n    print("--model"); sys.exit()\n'
+        f"time.sleep(3)\nprint(json.dumps({reply!r}))\n"
+    )
+    claude.chmod(0o700)
+    spec = build_spec(bench.repo, takes=2)
+    next(n for n in spec["nodes"] if n["kind"] == "build")["models"] = ["codex", "claude"]
+    _, result = go(tmp_path, capsys, spec)
+    assert result["stop"]["what"] == (
+        f"{cause}. Attempt 1 passed tests and review but was not delivered."
+    )
+    assert result["stop"]["next"] == "Resume to deliver it." and result["resumable"]
+    before = dispatched(result)
+    code, after = resume(tmp_path, capsys, result["run_dir"])
+    assert code == 0 and after["winner"] == "b1", after["reason"]
+    assert dispatched(after) == before
+
+
+def test_an_unusable_plan_is_the_cause_even_when_a_limit_is_used_up_as_well(
+    bench: Bench, tmp_path: Path, capsys: Any
+) -> None:
+    """No try is left, so a higher limit would not help."""
+    _, result = go(tmp_path, capsys, bench.guided(GOAL, calls=1, claude=paid("pass")))
+    assert result["stop"]["what"].startswith("The plan could not be used.")
+    assert result["stop"]["where"] == "It stopped at the plan step, before building."
+    assert result["stop"]["next"] == NEW_PLAN and not result["resumable"]
+
+
+@pytest.mark.parametrize("lost", ["the time", "the cost"])
+def test_a_lost_research_session_never_offers_what_it_cannot_do(lost: str) -> None:
+    """Its limits are fixed and it has no plan."""
+    saved = {
+        "spec": {"limits": {"minutes": 5, "usd": "1"}, "research": {}},
+        "spent": {"seconds": 1.0, "pending": int(lost == "the cost"), "unpriced": 0},
+        "updated": time.time() - (600 if lost == "the time" else 0),
+    }
+    assert ending.cut_short(saved) == {"same": True, "never": True, "say": "Start a new session."}
 
 
 def test_research_that_was_stopped_in_its_challenge_round_can_be_finished(

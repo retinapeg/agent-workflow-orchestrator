@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +63,8 @@ def _listed_failures(tool: str, text: str) -> list[tuple[str, str]]:
 
     A subtest is part of a test. Its label joins the kind, so that the test keeps one name.
     """
+    if tool == "pytest":  # above this heading, "ERROR    app:web.py:9 ..." is the app's own log
+        text = re.split(r"(?m)^=+ short test summary info =+$", text)[-1]
     rows = []
     listed = (
         r"^(?:FAIL|ERROR): .+$" if tool == "unittest" else r"^(?:FAILED |ERROR |SUBFAILED\W).+$"
@@ -240,11 +243,19 @@ def _refused(evidence: str, allowed: Sequence[Path], code: int = 1) -> str:
             if closed and not by_hand and (place := _outside(closed[1], allowed)):
                 return place
             continue
-        if re.match(
-            r"(?:E\s+)?socket\.gaierror: |.*(?:\b(?:listen|connect) EPERM\b|getaddrinfo ENOTFOUND)",
-            line,
+        # A test can play a lost network itself. Node's own lookup fails inside node:dns.
+        if not by_hand and (
+            re.match(r"(?:E\s+)?socket\.gaierror: |.*\b(?:listen|connect) EPERM\b", line)
+            or "Could not resolve host" in line
+            or ("getaddrinfo ENOTFOUND" in line and "node:dns" in evidence)
         ):
             return "the network"
+        if not by_hand and re.match(
+            r"(?:E\s+)?\S*OperationalError: .*(?:unable to open|readonly) database", line
+        ):  # SQLite never names the file
+            for path in re.findall(r"""['"](?:sqlite:///)?(/[^'"\s]+)['"]""", evidence):
+                if place := _outside(path, allowed):
+                    return place
         error = re.match(r"(?:E\s+)?(?:PermissionError|OSError): \[Errno 1\] ", line)
         if not error and (
             _COMPARED.match(line)
@@ -397,6 +408,13 @@ def still_unloaded(now: Mapping[str, Any], start: Mapping[str, Any]) -> str:
     )
 
 
+def _runs(file: str, passes: Collection[str], edited: Collection[str]) -> bool:
+    """Whether a test file runs again. It may skip its own tests, unless someone changed it."""
+    return (file in passes and file not in edited) or any(
+        name.startswith(f"{file}::") for name in passes
+    )
+
+
 def _absent(names: Collection[str], what: str, why: str) -> str:
     run = "runs" if len({_test(name) for name in names}) == 1 else "run"
     return (
@@ -450,6 +468,36 @@ def _shift(
     return Shift(*(frozenset(group) for group in groups))
 
 
+def _opened(
+    tool: str,
+    current: Observation,
+    before: Mapping[str, Any],
+    was: TestTotals | None,
+    now: TestTotals | None,
+) -> set[str]:
+    """Test files that could not be loaded before and can be now."""
+    opened = set(before.get("unloaded", ())) - _unloaded(tool, current)
+    if current.passes is not None:
+        return opened & current.passes
+    # Without that list, fewer tests can mean that the file is gone.
+    ran = was and now and now.passed + now.failed >= was.passed + was.failed
+    return opened if ran else set()
+
+
+# What a command prints anew each time, whether or not anything changed.
+_EVERY_TIME = re.compile(
+    r"\x1b\[[0-9;]*m|\b0x[0-9a-fA-F]+|(?:/private)?/(?:var/folders|tmp)/\S+"
+    r"|\b\d{1,4}[-/]\d\d[-/]\d\d\b|\b\d\d?:\d\d(?::\d\d)?(?:[.,]\d+)?\b|\bduration_ms [\d.]+"
+    r"|\b\d+(?:\.\d+)?\s?(?:ms|µs|us|ns|s|secs?|seconds?)\b"
+)
+
+
+def _printed(check: Observation) -> str:
+    """A short mark of what a failing command said, to tell whether a repair changed it."""
+    text = " ".join(_EVERY_TIME.sub("", check.output).split())
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
 def _cleared_by_totals(prior: TestTotals | None, now: TestTotals | None) -> int:
     """How many failures the counts show as passing. A smaller suite shows none."""
     if not prior or not now or now.excluded > prior.excluded:
@@ -483,18 +531,18 @@ def since_repair(
     if was and now and now.passed >= was.passed + passing:
         broke = []  # every test that passed still does: these failures were hidden before
     shut, still = set(before.get("unloaded", ())), _unloaded(tool, current)
-    opened = shut - still
-    if current.passes is not None:
-        opened &= current.passes
-    elif not was or not now or now.passed + now.failed < was.passed + was.failed:
-        opened = set()  # fewer tests ran, so the file may be gone
+    opened = _opened(tool, current, before, was, now)
     if current.status == "PASS" and before.get("status") == "FAIL":
         cleared = max(cleared, 1)  # a command that names no tests can still turn green
     moved: dict[str, Any] = {
         "cleared": max(cleared, len(opened)),
         "broke": sorted(broke)[:20],
-        "lost": sorted(lost)[:20],
+        "lost": [] if _stopped_early(current) else sorted(lost)[:20],
     }
+    if current.status == "FAIL" and before.get("printed") and new is None and not (now or still):
+        # Nothing names or counts the tests here. A repair that changed what the command says
+        # may be progress, and the approved number of repairs still ends it.
+        moved["changed_output"] = _printed(current) != before["printed"]
     if closed := sorted(still - shut):
         moved["unloaded"] = closed[:20]
     elif new is None and before.get("status") == "PASS" and current.status == "FAIL":
@@ -502,10 +550,15 @@ def since_repair(
     return moved
 
 
+def _stopped_early(check: Observation) -> bool:
+    """With -x or --maxfail the other tests did not run. They are not missing."""
+    return bool(re.search(r"(?m)^!+ (?:\S+ )?stopping after \d+ failures? !+$", check.output))
+
+
 def attempt_of(check: Mapping[str, Any]) -> dict[str, Any]:
     """What the next attempt is compared with, from a check result or its logged event."""
     keys = "status revision failures unloaded failed_tests passed_tests excluded_tests starting"
-    keys += " since_repair repair_blocked"
+    keys += " since_repair repair_blocked printed"
     record = {key: check[key] for key in keys.split() if key in check}
     if check["status"] == "PASS":
         record["failures"] = {}
@@ -526,7 +579,9 @@ def stalled(attempts: Mapping[str, Mapping[str, Any]]) -> str:
         return f"the last repair broke the {' and '.join(red)} check{'s' * (len(red) > 1)}"
     if lost := [test for move in moves for test in move["lost"]]:
         return f"after the last repair {counted(lost)} no longer ran ({named(lost)})"
-    if moves and not any(move["cleared"] for move in moves):
+    if moves and not any(move["cleared"] or move.get("changed_output") for move in moves):
+        if all("changed_output" in move for move in moves):
+            return "the last repair did not change its output"
         return "the last repair fixed none of them"
     return ""
 
@@ -556,8 +611,10 @@ def remaining(attempts: Mapping[str, Mapping[str, Any]]) -> tuple[str, str]:
         left.append(
             counted(files, "still cannot be loaded", what="test file") + f" ({named(files)})"
         )
-    if other:
-        left.append(f"{', '.join(other)} still {'fails' if len(other) == 1 else 'fail'}")
+    if len(other) == 1:
+        left.append(f"the {other[0]} check still fails")
+    elif other:
+        left.append(f"the {', '.join(other[:-1])} and {other[-1]} checks still fail")
     starts = [one["starting"] for one in attempts.values() if "starting" in one]
     failed, cleared = (sum(one[key] for one in starts) for key in ("failed", "cleared"))
     progress = ""
@@ -577,6 +634,11 @@ def snapshot(tool: str, check: Observation) -> dict[str, Any]:
         "issue": check.issue,
         "failures": failures,
         **({"unloaded": sorted(files)[:200]} if (files := _unloaded(tool, check)) else {}),
+        **(
+            {"printed": _printed(check)}
+            if check.status == "FAIL" and failures is None and not (counts or files)
+            else {}
+        ),
         **({"failed_tests": counts.failed} if counts and counts.failed else {}),
         **({"passed_tests": counts.passed, "excluded_tests": counts.excluded} if counts else {}),
         "missing": list(_missing_import(check.output) or ())
@@ -593,12 +655,14 @@ def compare(
     *,
     targeted: bool = False,
     related: bool = False,
+    edited: Collection[str] = (),
 ) -> dict[str, Any]:
     """Explain baseline overlap without blessing red tests or claiming causation.
 
     ``targeted`` means the approved request covers the failures at the start. Then what is
     left of them is work to finish, and one that vanished instead of passing is lost evidence.
     ``related`` requests repair one thing. They cover those failures once some of them pass.
+    ``edited`` names the test files that could not be loaded and were changed since the start.
     """
     info: dict[str, Any] = {}
     if current.excluded is not None:
@@ -631,6 +695,10 @@ def compare(
             original.get("excluded_tests"),
         )
         prior_failures = original.get("failed_tests", 0)
+        # A file that could not be loaded counts as one failure. Judge it by its name instead.
+        shut = original.get("unloaded", ()) if current.passes is not None else ()
+        absent = [f for f in shut if not _runs(f, current.passes or (), edited)]
+        running = len(shut) - len(absent)
         before, after = original["failures"], _failed_tests(tool, current)
         shared = False
         if original["blocked"]:
@@ -643,7 +711,7 @@ def compare(
             and type(prior_passes) is int
             and type(prior_exclusions) is int
             and current.excluded is not None
-            and current.passed < prior_passes + prior_failures
+            and current.passed < prior_passes + prior_failures - running
             and current.excluded > prior_exclusions
         ):
             # Regrouping cases or adding an optional test alone is inconclusive.
@@ -663,6 +731,8 @@ def compare(
                 _totals(tool, current),
                 current.passes,
             )
+            if _stopped_early(current):
+                move = replace(move, lost=frozenset())
             shared = bool(move.same)
             if before:
                 info["starting"] = {
@@ -704,17 +774,11 @@ def compare(
             was, now = recorded_totals(original), _totals(tool, current)
             if was and was.failed:
                 info["starting"] = {"failed": was.failed, "cleared": was.failed}
-            absent = [
-                f"ERROR {file}"
-                for file in original.get("unloaded", ())
-                if current.passes is not None
-                and not any(name.startswith(f"{file}::") for name in current.passes)
-            ]
             if absent and (targeted or related):
                 info["evidence_lost"] = True
                 why = "could not be loaded at the start"
-                blocked = blocked or _absent(absent, "test file", why)
-            elif targeted and was and now and now.passed < was.passed + was.failed:
+                blocked = blocked or _absent([f"ERROR {f}" for f in absent], "test file", why)
+            elif targeted and was and now and now.passed < was.passed + was.failed - running:
                 info["evidence_lost"] = True
                 blocked = blocked or (
                     f"{was.passed + was.failed} tests ran at the start and only {now.passed} pass "
@@ -728,7 +792,8 @@ def compare(
                 summary += f", {was.failed} failed before and {now.failed} fail now"
                 if not original.get("unloaded"):  # those are files, and tests are still hidden
                     info["starting"] = {"failed": was.failed, "cleared": cleared}
-            if (targeted or related and cleared) and not (blocked or issue or original["issue"]):
+            fixed = cleared or _opened(tool, current, original, was, now)
+            if (targeted or related and fixed) and not (blocked or issue or original["issue"]):
                 info["targeted_failure"] = True
             if current.status == "FAIL" and not current.truncated:
                 missing = _missing_import(current.output)

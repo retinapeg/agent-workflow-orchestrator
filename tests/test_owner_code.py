@@ -200,6 +200,66 @@ def test_a_claim_that_cannot_be_read_stops_instead_of_being_ignored() -> None:
         assert owner.reserved(line, SINGLE) == [], line
 
 
+CLAIM = json.dumps({"reserved": [KEPT]})
+UNNAMED = "did not name the file and functions"
+# What a planner might send back instead of the agreed object, and what the run then says.
+SHAPES = {
+    "curly quotes": (CLAIM.replace('{"', "{“").replace('"', "”"), STOP),
+    "a bare list": (json.dumps([KEPT]), STOP),
+    "a fenced list": (f"```json\n{json.dumps([KEPT])}\n```", STOP),
+    "another key": (json.dumps({"reserved_functions": [KEPT]}), STOP),
+    "the team's key": (json.dumps({"blocked": [KEPT]}), STOP),
+    "a blocker in words": ('{"blocked": "The owner writes value()."}', "The owner writes value()."),
+    "no quotes": ("{reserved:[{file:core.py,functions:[value]}]}", UNNAMED),
+    "yaml": ("reserved:\n  - file: core.py\n    functions: [value]", UNNAMED),
+    "yaml after a sentence": (
+        "I stop.\n\nreserved:\n- file: core.py\n  functions: [value]",
+        UNNAMED,
+    ),
+    "a heading": ("Reserved: value() in core.py", UNNAMED),
+    "a key of its own": ('{"owner_code": "value() in core.py"}', UNNAMED),
+}
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("goal", [GOAL, SINGLE], ids=["team", "single"])
+def test_no_builder_starts_when_the_planner_reports_kept_code_in_another_shape(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+    goal: str,
+    shape: str,
+) -> None:
+    noted(repo)
+    reply, said = SHAPES[shape]
+    team(tmp_path, monkeypatch, plan=reply, initial=2)
+    code, result = go(tmp_path, capsys, propose(repo, goal)["spec"])
+    assert {e["step"] for e in events(result) if e["kind"] == "agent_started"} == {"plan"}
+    assert code == 1 and said in result["reason"], result["reason"]
+    if said == STOP:  # so that Stage can offer to allow exactly this function
+        assert about(repo, result, "go ahead")["choices"][0]["act"] == "owner"
+
+
+def test_an_ordinary_plan_is_never_taken_for_a_refusal() -> None:
+    for plan in (
+        "Change core.py so that value() returns 2.",
+        "1. core.py: return 2.\n2. Run the tests.\n\nHANDOFF.md keeps total() for the owner. "
+        "This change does not need it.",
+        "Add a reserved: bool column to the seats table. Blocked seats stay as they are.",
+        "- `blocked`: a new column\n- `reserved`: unchanged",
+        '{"steps": ["Return 2 from value() in core.py", "Run the tests"]}',
+        '[{"file": "core.py", "change": "Return 2 from value()"}]',
+        '[{"file": "core.py", "functions": ["value"], "change": "Return 2"}]',
+        '{"blocked": false, "steps": ["Return 2 from value()"]}',
+        json.dumps({**PLAN, "owner": "team"}),
+        "```python\nreserved = {}\n```\nReplace that dict in core.py with a list.",
+        "Assumption: the owner of a seat may release it.\n\nChange release() in seats.py.",
+    ):
+        assert owner.reserved(plan, SINGLE) == [], plan
+        assert owner.refusal(plan) == "", plan
+
+
 def test_the_message_names_the_line_that_keeps_the_code(tmp_path: Path) -> None:
     notes = (
         "# Notes\n\nTests cover core.py.\n\nThe page calls value().\n\nI write value() myself.\n"

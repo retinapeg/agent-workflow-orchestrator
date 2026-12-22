@@ -104,6 +104,7 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   the run before building.
 - **Code you keep for yourself.** Your project notes can say that you write certain
   functions. If the request needs them, a build or a team stops before any builder starts.
+  That depends on the planner finding the line, which only stand-ins have done so far.
   The result names the file, the functions and the line in your notes. Write them yourself
   and send the task again, or choose **Allow for one run** and approve the new plan. “Go
   ahead” is not permission, and **Use this request again** asks again. Every build that you
@@ -113,9 +114,10 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
 - **Automatic recovery.** Look for **Recovery plan** before approving. If a check fails
   or review finds a defect, Fable 5.2 or Astra 6.3 can inspect the exact candidate and
   direct an in-scope repair. All checks and independent review must then pass on the new
-  commit. A request for a whole working project allows up to three repairs. Each starts
-  only if the last one made more tests pass and broke nothing. Otherwise the run stops
-  and lists what still fails. These plans allow ten starts for one builder and eleven
+  commit. A request for a whole working project allows up to three repairs. After the first,
+  each starts only if the last one made more tests pass and broke nothing. If a command does
+  not name its tests, new output counts as progress. Otherwise the run stops and lists what
+  still fails. These plans allow ten starts for one builder and eleven
   for a team of two. Other requests get one repair, with six starts for one builder
   and seven for a team of two. A clean first pass uses three or four. A repair stays in
   the files already changed, or in any unprotected project file while failures that
@@ -138,32 +140,35 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   assign both providers to write the merged change, neither can independently approve
   it. The preview warns when you will only be able to inspect the result.
 - **Refine the plan.** Send a follow-up to add requirements. Only a clear question or your
-  own choice of **Just answer** closes an open plan. Use **Edit request** to
-  replace the request and **Cancel edit** to leave it as it was. Check the full text
-  under **Request to approve**. Ask “What are the limits?” for a local answer. If the
-  project moves to a new commit or switches branch, review the refreshed plan before
+  own choice of **Just answer** closes an open plan. “Maybe a captcha?” does not. Use
+  **Edit request** to replace the request and **Cancel edit** to leave it as it was. Check
+  the full text under **Request to approve**. Ask “What are the limits?” for a local answer.
+  If the project moves to a new commit or switches branch, review the refreshed plan before
   approving again. Apply or discard pending command edits first.
 - **Check the branch.** Before you approve, the plan says when the checked-out branch is
   not `main`. It also says how many commits the saved `origin/main` has that this checkout
   lacks. Stage reads only local Git data and never fetches, so there may be more.
 - **Follow the work.** The timeline shows agent activity, test failures, repairs and
   reviews. Steering notes reach the next eligible agent step. If the run ends before a
-  builder could act on one, the note says so. A message about models, team size, limits or
-  Git, such as “upgrade to smarter models”, is not passed on as a note. Stage opens a new plan
-  for you to approve, or says in one sentence why nothing changed. If you meant the code, as in
-  “push it onto the stack”, you can still send it as a note. A project can have models and
-  agents of its own, so “the User model needs an email field” is simply sent. **Pause**
-  finishes active workflow steps and saves a checkpoint. **Stop** cancels active work.
-  **Resume** is available on eligible workflow checkpoints. A paused queued run also holds the
-  queue.
-  If shutdown cannot be confirmed, inspect the retained checkout before resuming.
-  Overnight supervision will not automatically replace that writer.
+  builder could act on one, the note says so. If the change should have followed a note and
+  did not, the reviewer is told to refuse it. The usual ways to ask for other models,
+  another team size, other limits or Git, such as “upgrade to smarter models”, are not
+  passed on. Stage opens a new plan for you to approve, or says in one sentence why nothing
+  changed. A wording that it misses goes to the agents as a note, which can change none of
+  these. If you meant the code, as in “push it onto the stack”, you can still send it as a
+  note. A project can have models and agents of its own, so “the User model needs an email
+  field” is simply sent. **Pause** finishes active workflow steps and saves a checkpoint.
+  **Stop** cancels active work. **Resume** is available on eligible workflow checkpoints. A
+  paused queued run also holds the queue. If shutdown cannot be confirmed, inspect the
+  retained checkout before resuming. Overnight supervision will not automatically replace
+  that writer.
 - **When a run stops short.** The result says what stopped it, where, and what you can do
   next, in that order. It also says what **Resume** would change. If a limit stopped the run,
   the button reads **Raise the limit** and asks for a high enough number. A step that the time
-  or dollar limit cut off starts again after that, without the files it had not finished. If
-  nothing has changed, the button reads **Recheck**, because resuming would only run the same
-  check on the same commit again. Resume is not offered when it cannot help. That is so when a
+  limit, the dollar limit or a provider's allowance cut off starts again after that, without the
+  files it had not finished. A commit that was made while its builder worked is left out too,
+  and kept on a branch of its own. If nothing has changed, the button reads **Recheck**, because
+  resuming would only run the same check on the same commit again. Resume is not offered when it cannot help. That is so when a
   part that the run needs has failed for good, or when a run with a dollar limit lost the cost
   of a call. **Open a new plan** then plans the same request from the current commit. A
   permission you gave for one run is not carried over.

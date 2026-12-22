@@ -181,10 +181,17 @@ def cut_short(saved: Mapping[str, Any]) -> dict[str, Any]:
     """What Resume would do for a run whose worker was lost, from its last checkpoint."""
     try:
         spent, limits = saved["spent"], saved["spec"]["limits"]
+        research = "research" in saved["spec"]  # it keeps its limits and has no plan
         if limits.get("usd") and (spent.get("pending") or spent.get("unpriced")):
-            return {"same": True, "never": True, "say": UNPRICED}
+            return {
+                "same": True,
+                "never": True,
+                "say": "Start a new session." if research else UNPRICED,
+            }
         # Nothing recorded when the worker was lost, so all the time since then counts.
         used = (float(spent["seconds"]) + max(0.0, time.time() - saved["updated"])) / 60
+        if used >= limits["minutes"] and research:
+            return {"same": True, "never": True, "say": "Start a new session."}
         if used >= limits["minutes"]:
             return limited(("minutes", f"{limits['minutes']} minutes", int(used) + 2))
     except (KeyError, TypeError, ValueError):

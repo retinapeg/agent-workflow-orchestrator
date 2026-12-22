@@ -26,7 +26,8 @@ _MODEL = (
     r"|(?:(?:codex:)?gpt[- ]\d+(?:[.-]\d+)*[- ])?astra(?:[- ]\d+(?:[.-]\d+)*)?"
 )
 _MODELS = re.compile(
-    r"(?:use|add|include|switch to|upgrade(?: (?:the )?(?:models?|team|agents?))? to) (?:the )?"
+    r"(?:use|add|include|switch to|upgrade(?: (?:the )?(?:models?|team|agents?))? to) "
+    r"(?:the |an? )?"
     rf"(?:(?:{_MODEL})|(?:smarter|better|stronger|more capable) models?)"
     r"(?: too| as well| to plan| (?:for|as) (?:the )?(?:planner|planning|recovery))?"
 )
@@ -41,9 +42,22 @@ _TEAM = re.compile(
 _UNSAFE = "This plan cannot be changed that way, so start a new task that asks for it."
 
 
+# "Can we have more agents?" asks for them as much as "use more agents" does.
+_WE = re.compile(
+    r"^(?:(?:can|could|shall|should) we|let's|(?:we|i|you|it) (?:need|want|should (?:have|use))|"
+    r"i(?:'d| would) (?:like|prefer))(?: to)? (?!(?:be|do|not|see|know)\b)"
+)
+_VERB = re.compile(
+    r"^(?:use|get|add|have|run|bring|spin|switch|upgrade|make|put|start|create|tag)\b"
+)
+
+
 def _words(text: str) -> str:
     words = " ".join(text.lower().replace("’", "'").split()).rstrip(".!?")
-    return project_intent.REQUEST_PREFIX.sub("", words).removesuffix(" please")
+    words = project_intent.REQUEST_PREFIX.sub("", words).removesuffix(" please")
+    if (asked := _WE.match(words)) and (rest := words[asked.end() :]):
+        return rest if _VERB.match(rest) else f"use {rest}"
+    return words
 
 
 def requested(text: str) -> bool:
@@ -57,9 +71,16 @@ def requested(text: str) -> bool:
 def control_like(text: str) -> bool:
     """Mixed control requests must not become builder instructions."""
     words = _words(text)
+    team = _TEAM.match(words)
     return bool(
         _MODELS.match(words)
-        or _TEAM.match(words)
+        or (
+            team
+            and not re.match(
+                r" (?!(?:and|to|for|on|so|with|if|when|now|instead)\b)", words[team.end() :]
+            )
+        )
+        or _PACE.fullmatch(words)
         or re.match(
             r"^(?:(?:do not|don't|never|only|avoid) (?:use )?(?:fable|astra)|"
             r"(?:switch to|use|add) (?:codex|claude|gemini|gpt|more agents?)|"
@@ -99,6 +120,12 @@ _ALLOWANCE = re.compile(
     rf" (?:(?:the|an?|some|{_COUNT}) )*(?:(?:more|extra|another|further|less|fewer) )?"
     r"(?:(?:repair|call|round|time|dollar) )?(?:repairs?|retr(?:y|ies)|rounds?|attempts?|time|"
     r"minutes?|hours?|limits?|deadline|calls?|budget)|let (?:it|them) run longer"
+    r"|(?:no more|fewer|less) (?:repairs?|retries|rounds?|calls?|time)"
+)
+# "Use at most 5 minutes" sets a limit. "Refresh every 5 minutes" is about the project.
+_LIMITS = re.compile(
+    r"\b(?:limits?|max(?:imum)?|(?:at|the) most|(?:no|not) more than|up to|within|cap|budget|spend|"
+    r"stop after|use|using|allow|only|another|in total)\b"
 )
 # "Push it onto the stack" and "merge defaults into config" can be about the code.
 _GIT = re.compile(
@@ -108,13 +135,34 @@ _GIT = re.compile(
     r"|^(?:push|publish)(?: (?:it|this|that|them|now|when|done|everything|all|the|my|changes?|"
     r"code|fix(?:es)?))*$"
 )
-# "When it's done push it to main", "merge it", "make a PR" and "commit this".
+# "Finish by 5pm" and "make the agents cheaper". Neither is a change to the project.
+_PACE = re.compile(
+    r"(?:finish|wrap|hurry|get|be)(?: (?:it|this|everything|up|done|finished|ready))*"
+    r" (?:by|before|in|within|under) (?:\d|the end of|midnight|noon|tonight|tomorrow|an hour).*"
+    r"|(?:make|keep) (?:it|this|the (?:run|team|agents?|builders?|reviewers?)) (?:run |work )?"
+    r"(?:cheap|quick|fast|smart)(?:er)?|hurry(?: up)?|(?:go|work|be) (?:faster|quicker|cheaper)"
+)
+_BRANCH = (
+    r"(?:(?:an?|its|another|the|my|your|new|own|separate|different|other|feature) )+(?:[\w/-]+ )?"
+    r"branch(?=$|[.,;]| (?:for|called|named|and|first|so|with|before|instead|then|to)\b)"
+)
+# What a run has to reach before "push it" or "merge it" can be about Git.
+_ONCE = (
+    r"(?:when|once|after|if|as soon as) (?:it|you|that|this|everything|all|"
+    r"(?:the |your )?(?:tests?|checks?|build|review\w*|run|team|agents?|work|changes?|fix))"
+)
+# "When it's done push it to main", "merge it", "make a PR", "commit this" and "tag a release".
 _THEN_GIT = re.compile(
-    r"(?:^|\b(?:then|and|when|once|after|if|as soon as) .*?)\b(?:push|merge)"
+    rf"\b(?:(?:make|create|start|open|use|switch|cut|check ?out)(?: to)?|on|to|into|in) {_BRANCH}"
+    r"|^switch branch(?:es)?$|^rebase\b|^pull (?:the )?(?:latest|newest|new changes|from)\b"
+    r"|^(?:tag|release|deploy|ship) (?:it|this|that)\b"
+    r"|^(?:tag|make|cut|create|do|publish) (?:an? |the )?(?:new )?release"
+    r"(?=$| (?:for|called|when|once)\b)"
+    rf"|(?:^|\b(?:then|and) .*?|\b{_ONCE}\b.*?)\b(?:push|merge)"
     r"(?: (?:it|this|that|them|everything))?"
     r"(?= to (?:main|master|github|origin)\b| (?:when|once|if)\b|$)"
     r"|\b(?:make|open|raise|create) (?:an? |the )?(?:pr|pull request)\b"
-    r"|^commit (?:it|this|that|everything)\b"
+    r"|^commit (?:it|this|that|everything|your|what|as|(?:the|my|all) (?:changes?|work|code))\b"
 )
 _NO_GIT = "Agents cannot push, merge or switch branches, so this was not sent."
 _NO_STOP = "A note cannot stop a run, so use Pause or Stop above instead."
@@ -131,6 +179,23 @@ def undeliverable(text: str) -> str:
     return ""
 
 
+# "Opus please", "let codex do the css" and "the reviewer should be opus" name who does the work.
+_HIRES = (
+    r"\b(?:let|have|get|give|put|want|prefer|rather|make|use|using|try|with|to|on|be) "
+    r"(?:[\w']+ ){{0,3}}?(?:{0})\b|\b(?:{0}) (?:please|instead|should|for|on)\b"
+    r"|^(?:can|could|should) (?:{0})\b"
+)
+_TEAM_WISH = re.compile(
+    r"\b(?:want|need|have|let|put|with|use|add) "
+    rf"(?:an?|another|a second|(?:one )?more|fewer|{_COUNT}) (?:\w+ )?"
+    r"(?:agents?|builders?|reviewers?)(?=$|[.,;]| (?:to|for|on|and|please|who|instead)\b)"
+    r"|\b(?:high|higher|low|lower|max|maximum|medium|full|more|less) effort\b"
+    r"|\beffort (?:should|to|at)\b|\bspend (?:less|more)\b"
+    rf"|\b{_COUNT} (?:agents?|builders?|reviewers?) (?:is|are) (?:enough|plenty|fine)\b",
+    re.I,
+)
+
+
 def about_run(text: str, models: list[str]) -> str:
     """Why a message may be about the run itself, in one sentence he can overrule.
 
@@ -138,7 +203,8 @@ def about_run(text: str, models: list[str]) -> str:
     """
     if project_intent.repository_action(text) or _THEN_GIT.search(_words(text)):
         return _NO_GIT
-    if _HALT_WORK.fullmatch(_words(text)):
+    halt = re.sub(r"^(?:you can|(?:ok(?:ay)?,? )?that's enough,?) ?", "", _words(text))
+    if not halt or _HALT_WORK.fullmatch(halt):
         return _NO_STOP
     kept = "A run keeps the models, team, limits and steps you approved, so this was not sent."
     names = _KNOWN | {word for model in models for word in re.findall(r"[a-z]{4,}", model.lower())}
@@ -148,14 +214,13 @@ def about_run(text: str, models: list[str]) -> str:
     named = _RUN.search(said) or names & set(re.findall(r"[a-z]+", said.lower()))
     if named and _ALTERS.search(said) and not project_intent.goal(text):
         return kept
-    if re.search(
-        rf"\b(?:use|using|try|(?:switch|change|move) to) (?:{'|'.join(names)})\b", text, re.I
-    ):
+    if _TEAM_WISH.search(said) or re.search(_HIRES.format("|".join(sorted(names))), said, re.I):
         return kept
     try:
-        explicit = controls.parse(text, models).explicit
+        explicit = bool(controls.parse(text, models).explicit)
     except controls.Clarify:
         explicit = True
+    explicit = explicit and (len(text.split()) < 4 or bool(_LIMITS.search(_words(text))))
     return kept if explicit or control_like(text) or controls.limit_edit(text) else ""
 
 

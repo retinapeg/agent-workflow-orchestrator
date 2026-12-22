@@ -792,12 +792,14 @@ class Engine:
                 left = walker.left not in ("", walker.tip) and walker.left
                 if self.repo and left and self._revision(walker) == left:
                     ref = f"refs/heads/{walker.branch}"
+                    kept = f"{walker.branch}-left-{left[:8]}"
+                    git(self.repo, "update-ref", f"refs/heads/{kept}", left)
                     git(self.repo, "update-ref", ref, walker.tip, left)
                     self.log.emit(
                         RUN,
                         "note",
-                        message=f"The builder had saved unfinished work in commit "
-                        f"{left[:8]}. The step starts again without it.",
+                        message=f"Commit {left[:8]} was added while the builder worked. The step "
+                        f"starts again without it. It is kept on branch {kept}.",
                     )
                 walker.left = ""
             if strays:
@@ -1711,6 +1713,7 @@ class Engine:
             if isinstance(self.flow.spec.get("role_decisions"), dict)
             else None
         )
+        built = w.builds
         conflict = intent.check_step_conflict(self.flow.task, node, decisions)
         if conflict is not None:
             outcome, detail = (
@@ -1788,6 +1791,7 @@ class Engine:
                 outcome, detail = "error", str(exc)
         if outcome != "stopped" and self._stopping(w):
             outcome, detail = "stopped", ""
+            w.builds = built  # this visit is not over, so Resume must not take it for a repair
         if outcome == "error" and w.lane in self._kept_back:
             outcome, detail = "stopped", self._broke  # it was cut off by the limit, not by a fault
         if node.kind in GATES and outcome == "pass" and self._revision(w) != bound_rev:
@@ -1895,7 +1899,8 @@ class Engine:
             self._halted(w, node)
             if w.status == "running":  # neither stopped nor over a limit: it was cut off
                 w.status, w.reason = "stopped", detail or "stopped before it finished"
-            if w.branch and self.repo is not None and (now := self._revision(w)) != w.tip:
+            wrote = node.kind == "build" and w.branch and self.repo is not None
+            if wrote and (now := self._revision(w)) != w.tip:
                 w.left = now  # an agent can commit by itself. Resume starts from the tip
             return
         w.visits[node.id] = w.visits.get(node.id, 0) + 1
@@ -2031,6 +2036,16 @@ class Engine:
             return ""
         left, progress = remaining(attempts)
         return ". ".join(filter(None, (f"{node.id}: {left}, and {why}", progress))) + "."
+
+    def _idle_repair(self, w: Walker) -> str:
+        """A repair that changed no file. Say what is left of the work."""
+        left, progress = remaining({key: w.attempts[key] for key in w.attempts if key in w.gates})
+        if not left:
+            refused = [key for key, state in w.gates.items() if state == "fail"]
+            left = f"the {' and '.join(refused)} step still refuses the work"
+        return (
+            ". ".join(filter(None, (f"The last repair changed nothing, so {left}", progress))) + "."
+        )
 
     def _still_failing(self, w: Walker, node: Node, detail: str, used: int) -> str:
         """The approved repairs are used up. Say what is left of the work."""
@@ -2279,7 +2294,7 @@ class Engine:
             if decision.get("action") == "blocked":
                 return self._team_blocked(
                     log,
-                    "Recovery planner reported: " + team_recovery.blocker(decision.get("reason")),
+                    "Recovery planner reported: " + owner.blocker(decision.get("reason")),
                 )
             part = team_recovery.repair_part(decision, allowed)
             self._check_assignments(place, [part])
@@ -2375,6 +2390,8 @@ class Engine:
             try:
                 if fork and (code := owner.reserved(result.text, self.flow.task)):
                     return self._team_blocked(log, owner.message(code, place), owner=code)
+                if fork and (why := owner.refusal(result.text)):
+                    return self._team_blocked(log, f"Planner reported: {why}")
                 if not split:
                     kept = (result.text, [])
                     break
@@ -2383,7 +2400,7 @@ class Engine:
                 answer = extract_json_object(result.text)
                 if fork and fork.require_files and answer.get("blocked") is not None:
                     return self._team_blocked(
-                        log, "Planner reported: " + team_recovery.blocker(answer["blocked"])
+                        log, "Planner reported: " + owner.blocker(answer["blocked"])
                     )
                 raw = answer.get("parts")
                 size = (
@@ -2407,7 +2424,11 @@ class Engine:
             else:
                 kept = (result.text, parts)
                 wrong = "\n".join(f"- {open_.message}" for open_ in handoffs.handoffs(parts))
-            if not wrong or not self._another(w, _attempt_id(name, attempt + 1)):
+            if (
+                not wrong
+                or attempt == tries
+                or not self._another(w, _attempt_id(name, attempt + 1))
+            ):
                 break
             if attempt < tries:
                 log.emit(RUN, "note", message=f"The plan was sent back to its planner: {wrong}")
@@ -2681,15 +2702,15 @@ class Engine:
         )
         if self._stopping(w):
             return "stopped", ""
+        if w.lane in self._kept_back:
+            return "error", result.error or self._broke
         changed = self._commit(w, node, visit, model_name(model))
         if (changed or result.ok) and model_name(model) not in w.built_by:
             w.built_by.append(model_name(model))
         if not result.ok:
             return "error", result.error or "the agent failed"
         if recovering and not changed:
-            return self._team_blocked(
-                log, "The repair produced no changes. The failed candidate is preserved."
-            )
+            return self._team_blocked(log, self._idle_repair(w))
         if node.require_files:
             w.said = shared.redact(result.text)[:1000]
         w.builds += 1
@@ -3533,6 +3554,10 @@ class Engine:
     def _culprit(self, state: str) -> Walker:
         """The walk whose own step ended the run, never one that only waited for another."""
         if dead := self._dead_end():
+            while below := next(
+                (self.walkers[k] for k in dead.needs if self.walkers[k].status == "failed"), None
+            ):
+                dead = below
             return dead
         trunk, down = self.walkers[TRUNK], ("failed", "broke", "stopped")
         if self.result.get("winner"):
@@ -3552,7 +3577,7 @@ class Engine:
         if state in ("passed", "unverified"):
             return {}
         w, dead = self._culprit(state), self._dead_end()
-        ready = None if state == "failed" else self._ready()
+        ready = self._ready() if state != "failed" or self._broke == CLAUDE_SIGN_IN else None
         said = w.reason or reason
         red = next((gate for gate, how in self._gates().items() if how == "fail"), "")
         # A merge fails while the trunk is still at the builders, so trust the step it names.
@@ -3581,6 +3606,8 @@ class Engine:
                 resume = ending.limited((*limit, least))
             elif "nknown cost" in reason:
                 resume = {"same": True, "say": ending.NO_PRICE}
+                if any(one.status == "stopped" for one in self.walkers.values()):
+                    advice = ending.UNPRICED
         elif node and not self._baseline_stop:
             cause, spent = ending.detail_of(node.id, said)
             before = node.kind == "plan" and not node.recovery and bool(self.flow.fork)
@@ -3605,7 +3632,8 @@ class Engine:
             w, part, step = ready, self._part_of(ready), self.flow.deliver
             commit = self._revision(ready)
             passed = " and ".join(g for g, how in self._gates().items() if how == "pass")
-            who, cause = part or "the change", cause.partition(". Resume after")[0].rstrip(".")
+            who = part or "the change"
+            cause = re.split(r"\. (?:Resume after|Use claude auth)", cause)[0].rstrip(".")
             cause += f". {ending.sentence(who)[:-1]} passed {passed or 'every step'}"
             cause += " but was not delivered"
             if resumable and resume.get("limit") in ("minutes", "usd"):
@@ -3627,7 +3655,7 @@ class Engine:
         if self.flow.checks_only and len(gates) > 1 and "not run" not in gates.values():
             where = f"All {len(gates)} checks ran on commit {self.base[:8]}."
         stop = ending.stop(cause, where, advice)
-        if part.startswith("attempt") and state == "failed":
+        if part.startswith("attempt") and state == "failed" and not ready:
             rivals = len(self.flow.lanes)
             stop["what"] = f"None of the {rivals} attempts passed. A{part[1:]}: {stop['what']}"
         return {
@@ -3760,7 +3788,8 @@ class Engine:
             return False
         if state != "failed":
             return state in ("stopped", "out of budget")
-        return bool(self._baseline_stop or self.flow.checks_only or self._startable())
+        signed_out = self._broke == CLAUDE_SIGN_IN and self._ready()
+        return bool(self._baseline_stop or self.flow.checks_only or self._startable() or signed_out)
 
     def _startable(self) -> list[Walker]:
         """The walks that _open starts again: interrupted parts and failed commands.

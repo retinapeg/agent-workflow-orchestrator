@@ -188,6 +188,8 @@ def test_questions_and_new_objectives_do_not_reconfigure() -> None:
         "Use three builders",
         "Can you use Fable 5.2 for planning?",
         "Use Astra 6.3 for recovery.",
+        "can we have more agents",
+        "could we use a smarter model?",
     ):
         assert team.requested(text)
     assert team.requested_model("Use claude:claude-fable-5-2") == team.FABLE

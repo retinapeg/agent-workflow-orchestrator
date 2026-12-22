@@ -84,6 +84,20 @@ def seen(
         "Use a team to get this app running and run the tests.",
         "Add a login page and make all the tests pass.",
         "The tests are failing. Fix them, it's fine to change the code.",
+        "Make sure it all works.",
+        "make sure the code works",
+        "polish the app and make sure it runs",
+        "fix the tests",
+        "the build is broken, fix it",
+        "the app won't start",
+        "get my homework working",
+        "write the missing code and test it",
+        "replace all the stubs with working code",
+        "update the code so it works",
+        "remove all the bugs",
+        "make the errors go away",
+        "make a working version of this",
+        "run the tests and fix whatever breaks",
     ],
 )
 def test_a_request_for_a_working_project_owns_the_failures_at_the_start(text: str) -> None:
@@ -97,6 +111,8 @@ def test_a_request_for_a_working_project_owns_the_failures_at_the_start(text: st
         "Fix the app in app.py.",
         "please finish the search feature",
         "fix the login",
+        "fix the app icon",
+        "fix the crash when I press save",
     ],
 )
 def test_one_repair_owns_only_the_failures_it_starts_to_clear(text: str) -> None:
@@ -118,6 +134,15 @@ def test_one_repair_owns_only_the_failures_it_starts_to_clear(text: str) -> None
         "The old tests are broken, leave them alone. Add a login page.",
         "Add a login page. Some tests fail already, that's fine.",
         "Add a status page that shows which checks are green.",
+        "add a health check that passes when the database is up",
+        "show a green tick when the tests pass",
+        "write a script that checks the backups work",
+        "make the site work offline",
+        "make the app run faster",
+        "make the game harder",
+        "add a pause button to the game",
+        "remove the errors page",
+        "replace the missing icon on the about page",
     ],
 )
 def test_other_work_never_takes_on_old_failures(text: str) -> None:
@@ -380,7 +405,7 @@ GONE: dict[str, tuple[str, dict[str, str], str]] = {
     "a file is skipped": (
         "pytest files that cannot be loaded",
         {"m.py": only(4), "tests/test_3.py": SKIPPED},
-        "fewer tests ran and more were skipped or deselected",
+        "1 test file that could not be loaded at the start no longer runs (tests/test_3.py)",
     ),
 }
 
@@ -393,6 +418,92 @@ def test_a_green_suite_without_the_failing_tests_is_lost_evidence(name: str, rep
     (seen,), _ = rounds(repo, argv, versions[0], files)
     assert seen.status == "FAIL" and seen.evidence["evidence_lost"], seen.detail
     assert words in seen.evidence["repair_blocked"], seen.evidence["repair_blocked"]
+
+
+@MAC
+@pytest.mark.parametrize(
+    "own",
+    [
+        "import pytest\nfrom m import f\npytestmark = pytest.mark.skipif(True, reason='key')\n"
+        "def test_live(): assert f(1) == 1\n",
+        "import pytest\nfrom m import f\npytest.skip('later', allow_module_level=True)\n",
+        "from m import f\n# No test yet.\n",
+    ],
+    ids=["skips its tests", "skips itself", "holds no tests"],
+)
+def test_a_file_that_the_project_skips_itself_does_not_refuse_finished_work(
+    own: str, repo: Path
+) -> None:
+    """One missing colon kept both files from loading. Nobody changed either of them."""
+    start = {
+        "pytest.ini": INI,
+        "m.py": "def f(i)\n    return i\n",
+        "tests/test_one.py": "from m import f\ndef test_one(): assert f(1) == 1\n",
+        "tests/test_live.py": own,
+    }
+    (seen,), _ = rounds(repo, PYTEST, start, {"m.py": first(2)})
+    assert seen.status == "PASS", seen.detail
+
+
+SCRIPT_OF_ITS_OWN = """import m, time
+wrong = [n for n in range(6) if m.f(n) != n]
+for n in wrong:
+    print("wrong answer for", n)
+print("took", time.perf_counter(), "s")
+raise SystemExit(bool(wrong))
+"""
+
+
+@MAC
+def test_a_command_that_names_no_tests_earns_a_repair_when_its_output_changed(repo: Path) -> None:
+    start = {"check.py": SCRIPT_OF_ITS_OWN, "m.py": first(0)}
+    closer = [{"m.py": first(count)} for count in (2, 4, 6)]
+    seen, attempts = rounds(repo, (PY, "check.py"), start, *closer)
+    assert [one.status for one in seen] == ["FAIL", "FAIL", "PASS"]
+    assert seen[1].evidence["since_repair"]["changed_output"] is True
+    assert stalled(attempts) == ""
+
+
+@MAC
+def test_a_command_that_says_the_same_again_ends_the_repairs(repo: Path) -> None:
+    start = {"check.py": SCRIPT_OF_ITS_OWN, "m.py": first(0)}
+    again = {"m.py": first(2) + "# Another try.\n"}
+    _, attempts = rounds(repo, (PY, "check.py"), start, {"m.py": first(2)}, again)
+    assert stalled(attempts) == "the last repair did not change its output"
+    assert remaining(attempts)[0] == "the tests check still fails"
+
+
+@MAC
+def test_a_run_that_stops_at_its_first_failure_loses_no_tests(repo: Path) -> None:
+    """With -x a test that breaks early hides the one that failed at the start."""
+    start = {
+        "pytest.ini": f"{INI}addopts = -x\n",
+        "m.py": "def a(): return 1\ndef b(): raise NotImplementedError\n",
+        "tests/test_a.py": "import m\ndef test_a(): assert m.a() == 1\n",
+        "tests/test_b.py": "import m\ndef test_b(): assert m.b() == 2\n",
+    }
+    done = {"m.py": "def a(): return 1\ndef b(): return 2\n"}
+    broke = {"m.py": "def a(): return 0\ndef b(): return 2\n"}
+    (first_try, last), _ = rounds(repo, PYTEST, start, broke, done)
+    assert first_try.evidence["new"] == ["FAILED tests/test_a.py::test_a"], first_try.detail
+    assert "repair_blocked" not in first_try.evidence and last.status == "PASS"
+
+
+@MAC
+def test_an_error_in_the_log_of_an_app_is_not_a_failing_test(repo: Path) -> None:
+    start = {
+        "pytest.ini": INI,
+        "m.py": "import logging\nlog = logging.getLogger('app')\nDONE = 1\n"
+        "def get(n):\n    if n < DONE:\n        return n\n    log.error('page %s failed', n)\n",
+        "tests/test_m.py": "import m\n"
+        + "".join(f"def test_{n}(): assert m.get({n}) == {n}\n" for n in range(4)),
+    }
+    better = {"m.py": start["m.py"].replace("DONE = 1", "DONE = 3")}
+    (seen,), _ = rounds(repo, PYTEST, start, better)
+    assert seen.evidence["starting"] == {"failed": 3, "cleared": 2}, seen.detail
+    assert seen.evidence["existing"] == ["FAILED tests/test_m.py::test_3 - AssertionError"] or (
+        seen.evidence["existing"][0].startswith("FAILED tests/test_m.py::test_3")
+    )
 
 
 @MAC
@@ -536,6 +647,40 @@ def test_a_repair_without_progress_stops_and_says_what_is_left(
     assert "tests/test_maths.py::test_4" in result["reason"]
     assert "4 of the 6 tests that failed at the start now pass" in result["reason"]
     assert "original revision" not in result["reason"]
+
+
+@MAC
+@pytest.mark.parametrize("text", [ONE, TEAM])
+def test_a_repair_that_changes_nothing_says_what_is_left(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, text: str
+) -> None:
+    project(repo)
+    idle = 'if turn:\n    subprocess.run(["git", "checkout", "-q", "HEAD", "--", "."], cwd=work)'
+    crew(tmp_path, monkeypatch, [4], extra=idle)
+    code, result = go(tmp_path, capsys, proposal(repo, text)["spec"])
+    assert code == 1 and steps(result).count("repair") == 1
+    assert result["stop"]["what"] == (
+        "The last repair changed nothing, so 2 tests still fail (tests/test_maths.py::test_4, "
+        "tests/test_maths.py::test_5). 4 of the 6 tests that failed at the start now pass."
+    )
+    assert result["stop"]["next"] == "Open a new plan to try again, or finish the rest yourself."
+
+
+@MAC
+def test_one_repair_goes_on_when_its_test_file_loads_again(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """The file could not be loaded at the start, so none of its tests had a name yet."""
+    project(repo)
+    (repo / "maths.py").write_text("#\n")
+    (repo / "tests/test_maths.py").write_text(
+        "from maths import f5\nimport maths\n"
+        + "".join(f"def test_{n}(): assert maths.f{n}() == {n}\n" for n in range(6))
+    )
+    sh(repo, "commit", "-qam", "unfinished")
+    crew(tmp_path, monkeypatch, [4, 6])
+    code, result = go(tmp_path, capsys, proposal(repo, "Finish the maths feature.")["spec"])
+    assert code == 0 and steps(result).count("repair") == 1, result["reason"]
 
 
 @MAC
@@ -708,7 +853,10 @@ def test_a_proposal_shows_the_repairs_and_the_failures_it_covers(
     whole = proposal(repo, ONE)
     assert whole["spec"]["limits"]["cycles"] == 3
     assert whole["spec"]["limits"]["calls"] == 10  # plan, build, three guided repairs, two reviews
-    assert "are part of this job" in whole["checked"]["failing_tests"]
+    assert "part of this job. Another repair starts only if" in whole["checked"]["failing_tests"]
+    for fewer in (" No repairs.", " Allow one repair."):  # then there is no other repair to start
+        note = proposal(repo, ONE + fewer)["checked"]["failing_tests"]
+        assert note == "Tests that already fail are part of this job.", fewer
     checked = workflow.validate(whole["spec"])
     assert checked.bounds["tests>recover:fail"] == 3 and checked.bounds["review>recover:fail"] == 1
     other = proposal(repo, "Add a login page.")

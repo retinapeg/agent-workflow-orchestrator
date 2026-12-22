@@ -24,8 +24,11 @@ _loaded: list[str] = []
 
 
 def pytest_collectreport(report: Any) -> None:
-    """A test file that loads. One that cannot be loaded keeps every other test from running."""
-    if report.passed and report.result and report.nodeid.endswith(".py"):
+    """A test file that loads. One that cannot be loaded keeps every other test from running.
+
+    It may hold no tests, or skip them all. A builder cannot edit it, so that is the project's own.
+    """
+    if not report.failed and report.nodeid.endswith(".py"):
         _loaded.append(report.nodeid)
 
 

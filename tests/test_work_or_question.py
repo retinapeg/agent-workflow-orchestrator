@@ -276,6 +276,41 @@ PLAIN = [
     "would sqlite be enough for this",
     "calculate 5% of 300",
     "do not run the tests",
+    "read the code and tell me what it does",
+    "look at the cart and explain how the discount works",
+    "read the code and list the endpoints",
+    "can this run in the browser?",
+    "can it be used offline?",
+    "safe to delete the old folder?",
+    "difference between the two parsers?",
+]
+# Statements and complaints that open or end like a question.
+SOUNDS_LIKE_A_QUESTION = [
+    "fetch the weather and show it on the home page",
+    "save the score and show the top ten",
+    "get the prices from the api and show them on the page",
+    "group the notes by month and show the total for each",
+    "when I change the filter the results are the same",
+    "When I click next, the pictures are the wrong size.",
+    "no idea what happened but the header is gone",
+    "users don't know if their message was sent",
+    "Is it the css? Either way, fix it.",
+    "dark mode?",
+    "bigger text on the about page?",
+    "possible to add a print button?",
+    "what it needs is a search box",
+    "shouldn't it save automatically?",
+    "what if the list was sorted by date?",
+    "can log in with the wrong password",
+    "has a typo on the home page",
+    "find a better font for the headings",
+    "compare prices side by side on the product page",
+    "review stars don't show up",
+    "I can't see which notes are new",
+    "I'd like to know when someone books a table",
+    "Where's the logout button? I can't find it anywhere.",
+    "Why is there a popup? Nobody likes it.",
+    "The dates are wrong again. Didn't we fix this?",
 ]
 
 
@@ -317,11 +352,18 @@ def kind(found: dict[str, Any]) -> str:
     return "answer" if found.get("answer") is True else found["intent"]
 
 
+def login_plan(root: Path, repo: Path) -> dict[str, Any]:
+    """The page's draft while a plan for a login page is open."""
+    text = "Add a login page."
+    spec = read(root, repo, text)["spec"]
+    return {"repo": str(repo), "text": text, "flow": {"mode": "engineering", "spec": spec}}
+
+
 def choices(found: dict[str, Any]) -> list[str]:
     return [choice.get("reading", "") for choice in found.get("choices", [])]
 
 
-@pytest.mark.parametrize("text", WORK + UNFORESEEN + MISREAD + EASILY_LOST)
+@pytest.mark.parametrize("text", WORK + UNFORESEEN + MISREAD + EASILY_LOST + SOUNDS_LIKE_A_QUESTION)
 def test_work_is_proposed_or_asked_about_but_never_read_only(
     tmp_path: Path, sample_repo: Path, text: str
 ) -> None:
@@ -344,7 +386,8 @@ def test_a_plain_question_goes_straight_to_a_read_only_answer(
     ["Finish this project.", "please finish the search feature", "sort this out overnight"]
     + ["i want this finished by tomorrow", "get codex and claude to finish this together"]
     + ["find and fix the bug", "fix the cart but don't change anything else"]
-    + ["create a summary page", "create a report page for sales"],
+    + ["create a summary page", "create a report page for sales"]
+    + ["Add a gallery that loads the pictures from static/img."],
 )
 def test_an_ordinary_instruction_needs_no_extra_question(
     tmp_path: Path, sample_repo: Path, text: str
@@ -373,12 +416,7 @@ def test_no_project_means_nothing_to_change(tmp_path: Path) -> None:
 
 
 def test_an_open_plan_is_refined_without_the_question(tmp_path: Path, sample_repo: Path) -> None:
-    plan = read(tmp_path, sample_repo, "Add a login page.")
-    draft = {
-        "repo": str(sample_repo),
-        "text": "Add a login page.",
-        "flow": {"mode": "engineering", "spec": plan["spec"]},
-    }
+    draft = login_plan(tmp_path, sample_repo)
     found = read(tmp_path, sample_repo, "with a dark theme", draft=draft)
     assert found["intent"] == "task" and not found.get("answer")
     assert found["text"] == "Add a login page.\n\nwith a dark theme"
@@ -404,26 +442,38 @@ def test_an_open_plan_is_refined_without_the_question(tmp_path: Path, sample_rep
 def test_an_addition_joins_the_open_plan_and_never_replaces_it(
     tmp_path: Path, sample_repo: Path, text: str
 ) -> None:
-    plan = read(tmp_path, sample_repo, "Add a login page.")
-    draft = {
-        "repo": str(sample_repo),
-        "text": "Add a login page.",
-        "flow": {"mode": "engineering", "spec": plan["spec"]},
-    }
+    draft = login_plan(tmp_path, sample_repo)
     found = read(tmp_path, sample_repo, text, draft=draft)
     assert found["intent"] == "task" and not found.get("answer"), found
     assert found["text"] == f"Add a login page.\n\n{text}"
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "maybe a captcha?",
+        "with google login as well?",
+        "it needs a logout button too, right?",
+        "what about a remember me box?",
+        "a bit bigger maybe?",
+        "can use the old form",
+        "which means it needs a session",
+        "explain the rules under the password box",
+    ],
+)
+def test_an_addition_that_sounds_like_a_question_keeps_the_open_plan(
+    tmp_path: Path, sample_repo: Path, text: str
+) -> None:
+    found = read(tmp_path, sample_repo, text, draft=login_plan(tmp_path, sample_repo))
+    assert not found.get("answer"), found
+    joined = found.get("text") == f"Add a login page.\n\n{text}"
+    assert joined or (choices(found) == ["change", "answer"] and not found["mutate_draft"])
+
+
 def test_an_open_plan_is_closed_only_by_a_clear_question_or_his_choice(
     tmp_path: Path, sample_repo: Path
 ) -> None:
-    plan = read(tmp_path, sample_repo, "Add a login page.")
-    draft = {
-        "repo": str(sample_repo),
-        "text": "Add a login page.",
-        "flow": {"mode": "engineering", "spec": plan["spec"]},
-    }
+    draft = login_plan(tmp_path, sample_repo)
     for text in ("what does app.py do?", "explain how it works", "don't edit anything"):
         assert kind(read(tmp_path, sample_repo, text, draft=draft)) == "answer", text
     text = "check whether the login works"
@@ -491,6 +541,8 @@ def test_a_short_follow_up_keeps_the_objective_of_its_run(
     change = read(tmp_path, None, "fix it", **room, reading="change")
     assert change["spec"]["task"] == "Get this working.\n\nfix it"
     assert read(tmp_path, None, "finish it", **room)["spec"]["task"].startswith("Get this working.")
+    again = read(tmp_path, None, "yes please try again", **room, reading="change")
+    assert again["spec"]["task"].startswith("Get this working.")
     assert read(tmp_path, None, "Add a menu", **room)["spec"]["task"] == "Add a menu"
 
 
@@ -521,7 +573,16 @@ def test_a_short_reply_to_an_answer_continues_that_conversation(
         "still broken",
         "Looks good. Can you do the same for the settings page?",
         "thanks, now do the footer",
+        "thanks, start with the parser",
+        "thanks, the header is still too big",
         "the header is too big",
+        "please do the first one",
+        "go with the second option",
+        "yes",
+        "let's go",
+        "centre the title",
+        "you forgot to add the footer",
+        "i get an error when i click save",
     ):
         assert choices(read(tmp_path, None, text, **room)) == ["change", "answer"], text
 
@@ -531,4 +592,5 @@ def test_the_reading_is_a_local_rule(sample_repo: Path) -> None:
     assert project_intent.action("Finish this project.", repo) == "change"
     assert project_intent.action("what's left to do?", repo) == "answer"
     assert project_intent.action("the search page is still broken", repo) == ""
+    assert project_intent.action("can we " * 500 + "add a menu", repo) == ""  # and it ends
     json.dumps(intent.resolve(sample_repo.parent, {"text": "hm", "models": MODELS}))

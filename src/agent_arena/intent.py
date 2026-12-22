@@ -2720,6 +2720,15 @@ def _proposal_reply(draft: dict[str, Any], text: str) -> dict[str, Any] | None:
     }
 
 
+# "Yes, please try again" and "do all of them" say nothing without the request before them.
+_POINTS_BACK = re.compile(
+    r"\b(?:it|this|that|them|these|those|the rest|the (?:first|second|third|last|other)(?: \w+)?)"
+    r"\W*(?:please\W*)?$|\b(?:again|another go|carry on|keep going|different way|go ahead|"
+    r"do all of|still (?:doesn't|does not|isn't|is not|not|broken|fails?))\b",
+    re.I,
+)
+
+
 def _refined_task(previous: str, text: str, append: bool) -> str:
     if append and previous and not text.startswith(previous):
         return previous + "\n\n" + text
@@ -3010,8 +3019,10 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
                 short = len(text.split()) < 4
                 if action == "change":
                     # "Fix it" and "try again" mean nothing without the request before them.
-                    leans = about_run or (
-                        short and (chosen or re.search(r"\b(?:it|this|that|them)\W*$", text))
+                    leans = (
+                        about_run
+                        or (chosen and _POINTS_BACK.search(text))
+                        or (short and (chosen or re.search(r"\b(?:it|this|that|them)\W*$", text)))
                     )
                     task = _run_task(root, target) if vague or leans else ""
                     return _engineering_proposal(
@@ -3395,11 +3406,11 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def failing_tests_note(task: str) -> str:
+def failing_tests_note(task: str, repairs: int) -> str:
     """Say before approval whether tests that already fail belong to this request."""
+    again = " Another repair starts only if the last one made more of them pass and broke nothing."
     return {
-        "all": "Tests that already fail are part of this job. Another repair starts only if the "
-        "last one made more of them pass and broke nothing.",
+        "all": f"Tests that already fail are part of this job.{again if repairs > 1 else ''}",
         "related": "If tests already fail, the agents repair those that this request covers. "
         "Other old failures stop the run.",
         "none": "Tests that already fail are not part of this job. If a required check still "
@@ -3431,7 +3442,13 @@ def enrich_checked_workflow(
     if repo and not head and Path(repo).expanduser().is_dir():
         raise ArenaError("Choose a Git project with a commit for this workflow.")
     out.update(proposal_stamp(req, head))
-    kinds = {node.get("kind") for node in spec.get("nodes") or []}
-    if effective_task.strip() and {"build", "check"} <= kinds:
-        out["failing_tests"] = failing_tests_note(effective_task)
+    kinds = {node.get("id"): node.get("kind") for node in spec.get("nodes") or []}
+    if effective_task.strip() and {"build", "check"} <= set(kinds.values()):
+        most = int(_as_dict(spec.get("limits")).get("cycles") or 1)
+        back = [
+            int(edge.get("max") or most)
+            for edge in spec.get("edges") or []
+            if edge.get("when") == "fail" and kinds.get(edge.get("from")) == "check"
+        ]
+        out["failing_tests"] = failing_tests_note(effective_task, min(most, max(back, default=0)))
     return out
