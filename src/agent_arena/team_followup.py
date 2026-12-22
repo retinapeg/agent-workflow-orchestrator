@@ -500,7 +500,8 @@ def adjust(spec: dict[str, Any], text: str, models: list[str]) -> str:
         limits = spec["limits"]
         old = limits["calls"]
         routes = [e for e in spec["edges"] if e["to"] == "recover" and e["from"] != "review"]
-        repairs = max((e["max"] for e in routes), default=1)
+        # Overnight the repairs have no number, and their calls come with the hours.
+        repairs = max((e.get("max") or 1 for e in routes), default=1)
         original = recovery_calls(build.get("takes", 1), repairs, planned="plan" in nodes)
         if spec.get("suggested_limits") and old == original:
             limits["calls"] = recovery_calls(takes, repairs, planned=True)
@@ -517,7 +518,8 @@ def adjust(spec: dict[str, Any], text: str, models: list[str]) -> str:
                     "This team cannot fit a repair within the current call limit."
                 )
             for route in routes:
-                route["max"] = repairs
+                if "max" in route:
+                    route["max"] = repairs
         if single:
             _share(spec, takes)
         if adaptive:

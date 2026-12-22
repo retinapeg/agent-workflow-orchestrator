@@ -7,6 +7,7 @@ from approved local work. Match normalised clauses but always propose the user's
 from __future__ import annotations
 
 import re
+from datetime import datetime, timedelta
 
 from . import controls
 
@@ -138,8 +139,12 @@ OUTCOME = re.compile(
     r"(?:state|shape|order|condition)"
     rf"|(?:start(?: up)?|launch|run|spin up|bring up) {_APP}"
     rf"|(?:bring|spin|start) {_PROJECT_TARGET} up"
-    rf"|(?:go|continue|keep (?:going|working)) until (?:{_PROJECT_TARGET}|everything) "
-    rf"(?:works|runs|starts|passes|is (?:working|running|(?:a )?working (?:engineering )?{_APP})))"
+    r"|get (?:every|each) (?:single )?test (?:passing|to pass|green)"
+    r"|(?:go|continue|carry on|work|keep (?:going|working|at it|trying))"
+    rf"(?: on (?:it|this|that|{_APP}))? until "
+    rf"(?:{_PROJECT_TARGET}|everything|(?:all|every|each)(?: (?:of|the|my|our|single))* tests?) "
+    r"(?:works?|runs?|starts?|pass(?:es)?|(?:is|are) (?:all )?(?:working|running|passing|green|"
+    rf"done|finished|fixed|(?:a )?working (?:engineering )?{_APP})))"
     r"(?=$|[.,;:!?]| (?:again|locally|properly|now|here|for|on|in|with|without|using|so|please|"
     r"by(?! (?:me|us|them)\b)|today|tonight|tomorrow|overnight|end[- ]to[- ]end)\b)"
 )
@@ -359,6 +364,7 @@ _GOVERNS = re.compile(
 # itself. Interpret the underlying verb for questions, checks and Git actions too.
 _COUNT = r"(?:\d+|" + "|".join(controls.NUMBERS) + ")"
 _AGENTS = r"(?:(?:coding|engineering|parallel|ai) )?agents"
+_CLI = r"(?:claude(?: code)?|codex)"
 _TEAM = re.compile(
     r"(?:^(?:run|use|launch|start|spin up|spawn|assemble|deploy|get|have|ask|assign) "
     r"|\b(?:using|with) )"
@@ -375,7 +381,7 @@ _RELATIVE_VERB = re.compile(
 )
 
 
-def _words(text: str) -> str:
+def _spelled(text: str) -> str:
     words = " ".join(text.lower().replace("’", "'").split())
     words = re.sub(r"\b(?:u|ya)\b", "you", re.sub(r"\b(?:pls|plz)\b", "please", words))
     # People leave the apostrophe out. Each of these means nothing else without it.
@@ -389,7 +395,14 @@ def _words(text: str) -> str:
     return re.sub(r"\bworking,? (?:(?:and|&) )?(?:fully |well[- ])?tested\b", "working", words)
 
 
-_CLI = r"(?:claude(?: code)?|codex)"
+def _words(text: str) -> str:
+    words = _spelled(text)
+    if not _NIGHT.search(words):
+        return words
+    # "Keep going all night until it works" asks for the same work as "keep going until it works".
+    parts = [_spelled(part) for part in _PARAGRAPH.split(text)]
+    words = " ".join(_by_day(part) for part in parts)
+    return re.sub(r"\s+([,.;:!?])", r"\1", " ".join(words.split())).lstrip(" ,.;:")
 
 
 def _clauses(text: str) -> list[str]:
@@ -463,6 +476,265 @@ def _requests(text: str) -> list[str]:
         request = _objective(clause)
         requests.append(_RELATIVE_VERB.sub(r"\1\2", request) if delegated else request)
     return requests
+
+
+# ------------------------------------------------------------------ working through the night
+
+# "Fix this overnight" says when to work. "Add overnight shipping" and "a job that runs
+# overnight" say what the project does at night.
+_PARAGRAPH = re.compile(r"\n\s*\n")
+_QUOTED = re.compile(r"\"[^\"]*\"|“[^”]*”|`[^`]*`|(?<!\w)'[^']*'(?!\w)")
+_CLOCK = r"(?:about |around )?(?P<hour>\d{1,2})(?:[:.](?P<minute>\d\d))? ?"
+_MORNING_CLOCK = re.sub(r"\?P<\w+>", "", _CLOCK) + (
+    r"(?:(?:am|a\.m\.?)(?: tomorrow)?|(?:in the|tomorrow) morning)"
+)
+_NIGHT = re.compile(
+    r"\b(?:over[ -]?night|tonight|all night(?: long)?"
+    r"|(?:(?:all|right|straight) )?(?:through|throughout|during|for) "
+    r"the (?:whole |entire |rest of the )?night|the (?:whole|entire) night"
+    rf"|(?:until|till?|by|before) (?:(?:(?:the|tomorrow|tomorrow's) )?morning|{_MORNING_CLOCK}"
+    r"|(?:the time )?i (?:wake|get) up|i(?:'m| am) (?:up|awake|back up))"
+    r"|(?:for )?when i (?:wake|get) up"
+    r"|while i(?:'m| am)? (?:asleep|sleep(?:ing)?|in bed))(?!\w)"
+)
+_NIGHT_RUN = re.compile(
+    r"\b(?:(?:make|turn) (?:it|this|that) (?:into )?|(?:start|do|use|run|launch|want|set up|have) |"
+    r"(?:as|in|with) )(?:an? )?overnight (?:run|session|mode|supervision)\b"
+    r"(?: (?:that|to|which)\b)?"
+)
+_MENDS = (
+    r"(?:fix|finish|complete|get|make|build|add|implement|create|write|rewrite|refactor|repair|"
+    r"resolve|solve|sort|debug|correct|tackle|address|deal with|clean|tidy|polish|improve|"
+    r"optimi[sz]e|update|upgrade|change|migrate|port|convert|integrate|wire|modify|patch|redesign|"
+    r"restyle|remove|delete|replace|rename|move|extend|handle|work|do|pass|succeed|try|develop|"
+    r"code|prepare|wrap up|see to|take care of|look into|"
+    r"keep (?:going|working|at it|trying|fixing|repairing|testing|building|improving))"
+)
+_SUITES = r"(?:tests|checks|test suite|pytest)"
+_AT_WORK = re.compile(
+    rf"^(?:{_MENDS}|go|carry on|continue|(?:crack|press|push|plough|stay|keep) on|iterate|test|"
+    r"(?:don't|do not|never) (?:stop|give up|quit|pause|rest)|"
+    r"set up|bring|put|(?:run|keep running)(?=$| (?:on|until|for|with)\b)|"
+    r"run (?:(?:the|both|all) )*(?:agents?|team|swarm|codex|claude)$|"
+    rf"run (?:(?:all|the|our|my|project|unit|integration) )*{_SUITES}$)\b"
+)
+# The words just before the phrase that make it a name, a label or a date in the project.
+_NAMED = re.compile(
+    r"(?:^|\s)(?:an?|the|my|our|your|their|its|every|each|any|no|for|from|of|about|like|called|"
+    r"named|labell?ed|titled|as|between|is|are|was|were|be|says?|said|saying|to|on|in|with|vs|per)$"
+)
+_GOES_ON = re.compile(r"\b(?:carry|keep|go|crack|press|push|plough|stay|work|working) on$")
+# "Let the agents work on this" is about them. "Let people book" is about the project.
+_LETS_AGENTS = re.compile(
+    rf"^(?:let|have|get|leave) (?:(?:the|both|all|your|my) )*(?:agents?|team|swarm|them|{_CLI})"
+    rf"(?: and {_CLI})?(?: to)? "
+)
+# "Add a countdown until morning" and "make alarms silent until 7am".
+_UNTIL_THING = re.compile(
+    r"^(?:add|create|build|make|implement|write|change|update|set up|put|bring|replace|move)\b"
+)
+_READY_FOR = re.compile(r"\b(?:ready|working|done|finished|running|passing|fixed) for$")
+_FINISHED = (
+    r"(?:done|finished|working|fixed|ready|completed?|passing|built|running|tested|sorted|green)"
+)
+_WANTS_DONE = re.compile(
+    rf"^(?:(?:i|we)(?:'d like| want| need| would like)|have|get|see) .+ {_FINISHED}$"
+)
+_CLAUSE = re.compile(
+    r"\b(?:that|which|who|whose|when|whenever|where|if|whether|how|why|because|unless|so)\b"
+    r"(?P<said>.*)$"
+)
+_STILL_BAD = re.compile(
+    r"(?:\b(?:is|are|was|were|be|been|still)|'s)(?: \w+)? (?:broken|failing|red|missing|"
+    r"unfinished|incomplete|unimplemented|remaining|outstanding|left|wrong|open|"
+    r"not (?:working|done|finished|passing|implemented))$"
+)
+_TO_DO = re.compile(r"\bto (?P<verb>\w+(?: \w+)?)(?: [\w'/.-]+){0,4}$")
+_BEHAVES_SO = re.compile(
+    r"^(?:make|get|have) .*\b(?:runs?|running|ship|stay|sleep|sync|start|stop|restart|refresh|"
+    r"back up|send|open|close|charge|park|book|last|arrive|deliver|happen|play|trigger|fire|"
+    r"rebuild|reload|expire|persist|(?:turn|switch) (?:on|off))$"
+)
+_NIGHT_THING = re.compile(
+    r"^(?:add|create|build|make|implement|support|offer|write|change|update)\b.*"
+    r"\b(?:shipping|deliver(?:y|ies)|parking|stays?|guests?|rates?|flights?|trains?|buses|jobs?|"
+    r"batch|backups?|charging|bookings?|fees?|hire|care|modes?|processing|pricing)$"
+)
+_GIVEN = re.compile(
+    r"^(?:(?:you|they|(?:the |both )?agents|codex|claude)(?: (?:both|all|also|still))? "
+    r"(?:have|has|get|'ve)(?: got)?|(?:you|they)'ve(?: got)?|take|use|spend|have)$"
+)
+_MAY = re.compile(
+    r"^(?:you|they|(?:the |both )?agents|codex|claude) "
+    r"(?:can|may|should|could|will|must|need to|have to|get to) "
+)
+_LET_IT = re.compile(
+    r"^(?:(?:let|leave|keep) (?:it|this|that|them|the (?:run|agents?|team))"
+    r"(?: (?:run|running|go|going|work|working|carry on|keep (?:going|working|running)))?"
+    r"|run (?:it|this|that))$"
+)
+_IT_SHOULD = re.compile(
+    r"^(?:it|this|that|the run) (?:can|may|should|could|will|must|might|has to|needs to) "
+    r"(?:run|go|work|take|continue|carry on|keep (?:going|running|working))(?: on)?$"
+)
+_OTHER_LEAD = re.compile(
+    r"^(?:(?:let|show|display|list|send|email|notify|remind|support|allow|enable|offer|keep|hide|"
+    r"open|close|charge|book|store|save|sync|back up|schedule|play|turn|switch|leave|tell|ask|"
+    r"explain|describe|what|why|how|who|when|where|if|it|this|that|he|she|they|we|i|users?|people|"
+    r"customers?|run)\b"
+    r"|(?:the|my|our|an?|these|those|some|every|each)(?: [\w-]+){1,4}? (?:is|are|was|were|should|"
+    r"must|needs?|has|have|can|will|would|does|do|don't|doesn't|breaks?|crash(?:es)?|fails?|stops?|"
+    r"runs?|goes|dies|hangs?|loses|drops|restarts?|resets?|disappears?|expires?|slows?)\b)"
+)
+_AFTER_NIGHT = re.compile(
+    r"\s*(?:$|[.,;:!?)\]]|[-–—]\s|(?:until|till?|and|or|so|then|please|if|while|when|with|without|"
+    r"using|but|because|even|no matter|thanks?|cheers|again|now|unless|not|i|we|you|it|on|in|via|"
+    r"like|max|only|rather|instead|starting|as (?:long|much|many|a)|at (?:most|least)|up to|"
+    rf"for (?:me|us|up to|at|as|about|around|the next|an? |\d|{'|'.join(controls.NUMBERS)})|"
+    rf"to {_MENDS})\b)"
+)
+# "Not overnight" and "it must not run overnight". "Don't stop until morning" is the opposite.
+_NOT_THEN = re.compile(
+    r"^(?:(?:please|but|and|so|just|it|this|that|you|they|we|i|the run) )*"
+    r"(?:(?:do|does|should|must|need|can|may|will)(?:n't| not)|not|never|no need to|without|rather "
+    r"than|instead of)(?! (?:stop|give up|quit|pause|rest)\b)(?=$| )"
+)
+
+
+def _whole_project(words: str) -> bool:
+    """Whether some clause asks for the whole project to work, or for its tests to pass."""
+    good = rf"(?:{_GOOD}|green|fixed|sorted|built)"
+    whole = re.compile(
+        rf"^(?:(?:make|get|have|see|want|i (?:want|need)|we need|ensure)(?: sure)? )?(?:that )?"
+        rf"(?:{_PRONOUN}|{_WHOLE}|(?:(?:all|every|each|the|my|our|single|of) )*{_SUITE})"
+        rf"{_LINK} {good}$"
+    )
+    for clause in re.split(r"[;,.!?]\s*| (?:then|and|but) ", words):
+        said = _objective(REQUEST_PREFIX.sub("", clause.strip()))
+        if (
+            OUTCOME.match(said)
+            or whole.match(said)
+            or any(rule.search(said) for rule in (_SUITE_PASSES, _MEND_SUITE, _MEND_ALL))
+        ):
+            return True
+    return False
+
+
+def _pieces(before: str) -> list[str]:
+    """The clause that a phrase ends, first alone and then with more of its sentence."""
+    sentence = re.split(r"[.!?;:](?:\s+|$)|[()]", before)[-1]
+    parts = [part.strip() for part in re.split(r",\s*| (?:and|but|then|or) ", sentence)]
+    return [" and ".join(parts[start:]).strip() for start in range(len(parts) - 1, -1, -1)]
+
+
+def _works_then(before: str, after: str, phrase: str, rest: str) -> bool:
+    """Whether one night phrase says when the agents work."""
+    if not _AFTER_NIGHT.match(after):
+        opens = _pieces(before)[0] == "" and _AT_WORK.match(REQUEST_PREFIX.sub("", after.strip()))
+        return bool(opens)
+    for piece in _pieces(before):
+        lead = _objective(_SUGGESTION.sub("", REQUEST_PREFIX.sub("", piece + " ").strip())).strip()
+        if may := _MAY.match(lead) or _LETS_AGENTS.match(lead):
+            lead = lead[may.end() :]
+        if not lead or lead in ("please", "make that", "then"):
+            # It opens the sentence. "Overnight, the server crashes" reports a fault.
+            told = REQUEST_PREFIX.sub("", after.strip(" ,:"))
+            told = re.sub(r"^(?:we|i|you) (?:need|want|have|should|must|can)(?: to)? ", "", told)
+            alone = re.match(r"(?:please|thanks?)?\W*(?:$|[.!?])", told)
+            return bool(_AT_WORK.match(told) or alone)
+        if _READY_FOR.search(lead):
+            return _whole_project(re.sub(r" for$", "", lead))
+        if _NAMED.search(lead) and not _GOES_ON.search(lead):
+            return False
+        if _GIVEN.match(lead):
+            return True
+        if _LET_IT.match(lead):
+            return not rest or _whole_project(rest)
+        if _IT_SHOULD.match(lead):
+            return _whole_project(rest)
+        if clause := _CLAUSE.search(lead):
+            return bool(_AT_WORK.match(lead)) and bool(
+                _STILL_BAD.search(clause["said"]) or _whole_project(clause["said"].strip())
+            )
+        if OUTCOME.match(lead) or _whole_project(lead) or _WANTS_DONE.match(lead):
+            return True
+        if _AT_WORK.match(lead):
+            to_do = _TO_DO.search(lead)
+            return not (
+                (to_do and not re.match(rf"{_MENDS}\b", to_do["verb"]))
+                or _BEHAVES_SO.match(lead)
+                or (phrase.startswith("over") and _NIGHT_THING.match(lead))
+                or (phrase.startswith(("until", "til")) and _UNTIL_THING.match(lead))
+            )
+        if _OTHER_LEAD.match(lead):
+            return False
+    return False
+
+
+def _nights(words: str) -> list[tuple[int, int]]:
+    """Where a paragraph tells the agents to work through the night."""
+    said = _QUOTED.sub(lambda quoted: " " * len(quoted[0]), words)
+    found = [match.span() for match in _NIGHT_RUN.finditer(said)]
+    for match in _NIGHT.finditer(said):
+        if any(start <= match.start() < end for start, end in found):
+            continue
+        before, after = said[: match.start()], said[match.end() :]
+        rest = re.sub(r"[^.!?;]*$", "", before) + re.sub(r"^[^.!?;]*", "", after)
+        rest += " , " + " , ".join(_pieces(before)[1:])
+        if _works_then(before.rstrip(), after, match[0], rest.strip(" ,.!?;")):
+            found.append(match.span())
+    return sorted(found)
+
+
+def _by_day(words: str) -> str:
+    """The same request without the phrases that only say when to work."""
+    for start, end in reversed(_nights(words)):
+        kept = re.sub(r"\b(?:ready|working|done) for $", lambda m: m[0][:-4], words[:start])
+        after = words[end:]
+        if not kept.strip():  # "an overnight run that fixes the tests"
+            after = _RELATIVE_VERB.sub(r"\1\2", after.lstrip())
+        words = kept + after
+    return words
+
+
+def not_overnight(text: str) -> bool:
+    """Whether he says that the agents must not work through the night."""
+    for part in _PARAGRAPH.split(text):
+        words = _QUOTED.sub("", _spelled(part))
+        for match in _NIGHT.finditer(words):
+            if any(_NOT_THEN.match(piece) for piece in _pieces(words[: match.start()].rstrip())):
+                return True
+    return False
+
+
+def overnight(text: str) -> bool:
+    """Whether a request asks the agents to work through the night."""
+    parts = [_spelled(part) for part in _PARAGRAPH.split(text)]
+    if any(_nights(part) for part in parts[1:]):
+        return not not_overnight(parts[-1])  # his last word on it counts
+    return bool(_nights(parts[0])) and not not_overnight(text)
+
+
+def minutes_until(text: str, now: datetime | None = None) -> int | None:
+    """Minutes until the clock time that he names as the end of the run, if he names one."""
+    now = now or datetime.now().astimezone()
+    phrases = []
+    for part in _PARAGRAPH.split(text):
+        words = _spelled(part)
+        phrases += [words[start:end] for start, end in _nights(words)]
+        phrases += re.findall(r"\buntil (?:\S+ ){0,2}?(?:midnight|\d[\d:.]* ?(?:pm|p\.m))", words)
+    for phrase in phrases:
+        hour = minute = 0
+        if "midnight" not in phrase:
+            clock = re.search(_CLOCK + r"(?P<half>\w?)", phrase)
+            if not clock or not 1 <= int(clock["hour"]) <= 12 or int(clock["minute"] or 0) > 59:
+                continue
+            hour = int(clock["hour"]) % 12 + 12 * (clock["half"] == "p")
+            minute = int(clock["minute"] or 0)
+        end = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        end += timedelta(days=end <= now)
+        return max(1, int((end - now).total_seconds() // 60))
+    return None
 
 
 def checks_only(text: str) -> bool:
@@ -748,6 +1020,13 @@ _DESCRIBED = re.compile(
 )
 
 
+_GO_ON = re.compile(
+    rf"^(?:work|go|run|continue|carry on|try|do (?:as much as|what|all) you can|"
+    rf"(?:keep|crack|press|push) (?:going|working|at it|trying|on))"
+    rf"(?: on)?(?: (?:{_PRONOUN}|{_WHOLE}))?{_ENDS}"
+)
+
+
 def failure_scope(text: str) -> str:
     """Which failures at the start belong to a request for work: all, related or none.
 
@@ -757,6 +1036,7 @@ def failure_scope(text: str) -> str:
     """
     words = _words(text)
     red = _SUITE_FAILS.search(words)
+    night = overnight(text)
     if _LEAVE_FAILURES.search(words) or (red and _LEAVE_THEM.search(words, red.start())):
         return "none"
     left_alone = red and _LEFT_ALONE.search(words, red.start())
@@ -808,6 +1088,8 @@ def failure_scope(text: str) -> str:
             scope = "related" if _FILE.search(request) else "all"  # one file is not the project
         elif re.match(rf"^make .*?\b(?:work|run|start|pass|load|build|compile){_ENDS}", request):
             scope = "related"  # "make the login page work" repairs one thing
+        elif night and _GO_ON.match(request):
+            scope = "all"  # "work on this until morning" names no single thing
         elif other or sure:
             scope = "none"
         elif re.search(rf"\b(?:{_MEND}|{_BAD})\b", request):
@@ -999,8 +1281,12 @@ def action(text: str, repo: str) -> str:
     app_rule = bool(_APP_RULE.match(lead)) and not _ABOUT_CODE.search(lead)
     describes = app_rule or bool(_BEHAVES.match(lead) or _ONLY_SHOW.match(words))
     describes |= not inquiry and bool(_REQUIRES.match(lead))
+    night = overnight(text)
     if describes and not (works or embedded or "?" in words):
-        return ""  # it says what the app should do, although it may sound like a question
+        # It says what the app should do, although it may sound like a question.
+        return "change" if night else ""
+    if question and _SOLVE_WORK.match(lead) and night:
+        return "change"
     if question and (
         _SOLVE_WORK.match(lead) or _WISH.match(lead) or (repo and _NO_SUM.match(lead))
     ):
@@ -1035,8 +1321,10 @@ def action(text: str, repo: str) -> str:
         nothing = (
             r"^(?:don't|do not|never) (?:do|run|start|launch|execute|code|tell|say|give(?! up))\b"
         )
-        return "answer" if re.match(nothing, request) else ""
+        return "answer" if re.match(nothing, request) else "change" if night else ""
     if ENGINEERING.search(words) or edits:
         return "change"
+    if night:
+        return "change"  # nobody asks a question for the whole night
     # A question mark alone, as in "dark mode?", settles nothing. "Safe to delete this?" asks.
     return "answer" if asking or (_asks(words) and _SHORT_QUESTION.match(words)) else ""

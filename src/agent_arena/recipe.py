@@ -32,7 +32,7 @@ from itertools import chain
 from pathlib import Path
 from typing import Any
 
-from . import catalog, controls, launch, owner, projects, registry, workflows
+from . import catalog, controls, launch, owner, project_intent, projects, registry, workflows
 from .ask import earlier_sessions
 from .build import PYTEST_FILES, WRITERS, BuildJob, parse_agent, preflight
 from .errors import ArenaError
@@ -799,7 +799,11 @@ def propose(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     if body.get("answer") is True:
         return _chat(root, body, text, models)
     with_repo = bool(str(body.get("repo") or "").strip())
-    if with_repo and (body.get("limits") or controls.parse(text, models).explicit):
+    if with_repo and (
+        body.get("limits")
+        or controls.parse(text, models).explicit
+        or project_intent.overnight(text)
+    ):
         decision = intent._engineering_proposal(root, text, body["repo"], models, settings=body)
         spec, checked = decision["spec"], decision["checked"]
         problems = decision["prerequisites"][:]

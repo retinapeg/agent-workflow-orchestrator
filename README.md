@@ -196,6 +196,13 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   pattern per line to protect the original checks. **Summary** shows gate results, first unmet
   rejection findings, reviewer independence, copyable diff and acceptance commands and shared
   records by step.
+- **Work overnight.** Say when: “Get this project working and tested overnight”, “Keep going
+  all night until every test passes” or “Finish this tonight”. Stage proposes a supervised run
+  of eight hours, with one agent call for every two minutes so that calls do not end it early.
+  The first line of the plan shows both before you approve. Another limit wins if you name it,
+  such as “for 5 hours”, “until 7am”, “at most 60 calls” or “at most 5 repairs”. “Do it
+  overnight” and “not overnight” change an open plan. “Add an overnight shipping option” is
+  ordinary work. Stage reads only the words, so check that first line.
 - **Continuous** starts a supervised build with up to 480 minutes and 60 calls. Other
   workflows can opt in under Limits. It ends on success, an unrecovered failure, a stop or
   a limit. The worker runs independently of the window. Its supervisor requests macOS

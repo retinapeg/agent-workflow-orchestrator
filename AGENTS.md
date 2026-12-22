@@ -73,6 +73,8 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
 - **Separate reusable role guidance from task objectives.** `node.role` carries reusable structural
   guidance; saved `instructions` carrying a conflicting task block preview and launch in both Stage
   and `launch.py`/`flow.py` (with explicit `Retain`, `Edit` or `Remove` for ambiguous instructions).
+- **Only the request makes a run overnight.** `project_intent.overnight` reads it from the words,
+  and the plan shows the hours and calls before approval. A feature for the night is ordinary work.
 - **Bind launch to the exact proposal revision.** `/api/propose`, `/api/workflows/prepare`,
   `/api/flow/check`, `/api/start` and `/api/queue` bind `revision` and `repo_head` across task, graph,
   roles, checks, protected paths and limits. Queue execution, resume and live edits re-verify conflicts.

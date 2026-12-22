@@ -353,6 +353,16 @@ export function commitPendingLimits(flow, pending, hasBuild = false, selected = 
     if (patterns.length) flow.spec.protect = patterns;
     else delete flow.spec.protect;
   }
-  flow.spec.overnight = Boolean(pending.overnight);
+  const overnight = Boolean(pending.overnight);
+  if (overnight !== Boolean(flow.spec.overnight)) {
+    // Overnight a failed check goes back for as long as repairs make progress. Otherwise the
+    // plan needs a number again.
+    for (const edge of flow.spec.edges || []) {
+      if (edge.when !== "fail" && edge.when !== "refused") continue;
+      if (!overnight) edge.max ??= 3;
+      else if (edge.when === "fail" && edge.from !== "review") delete edge.max;
+    }
+  }
+  flow.spec.overnight = overnight;
   return { ok: true, applied: true };
 }

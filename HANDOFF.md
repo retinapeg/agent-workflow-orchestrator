@@ -33,6 +33,7 @@ approval checks. The shipping UI lives in `stage/`. Historical prototypes under
 | Failures at the start and progress | `project_intent.py` failure_scope → `build.py` capture_baseline, run_build_checks → `verification.py` stalled → `flow.py` _route | `test_starting_failures.py`, `tools/stagecheck/outcomes.py` |
 | Code kept for the owner | `owner.py` → `flow.py` _do_plan, `build.py` kept_for_owner → `intent.py` _ask_owner, _failure_plan → `stage/timeline.mjs` | `test_owner_code.py`, `tools/stagecheck/outcomes.py` |
 | How a run ends, and Resume | `flow.py` _stopped_by → `ending.py` → `history.py` as_dict → `stage/timeline.mjs` resultHTML, `launch.py` resume | `test_endings.py`, `js/endings.test.mjs`, `tools/stagecheck/outcomes.py` |
+| Overnight runs | `project_intent.py` overnight → `intent.py` _night_limits, _set_overnight → `workflow.py` validate → `detached.py` | `test_overnight.py`, `test_detached.py`, `js/overnight.test.mjs` |
 | Evaluation | `stage/evals.mjs`, `evals/` plans → worker → trial → isolation | `test_evals.py`, `test_eval_auth.py` |
 
 **Routing limits.** “Get the demo working” proposes work. “Run the tests” proposes
@@ -45,6 +46,12 @@ to the plan or gets that question.
 `intent.py:branch_notice` adds one sentence to every project proposal when the branch is
 not `main` or lacks commits saved from `origin/main`. It never fetches or blocks, and it is
 not part of the approved revision, so a fetch while a plan is open changes nothing.
+`project_intent.py:overnight` decides whether a phrase such as “tonight” says when the agents
+work or what the project does. It looks at the verb that leads the clause and at the words on
+both sides. `_words` then drops an accepted phrase, so “keep going all night until it works”
+routes like “keep going until it works”. `tests/test_overnight.py` holds a list of each kind.
+An overnight plan has `overnight: true`, its own hours and calls, and no `max` on the edge
+that sends a failed check back. `workflow.py` accepts a missing `max` there only overnight.
 For an automatic split with review, `controls.py` reserves a reviewer outside all
 merged parts. Competing attempts are judged individually. Explicit roles take priority.
 `project_intent.py:action` reads a message as a question, as work or as neither. Neither

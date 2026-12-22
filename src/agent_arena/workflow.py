@@ -496,11 +496,13 @@ def affordable_repairs(calls: int, builders: int, wanted: int, *, planned: bool)
     return min(wanted, (calls - int(planned) - builders - 1) // 2)
 
 
-def _check_recovery(nodes: dict[str, Node], edges: list[Edge], start: str) -> None:
+def _check_recovery(
+    nodes: dict[str, Node], edges: list[Edge], start: str, *, overnight: bool
+) -> None:
     """A read-only plan before each scoped repair, always back through every gate.
 
     A failing check can be repaired as often as its edge says, each time only after progress.
-    A refused review is repaired once.
+    Overnight the edge may leave the number out. A refused review is repaired once.
     """
     checks = [n.id for n in nodes.values() if n.kind == "check"]
     split = "merge" in nodes and nodes["merge"].kind == "merge"
@@ -549,8 +551,10 @@ def _check_recovery(nodes: dict[str, Node], edges: list[Edge], start: str) -> No
         (a, b, "pass", None) for a, b in zip(forward, forward[1:], strict=False)
     }
     expected.update({("recover", "repair", "pass", None), ("repair", checks[0], "pass", None)})
-    repairs = max((e.max or 0 for e in edges if e.target == "recover"), default=0)
-    expected.update((n, "recover", "fail", max(1, repairs)) for n in checks)
+    into = [e.max for e in edges if e.target == "recover" and e.source in checks]
+    endless = overnight and bool(into) and not any(into)
+    repairs = None if endless else max(1, *(most or 0 for most in into)) if into else 1
+    expected.update((n, "recover", "fail", repairs) for n in checks)
     expected.add(("review", "recover", "fail", 1))
     if {(e.source, e.target, e.when, e.max) for e in edges} != expected:
         raise ArenaError("Recovery must return to all checks and independent review.")
@@ -670,19 +674,25 @@ def validate(spec: object, *, checks_pending: bool = False) -> Flow:
             )
     # Every loop ends: the edge that closes one (it leads back to a step met earlier on the
     # way from the start) may be taken only so many times. Going round any loop takes one.
+    # Overnight, a gate may send work back without a number. Progress, calls and time end it.
+    if "overnight" in spec and not isinstance(spec["overnight"], bool):
+        raise ArenaError("overnight must be true or false")
+    overnight = bool(spec.get("overnight"))
     met = {name: place for place, name in enumerate(_order(start, edges))}
     bounds = {
         edge.key: edge.max
         if edge.max is not None
         else (
             limits.rounds
-            if met[edge.target] <= met[edge.source] and edge.source in _reach(edge.target, edges)
+            if met[edge.target] <= met[edge.source]
+            and edge.source in _reach(edge.target, edges)
+            and not (overnight and edge.when == "fail")
             else None
         )
         for edge in edges
     }
     if any(n.recovery for n in nodes.values()):
-        _check_recovery(nodes, edges, start)
+        _check_recovery(nodes, edges, start, overnight=overnight)
         if not checks_pending and any(
             not is_test(n.id, n.command) for n in nodes.values() if n.kind == "check"
         ):
@@ -840,9 +850,7 @@ def validate(spec: object, *, checks_pending: bool = False) -> Flow:
                 raise ArenaError("Keep the required checks together in a single ordered series.")
         if len(group) > 1:
             out["check_all"] = True
-    if "overnight" in spec and not isinstance(spec["overnight"], bool):
-        raise ArenaError("overnight must be true or false")
-    if spec.get("overnight"):
+    if overnight:
         out["overnight"] = True
     shared = spec.get("context") or "selective"
     if shared not in CONTEXT:
@@ -941,10 +949,10 @@ def describe(flow: Flow) -> list[str]:
         gate = flow.nodes[edge.source].kind in GATES
         when = f" when it {'passes' if edge.when == 'pass' else 'fails'}" if gate else ""
         most = flow.bounds[edge.key]
-        lines.append(
-            f"  {edge.source} -> {edge.target}{when}"
-            + (f", at most {most} time{'s' if most != 1 else ''}" if most else "")
-        )
+        often = f", at most {most} time{'s' if most != 1 else ''}" if most else ""
+        if not most and edge.when == "fail" and flow.spec.get("overnight"):
+            often = ", as long as repairs make progress"
+        lines.append(f"  {edge.source} -> {edge.target}{when}{often}")
     limits = flow.limits
     spend = f" · ${limits.usd} at most" if limits.usd is not None else ""
     lines.append(

@@ -1992,9 +1992,10 @@ class Engine:
             if self.flow.nodes[edge.target].recovery:
                 used = w.visits.get(edge.target, 0)
                 into = [e.key for e in self.flow.edges if e.target == edge.target]
-                approved = max(self.flow.bounds[key] or 1 for key in into)
-                once = self.flow.bounds[edge.key] or 1
-                if used >= approved or w.taken.get(edge.key, 0) >= once:
+                bounds = [self.flow.bounds[key] for key in into]
+                approved = None if None in bounds else max(most or 1 for most in bounds)
+                once = self.flow.bounds[edge.key]  # overnight there may be no number
+                if (approved and used >= approved) or (once and w.taken.get(edge.key, 0) >= once):
                     w.status = "failed"
                     w.reason = self._still_failing(w, node, detail, used)
                     return
@@ -3710,13 +3711,14 @@ class Engine:
         red = [one for one in tried.values() if one["status"] != "PASS"]
         repairs = [e for e in self.flow.edges if (e.source, e.when) == (node.id, "fail")]
         guided = next((e.target for e in repairs if self.flow.nodes[e.target].recovery), "")
-        into = [self.flow.bounds[e.key] or 1 for e in self.flow.edges if e.target == guided]
+        into = [self.flow.bounds[e.key] for e in self.flow.edges if e.target == guided]
+        most = None if None in into else max((n or 1 for n in into), default=None)
         if (
             not red  # it never gave a result that counts
             or not repairs
             or any(one.get("repair_blocked") for one in red)
             or self._no_progress(w, node)
-            or (guided and w.visits.get(guided, 0) >= max(into))
+            or (guided and most is not None and w.visits.get(guided, 0) >= most)
         ):
             return self._replay(node.id, commit)
         # A guided repair is planned and reviewed within these calls. A plain one is reviewed too.

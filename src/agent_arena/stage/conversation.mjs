@@ -187,11 +187,21 @@ function roleRows(spec, request) {
   return rows;
 }
 
+// "8 hours", "7 hours 30 min" or "90 min".
+export function duration(minutes) {
+  if (!(minutes >= 120)) return `${minutes} min`;
+  const rest = minutes % 60;
+  return plural(Math.floor(minutes / 60), "hour") + (rest ? ` ${rest} min` : "");
+}
+// Repairs have no fixed number when a failed check may go back without one. Only overnight.
+export function endless(spec) {
+  return Boolean(spec?.overnight && spec.edges?.some((e) => e.when === "fail" && e.max == null));
+}
 export function limitSummary(limits, builder) {
   if (!limits) return "";
   if (limits.calls === 0) return `${limits.minutes} min · No model calls`;
   const capped = limits.usd != null && limits.usd !== "";
-  return [limits.minutes && `${limits.minutes} min`, limits.calls && plural(limits.calls, "call"),
+  return [limits.minutes && duration(limits.minutes), limits.calls && plural(limits.calls, "call"),
     builder?.split && builder.takes > 1 && takeCount(builder),
     limits.parallel && `${capped ? 1 : limits.parallel} at once`,
     capped ? `$${limits.usd} limit` : "No dollar limit"].filter(Boolean).join(" · ");
@@ -241,11 +251,13 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
     [...assigned(node), ...(node.workers || [])].some((m) => /^codex(:|$)/.test(m)));
   const caps = limits ? limitSummary(limits, builder) : proposal?.calls ? plural(proposal.calls, "call") + (request?.rounds ? ` · up to ${plural(request.rounds, "round")}` : "") : "";
   const loops = spec?.edges?.some((e) => e.when === "fail" || e.when === "refused");
-  const extra = limits && !diagnostic ? [recovery ? repairs > 1 ? `Up to ${repairs} repairs within these limits` :
+  const night = Boolean(spec?.overnight && limits);
+  const goesOn = endless(spec);
+  const extra = limits && !diagnostic ? [goesOn ? "No fixed number of repairs" : recovery ? repairs > 1 ? `Up to ${repairs} repairs within these limits` :
     "Up to one recovery within these limits" :
     loops ? limits.cycles != null && `${plural(limits.cycles, "repair")} in total` : "No repair loop",
     limits.retries != null && plural(limits.retries, "provider retry", "provider retries"),
-    spec.overnight ? "Overnight supervision" : ""].filter(Boolean).join(" · ") : "";
+    ].filter(Boolean).join(" · ") : "";
   const checking = draft.checking || resolving;
   const pending = input && !checking ? "Send or clear your edits to approve this plan." : "";
   const message = checking ? "Checking the proposal…" : issue ||
@@ -265,8 +277,9 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
     : writes ? "File edits are confined to a separate work folder." : "";
   return `<article class="chat-plan">
     ${stageLabel(title)}
+    ${night ? `<p class="chat-night"><strong>Overnight run</strong> · up to ${esc(duration(limits.minutes))} · up to ${plural(limits.calls, "agent call")}</p>` : ""}
     ${note ? `<p>${esc(note)}</p>` : ""}
-    ${recovery ? `<p>If checks fail or review finds a defect, the planner can guide ${repairs > 1 ? `up to ${repairs} repairs` : "one repair"}. The revised change must pass checks and review.</p>` : ""}
+    ${recovery ? `<p>If checks fail or review finds a defect, the planner can guide ${goesOn ? "more repairs while they make progress" : repairs > 1 ? `up to ${repairs} repairs` : "one repair"}. The revised change must pass checks and review.</p>` : ""}
     ${lacksReview ? '<p class="chat-warning">You can inspect the changes. Acceptance requires a review from a different provider.</p>' : ""}
     ${python ? '<p class="chat-warning">Workers may run Python.</p>' : ""}
     ${spec?.sandbox_checks === false && commands.length ? '<p class="chat-warning">These commands will run outside the sandbox.</p>' : ""}

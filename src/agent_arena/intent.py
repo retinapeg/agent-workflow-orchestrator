@@ -33,6 +33,7 @@ from .history import History
 from .runs import EVENTS_FILE
 from .workflow import (
     GATES,
+    LIMIT_RANGES,
     MAX_TAKES,
     TEAM_PLANNERS,
     Node,
@@ -1594,6 +1595,47 @@ def compute_graph_diff(before: dict[str, Any], after: dict[str, Any]) -> dict[st
     }
 
 
+def _set_overnight(
+    spec: dict[str, Any],
+    nodes: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    limits: dict[str, Any],
+    text: str,
+    models: list[str],
+    choices: controls.Controls,
+) -> None:
+    """Turn an open plan into an overnight run or back. Limits he named earlier still hold."""
+    build = next((n for n in nodes if n.get("kind") == "build"), None)
+    night = project_intent.overnight(text)
+    if build is None or night == bool(spec.get("overnight")):
+        return
+    earlier = str(spec.get("task") or "").removesuffix(text)
+    try:
+        named = {**controls.parse(earlier, models).limits, **choices.limits}
+    except controls.Clarify:
+        named = dict(choices.limits)
+    builders, planned = build.get("takes", 1), any(n.get("kind") == "plan" for n in nodes)
+    back = [e for e in edges if e.get("when") == "fail"]
+    guided = any(n.get("recovery") for n in nodes)
+    if night:
+        spec["overnight"] = True
+        limits.update(_night_limits(text, named, builders))
+        limits["retries"] = max(1, limits.get("retries") or 0)
+        for edge in back:
+            if choices.repairs is None and not (guided and edge["from"] == "review"):
+                edge.pop("max", None)
+        return
+    spec.pop("overnight")
+    repairs = WHOLE_PROJECT_REPAIRS if guided else 2
+    if guided and project_intent.failure_scope(earlier) != "all":
+        repairs = 1
+    calls = recovery_calls(builders, repairs, planned=planned)
+    limits.update(minutes=90, calls=calls, cycles=repairs, retries=0 if guided else 1)
+    limits.update(named)
+    for edge in back:
+        edge.setdefault("max", repairs)
+
+
 def _modify_workflow(
     before_spec: dict[str, Any],
     text: str,
@@ -1622,6 +1664,9 @@ def _modify_workflow(
     )
     if explicit_task and "keep the objective" not in low and "keep the goal" not in low:
         spec["task"] = explicit_task.group(1).strip()
+
+    if project_intent.overnight(text) or project_intent.not_overnight(text):
+        _set_overnight(spec, nodes, edges, limits, text, models, choices)
 
     # 2. Remove retry / return / repair loops.
     remove_retry = bool(
@@ -1923,10 +1968,28 @@ def _requests_recovery(task: str) -> bool:
 
 # A request for a whole working project can need more than one repair. Each has to be progress.
 WHOLE_PROJECT_REPAIRS = 3
+# An overnight run is long enough to finish by the morning. No agent answers every two minutes
+# all night, so the calls do not end the run before the time does.
+NIGHT_MINUTES = 480
+MINUTES_PER_CALL = 2
 
 
-def _guided_repairs(task: str, choices: controls.Controls) -> int:
-    """How many guided repairs to propose. Other requests keep a single one."""
+def _night_limits(text: str, named: dict[str, Any], builders: int) -> dict[str, int]:
+    """The hours and calls of an overnight run, unless he names his own."""
+    minutes = named.get("minutes") or project_intent.minutes_until(text) or NIGHT_MINUTES
+    calls = max(minutes // MINUTES_PER_CALL, recovery_calls(builders, 1, planned=True))
+    calls = named.get("calls") or min(calls, LIMIT_RANGES["calls"][1])
+    cycles = named.get("cycles") or min(calls, LIMIT_RANGES["cycles"][1])
+    return {"minutes": minutes, "calls": calls, "cycles": cycles}
+
+
+def _guided_repairs(task: str, choices: controls.Controls) -> int | None:
+    """How many guided repairs to propose. Other requests keep a single one.
+
+    None is an overnight run: as many as make progress, unless he names a number.
+    """
+    if project_intent.overnight(task):
+        return choices.repairs or choices.limits.get("rounds") or choices.limits.get("cycles")
     if project_intent.failure_scope(task) != "all":
         return 1
     return choices.repairs or WHOLE_PROJECT_REPAIRS
@@ -1935,13 +1998,15 @@ def _guided_repairs(task: str, choices: controls.Controls) -> int:
 def _repair_limits(
     limits: dict[str, Any],
     choices: controls.Controls,
-    repairs: int,
+    repairs: int | None,
     builders: int,
     *,
     planned: bool,
     default_calls: bool,
-) -> int:
+) -> int | None:
     """Set the calls these repairs need, or fit the repairs into the limits that were asked for."""
+    if repairs is None:
+        return None if affordable_repairs(limits["calls"], builders, 1, planned=planned) > 0 else 0
     if default_calls:
         limits["calls"] = recovery_calls(builders, repairs, planned=planned)
     repairs = affordable_repairs(limits["calls"], builders, repairs, planned=planned)
@@ -1989,10 +2054,16 @@ def _single_recovery(spec: dict[str, Any], models: list[str], choices: controls.
     if plan and "plan" not in choices.roles and team_followup.planner_role(task) != "recover":
         plan["model"] = planner
     review["independent"] = True
+    night = bool(spec.get("overnight"))
     repairs = _repair_limits(
-        limits, choices, repairs, 1, planned=planned, default_calls="calls" not in choices.limits
+        limits,
+        choices,
+        repairs,
+        1,
+        planned=planned,
+        default_calls="calls" not in choices.limits and not night,
     )
-    for key, value in (("rounds", 1), ("retries", 0)):
+    for key, value in (("rounds", 1), ("retries", int(night))):
         if key not in choices.limits:
             limits[key] = value
     spec["edges"] = [e for e in spec["edges"] if e.get("when") not in ("fail", "refused")]
@@ -2035,9 +2106,9 @@ def _team_recovery(
         _guided_repairs(spec["task"], choices),
         build["takes"],
         planned=True,
-        default_calls=default_calls,
+        default_calls=default_calls and not spec.get("overnight"),
     )
-    if repairs < 1:
+    if repairs is not None and repairs < 1:
         if choices.repairs or needs_recovery:
             minimum = recovery_calls(build["takes"], 1, planned=True) - 1
             raise controls.Clarify(
@@ -2047,7 +2118,9 @@ def _team_recovery(
     _add_recovery(spec, planner, build, repairs)
 
 
-def _add_recovery(spec: dict[str, Any], planner: str, build: dict[str, Any], repairs: int) -> None:
+def _add_recovery(
+    spec: dict[str, Any], planner: str, build: dict[str, Any], repairs: int | None
+) -> None:
     nodes, edges = spec["nodes"], spec["edges"]
     checks = [n["id"] for n in nodes if n["kind"] == "check"]
     nodes.extend(
@@ -2060,7 +2133,8 @@ def _add_recovery(spec: dict[str, Any], planner: str, build: dict[str, Any], rep
             },
         ]
     )
-    edges.extend({"from": key, "to": "recover", "when": "fail", "max": repairs} for key in checks)
+    most = {"max": repairs} if repairs else {}
+    edges.extend({"from": key, "to": "recover", "when": "fail", **most} for key in checks)
     edges.append({"from": "review", "to": "recover", "when": "fail", "max": 1})
     edges.extend([{"from": "recover", "to": "repair"}, {"from": "repair", "to": checks[0]}])
 
@@ -2330,10 +2404,13 @@ def _engineering_proposal(
         if choices.repairs is not None
         else choices.limits.get("rounds", 1 if creating else 2)
     )
+    night = project_intent.overnight(text)
+    # Overnight a failed check may go back for as long as repairs make progress.
+    endless = night and choices.repairs is None and not {"rounds", "cycles"} & choices.limits.keys()
     if (
         choices.repairs
         and wants_split
-        and (workers is None or choices.repairs > _guided_repairs(text, choices))
+        and (workers is None or choices.repairs > (_guided_repairs(text, choices) or 0))
     ):
         raise controls.Clarify(
             "Split builds cannot return to a single builder. Use one builder for repairs?"
@@ -2381,7 +2458,8 @@ def _engineering_proposal(
         nodes.append(step)
         edges.append({"from": prev, "to": cid, **({"when": "pass"} if prev in check_ids else {})})
         if repairs > 0 and not (wants_split and takes > 1):
-            edges.append({"from": cid, "to": "build", "when": "fail", "max": repairs})
+            most = {} if endless else {"max": repairs}
+            edges.append({"from": cid, "to": "build", "when": "fail", **most})
         check_ids.append(cid)
         prev = cid
 
@@ -2414,9 +2492,12 @@ def _engineering_proposal(
             "rounds": max(1, repairs),
             "cycles": max(1, repairs) if repairs > 0 else 1,
             "retries": 0 if repairs == 0 else 1,
+            **(_night_limits(text, choices.limits, takes) if night else {}),
             **choices.limits,
         },
     }
+    if night:
+        spec["overnight"] = True
     choices.apply_roles(nodes, models)
     if wants_review:
         judge = next(n["model"] for n in nodes if n["kind"] == "review").partition(":")[0]
@@ -3369,7 +3450,12 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             )
         if (chat or workflows.needs_repo(active_spec)) and not ambiguous:
             options = controls.parse(text, models)
-            if options.explicit:
+            hours = project_intent.overnight(text) != bool(active_spec.get("overnight")) and (
+                project_intent.overnight(text) or project_intent.not_overnight(text)
+            )
+            if options.explicit or (
+                hours and any(n.get("kind") == "build" for n in active_spec.get("nodes", []))
+            ):
                 edited = _modify_workflow({**active_spec, "task": objective}, text, models, options)
                 edited["before_spec"] = active_spec
                 edited["diff"] = compute_graph_diff(active_spec, edited["spec"])
