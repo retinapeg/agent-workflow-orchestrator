@@ -24,7 +24,7 @@ TEXT = "Get this project working and tested overnight."
 GUIDED = ["claude:sonnet", ASTRA, FABLE]
 DIRECT = ["claude:sonnet", "codex:gpt-5"]
 TOOL = r"""#!PYTHON
-import json, re, sys
+import json, os, re, sys, time
 from pathlib import Path
 
 args, me = sys.argv[1:], Path(sys.argv[0]).name
@@ -35,6 +35,7 @@ box, prompt = Path(sys.argv[0]).parent, sys.stdin.read()
 rules = json.loads((box / "crew.json").read_text())[me]
 work = Path(args[args.index("--cd") + 1]) if "--cd" in args else Path.cwd()
 jobs = {
+    "small": "Reply with the word ready",
     "recover": "read-only recovery planner",
     "review": "You are reviewing another engineer",
     "build": "You are working unattended in the Git checkout",
@@ -61,6 +62,22 @@ def say(reply, error=""):
     sys.exit(bool(error))
 
 
+keys = [name for name in os.environ if name.endswith("API_KEY")]
+half = work / "half.txt"
+if keys or (half.exists() and "## Go on from here" in prompt):
+    with (box / "seen.txt").open("a") as out:
+        out.write(f"{me} {' '.join(keys) or 'went on'}\n")
+if limit := rules["limit"].get(job, {}).get(str(turn)):
+    seconds, words = limit
+    if job == "build":
+        half.write_text("half done\n")
+    if seconds is not None:
+        info = {"status": "rejected", "resetsAt": time.time() + seconds}
+        print(json.dumps({"type": "rate_limit_event", "rate_limit_info": info}))
+    say("", words)
+if job == "small":
+    say("ready")
+half.unlink(missing_ok=True)
 first, last = rules["down"].get(job, [0, -1])
 if first <= turn <= last:
     say("", "the service is not available")
@@ -94,7 +111,7 @@ def crew(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **rules: dict[str, Any
     box = tmp_path / "bin"
     box.mkdir(exist_ok=True)
     usual = {"pace": 1, "cannot": [], "breaks": [], "refuse": [], "down": {}, "blocked": []}
-    usual["reason"] = "the cause cannot be found"
+    usual.update(reason="the cause cannot be found", limit={})
     settings = {name: {**usual, **rules.get(name, {})} for name in ("codex", "claude")}
     (box / "crew.json").write_text(json.dumps(settings))
     for name in settings:

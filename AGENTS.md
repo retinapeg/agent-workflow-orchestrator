@@ -79,6 +79,10 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
   without progress is undone by a new commit, the other tool gets one, and then the failure is
   set aside until the code changes. A failing check never passes. The last message says what
   works and what is left.
+- **Overnight, wait for a tool that takes no calls.** `allowance.py` reads the refusal and its reset
+  time. The run keeps its place and a builder's unfinished files, shows the next try and makes the
+  same call again. Small calls count as calls. Never switch to a key, another account or the other
+  tool for this. By day a usage limit still ends the run.
 - **Bind launch to the exact proposal revision.** `/api/propose`, `/api/workflows/prepare`,
   `/api/flow/check`, `/api/start` and `/api/queue` bind `revision` and `repo_head` across task, graph,
   roles, checks, protected paths and limits. Queue execution, resume and live edits re-verify conflicts.
@@ -139,7 +143,7 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
 | `swarm.py`, `build.py`, `ask.py` | Divided and `--protocol independent` swarms, isolated Git worktree builders with protected paths, and direct/continued Q&A. |
 | `verification.py`, `loopback.py`, `_check/` | Baseline comparison, environment diagnostics and sandboxed localhost integration tests. |
 | `evals/` | Isolated comparisons, authentication, budgets and local results. See [evaluation protocol](docs/EVALS.md). |
-| `agents.py`, `streams.py`, `pricing.py`, `coderun.py`, `process.py` | Single provider dispatch boundary, CLI/API stream parsers, list-price accounting and macOS sandboxed execution. |
+| `agents.py`, `allowance.py`, `streams.py`, `pricing.py`, `coderun.py`, `process.py` | Single provider dispatch boundary, CLI/API stream parsers, list-price accounting and macOS sandboxed execution. |
 | `context.py`, `context_mcp.py`, `registry.py`, `catalog.py`, `version.py` | Selective shared project records and MCP server, zero-probe model discovery, explicit probe cache and server/worker source stamp. |
 | `events.py`, `runs.py`, `history.py`, `projects.py`, `sessions.py` | Contiguous `events.jsonl`, run locks/inbox/`STOP`, run summaries, recent repositories and pin/group metadata. |
 | `tests/`, `tests/js/`, `tools/stagecheck/` | Offline Python suite (`test_intent_safety.py`, `test_flow.py`, `test_swarm.py`, `test_watch.py`), Node tests, headless Chrome exercise and opt-in `test_live.py`. |

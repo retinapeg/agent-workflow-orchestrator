@@ -156,6 +156,11 @@ function noteEntry(note) {
     return paths.length === 1 ? entry("note", title, paths[0], "", note.seq)
       : entry("note", title, "", details("Changed files", paths.join("\n")), note.seq);
   }
+  if (note.what === "waiting") {
+    const [first, ...rest] = note.message.split(/(?<=\.) /);
+    return entry("waiting", first.replace(/\.$/, ""), rest.join(" "), "", note.seq);
+  }
+  if (note.what === "waited") return entry("resumed", note.message.replace(/\.$/, ""), "", "", note.seq);
   return entry("note", note.message);
 }
 

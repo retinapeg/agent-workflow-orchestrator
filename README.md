@@ -211,6 +211,12 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   agents can repair, or at its limits. A failing check never passes. The last message says
   what works now, what is left and which branch holds the work. If both tools wrote part of
   the change, both have to approve it. With one tool installed there is no second try.
+- **Usage limits at night** make the run wait instead of ending. It saves its place, shows the
+  next try and then goes on with the same step, including files that a builder had not finished.
+  It waits until the time that Claude Code or Codex gives. If there is none, it makes one small
+  call every 20 minutes. An outage is handled in the same way. Waiting counts toward the hours.
+  If the limit resets after them, the run ends and says when to resume. Stage never switches to
+  an API key, another account or the other tool because of a limit, and it never buys credits.
 - **Continuous** starts a supervised build with up to 480 minutes and 240 calls. Other
   workflows can opt in under Limits. It ends like any overnight run. The worker runs independently of the window. Its supervisor requests macOS
   idle-sleep prevention and replaces a lost worker at most twice within the same deadline.

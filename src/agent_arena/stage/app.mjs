@@ -4,7 +4,7 @@
 // that is drawn calls a route that exists.
 
 import { contextUsage, createRun, draftRun, feedAll, flatNodes, graphOf, transcript } from "./graph.mjs";
-import { canAdjustTeam, canApprove, limitSummary, projectName, promptHTML, proposalHTML, sidebarHTML, stageLabel, stageMark, startedRun, stateLabel, titleOf, welcomeHTML } from "./conversation.mjs";
+import { canAdjustTeam, canApprove, limitSummary, projectName, promptHTML, proposalHTML, sidebarHTML, stageLabel, stageMark, startedRun, stateLabel, waitLabel, titleOf, welcomeHTML } from "./conversation.mjs";
 import { askHTML, canAccept, canContinue, currentChange, limitToRaise, resultHTML, resumeLabel, timelineHTML, usageLabel } from "./timeline.mjs";
 import { diffHTML, queueSheetHTML, summarizeQueue, terminalDiffHTML, usageSheetHTML } from "./panels.mjs";
 import { mountEvals } from "./evals.mjs";
@@ -1529,7 +1529,7 @@ function paintConversation(graph) {
       html += timelineHTML(run, S.said, live);
       if (live) {
         const update = S.stopAsked ? "Stopping active work…" : S.pauseAsked ?
-          "Pausing after active steps finish…" : graph.totals.working ? `${plural(graph.totals.working,"agent")} working` : "Working…";
+          "Pausing after active steps finish…" : run.waiting ? waitLabel(run.waiting) : graph.totals.working ? `${plural(graph.totals.working,"agent")} working` : "Working…";
         status = update;
         html += `<p class="chat-meta">${esc(update)} · ${esc(usageLabel(run, graph.totals, true))}</p>`;
       } else {
@@ -1632,7 +1632,7 @@ function paintBar(graph) {
   const shown = summary && summary.label ? summary.label : shortTitle(whole);
   t1.innerHTML = summary ? `<button data-do="rename-open" title="${esc(whole)} (click to rename)">${esc(shown)}</button>` : esc(shown);
   const where = summary?.project?.path ? projectName(projectOf(summary.project.path), summary.project.path) : "";
-  const state = live ? S.stopAsked ? "Stopping…" : S.pauseAsked ? "Pausing…" : "Working"
+  const state = live ? S.stopAsked ? "Stopping…" : S.pauseAsked ? "Pausing…" : S.run.waiting ? waitLabel(S.run.waiting) : "Working"
     : S.run.end?.paused ? "Paused" : summary ? stateLabel(summary) : "";
   t2.textContent = [where, state].filter(Boolean).join(" · ");
   read.textContent = S.advanced && totals.calls ? usageLabel(S.run, totals, isLive()) : "";

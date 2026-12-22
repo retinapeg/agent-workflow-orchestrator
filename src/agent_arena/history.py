@@ -90,6 +90,7 @@ class Summary:
         self.pid: int | None = None
         self.ended: dict[str, Any] | None = None
         self.can_pause = False
+        self.waiting: dict[str, str] | None = None  # for a tool, until when
         self._at = ""  # the last step that began
         self.project: dict[str, str] | None = None
         self.continues: str | None = None
@@ -132,6 +133,11 @@ class Summary:
     def feed(self, event: dict[str, Any]) -> None:
         kind = event.get("kind")
         if event.get("agent") == RUN:
+            what = event.get("what") if kind == "note" else None
+            if kind in ("run_started", "run_resumed", "run_finished") or what == "waited":
+                self.waiting = None
+            elif what == "waiting":
+                self.waiting = {"until": str(event["until"]), "message": str(event["message"])}
             if kind in ("run_started", "run_resumed"):
                 self.can_pause = event.get("can_pause") is True
             if kind == "run_started":
@@ -476,6 +482,7 @@ class Summary:
             **({"research": True} if self._research_seats else {}),
             "mode": self.mode,
             "title": self.title,
+            "waiting": self.waiting if state == "running" else None,
             "state": state,
             "outcome": self._outcome(state),
             "reason": (ended or {}).get("reason"),

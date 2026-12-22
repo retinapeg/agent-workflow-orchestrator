@@ -95,8 +95,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, TextIO
 
-from . import context as shared
 from . import (
+    allowance,
     ending,
     handoffs,
     intent,
@@ -107,6 +107,7 @@ from . import (
     team_recovery,
     workflows,
 )
+from . import context as shared
 from .agents import CLAUDE_SIGN_IN, STOPPED, AgentResult, AgentSpec, quota_refusal, run_agent
 from .ask import LivePrinter, format_usd, load_prices
 from .build import (
@@ -218,6 +219,18 @@ CHILDREN_FILE = "children.json"
 TIMEOUTS = {"build": 1800, "check": 900, "verify": 900}  # seconds for one go; the rest get 600
 # A larger job gets longer goes. One that is cut off at night is undone, not looked at.
 NIGHT_TIMEOUTS = {"build": 3600, "plan": 1800, "review": 1800}
+# Overnight, a tool that takes no calls is waited for: until the time it gives, or with one small
+# call now and then. If small calls pass and the same call is still refused, it has failed.
+LIMIT_RETRY = 20 * 60.0
+LIMIT_MARGIN = 5.0
+LIMIT_REPEATS = 5
+SMALL_CALL = "Reply with the word ready and nothing else."
+CUT_OFF = """
+## Go on from here
+Your last turn on this step was cut off because the service took no more calls. Its unfinished
+changes are in this directory. Look at them with git status and git diff HEAD, then finish the
+step.
+"""
 _UNITS = {"calls": "agent call", "cycles": "loop cycle"}  # what a repair uses up
 EDITABLE = ("model", "effort", "instructions", "role", "timeout", "escalate")  # while a run works
 
@@ -565,6 +578,9 @@ class Engine:
         self._writers = WriterEvidence()
         self.night = bool(flow.spec.get("overnight"))
         self._down: set[tuple[str, bool]] = set()  # tools that could not run, and if they write
+        # Tools that take no calls for now, and what a writer had done when it was refused.
+        self.waiting: dict[str, dict[str, Any]] = saved.get("waiting", {}) if recovering else {}
+        self._partial: dict[str, dict[str, Any]] = saved.get("partial", {})
         self._ending: dict[str, dict[str, Any]] = {}
         self._unpublished = saved.get("unpublished")
         # A dollar ceiling allows just one in-flight price. Otherwise several
@@ -808,6 +824,8 @@ class Engine:
                 strays=strays,
                 limits=flow.spec["limits"],
             )
+            for provider in self.waiting:
+                self._tell_wait(provider)
             if not self.recovering:
                 self._resume_stops()
             for walker in self.walkers.values():
@@ -1132,11 +1150,10 @@ class Engine:
                 with self._lock:
                     self._route(w, node, outcome, detail, candidate_rev=candidate_rev)
                     if outcome != "stopped":
-                        self._replies = {
-                            key: record
-                            for key, record in self._replies.items()
-                            if record["lane"] != w.lane
-                        }
+                        self._replies, self._partial = (
+                            {key: one for key, one in kept.items() if one["lane"] != w.lane}
+                            for kept in (self._replies, self._partial)
+                        )
                     self._inflight.pop(w.lane, None)
                     self._save(event=self._ending.pop(w.lane))
             finally:
@@ -1262,8 +1279,7 @@ class Engine:
         self._write_state(data)
 
     def _dispatch(self, w: Walker, spec: AgentSpec, log: EventLog) -> AgentResult:
-        """One claim per attempt, including swarm plans, leaves, synthesis and retries."""
-        halt = self.halts.get(w.lane, self.cancel)
+        """One call. Overnight, a tool that cannot take it yet is waited for and asked again."""
         binding = approval(
             [
                 spec.provider,
@@ -1277,13 +1293,112 @@ class Engine:
             "" if spec.access == "write" else self._candidate_revs[w.lane],
             None,
         )
+        with self._lock:
+            # A swarm member can make several calls under one name for code rounds.
+            index = self._occurrences.get(spec.agent_id, 0) + 1
+            self._occurrences[spec.agent_id] = index
+        key = spec.agent_id if index == 1 else f"{spec.agent_id}#{index}"
+        for _ in range(LIMIT_REPEATS):
+            if key not in self._replies:
+                self._stand_by(w, spec)
+            result = self._attempt(w, self._carried_on(w, spec, key, binding), log, key, binding)
+            if result.ok or self._broke or not self._out_of_reach(result.error):
+                break
+        return result
+
+    def _out_of_reach(self, error: str | None) -> bool:
+        """Overnight, a tool without allowance or connection is waited for."""
+        return self.night and (quota_refusal(error) or allowance.unreachable(error))
+
+    def _wait_for(self, provider: str, error: str) -> str:
+        """Remember when to try this tool again. Returns the reset time if that is too late."""
+        now, limited = time.time(), quota_refusal(error)
+        at = allowance.resets(error, now) if limited else None
+        if at is not None and at - now > self.flow.limits.minutes * 60 - self._elapsed():
+            return f" until {allowance.clock(at, now)}, after this run's time limit"
+        soon = now + LIMIT_RETRY if at is None else max(at + LIMIT_MARGIN, now + 60 * (at <= now))
+        self.waiting[provider] = {"next": soon, "resets": at is not None, "limited": limited}
+        self._tell_wait(provider)
+        return ""
+
+    def _tell_wait(self, provider: str) -> None:
+        wait, name = self.waiting[provider], night.tool(provider)
+        at = allowance.clock(wait["next"], time.time())
+        what = f"{name}'s usage limit is reached" if wait["limited"] else f"{name} is out of reach"
+        after = "" if wait["resets"] or not wait["limited"] else ". It did not say until when"
+        self.log.emit(
+            RUN,
+            "note",
+            what="waiting",
+            warning="quota" if wait["limited"] else "network",
+            provider=provider,
+            until=allowance.iso(wait["next"]),
+            message=f"{what}{after}. The work is saved. The next try is at {at}.",
+        )
+
+    def _stand_by(self, w: Walker, spec: AgentSpec) -> None:
+        """Wait until a tool that refused calls may take them again, in every step that needs it."""
+        while wait := self.waiting.get(spec.provider):
+            if self._over(dispatch=False) or self._stopping(w) or self._pause_at_boundary():
+                self._keep_back(w)
+                raise ArenaError(self._broke or "stopped while it waited")
+            if (left := wait["next"] - time.time()) > 0:
+                self.cancel.wait(min(left, 1.0))
+                continue
+            with self._lock:
+                if self.waiting.get(spec.provider) is not wait or wait["next"] > time.time():
+                    continue  # another step has just asked
+                if not wait["resets"]:
+                    wait["next"] = time.time() + LIMIT_RETRY
+            if wait["resets"] or self._answers(w, spec):
+                with self._lock:
+                    self.waiting.pop(spec.provider, None)
+                    self._journal_spend()
+                    said = f"The wait for {night.tool(spec.provider)} is over. The step goes on."
+                    self.log.emit(RUN, "note", what="waited", provider=spec.provider, message=said)
+            elif self.waiting.get(spec.provider) is wait:  # it failed for another reason
+                self._tell_wait(spec.provider)
+
+    def _answers(self, w: Walker, spec: AgentSpec) -> bool:
+        """One small call to the same model, without tools and away from the project."""
+        place = self.run_dir / "scratch" / "small-call"
+        place.mkdir(parents=True, exist_ok=True)
+        small = AgentSpec(
+            agent_id=f"{spec.agent_id}.ready{self.spent['calls'] + 1}",
+            provider=spec.provider,
+            model=spec.model,
+            task=SMALL_CALL,
+            cwd=place,
+            timeout_seconds=300,
+        )
+        log = self.log.tagged(lane=w.lane)
+        return self._attempt(w, small, log, small.agent_id, "", small=True).ok
+
+    def _carried_on(self, w: Walker, spec: AgentSpec, key: str, binding: str) -> AgentSpec:
+        """A writer that was refused part way goes on with its unfinished files."""
+        left = self._partial.get(key)
+        if not left or key in self._replies:
+            return spec
+        if left["binding"] != binding or left["before"] != self._candidate_revs[w.lane]:
+            return spec
+        git(self._dir(w.lane), "read-tree", "-m", "-u", left["before"], left["tree"])
+        return replace(spec, task=spec.task + CUT_OFF)
+
+    def _attempt(
+        self,
+        w: Walker,
+        spec: AgentSpec,
+        log: EventLog,
+        key: str,
+        binding: str,
+        *,
+        small: bool = False,
+    ) -> AgentResult:
+        """One claim per attempt, including swarm plans, leaves, synthesis and retries."""
+        halt = self.halts.get(w.lane, self.cancel)
         with self._gate:
             with self._lock:
-                # A swarm member can make several calls under one name for code rounds.
                 name = spec.agent_id
-                index = self._occurrences.get(name, 0) + 1
-                self._occurrences[name] = index
-                key = name if index == 1 else f"{name}#{index}"
                 prior = self._replies.get(key)
                 if prior is not None:
                     if prior["binding"] != binding or prior["lane"] != w.lane:
@@ -1328,6 +1443,7 @@ class Engine:
                     "before": self._candidate_revs[w.lane]
                     if w.branch and spec.access == "write"
                     else "",
+                    **({"small": True} if small else {}),
                 }
                 self._journal_spend()
             result: AgentResult | None = None
@@ -1409,40 +1525,58 @@ class Engine:
             self._broke = self._broke or CLAUDE_SIGN_IN
             self.log.emit(RUN, "note", message=CLAUDE_SIGN_IN, warning="authentication")
             return
-        if result and not result.ok and quota_refusal(result.error):
+        away = result is not None and not result.ok and self._out_of_reach(result.error)
+        late = self._wait_for(claim["provider"], str(result.error)) if away and result else ""
+        if result and not result.ok and quota_refusal(result.error) and (late or not away):
             self._keep_back(self.walkers[claim["lane"]])
-            pause = f"{claim['provider']} usage limit reached. Resume after the allowance resets."
+            pause = f"{claim['provider']} usage limit reached{late}. "
+            pause += "Resume after the allowance resets."
             if "research" in self.flow.spec:
                 pause = "Claude usage limit reached. Start a new session when it resets."
             self.spent["quota_pause"] = pause
             self._broke = self._broke or pause
             self.log.emit(RUN, "note", message=pause, warning="quota")
 
-        lane = claim["lane"]
+        if away and claim["before"]:
+            self._keep_partial(key, claim)
         if (
             result is not None
             and result.error != STOPPED
+            and not away
+            and not claim.get("small")
             and not quota_refusal(result.error)
             and not self._unfinished(result)
         ):
             record = {**claim, "result": asdict(result)}
             if claim["before"]:
-                place = self._dir(lane)
-                w = self.walkers[lane]
-                if (
-                    Path(git(place, "rev-parse", "--show-toplevel").strip()) != place.resolve()
-                    or git(place, "symbolic-ref", "-q", "HEAD", check=False).strip()
-                    != f"refs/heads/{w.branch}"
-                    or self.repo is None
-                    or git(place, "rev-parse", "--path-format=absolute", "--git-common-dir")
-                    != git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-                ):
-                    raise ArenaError("The writer's checkout changed before settlement.")
-                git(place, "add", "-A")
-                record["head"] = git(place, "rev-parse", "HEAD").strip()
-                record["tree"] = git(place, "write-tree").strip()
+                record["head"], record["tree"] = self._writers_files(claim)
             self._replies[key] = record
-            self._last_output[lane] = result.text
+            self._partial.pop(key, None)
+            self._last_output[claim["lane"]] = result.text
+
+    def _writers_files(self, claim: dict[str, Any]) -> tuple[str, str]:
+        """What a writer left in its own checkout: its commit and a tree of all its files."""
+        place, w = self._dir(claim["lane"]), self.walkers[claim["lane"]]
+        if (
+            Path(git(place, "rev-parse", "--show-toplevel").strip()) != place.resolve()
+            or git(place, "symbolic-ref", "-q", "HEAD", check=False).strip()
+            != f"refs/heads/{w.branch}"
+            or self.repo is None
+            or git(place, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            != git(self.repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        ):
+            raise ArenaError("The writer's checkout changed before settlement.")
+        git(place, "add", "-A")
+        return git(place, "rev-parse", "HEAD").strip(), git(place, "write-tree").strip()
+
+    def _keep_partial(self, key: str, claim: dict[str, Any]) -> None:
+        """What a writer had done when it was refused, so that the step can go on from there."""
+        (head, tree), before = self._writers_files(claim), claim["before"]
+        if head != before and self.repo is not None:  # its own commits are unfinished work too
+            branch = f"refs/heads/{self.walkers[claim['lane']].branch}"
+            git(self.repo, "update-ref", branch, before, head)
+        if tree != git(self._dir(claim["lane"]), "rev-parse", f"{before}^{{tree}}").strip():
+            self._partial[key] = {**claim, "tree": tree}
 
     # ------------------------------------------------------------------ places
 
@@ -1945,6 +2079,8 @@ class Engine:
             if self._paused and "research" in self.flow.spec:
                 return  # paused during preflight, before visiting this seat
             self._halted(w, node)
+            if w.status == "running" and self._paused and w.lane in self._kept_back:
+                return  # paused while it waited for a tool, so the same step comes next
             if w.status == "running":  # neither stopped nor over a limit: it was cut off
                 w.status, w.reason = "stopped", detail or "stopped before it finished"
             wrote = node.kind == "build" and w.branch and self.repo is not None
@@ -3879,6 +4015,8 @@ class Engine:
                 advice = "Resume to go on from there" if resumable else ending.UNPRICED
         elif state == "out of budget":
             cause = reason
+            if self.waiting:
+                cause += f" while it waited for {night.tools(self.waiting)}"
             if limit := ending.limit_reached(reason):
                 least = self._least(limit[0])
                 advice = ending.raised(limit[0], least) if resumable else ending.UNPRICED
@@ -4239,6 +4377,8 @@ class Engine:
             replies=self._replies,
             claims=self._claims,
             commits=self._commits,
+            waiting=self.waiting,
+            partial=self._partial,
             active_notes={lane: notes for lane, notes in self._active_notes.items() if notes},
         )
         write_checkpoint(self.run_dir, data)

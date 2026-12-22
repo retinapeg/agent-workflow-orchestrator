@@ -35,6 +35,7 @@ approval checks. The shipping UI lives in `stage/`. Historical prototypes under
 | How a run ends, and Resume | `flow.py` _stopped_by → `ending.py` → `history.py` as_dict → `stage/timeline.mjs` resultHTML, `launch.py` resume | `test_endings.py`, `js/endings.test.mjs`, `tools/stagecheck/outcomes.py` |
 | Overnight runs | `project_intent.py` overnight → `intent.py` _night_limits, _set_overnight → `workflow.py` validate → `detached.py` | `test_overnight.py`, `test_detached.py`, `js/overnight.test.mjs` |
 | Repairs at night | `intent.py` _other_tools → `flow.py` _carry_on, _put_back, _morning → `night.py` | `test_night.py` |
+| Usage limits at night | `agents.py` → `allowance.py` → `flow.py` _wait_for, _stand_by, _carried_on | `test_waiting.py`, `test_allowance.py` |
 | Evaluation | `stage/evals.mjs`, `evals/` plans → worker → trial → isolation | `test_evals.py`, `test_eval_auth.py` |
 
 **Routing limits.** “Get the demo working” proposes work. “Run the tests” proposes

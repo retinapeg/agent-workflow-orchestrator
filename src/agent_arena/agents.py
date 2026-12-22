@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from . import research
+from . import allowance, research
 from .errors import ArenaError
 from .events import EventLog
 from .pricing import PriceTable, price_calls
@@ -178,13 +178,16 @@ _LOGIN_FAILURE = re.compile(
 
 def quota_refusal(message: str | None) -> bool:
     """Classify failure diagnostics only, as in desktop-swarm's provider adapter."""
-    return bool(
-        message
-        and re.search(
-            r"(?i)\b429\b|(?:rate|usage)[_ -]?limit|quota exceeded|hit your limit|out of credits",
-            message,
-        )
-    )
+    return allowance.refused(message)
+
+
+def _own_words(event: dict[str, Any], private: bool) -> str:
+    """Why Claude Code failed. Its status alone can say "success" for a call that did."""
+    status = event.get("subtype")
+    if private or status not in (None, "success"):
+        return str(status or "error")
+    said = event.get("error") or event.get("result") or event.get("errors") or "error"
+    return " ".join(str(said).split())[:300]
 
 
 def run_agent(
@@ -492,6 +495,7 @@ def _run_claude(
     spec: AgentSpec, log: EventLog, runner: ProcessRunner, _: Any, __: threading.Event
 ) -> _Outcome:
     state: dict[str, Any] = {"streamed": False, "final": None, "failed": None, "session": None}
+    state["resets"] = None  # when a usage limit ends, if Claude Code says so
     verdicts: set[str] = set()
     deltas: list[str] = []
 
@@ -540,6 +544,11 @@ def _run_claude(
         if event.get("parent_tool_use_id"):
             return
         kind = event.get("type")
+        if kind == "rate_limit_event":
+            limit = _dict(event.get("rate_limit_info"))
+            if limit.get("status") == "rejected":
+                state["resets"] = allowance.epoch(limit.get("resetsAt"))
+            return
         if kind == "system" and event.get("subtype") == "init" and (spec.remember or spec.session):
             state["session"] = event.get("session_id") or None
         if kind == "stream_event":
@@ -601,11 +610,10 @@ def _run_claude(
                 )
                 if _LOGIN_FAILURE.search(diagnostics):
                     state["sign_in"] = True
-                state["failed"] = (
-                    "usage limit reached"
-                    if quota_refusal(diagnostics)
-                    else str(event.get("subtype") or "error")
-                )
+                state["failed"] = _own_words(event, spec.lounge is not None)
+                if quota_refusal(diagnostics):
+                    state["failed"] = "usage limit reached"
+                    state["resets"] = state["resets"] or allowance.resets(diagnostics, time.time())
 
     session = str(uuid.uuid4()) if spec.remember and not spec.session else None
     feed = _LineFeed(handle)
@@ -635,8 +643,14 @@ def _run_claude(
         outcome.error = "Claude Code did not confirm the Research turn."
     if verdicts and verdicts != {outcome.text.strip()}:
         outcome.error = "Claude Code returned contradictory reviewer answers"
-    if state["failed"] and (outcome.error is None or quota_refusal(state["failed"])):
+    if state["failed"] and (
+        outcome.error is None
+        or quota_refusal(state["failed"])
+        or allowance.unreachable(state["failed"])
+    ):
         outcome.error = f"Claude Code reported {state['failed']}"
+        if state["resets"] and quota_refusal(state["failed"]):
+            outcome.error += f", resets {allowance.iso(state['resets'])}"
     if outcome.error is None and not parsed["terminal_event"]:
         outcome.error = "Claude Code ended without a result event"
     if outcome.error is None and (

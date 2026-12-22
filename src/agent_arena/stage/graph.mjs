@@ -41,6 +41,7 @@ export function createRun(name = "") {
     meta: null, // the run_started event
     implementation: null, // most recent start or resume, independent of the current window
     end: null, // the run_finished event
+    waiting: null, // for a tool that takes no calls: {until, message}
     agents: new Map(), // the engine's agent id -> what that agent did
     logs: new Map(), // agent-specific views of the same durable log
     steps: [], // a workflow's steps as they were visited: {step, type, lane, visit, outcome, ...}
@@ -103,6 +104,7 @@ export function feed(run, event) {
       run.implementation = event.implementation || null;
       run.mode = event.mode || run.mode;
     } else if (kind === "run_resumed") {
+      run.waiting = null;
       if (run.end) run.boundaries.push(run.end);
       run.boundaries.push(event);
       run.end = null; // carried on from its checkpoint: it has not ended after all
@@ -135,6 +137,7 @@ export function feed(run, event) {
       });
     } else if (kind === "run_finished") {
       run.end = event;
+      run.waiting = null;
     } else if (kind === "check") {
       run.checks.push({
         seq: event.seq,
@@ -185,6 +188,8 @@ export function feed(run, event) {
         message: summary ? "" : String(event.message || ""),
       });
     } else if (kind === "note" || kind === "error") {
+      if (event.what === "waiting") run.waiting = { until: event.until, message: String(event.message || "") };
+      if (event.what === "waited") run.waiting = null;
       if (Array.isArray(event.shared)) run.shared = event.shared; // who has which part, and who waits for whom
       // Older workers rendered an empty path list as a change. Trust the recorded paths.
       const empty = event.what === "scope" && Array.isArray(event.paths) && !event.paths.length;

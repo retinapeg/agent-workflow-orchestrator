@@ -29,7 +29,15 @@ export function canApprove(state, pendingText) {
     (!proposal.request.spec || proposal.request.spec.task === draft.text));
 }
 
+// Until when a run waits, on this Mac's clock.
+export function waitLabel(waiting) {
+  const at = new Date(waiting?.until);
+  return Number.isFinite(at.getTime())
+    ? `Waiting until ${at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "Waiting";
+}
+
 export function stateLabel(run) {
+  if (run.state === "running" && run.waiting) return waitLabel(run.waiting);
   if (run.paused) return "Paused";
   if (run.state === "done" && run.outcome === "failed") return "Checks failed";
   if (run.outcome === "out of budget") return "Limit reached";
