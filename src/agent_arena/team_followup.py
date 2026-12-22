@@ -74,10 +74,23 @@ def control_like(text: str) -> bool:
 # What a run is made of. Agents at work can change none of it.
 _RUN = re.compile(r"\b(?:agents?|builders?|reviewers?|planner|models?|effort|budget)\b", re.I)
 _KNOWN = {"claude", "codex", "gemini", "gpt", "opus", "sonnet", "haiku", "fable", "astra"}
+# "Use a cheaper model" would change the run. "Load the model from disk" is about the project.
+_ALTERS = re.compile(
+    r"\b(?:use|using|try|add|switch|swap|change|bring in|more|fewer|less|another|extra|remove|drop|"
+    r"skip|raise|lower|increase|reduce|set (?!of\b)(?=\w+ \w)|no|better|smarter|cheaper|faster|"
+    r"stronger|higher|max)\b",
+    re.I,
+)
 _HALT = re.compile(
     r"(?:stop|pause|cancel|abort|kill|halt|quit|end|restart|start (?:over|again)|wait|hold on)"
     r"(?: (?:the|this|that|it|run|team|everything|all|agents?|after|current|step|now|here|for|a|"
-    r"minute|moment|bit))*"
+    r"minute|moment|bit|sec|second))*"
+)
+# "Stop working" and "cancel the job" may be meant for the run or for something in the project.
+_HALT_WORK = re.compile(
+    r"(?:stop|pause|cancel|abandon|end|start (?:over|again)|restart|hang on|forget it|never mind)"
+    r"(?: (?:the|this|that|it|all|build(?:ing)?|job|task|work(?:ing)?|what|you|you're|are|doing|"
+    r"from|scratch|beginning|a|minute|moment|sec(?:ond)?|please|now))*"
 )
 # "Allow two more repairs" and "give it more time". "Add more time to the countdown" is a task.
 _ALLOWANCE = re.compile(
@@ -95,13 +108,22 @@ _GIT = re.compile(
     r"|^(?:push|publish)(?: (?:it|this|that|them|now|when|done|everything|all|the|my|changes?|"
     r"code|fix(?:es)?))*$"
 )
+# "When it's done push it to main", "merge it", "make a PR" and "commit this".
+_THEN_GIT = re.compile(
+    r"(?:^|\b(?:then|and|when|once|after|if|as soon as) .*?)\b(?:push|merge)"
+    r"(?: (?:it|this|that|them|everything))?"
+    r"(?= to (?:main|master|github|origin)\b| (?:when|once|if)\b|$)"
+    r"|\b(?:make|open|raise|create) (?:an? |the )?(?:pr|pull request)\b"
+    r"|^commit (?:it|this|that|everything)\b"
+)
 _NO_GIT = "Agents cannot push, merge or switch branches, so this was not sent."
+_NO_STOP = "A note cannot stop a run, so use Pause or Stop above instead."
 
 
 def undeliverable(text: str) -> str:
     """One sentence for a message no agent can ever act on, whichever route it came by."""
     if _HALT.fullmatch(_words(text)):
-        return "A note cannot stop a run, so use Pause or Stop above instead."
+        return _NO_STOP
     if project_intent.repository_action(text) and _GIT.search(_words(text)):
         return _NO_GIT
     if requested(text):
@@ -114,12 +136,17 @@ def about_run(text: str, models: list[str]) -> str:
 
     A project task or question goes through, so this returns nothing for it.
     """
-    if project_intent.repository_action(text):
+    if project_intent.repository_action(text) or _THEN_GIT.search(_words(text)):
         return _NO_GIT
+    if _HALT_WORK.fullmatch(_words(text)):
+        return _NO_STOP
     kept = "A run keeps the models, team, limits and steps you approved, so this was not sent."
     names = _KNOWN | {word for model in models for word in re.findall(r"[a-z]{4,}", model.lower())}
-    named = _RUN.search(text) or names & set(re.findall(r"[a-z]+", text.lower()))
-    if named and not project_intent.goal(text):
+    said = re.sub(  # "the User model" is code
+        r"(?<=\w )([A-Z]\w+) models?\b", lambda m: m[0] if m[1].lower() in names else m[1], text
+    )
+    named = _RUN.search(said) or names & set(re.findall(r"[a-z]+", said.lower()))
+    if named and _ALTERS.search(said) and not project_intent.goal(text):
         return kept
     if re.search(
         rf"\b(?:use|using|try|(?:switch|change|move) to) (?:{'|'.join(names)})\b", text, re.I

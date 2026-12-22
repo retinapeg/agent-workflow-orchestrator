@@ -145,6 +145,13 @@ def test_live_messages_about_the_run_are_declined_in_one_sentence_with_a_way_thr
             "publish it as an event",
             "switch to master-detail layout",
             "put the logo on main",
+            "stop working",
+            "cancel the job",
+            "start again from scratch",
+            "when it's done push it to main",
+            "once the tests pass push it",
+            "make a PR",
+            "commit this",
         ):
             reply = intent.resolve(root, {**body, "text": text})
             assert reply["intent"] == "clarify", text
@@ -159,6 +166,15 @@ def test_live_messages_about_the_run_are_declined_in_one_sentence_with_a_way_thr
             "Increase the timeout of the request to 30 seconds.",
             "Allow two more items in the cart.",
             "Restart the server after the migration.",
+            # The project can have models, agents, a budget and paths of its own.
+            "the model should save after each epoch",
+            "the User model needs an email field",
+            "use the User model we already have",
+            "the agent loops forever",
+            "the monthly budget should reset on the 1st",
+            "it should call claude not openai",
+            "use the colours from styles/theme.css",
+            "copy the steps from .github/workflows/ci.yml",
         ):
             assert intent.resolve(root, {**body, "text": text})["intent"] == "steer", text
 

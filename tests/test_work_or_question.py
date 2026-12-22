@@ -143,6 +143,58 @@ MISREAD = [
     "tell visitors when the shop is closed",
     "draft a contributing guide in CONTRIBUTING.md",
 ]
+# Work that politeness, a missing apostrophe, a rule for the app or a question in front hides.
+EASILY_LOST = [
+    "Looks good. Can you do the same for the settings page?",
+    "hi, can you centre the title?",
+    "The site is slow. Can you speed up the home page?",
+    "see if you can fix the failing tests",
+    "I was wondering if you could add a dark mode",
+    "can u add a dark mode",
+    "could we have a dark mode?",
+    "are you able to add spanish?",
+    "any chance of a print button?",
+    "can the logo be bigger",
+    "is it possible to add a print button?",
+    "find a way to get this working",
+    "what i need is a login page",
+    "the page /search?q=shoes is blank",
+    "can't log in",
+    "cant see the button on my phone",
+    "won't process the payment",
+    "does nothing when i click save",
+    "is still broken",
+    "must pass the linter",
+    "do the settings page and add a back button",
+    "do the rest and run the tests",
+    "Why are there two save buttons? Drop the second one.",
+    "What's with the huge gap at the top? Get rid of it.",
+    "Why is it in dollars? I want pounds.",
+    "Where is the dark mode? You were supposed to add it.",
+    "how hard would it be to add dark mode? if it's easy just do it",
+    "i want a dark mode. how hard would that be",
+    "Is there a test for the cart? If not write a test.",
+    "don't show the footer on mobile",
+    "don't let people order more than ten",
+    "never log the api key",
+    "make the settings page read-only",
+    "disable the save button when there are no changes",
+    "Add an admin page with a list of orders. It should be read-only.",
+    "show prices in pounds instead of dollars",
+    "only show published posts",
+    "show errors in red",
+    "list the newest comments first",
+    "suggest similar products under each item",
+    "check if the email is valid before sending the form",
+    "let me know when stock is low",
+    "calculate shipping from the postcode",
+    "solve the problem with the login",
+    "write an overview of the project in the readme",
+    "where it says log in change it to sign in",
+    "use the colours from styles/theme.css",
+    "copy the steps from .github/workflows/ci.yml",
+    "merge header.css into style.css",
+]
 # Questions without a question mark, or that do not open with a question word.
 PLAIN = [
     "do the tests pass",
@@ -211,6 +263,19 @@ PLAIN = [
     "no idea how this works",
     "where does the header get its name from",
     "if i add a page will it break",
+    "theres two parsers. which one is used?",
+    "What failed? Which one is the worst?",
+    "I want to add a login page. Where should I start?",
+    "if i rename the file will the tests still pass",
+    "how old is this repo",
+    "list the endpoints",
+    "suggest three improvements",
+    "check if the tests pass",
+    "only show how to update the parser",
+    "Use Claude to explain this.",
+    "would sqlite be enough for this",
+    "calculate 5% of 300",
+    "do not run the tests",
 ]
 
 
@@ -256,7 +321,7 @@ def choices(found: dict[str, Any]) -> list[str]:
     return [choice.get("reading", "") for choice in found.get("choices", [])]
 
 
-@pytest.mark.parametrize("text", WORK + UNFORESEEN + MISREAD)
+@pytest.mark.parametrize("text", WORK + UNFORESEEN + MISREAD + EASILY_LOST)
 def test_work_is_proposed_or_asked_about_but_never_read_only(
     tmp_path: Path, sample_repo: Path, text: str
 ) -> None:
@@ -317,6 +382,58 @@ def test_an_open_plan_is_refined_without_the_question(tmp_path: Path, sample_rep
     found = read(tmp_path, sample_repo, "with a dark theme", draft=draft)
     assert found["intent"] == "task" and not found.get("answer")
     assert found["text"] == "Add a login page.\n\nwith a dark theme"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "also can you centre the title?",
+        "looks good, can you put the logo at the top?",
+        "looks good. can you also use our colours?",
+        "see if you can reuse the old form",
+        "i was wondering if we could use google for this",
+        "check whether the email exists first",
+        "dont show it on mobile",
+        "cant be slower than the old one",
+        "must pass the linter",
+        "any chance of a remember me box?",
+        "the redirect goes to /home?from=login",
+        "write an overview of it in the readme",
+    ],
+)
+def test_an_addition_joins_the_open_plan_and_never_replaces_it(
+    tmp_path: Path, sample_repo: Path, text: str
+) -> None:
+    plan = read(tmp_path, sample_repo, "Add a login page.")
+    draft = {
+        "repo": str(sample_repo),
+        "text": "Add a login page.",
+        "flow": {"mode": "engineering", "spec": plan["spec"]},
+    }
+    found = read(tmp_path, sample_repo, text, draft=draft)
+    assert found["intent"] == "task" and not found.get("answer"), found
+    assert found["text"] == f"Add a login page.\n\n{text}"
+
+
+def test_an_open_plan_is_closed_only_by_a_clear_question_or_his_choice(
+    tmp_path: Path, sample_repo: Path
+) -> None:
+    plan = read(tmp_path, sample_repo, "Add a login page.")
+    draft = {
+        "repo": str(sample_repo),
+        "text": "Add a login page.",
+        "flow": {"mode": "engineering", "spec": plan["spec"]},
+    }
+    for text in ("what does app.py do?", "explain how it works", "don't edit anything"):
+        assert kind(read(tmp_path, sample_repo, text, draft=draft)) == "answer", text
+    text = "check whether the login works"
+    asked = read(tmp_path, sample_repo, text, draft=draft)
+    assert choices(asked) == ["change", "answer"] and not asked["mutate_draft"]
+    assert "An answer closes the plan." in asked["question"]
+    assert asked["choices"][0]["label"] == "Add it to the plan"
+    added = read(tmp_path, sample_repo, text, draft=draft, reading="change")
+    assert added["text"] == f"Add a login page.\n\n{text}" and not added.get("answer")
+    assert kind(read(tmp_path, sample_repo, text, draft=draft, reading="answer")) == "answer"
 
 
 def test_a_pending_question_does_not_swallow_a_request_for_work(
@@ -382,8 +499,31 @@ def test_a_short_reply_to_an_answer_continues_that_conversation(
 ) -> None:
     folder = run(tmp_path, sample_repo, "ask", True)
     room = {"room": {"kind": "run", "name": folder.name}, "draft": {}}
-    assert read(tmp_path, None, "Option 3", **room)["intent"] == "conversation"
-    assert choices(read(tmp_path, None, "fix it", **room)) == ["change", "answer"]
+    for text in (
+        "Option 3",
+        "go into more detail",
+        "in plain english please",
+        "can you expand on the second point",
+        "too long, give me the short version",
+        "you didn't mention the parser",
+        "no i meant the parser in utils",
+        "put it in bullet points please",
+        "ok thanks that helps a lot",
+        "so i should use the first one then",
+    ):
+        assert read(tmp_path, None, text, **room)["intent"] == "conversation", text
+    # More text would do nothing for these.
+    for text in (
+        "fix it",
+        "go ahead",
+        "yes please",
+        "do the rest",
+        "still broken",
+        "Looks good. Can you do the same for the settings page?",
+        "thanks, now do the footer",
+        "the header is too big",
+    ):
+        assert choices(read(tmp_path, None, text, **room)) == ["change", "answer"], text
 
 
 def test_the_reading_is_a_local_rule(sample_repo: Path) -> None:

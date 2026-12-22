@@ -112,6 +112,23 @@ try {
     for (const part of test.plan) assert.ok(plan.includes(part), `${part} missing in ${plan}`);
     if (test.ask) assert.ok((await text(thread)).includes(test.say), "The request keeps its words");
     await shot(test.folder + "-plan");
+    if (test.add) {
+      // An open plan is not lost to a guess. A polite addition joins it. The page asks about
+      // a message that could be a question, and keeps the plan until he chooses.
+      const request = () => page.eval(`document.querySelector(".chat-request pre")?.textContent || ""`);
+      await say(test.add);
+      await until(async () => (await request()).endsWith(test.add), "the addition in the plan");
+      await visible(action("start"));
+      await say(test.unsure);
+      await has("Add this to the open plan, or just answer?");
+      const labels = await choices();
+      assert.deepEqual(labels, ["Add it to the plan", "Just answer"]);
+      assert.equal(await request(), `${test.say}\n\n${test.add}`, "The plan waits unchanged");
+      await shot(test.folder + "-open-plan");
+      await choose(labels, "Add it to the plan");
+      await until(async () => (await request()).endsWith(test.unsure), "his choice in the plan");
+      await visible(action("start"));
+    }
     if (!test.end) continue;
     if (test.calls) {
       await click(action("limits"));

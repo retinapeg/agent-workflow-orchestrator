@@ -55,7 +55,9 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   get the demo working?” asks for advice. When a message could be either, or is both, such as
   “What failed? Fix it”, Stage asks one question first: **Change the project** or **Just
   answer**. “Don’t change anything” keeps it to an answer. “Don’t change anything else” only
-  limits the work. If an earlier request for a working project
+  limits the work. “Don’t show the footer on phones” is a rule for your app, so Stage asks
+  about that too. After an answer, “in plain English please” goes on with it and “go ahead”
+  gets the question. If an earlier request for a working project
   received a read-only answer, **Preview engineering plan** reopens your original request
   for approval. The agent’s suggestions stay in the old conversation. Smoke tests end
   with the run. Stage does not host a persistent app server or merge GitHub branches or PRs.
@@ -135,7 +137,8 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   provider can review, Stage keeps that provider out of the edits. If you explicitly
   assign both providers to write the merged change, neither can independently approve
   it. The preview warns when you will only be able to inspect the result.
-- **Refine the plan.** Send a follow-up to add requirements. Use **Edit request** to
+- **Refine the plan.** Send a follow-up to add requirements. Only a clear question or your
+  own choice of **Just answer** closes an open plan. Use **Edit request** to
   replace the request and **Cancel edit** to leave it as it was. Check the full text
   under **Request to approve**. Ask “What are the limits?” for a local answer. If the
   project moves to a new commit or switches branch, review the refreshed plan before
@@ -148,7 +151,8 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   builder could act on one, the note says so. A message about models, team size, limits or
   Git, such as “upgrade to smarter models”, is not passed on as a note. Stage opens a new plan
   for you to approve, or says in one sentence why nothing changed. If you meant the code, as in
-  “push it onto the stack”, you can still send it as a note. **Pause** finishes active
+  “push it onto the stack”, you can still send it as a note. A project can have models and
+  agents of its own, so “the User model needs an email field” is simply sent. **Pause** finishes active
   workflow steps and saves a checkpoint. **Stop** cancels active work. **Resume** is
   available on eligible workflow checkpoints. A paused queued run also holds the queue.
   If shutdown cannot be confirmed, inspect the retained checkout before resuming.

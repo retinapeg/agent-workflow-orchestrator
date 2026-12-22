@@ -65,6 +65,13 @@ def allow(task: str, code: list[dict[str, Any]]) -> str:
     return f"{withdraw(task)}\n\n{ALLOWED} {json.dumps(list(dict.fromkeys(names)))}"
 
 
+# A list that names code without the agreed keys, such as {"reserved": ["core.py::value"]}.
+_NAMES_CODE = re.compile(
+    r'::|"functions?"|\w\.(?:py|pyi|[cm]?jsx?|[cm]?tsx?|go|rs|rb|java|kt|swift|c|cc|cpp|h|hpp|cs|php|'
+    r"sh|sql|r|jl|lua|scala|ipynb)\b"
+)
+
+
 def _unnamed() -> ArenaError:
     return ArenaError(
         "The planner says this needs code kept for you, but did not name the file and functions."
@@ -77,20 +84,26 @@ def _claim(text: str) -> Any:
     Other braces may come before it. One that cannot be read stops the run too, because a
     missed claim would hand the owner's code to a builder.
     """
-    first = re.match(r"\s*(?:```\w*\s*)?\{", text)
     for brace in re.finditer(r"\{", text):
         try:
-            answer = json.JSONDecoder().raw_decode(text, brace.start())[0]
-        except ValueError:
+            answer, end = json.JSONDecoder().raw_decode(text, brace.start())
+        except (ValueError, RecursionError):
             continue
         claim = answer.get("reserved")
+        parts = answer.get("parts")
+        planned = isinstance(parts, list) and any(isinstance(part, dict) for part in parts)
+        alone = re.fullmatch(r"\s*(?:```\w*\s*)?", text[: brace.start()]) and not text[end:].strip(
+            "` \n"
+        )
         named = all(
             isinstance(item, dict) and {"file", "functions"} <= item.keys()
             for item in (claim if isinstance(claim, list) else [claim])
         )
-        if claim and (named or "parts" in answer or (first and brace.end() == first.end())):
+        if claim and (named or planned or alone):
             return claim
-    if re.search(r"""(["'])reserved\1\s*:\s*[\[{].*(["'])functions\2""", text, re.S):
+        if claim and _NAMES_CODE.search(json.dumps(claim)):
+            raise _unnamed()
+    if re.search(r"""(["'])reserved\1\s*:\s*[\[{][^\]}]*(["'])(?:functions?|file)\2""", text, re.I):
         raise _unnamed()
     return None
 
@@ -143,15 +156,29 @@ _SAME_AGAIN = re.compile(
     r"all|both|let|allow|permit|approve|the|my|agents?|to|can|you|i|may|write|fix|finish|complete|"
     r"build|implement|make|get|run|try|again|retry|continue|carry|proceed|for|one|time|once|me|and|"
     r"now|then|so|functions?|code|tests?|pass(?:ing)?|work(?:ing)?|green|done|project|app|repo|"
-    r"everything|rest|failing|broken|missing)\b)+\W*",
+    r"everything|rest|failing|broken|missing|yeah|yep|yup|they|codex|claude|anyway|allowed|have|"
+    r"permission|happy|are|be|good|s|re|m)\b)+\W*",
     re.I,
 )
+_ABOUT_IT = re.compile(
+    r"\b(?:allow\w*|let|permi\w+|may|write|implement|finish|complete|fix|do)\b", re.I
+)
+
+
+def _whole(names: list[str]) -> re.Pattern[str]:
+    return re.compile(rf"(?<![\w.])(?:{'|'.join(map(re.escape, names))})(?!\w)")
 
 
 def mentioned(text: str, code: list[dict[str, Any]]) -> bool:
     """Whether a message in the stopped run is about the kept code and not another task."""
-    names = [name for item in code for name in [item["file"], *item["functions"]]]
-    return any(name in text for name in names) or bool(_SAME_AGAIN.fullmatch(text))
+    # With log() kept, "change the logo" is another task. With add() kept, "add a page" is too.
+    names = [name for item in code for name in item["functions"]]
+    exact = [*(item["file"] for item in code), *(f"{name}(" for name in names)]
+    return (
+        any(name in text for name in exact)
+        or bool(_whole(names).search(text) and _ABOUT_IT.search(text))
+        or bool(_SAME_AGAIN.fullmatch(text))
+    )
 
 
 def _said_at(item: dict[str, Any], root: Path) -> int:
@@ -163,8 +190,17 @@ def _said_at(item: dict[str, Any], root: Path) -> int:
         notes = (root / source).read_text(encoding="utf-8").splitlines()
     except (OSError, ValueError):
         return 0
-    names = [*item["functions"], PurePosixPath(item["file"]).name]
-    return next((n for n, line in enumerate(notes, 1) if any(word in line for word in names)), 0)
+    function, file = _whole(item["functions"]), _whole([PurePosixPath(item["file"]).name])
+    keeps = re.compile(
+        r"\b(?:owner|i|my|mine|myself|keeps?|kept|reserved?|leave|do not|don't)\b", re.I
+    )
+    # The line that keeps the function comes first, then any that names it, then the file.
+    found = [
+        (not function.search(line), not keeps.search(line), n)
+        for n, line in enumerate(notes, 1)
+        if function.search(line) or file.search(line)
+    ]
+    return min(found)[-1] if found else 0
 
 
 def message(code: list[dict[str, Any]], root: Path) -> str:

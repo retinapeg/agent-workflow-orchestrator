@@ -181,6 +181,33 @@ def test_a_claim_that_cannot_be_read_stops_instead_of_being_ignored() -> None:
         with pytest.raises(ArenaError, match="did not name the file and functions"):
             owner.reserved(text, SINGLE)
     assert owner.reserved('Return {"reserved": true, ...} from the API.', SINGLE) == []
+    # The same claim in another shape, after a sentence.
+    for shape in (
+        ["core.py::value"],
+        {"core.py": ["value"]},
+        [{"file": "core.py", "function": "value"}],
+        [{"file": "core.py", "name": "value"}],
+    ):
+        claim = json.dumps({"reserved": shape})
+        for text in (claim, f"I stop here.\n{claim}", f"I stop here.\n```json\n{claim}\n```"):
+            with pytest.raises(ArenaError, match="did not name the file and functions"):
+                owner.reserved(text, SINGLE)
+    for line in (
+        'Return {"parts": 12, "reserved": 3} from the stock API.',
+        '{"reserved": true} is what the API returns today. Change it to a list of seats.',
+        'The API returns {"reserved": [1, 2]}. Keep the "functions" key in serverless.yml.',
+    ):
+        assert owner.reserved(line, SINGLE) == [], line
+
+
+def test_the_message_names_the_line_that_keeps_the_code(tmp_path: Path) -> None:
+    notes = (
+        "# Notes\n\nTests cover core.py.\n\nThe page calls value().\n\nI write value() myself.\n"
+    )
+    (tmp_path / "HANDOFF.md").write_text(notes)
+    assert "HANDOFF.md (line 7) keeps value() in core.py" in owner.message([KEPT], tmp_path)
+    (tmp_path / "HANDOFF.md").write_text("Our values:\n\n- core.py is finished.\n")
+    assert "HANDOFF.md (line 3) keeps" in owner.message([KEPT], tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -198,10 +225,23 @@ def test_a_claim_that_cannot_be_read_stops_instead_of_being_ignored() -> None:
         ("Rename the README heading so that it is shorter.", False),
         ("Show the total on the cart page", False),
         ("Let users pick a theme", False),
+        ("yeah go ahead", True),
+        ("they can write it", True),
+        ("let codex write it", True),
+        ("do it anyway", True),
+        ("Show the value next to each item", False),
     ],
 )
 def test_only_a_message_about_the_kept_code_asks_for_permission(text: str, about_it: bool) -> None:
     assert owner.mentioned(text, [KEPT]) is about_it
+
+
+def test_a_kept_name_inside_another_word_is_another_task() -> None:
+    kept = [{**KEPT, "functions": ["log", "add"]}]
+    for text in ("Change the logo to the new one.", "Add a login page.", "add a settings page"):
+        assert not owner.mentioned(text, kept), text
+    for text in ("let the agents write log", "allow add()"):
+        assert owner.mentioned(text, kept), text
 
 
 def test_a_direct_build_with_a_planner_stops_too(

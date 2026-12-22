@@ -661,15 +661,19 @@ _VAGUE_TARGET = re.compile(
 )
 
 
-def _ask_reading(repo: str) -> dict[str, Any]:
+def _ask_reading(repo: str, *, plan: bool = False) -> dict[str, Any]:
     """One local question instead of a guess. A read-only answer could not do the work."""
-    name = Path(repo).expanduser().name
+    question = f"Should the agents change {Path(repo).expanduser().name}, or just answer?"
+    change = "Change the project"
+    if plan:  # an answer replaces the plan, so a guess here could lose it
+        question = "Add this to the open plan, or just answer? An answer closes the plan."
+        change = "Add it to the plan"
     return {
         "intent": "clarify",
         "mutate_draft": False,
-        "question": f"Should the agents change {name}, or just answer? Nothing has started.",
+        "question": f"{question} Nothing has started.",
         "choices": [
-            {"act": "reading", "reading": "change", "label": "Change the project"},
+            {"act": "reading", "reading": "change", "label": change},
             {"act": "reading", "reading": "answer", "label": "Just answer"},
         ],
     }
@@ -3013,8 +3017,9 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
                     return _engineering_proposal(
                         root, _refined_task(task, text, True), path, models
                     )
-                # A word or two after an answer, such as "Option 3", continues that conversation.
-                if not action and path and (vague or not short or target["mode"] != "ask"):
+                # "Option 3" after an answer continues that conversation. "Go ahead" does not.
+                goes_on = target["mode"] == "ask" and not vague and project_intent.continues(text)
+                if not action and path and not goes_on:
                     return _ask_reading(path)
         if (
             target
@@ -3345,6 +3350,8 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             or any(n.get("access") == "write" for n in active_spec.get("nodes", []))
         ):
             if flow_box.get("mode") == "engineering" and not flow_box.get("saved"):
+                if not (chosen or project_intent.clear_question(text)):
+                    return _ask_reading(repo, plan=True)
                 return _chat_answer(text, draft, models)
             raise controls.Clarify(
                 "This workflow changes code. Start a new conversation to ask read-only?"

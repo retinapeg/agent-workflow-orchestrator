@@ -165,6 +165,13 @@ CASES: list[dict[str, Any]] = [
     },
     {
         "folder": "stuck",
+        "say": "Add a login page.",
+        "plan": ["not part of this job"],
+        "add": "also can you centre the title?",
+        "unsure": "check whether the login works",
+    },
+    {
+        "folder": "stuck",
         "say": "what's left to do?",
         "plan": ["Read-only question", "No code changes"],
     },
@@ -311,7 +318,8 @@ def exercise(home: Path, shots: Path | None) -> None:
     for name in bases:
         assert git(home / name, "status", "--porcelain") == ""
     print("Offline outcomes passed. A red project was finished, one without progress stopped,")
-    print("one out of calls went on after its limit was raised, an unclear sentence got one")
+    print("one out of calls went on after its limit was raised, an open plan survived a polite")
+    print("addition and an unclear one, an unclear sentence got one")
     print("question first, code kept for the owner was left alone, and")
     print("a failure that only the check sandbox caused was never sent for repair.")
 
