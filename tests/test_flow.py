@@ -2858,7 +2858,7 @@ else:
             "conversational": True,
             "models": ["codex:fixture", "claude:fixture"],
             "draft": {"repo": str(repo), "checks": checks},
-            "text": "Fix the app in app.py. Allow one repair and zero retries.",
+            "text": "Fix the app in app.py. No plan. Allow one repair and zero retries.",
         },
     )
     assert proposal["intent"] == "engineering"
@@ -2929,7 +2929,7 @@ def test_verify_only_requires_and_rechecks_the_entire_approved_group(
             "conversational": True,
             "models": ["codex:fixture", "claude:fixture"],
             "draft": {"repo": str(repo), "checks": checks},
-            "text": "Fix the answer in answer.txt. Allow one repair and zero retries.",
+            "text": "Fix the answer in answer.txt. No plan. Allow one repair and zero retries.",
         },
     )
     code, result = go(tmp_path, capsys, proposal["spec"])

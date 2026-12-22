@@ -401,9 +401,13 @@ def test_single_builder_can_propose_a_swarm_without_editing_live_work(
         "protect": ["locked/**"],
         "checks": ["tests=pytest -q", "web=make test"],
     }
-    task = "Fix the parser." + (" Plan first." if initial_plan else "")
+    task = "Fix the parser."
     common = {"models": MODELS, "conversational": True}
     original = intent.resolve(root, {**common, "text": task, "draft": draft})["spec"]
+    if not initial_plan:  # an older run, from before every build had a planner
+        original["nodes"] = [n for n in original["nodes"] if n["id"] != "plan"]
+        original["edges"] = [e for e in original["edges"] if e["from"] != "plan"]
+        original["limits"]["calls"] -= 1
     start.update(task=task, spec=original)
     path = root / "original" / EVENTS_FILE
     with EventLog(path) as log:

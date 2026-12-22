@@ -95,14 +95,21 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   one builder or a team. “Add a login page” doesn't. A request to fix one thing covers
   old failures once some of them pass. A failure counts as fixed only when that same
   test runs again and passes. Deleting, renaming or skipping it stops the run.
+- **Code you keep for yourself.** Your project notes can say that you write certain
+  functions. If the request needs them, a build or a team stops before any builder starts.
+  The result names the file, the functions and the line in your notes. Write them yourself
+  and send the task again, or choose **Allow for one run** and approve the new plan. “Go
+  ahead” is not permission. Every build starts with this read-only plan. “No plan” or a
+  limit of two calls leaves it out, and the proposal says so. In a terminal, permission is
+  a line in the task: `Owner work allowed in this run: ["src/example.py::name"]`.
 - **Automatic recovery.** Look for **Recovery plan** before approving. If a check fails
   or review finds a defect, Fable 5.2 or Astra 6.3 can inspect the exact candidate and
   direct an in-scope repair. All checks and independent review must then pass on the new
   commit. A request for a whole working project allows up to three repairs. Each starts
   only if the last one made more tests pass and broke nothing. Otherwise the run stops
-  and lists what still fails. These plans allow nine starts for one builder and eleven
-  for a team of two. Other requests get one repair, with five starts for one builder
-  and seven for a team of two. A clean first pass uses two or four. A repair stays in
+  and lists what still fails. These plans allow ten starts for one builder and eleven
+  for a team of two. Other requests get one repair, with six starts for one builder
+  and seven for a team of two. A clean first pass uses three or four. A repair stays in
   the files already changed, or in any unprotected project file while failures that
   belong to the request remain. Provider retries default
   to zero on guided plans. A dollar cap serializes calls. Explicit limits,

@@ -421,7 +421,9 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
   const baseline = end?.state === "failed" && !end.ok && summary?.baseline_failure;
   const diagnostic = run.mode === "flow" && checksOnly(run.meta?.spec);
   const canReopen = end?.state === "failed" && !end.ok && run.meta?.destination?.checkout && run.meta.spec;
-  const canRecover = canReopen && run.mode === "flow" && fileTeam(run.meta.spec);
+  const owned = teamBlock(run)?.owner?.length > 0;
+  const canAllow = canReopen && owned;
+  const canRecover = canReopen && !owned && run.mode === "flow" && fileTeam(run.meta.spec);
   const failure = end?.state === "failed" && !end.ok && summary?.team_failure;
   const canFix = diagnostic && canReopen && run.meta.spec.nodes.every((node) => {
     const check = run.checks.findLast((c) => (c.step || c.name) === node.id);
@@ -429,7 +431,7 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
       !check.repairBlocked && !check.environment && ["PASS", "FAIL"].includes(check.status);
   }) && Object.values(end.gates || {}).includes("fail");
   const label = diagnostic && end?.ok ? "Checks passed" : diagnostic && end?.state === "failed" ? "Checks failed"
-    : teamBlock(run) ? "Team blocked" : baseline || failure ? "Blocked by existing failures" :
+    : owned ? "Needs your decision" : teamBlock(run) ? "Team blocked" : baseline || failure ? "Blocked by existing failures" :
       kept ? "Changes accepted" : ok ? "Ready to accept" : state;
   const planWork = run.mode === "ask" && run.canPlan && end?.ok && !end.stopped;
   const gates = Object.entries(end?.gates || {}).map(([name, status]) =>
@@ -453,6 +455,7 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
   return `${answerBlock}<section class="chat-result${ok || kept ? " is-good" : ""}">
     <div class="chat-result-head"><strong>${ok || kept ? ICON.check : ""}${esc(label)}</strong><small>${esc(info)}</small></div>
     ${why && !ok && !kept ? `<p>${esc(why)}</p>` : ""}
+    ${canAllow ? "<p>Allow for one run opens a new plan with your permission in the request. Nothing starts until you approve.</p>" : ""}
     ${canRecover ? "<p>Preview recovery opens a new plan for the original task. The saved run stays intact. Nothing starts until you approve.</p>" : ""}
     ${planWork ? "<p>This answer was read-only. Preview the work and checks for your original request. Nothing starts until you approve.</p>" : ""}
     ${end?.summary ? `<p>${esc(end.summary)}</p>` : ""}
@@ -468,6 +471,7 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
       "<p>Resume reruns the saved check and may use your remaining agent calls. Completed calls still count.</p>" :
       "<p>Resume from the saved checkpoint. Completed calls count towards your limits. An unfinished step can repeat.</p>" : ""}
     <div class="chat-actions">
+      ${canAllow ? `<button class="st-btn is-main" data-do="preview-owner" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Allow for one run</button>` : ""}
       ${canRecover ? `<button class="st-btn is-main" data-do="preview-recovery" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview recovery</button>` :
         baseline && canReopen ? `<button class="st-btn is-main" data-do="preview-local" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview local task</button>` : ""}
       ${canFix ? `<button class="st-btn is-main" data-do="preview-fix" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview a fix</button>` : ""}

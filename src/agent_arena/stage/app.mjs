@@ -2018,7 +2018,7 @@ function paintIntentCard() {
     const prereqs = (card.prerequisites || []).map((p) => `<li>${esc(p)}</li>`).join("");
     const projBtns = (card.projects || []).map((p) => `<button class="st-btn" type="button" data-do="pick-intent-repo" data-path="${esc(p.path)}">${ICON.folder}${esc(p.name)}</button>`).join("");
     const browse = card.kind === "engineering" ? '<button class="st-btn" type="button" data-do="project">Choose folder…</button>' : "";
-    const reading = (card.choices || []).some((c) => c.act === "reading");
+    const reading = (card.choices || []).some((c) => ["reading", "owner"].includes(c.act));
     const revise = card.kind === "clarify" && !reading && draft && !$("input").value && card.pendingText ?
       '<button class="st-btn" type="button" data-do="revise">Revise message</button>' : "";
     const choices = (card.choices || []).map((c, idx) => `<button class="st-btn${idx === 0 ? " is-main" : ""}" type="button" data-do="clarify-choice" data-index="${idx}">${esc(c.label)}</button>`).join("");
@@ -3387,12 +3387,13 @@ root.addEventListener("click", (event) => {
     } else setProject(button.dataset.path, true);
     return;
   }
-  if (action === "preview-local" || action === "preview-fix" || action === "preview-recovery") {
+  if (["preview-local", "preview-fix", "preview-recovery", "preview-owner"].includes(action)) {
     const run = S.run;
     if (S.room.kind !== "run" || button.dataset.run !== run?.name || run.end?.state !== "failed" ||
         isLive() || S.resolving || S.busy || S.advanced) return;
     if ($("input").value.trim()) return hint("Send or clear your follow-up before opening a new plan.");
     if (action === "preview-recovery") return submit("Preview recovery", false, "team");
+    if (action === "preview-owner") return submit("Allow for one run", false, "owner");
     const local = action === "preview-local";
     return submit(local ? "Preview local task" : "Preview a fix", false, local ? "local" : "fix");
   }
@@ -3499,14 +3500,14 @@ root.addEventListener("click", (event) => {
       S.intentCard = null;
       return submit(choice.text);
     }
-    if (choice?.act === "reading") {
+    if (choice?.act === "reading" || choice?.act === "owner") {
       if (S.resolving || S.busy) return;
       if ($("input").value.trim()) return hint("Send or clear your draft before choosing.");
       S.intentCard = null;
-      return submit(pendingText, false, "", choice);
+      return choice.act === "owner" ? submit(choice.label, false, "owner") : submit(pendingText, false, "", choice);
     }
     S.intentCard = null;
-    if (!choice) draw();
+    if (!choice || choice.act === "dismiss") draw();
     else if (choice.act === "inspect-last" && choice.run) openRun(choice.run);
     else if (choice.act === "choose-repo" && choice.path) {
       openDraft({ repo: choice.path });

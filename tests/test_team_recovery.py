@@ -270,7 +270,7 @@ def test_team_fails_closed_without_unbounded_spend(
         assert "reserved" in result["reason"]
 
 
-@pytest.mark.parametrize(("text", "lane", "calls"), [(GOAL, "m", 6), (SINGLE, "b1", 4)])
+@pytest.mark.parametrize(("text", "lane", "calls"), [(GOAL, "m", 6), (SINGLE, "b1", 5)])
 def test_restart_after_repair_writer_committed_directly(
     repo: Path,
     tmp_path: Path,
@@ -455,12 +455,12 @@ def test_single_recovery_stays_within_the_proposed_roles_and_limits(
     spec = propose(repo, SINGLE)["spec"]
     checked = workflow.validate(spec)
     assert checked.lanes == ("b1",)
-    assert checked.start == "build"
+    assert checked.start == "plan"
     assert checked.nodes["recover"].model == tuple(FABLE.split(":"))
     assert checked.nodes["review"].independent
     assert checked.nodes["build"].model == checked.nodes["repair"].model
-    assert spec["limits"]["calls"] == 5
-    assert not any(e["to"] == "build" for e in spec["edges"])
+    assert spec["limits"]["calls"] == 6
+    assert [e["from"] for e in spec["edges"] if e["to"] == "build"] == ["plan"]
     for text in (" No repairs.", " No review.", " No plan.", " Limit to three calls."):
         alt = propose(repo, SINGLE + text)["spec"]
         assert not any(n.get("recovery") for n in alt["nodes"])
@@ -507,12 +507,12 @@ def test_single_recovery_only_on_failed_modified_candidate(
     calls = [e for e in events(result) if e["kind"] == "agent_started"]
     assert sh(repo, "rev-parse", "HEAD") != result.get("revision")
     if mode in ("preexisting", "outside"):
-        assert code and result["calls"] == (1 if mode == "preexisting" else 2)
+        assert code and result["calls"] == (2 if mode == "preexisting" else 3)
         assert not any(e["step"] == "repair" for e in calls)
         return
     assert code == 0 and result["independent"] == {"b1.review": True}, result["reason"]
     assert [e["step"] for e in calls] == [
-        *(["plan"] if reject else []),
+        "plan",
         "build",
         *(["review"] if reject else []),
         "recover",

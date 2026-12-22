@@ -56,6 +56,7 @@ from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, TextIO
 
+from . import owner
 from .agents import PROVIDERS, AgentResult, AgentSpec, run_agent
 from .ask import LivePrinter, format_usd, load_prices
 from .coderun import SANDBOX_EXEC, sandbox_profile
@@ -130,7 +131,7 @@ request covers it. Report blockers and stop if you need additional scope. On rep
 files already changed or explicitly approved, unless the work you are given says otherwise."""
 
 BUILD_SYSTEM = (
-    """\
+    f"""\
 You are working unattended in the Git checkout in the current directory. You must never ask a tool \
 for approval. Report any assumptions in your final message.
 
@@ -139,7 +140,8 @@ Rules:
 - Report results for this checkout. Clearly separate any evidence from another revision. \
 A temporary smoke test does not leave an app running.
 - Check relevant project instructions and handoffs. Respect tasks explicitly reserved for \
-the owner. If one part is blocked, finish the independent work within scope.
+the owner, {owner.EXCEPT}. \
+If one part is blocked, finish the independent work within scope.
 - For a working app or demo, exercise the smallest usable path in the sandbox when possible. \
 Report what you actually ran, what worked and what remains blocked. Do not hand routine \
 commands back to the user, invent edits or claim a service is running without checking it.
@@ -161,18 +163,20 @@ Keep it short and concrete: what to change and in which files, in what order, th
 that matter, and how the checks below will come to pass. Do not write the code and do not \
 change any file. If the task is unclear, say which assumption you are making."""
 
-REVIEW_SYSTEM = """\
+REVIEW_SYSTEM = f"""\
 You are reviewing another engineer's change before it is accepted. Compare every changed file \
 and behavioural change against the original request. Reject unrelated changes, including fixes \
 to pre-existing failures outside scope. A green suite cannot establish correctness or scope. \
 Inspect the full diff including repairs. Look for missing work, claims that \
 the code does not support, invented results or numbers, tests weakened to pass, broken \
-behaviour outside the tests. Verify owner-reserved work was respected. For an app or demo, \
+behaviour outside the tests. Verify owner-reserved work was respected, {owner.EXCEPT}. \
+For an app or demo, \
 check evidence of the requested usable path on this revision. Reject incomplete evidence. \
 Only the operator can expand scope.
 
-Reply with only a JSON object. Approval requires {"approved":true,"scope_ok":true,"findings":[]}. \
-For rejection use {"approved":false,"findings":["..."]}. \
+Reply with only a JSON object. Approval requires \
+{{"approved":true,"scope_ok":true,"findings":[]}}. \
+For rejection use {{"approved":false,"findings":["..."]}}. \
 Report only blocking findings, each specific enough to act on. Approval requires an empty \
 findings list. If anything needs fixing set approved to false."""
 
@@ -1312,7 +1316,7 @@ def make_plan(
         agent_id="plan",
         provider=provider,
         model=model,
-        system=PLAN_SYSTEM,
+        system=PLAN_SYSTEM + owner.PLAN,
         task=f"## Task\n{job.task.strip()}\n\n## Checks that must pass\n{list_checks(job.checks)}\n"
         + baseline_prompt(job.baseline),
         access="read" if provider in WRITERS else "none",
@@ -1322,6 +1326,20 @@ def make_plan(
         executable=job.fake_cli(provider),
     )
     return run_agent(spec, log, runner=runner, prices=prices, cancel=cancel)
+
+
+def kept_for_owner(job: BuildJob, plan: str, worktree: Path, log: EventLog) -> str:
+    """Why no builder may start: the plan names code that the project keeps for its owner."""
+    code: list[dict[str, Any]] = []
+    try:
+        if not (code := owner.reserved(plan, job.task)):
+            return ""
+        line = owner.allow(job.task, code).splitlines()[-1]
+        reason = f"{owner.message(code, worktree)} To allow it, add this line to the task: {line}"
+    except ArenaError as exc:
+        reason = f"Stopped before building. {exc}"
+    log.emit(RUN, "note", what="team_blocked", message=reason, owner=code)
+    return reason
 
 
 def build_prompt(
@@ -1529,7 +1547,7 @@ def run_build(
                         scope=failure_scope(job.task),
                     ),
                 )
-                plan = ""
+                plan = kept = ""
                 if (
                     job.planner is not None
                     and not baseline_blocker(job.baseline)
@@ -1547,6 +1565,10 @@ def run_build(
                     # A planner is only asked to read. Whatever it wrote anyway is not the work.
                     git(attempts[0][1], "checkout", "-q", "--", ".", check=False)
                     git(attempts[0][1], "clean", "-fdq", check=False)
+                    kept = kept_for_owner(job, plan, attempts[0][1], log)
+                    if kept:
+                        for _, _, attempt in attempts:
+                            attempt.state, attempt.reason = "failing", kept
                 pool = ThreadPoolExecutor(max_workers=count)
                 futures = [
                     pool.submit(
@@ -1567,6 +1589,7 @@ def run_build(
                         own[seat_of(label)][0],
                     )
                     for index, (label, worktree, attempt) in enumerate(attempts)
+                    if not kept
                 ]
                 try:
                     with stop_one(inbox, own):
@@ -1606,7 +1629,7 @@ def run_build(
                 result.attempts = [attempt for _, _, attempt in attempts]
                 if passed:
                     result.reason += f" · {len(passed)} of {count} builders passed"
-                else:
+                elif not kept:
                     result.reason = f"none of {count} builders passed · " + result.reason
             spent = planning + [item for _, _, one in attempts for item in one.agent_results]
             total = BuildResult(name, False, "", "", 0, "", base, run_dir, agent_results=spent)

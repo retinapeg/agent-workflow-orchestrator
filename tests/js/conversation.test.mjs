@@ -220,6 +220,24 @@ test("recovery work and blockers are shown once for the appropriate attempt", ()
   assert.doesNotMatch(result,/owner reserved/);
 });
 
+test("code kept for the owner asks for his decision and never offers recovery", () => {
+  const message = "Stopped before building. NOTES.md (line 3) keeps <total>() in core.py for you.";
+  const destination = {ref:"refs/heads/main",checkout:"/project"};
+  const stop = [event("note",{what:"team_blocked",message,owner:[{file:"core.py",functions:["total"]}]}),
+    event("run_finished",{state:"failed",ok:false,reason:"plan: " + message})];
+  for (const spec of [teamSpec, {nodes:[{id:"plan",kind:"plan"},{id:"build",kind:"build"}],limits:{}}]) {
+    const run = fold(start("flow",{spec,destination,repo:"/project"}), ...stop);
+    const result = resultHTML(run,{},null,{},false);
+    assert.match(result,/Needs your decision/);
+    assert.match(result,/keeps &#60;total&#62;\(\) in core\.py for you/);
+    assert.match(result,/data-do="preview-owner"[^>]*>Allow for one run/);
+    assert.match(result,/Nothing starts until you approve/);
+    assert.doesNotMatch(result,/Preview recovery|Team blocked|plan: Stopped/);
+    feedAll(run,[event("run_resumed",{}),event("run_finished",{state:"failed",ok:false,reason:"Conflict"})]);
+    assert.doesNotMatch(resultHTML(run,{},null,{},false),/Allow for one run/);
+  }
+});
+
 test("legacy builder summaries are delivery evidence, not replies to each steering note", () => {
   const notes = ["Change the model","Use more agents","Add another planner"].map((value,i)=>
     ({id:"n"+i,value,kind:"note",to:"all"}));

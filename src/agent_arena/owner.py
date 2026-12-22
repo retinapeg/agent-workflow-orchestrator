@@ -1,0 +1,167 @@
+"""Code that a project's notes keep for its owner.
+
+A planner reads the notes before any builder starts and names the kept functions that a request
+needs. Stage then stops and asks. Permission is one line in the request that the owner approves.
+It names exact functions and covers one run. Agent text, notes and mail never count.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from . import handoffs
+from .errors import ArenaError, ProviderError
+from .replies import extract_json_object
+
+ALLOWED = "Owner work allowed in this run:"
+EXCEPT = f'except names on a task line starting "{ALLOWED}"'
+NO_PLANNER = (
+    "The builder starts straight away. No planner checks first whether your notes keep some of "
+    "this code for you."
+)
+PLAN = f"""
+
+Read the project's notes first (AGENTS.md, HANDOFF.md, the README and files they name) for
+code kept for the owner. If the request cannot be finished without writing that code, do not
+plan the rest. Reply with this object alone, naming every such function the request needs:
+{{"reserved":[{{"file":"src/example.py","functions":["name"],"source":"HANDOFF.md"}}]}}
+"source" is the project file that says so. Stage then stops before building and asks the owner.
+Only a line in the task starting "{ALLOWED}" gives permission, for the names on it alone.
+A broad goal, a failing test or your own judgement never does."""
+
+
+def allowed(task: str) -> list[str]:
+    """The exact functions that the approved request allows, as ``file::function``."""
+    lines = [s.strip() for s in task.splitlines() if s.strip().startswith(ALLOWED)]
+    if not lines:
+        return []
+    try:
+        names = json.loads(lines[0].removeprefix(ALLOWED))
+    except ValueError:
+        names = None
+    if (
+        len(lines) != 1
+        or not isinstance(names, list)
+        or not names
+        or not all(isinstance(name, str) and name.count("::") == 1 for name in names)
+    ):
+        raise ArenaError(f'Write permission on one line: {ALLOWED} ["relative/file.py::function"]')
+    return names
+
+
+def withdraw(task: str) -> str:
+    """A request copied from an earlier run has to ask again."""
+    if ALLOWED not in task:
+        return task
+    kept = [line for line in task.splitlines() if not line.strip().startswith(ALLOWED)]
+    return "\n".join(kept).strip()
+
+
+def allow(task: str, code: list[dict[str, Any]]) -> str:
+    """The same request with the owner's permission written into it."""
+    names = [*allowed(task), *(f"{item['file']}::{n}" for item in code for n in item["functions"])]
+    return f"{withdraw(task)}\n\n{ALLOWED} {json.dumps(list(dict.fromkeys(names)))}"
+
+
+def _claim(text: str) -> Any:
+    """What the planner says is kept. Sample data inside a plan in prose is not a claim."""
+    try:
+        answer = extract_json_object(text)
+    except ProviderError:
+        return None
+    claim = answer.get("reserved")
+    named = all(
+        isinstance(item, dict) and {"file", "functions"} <= item.keys()
+        for item in (claim if isinstance(claim, list) else [claim])
+    )
+    whole = "parts" in answer or re.match(r"\s*(?:```\w*\s*)?\{", text)
+    return claim if named or whole else None
+
+
+def reserved(text: str, task: str) -> list[dict[str, Any]]:
+    """The kept code that a planner's reply says the request needs, less what it allows."""
+    claim = _claim(text)
+    if not claim:
+        return []
+    unnamed = ArenaError(
+        "The planner says this needs code kept for you, but did not name the file and functions."
+    )
+    given = allowed(task)
+    found = []
+    for item in claim if isinstance(claim, list) else [claim]:
+        names = item.get("functions") if isinstance(item, dict) else None
+        if not isinstance(names, list) or not names:
+            raise unnamed
+        file = handoffs._paths([item.get("file")], "The planner's list of kept code")[0]
+        names = [str(name).partition("(")[0].strip() for name in names]
+        if not file.isprintable() or not all(
+            re.fullmatch(r"[^\W\d][\w.$]{0,79}", name) for name in names
+        ):
+            raise unnamed
+        if left := [name for name in dict.fromkeys(names) if f"{file}::{name}" not in given]:
+            found.append({"file": file, "functions": left, "source": str(item.get("source") or "")})
+    return found
+
+
+def _listed(item: dict[str, Any]) -> str:
+    names = [f"{name}()" for name in item["functions"][:12]]
+    if len(item["functions"]) > 12:
+        names.append(f"{len(item['functions']) - 12} more")
+    return " and ".join(filter(None, [", ".join(names[:-1]), names[-1]])) + f" in {item['file']}"
+
+
+def words(code: list[dict[str, Any]]) -> str:
+    return " and ".join(_listed(item) for item in code)
+
+
+def granted(task: str) -> str:
+    """The permission in a request, in words, for the screen that asks for approval."""
+    files: dict[str, list[str]] = {}
+    for name in allowed(task):
+        file, _, function = name.partition("::")
+        files.setdefault(file, []).append(function)
+    return words([{"file": file, "functions": names} for file, names in files.items()])
+
+
+def mentioned(text: str, code: list[dict[str, Any]]) -> bool:
+    """Whether a message in the stopped run is about the kept code and not another task."""
+    names = [name for item in code for name in item["functions"]]
+    return any(name in text for name in names) or bool(
+        re.search(
+            r"\b(?:allow|permit|let|go ahead|yes|it|this|that|them|those|functions?)\b", text, re.I
+        )
+    )
+
+
+def _said_at(item: dict[str, Any], root: Path) -> int:
+    """The line of the project's notes that mentions this code, or 0. Links never count."""
+    source = item["source"]
+    if not source or not handoffs.editable_path(root, source):
+        return 0
+    try:
+        notes = (root / source).read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return 0
+    names = [*item["functions"], PurePosixPath(item["file"]).name]
+    return next((n for n, line in enumerate(notes, 1) if any(word in line for word in names)), 0)
+
+
+def message(code: list[dict[str, Any]], root: Path) -> str:
+    """What stopped, where and what next, in Stage's words. A model's words are not evidence."""
+    said = []
+    for item in code:
+        if line := _said_at(item, root):
+            said.append(f"{item['source']} (line {line}) keeps {_listed(item)} for you.")
+        else:
+            said.append(
+                f"The planner says your notes keep {_listed(item)} for you. "
+                "Stage could not find the line that says so."
+            )
+    it = "it" if sum(len(item["functions"]) for item in code) == 1 else "them"
+    return (
+        f"Stopped before building. {' '.join(said)} Write {it} yourself and send the task again, "
+        f"or allow the agents to write {it} for one run."
+    )

@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from . import controls, project_intent
+from . import controls, owner, project_intent
 from .build import changed_paths, destination, git, is_test, offline_git
 from .errors import ArenaError
 from .events import RUN, read_events
@@ -190,7 +190,7 @@ def _original(start: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
         raise controls.Clarify(
             "The project has uncommitted changes. Start a new task in the current checkout."
         )
-    return flow.spec
+    return {**flow.spec, "task": owner.withdraw(flow.task)}
 
 
 def _steering(message: str) -> None:

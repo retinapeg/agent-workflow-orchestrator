@@ -18,6 +18,7 @@ from . import (
     catalog,
     controls,
     events,
+    owner,
     project_intent,
     projects,
     registry,
@@ -625,6 +626,20 @@ def _ask_reading(repo: str) -> dict[str, Any]:
     }
 
 
+def _ask_owner(code: list[dict[str, Any]]) -> dict[str, Any]:
+    """Words such as "go ahead" are not permission. Only his choice here opens that plan."""
+    return {
+        "intent": "clarify",
+        "mutate_draft": False,
+        "question": f"Allow the agents to write {owner.words(code)} for one run? "
+        "Your notes keep this for you. Nothing is allowed yet.",
+        "choices": [
+            {"act": "owner", "label": "Allow for one run"},
+            {"act": "dismiss", "label": "I will write it"},
+        ],
+    }
+
+
 def _repository_limit(text: str, repo: str, *, fresh: bool = False) -> dict[str, Any]:
     """Explain the actual target using local refs only. Never fetch or switch branches."""
     context = ""
@@ -1042,6 +1057,13 @@ def _answer_from_run(root: Path, run_summary: dict[str, Any], question: str) -> 
                     "detail": "",
                 }
             )
+
+    stop: dict[str, Any] = next(
+        (e for e in reversed(log_events) if e.get("what") == "team_blocked"), {}
+    )
+    if stop.get("owner") and state == "failed":
+        display = f"{stop['message']} Nothing is allowed yet."
+        lines = [display]
 
     if asking_cost or not lines:
         calls = int(run_summary.get("calls") or 0)
@@ -2261,25 +2283,16 @@ def _engineering_proposal(
         raise controls.Clarify("Splitting work requires a planner. Use one builder without a plan?")
     if workers is not None:
         repairs = 0  # Team recovery is a separate, approved path on the merged branch.
-    multi_part_goal = (
-        choices.plan
-        if choices.plan is not None
-        else bool(
-            creating
-            or wants_split
-            or re.search(
-                r"\b(?:fable|astra)(?:[ -]\d+(?:[.-]\d+)*)? "
-                r"(?:to plan|for planning|as (?:the )?planner)\b",
-                low,
-            )
-            or re.search(r"\b(and\s+update|then\s+update|across|plan\s+first|architect)\b", low)
-            or "," in text.split(".")[0]
-        )
+    # Only a planner can stop before a builder starts, so every build has one unless the
+    # request refuses it or its own call limit leaves no room. The proposal then says so.
+    asked = takes * (1 + int(wants_review)) + (choices.repairs or 0)
+    planned = choices.plan is not False and bool(
+        creating or wants_split or choices.plan or choices.limits.get("calls", asked + 1) > asked
     )
     nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
 
-    if multi_part_goal:
+    if planned:
         nodes.append({"id": "plan", "kind": "plan", "model": parts["planner"]})
 
     build_node: dict[str, Any] = {"id": "build", "kind": "build", "model": builder}
@@ -2292,7 +2305,7 @@ def _engineering_proposal(
         if workers is not None:
             build_node["require_files"] = True
     nodes.append(build_node)
-    if multi_part_goal:
+    if planned:
         edges.append({"from": "plan", "to": "build"})
 
     prev = "build"
@@ -2327,9 +2340,7 @@ def _engineering_proposal(
 
     # Shared repair allowance: setting cycles = repairs enforces one shared repair pool across
     # both tests and review.
-    base_calls = (1 if multi_part_goal else 0) + takes * (1 + (1 if wants_review else 0)) * (
-        1 + max(0, repairs)
-    )
+    base_calls = int(planned) + takes * (1 + int(wants_review)) * (1 + max(0, repairs))
     spec: dict[str, Any] = {
         "name": "Engineering",
         "task": task,
@@ -2403,6 +2414,7 @@ def _engineering_proposal(
         "checked": checked,
         "checks": {"lines": checks, "source": checks_source},
         "prerequisites": missing_prereqs,
+        **({} if planned else {"rechecked": owner.NO_PLANNER}),
         "projects": [
             {"name": p["name"], "path": p["path"], "branch": p.get("branch", "")}
             for p in known_projects[:8]
@@ -2658,7 +2670,17 @@ def _refined_task(previous: str, text: str, append: bool) -> str:
 def _run_task(root: Path, target: dict[str, Any]) -> str:
     """The request that a finished run worked on, for a follow-up that names none."""
     start = next(events.read_events(root / target["name"] / EVENTS_FILE), {})
-    return str(start.get("task") or start.get("question") or "").strip()
+    return owner.withdraw(str(start.get("task") or start.get("question") or "").strip())
+
+
+def _kept_for_owner(root: Path, target: dict[str, Any]) -> list[dict[str, Any]]:
+    """The owner's functions that stopped this run before building, if that is why it ended."""
+    kept: list[dict[str, Any]] = []
+    if target["mode"] == "flow" and target["state"] == "failed":
+        for event in events.read_events(root / target["name"] / EVENTS_FILE):
+            if event.get("agent") == events.RUN and event.get("what") == "team_blocked":
+                kept = _as_list(event.get("owner"))
+    return kept
 
 
 def _failure_plan(
@@ -2704,8 +2726,23 @@ def _failure_plan(
         elif event["kind"] == "check":
             checks[event.get("step") or event.get("name")] = event
     lines = _plan_checks(spec)
-    if action == "local" and target.get("baseline_failure"):
-        task = start["task"]
+    if action == "owner" and (kept := _kept_for_owner(root, target)):
+        task = owner.allow(start["task"], kept)
+        checked = workflows.check(spec, task=task)
+        plan = {
+            "intent": "engineering",
+            "mutate_draft": True,
+            "repo": path,
+            "checks": {"lines": lines, "source": "from the stopped run"},
+            "spec": checked["spec"],
+            "checked": checked,
+        }
+        note = (
+            f"You are allowing the agents to write {owner.granted(task)}. "
+            "Your notes keep this for you. This covers one run."
+        )
+    elif action == "local" and target.get("baseline_failure"):
+        task = owner.withdraw(start["task"])
         if project_intent.repository_action(task):
             task = project_intent.local_part(task)
         if not task or project_intent.action(task, path) != "change":
@@ -2895,6 +2932,9 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
                     return _engineering_proposal(root, original, path, models)
             if target["state"] != "running" and not (evidence or create_workflow or diagnostic):
                 action = chosen or ("" if vague else project_intent.action(text, path))
+                kept = [] if action == "answer" else _kept_for_owner(root, target)
+                if kept and (not action or owner.mentioned(text, kept)):
+                    return _ask_owner(kept)
                 short = len(text.split()) < 4
                 if action == "change":
                     # "Fix it" and "try again" mean nothing without the request before them.

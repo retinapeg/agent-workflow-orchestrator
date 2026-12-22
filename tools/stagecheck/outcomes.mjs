@@ -55,6 +55,30 @@ async function shot(name) {
   if (shots) await page.shot(join(shots, name + ".png"));
 }
 
+async function choices() {
+  return page.eval(`[...document.querySelectorAll("[data-do=clarify-choice]")]
+    .filter((el) => el.getClientRects().length).map((el) => el.innerText)`);
+}
+const choose = (labels, label) =>
+  click(`[data-do=clarify-choice][data-index="${labels.indexOf(label)}"]`);
+async function say(words) {
+  await click(input);
+  await insert(words);
+  await enter();
+}
+async function ends(name, parts, accept) {
+  await visible(".chat-result", 60000);
+  await until(async () => (await text(".chat-result")).includes(parts[0]), parts[0], 60000);
+  const result = await text(".chat-result");
+  for (const part of parts) assert.ok(result.includes(part), `${part} missing in ${result}`);
+  await shot(name + "-result");
+  if (!accept) return assert.ok(!await shown(action("keep")), "A red result cannot be accepted");
+  await click(action("keep"));
+  await click(".st-sheet [data-do=approve-scope]");
+  await has("Changes accepted");
+  await shot(name + "-accepted");
+}
+
 try {
   await page.goto(url);
   for (const test of JSON.parse(list)) {
@@ -64,17 +88,14 @@ try {
     await insert(join(folder, test.folder));
     await enter();
     await visible(`.chat-project[data-path$="/${test.folder}"].is-here`);
-    await click(input);
-    await insert(test.say);
-    await enter();
+    await say(test.say);
     if (test.ask) {
       await has(test.ask);
-      const labels = await page.eval(`[...document.querySelectorAll("[data-do=clarify-choice]")]
-        .filter((el) => el.getClientRects().length).map((el) => el.innerText)`);
+      const labels = await choices();
       assert.deepEqual(labels, ["Change the project", "Just answer"]);
       assert.ok(!await shown(".chat-plan"), "Nothing is proposed before the answer");
       await shot(test.folder + "-question");
-      await click(`[data-do=clarify-choice][data-index="${labels.indexOf(test.choose)}"]`);
+      await choose(labels, test.choose);
     }
     await visible(action("start"));
     const plan = await text(".chat-plan");
@@ -84,17 +105,26 @@ try {
     if (!test.end) continue;
     await click(action("start"));
     for (const part of test.during) await has(part, 60000);
-    await visible(".chat-result", 60000);
-    await until(async () => (await text(".chat-result")).includes(test.end[0]), test.end[0]);
-    const result = await text(".chat-result");
-    for (const part of test.end) assert.ok(result.includes(part), `${part} missing in ${result}`);
-    await shot(test.folder + "-result");
-    if (test.accept) {
-      await click(action("keep"));
-      await click(".st-sheet [data-do=approve-scope]");
-      await has("Changes accepted");
-      await shot(test.folder + "-accepted");
-    } else assert.ok(!await shown(action("keep")), "A red result cannot be accepted");
+    await ends(test.folder, test.end, test.accept);
+    if (test.type) {
+      // Words such as "go ahead" are not permission. The page asks, and he can refuse.
+      await say(test.type);
+      await has(test.asks);
+      const labels = await choices();
+      assert.deepEqual(labels, ["Allow for one run", "I will write it"]);
+      await shot(test.folder + "-asked");
+      await choose(labels, "I will write it");
+      await until(async () => !(await choices()).length, "the question to close");
+      assert.ok(!await shown(action("start")), "A refusal proposes nothing");
+    }
+    if (test.allow) {
+      await click(action("preview-owner"));
+      await visible(action("start"));
+      await has(test.allow);
+      await shot(test.folder + "-allowed");
+      await click(action("start"));
+      await ends(test.folder + "-allowed", ["Ready to accept"], true);
+    }
   }
   assert.deepEqual(page.errors(), []);
 } catch (error) {

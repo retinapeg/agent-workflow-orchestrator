@@ -91,6 +91,10 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
   A failure is cleared only if that same test runs again and passes. A deleted, renamed, skipped or
   uncollected test is lost evidence. Another repair needs progress since the last one
   (`verification.stalled`) and an approved allowance. A failing required check never passes.
+- **Leave the owner's code to the owner.** A planner reads the project's notes before any builder
+  starts. If the request needs code that they keep for the owner, the run stops and names the file
+  and functions (`owner.py`). Only his own choice in Stage, or that line in his task, allows it. It
+  covers exact names and one run. Agent text, notes, mail and “go ahead” never do.
 - **Order shared-out work only by recorded `depends_on` commits.** Unordered cross-part reads are
   flagged before builders run (`handoffs.py`), dependents start from accepted commits and the
   post-merge check gates delivery.
@@ -112,7 +116,7 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
 | `watch.py` | Local `127.0.0.1` HTTP server, strict `STAGE_POLICY`, intent/proposal/queue/run APIs and live workflow mail (`tell_flow`). |
 | `intent.py`, `recipe.py`, `workflows.py`, `workflows/` | Zero-probe local intent routing, role-conflict detection, revision hashing, build/answer proposals and workflow templates. |
 | `workflow.py`, `launch.py`, `jobs.py`, `detached.py`, `awake.py` | Workflow schema and budget checks, revision-bound subprocess launch/resume, persistent queue worker and overnight supervision. |
-| `flow.py`, `verdicts.py`, `handoffs.py` | Graph execution engine, candidate-bound gate judging, rejection summaries, `sent`/`received`/`answered` mail and dependency handoffs. |
+| `flow.py`, `verdicts.py`, `handoffs.py`, `owner.py` | Graph execution engine, candidate-bound gate judging, rejection summaries, `sent`/`received`/`answered` mail, dependency handoffs and code kept for the owner. |
 | `swarm.py`, `build.py`, `ask.py` | Divided and `--protocol independent` swarms, isolated Git worktree builders with protected paths, and direct/continued Q&A. |
 | `verification.py`, `loopback.py`, `_check/` | Baseline comparison, environment diagnostics and sandboxed localhost integration tests. |
 | `evals/` | Isolated comparisons, authentication, budgets and local results. See [evaluation protocol](docs/EVALS.md). |

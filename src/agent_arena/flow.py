@@ -96,7 +96,16 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from . import context as shared
-from . import handoffs, intent, project_intent, research, team_mail, team_recovery, workflows
+from . import (
+    handoffs,
+    intent,
+    owner,
+    project_intent,
+    research,
+    team_mail,
+    team_recovery,
+    workflows,
+)
 from .agents import CLAUDE_SIGN_IN, STOPPED, AgentResult, AgentSpec, quota_refusal, run_agent
 from .ask import LivePrinter, format_usd, load_prices
 from .build import (
@@ -2088,8 +2097,8 @@ class Engine:
     def _has_recovery(self) -> bool:
         return any(n.recovery for n in self.flow.nodes.values())
 
-    def _team_blocked(self, log: EventLog, reason: str) -> tuple[str, str]:
-        log.emit(RUN, "note", what="team_blocked", message=reason)
+    def _team_blocked(self, log: EventLog, reason: str, **facts: Any) -> tuple[str, str]:
+        log.emit(RUN, "note", what="team_blocked", message=reason, **facts)
         return "error", reason
 
     def _replan(
@@ -2204,6 +2213,8 @@ class Engine:
         quantity = f"between 1 and {split}" if adaptive else f"exactly {split}"
         system = PLAN_SYSTEM + (SPLIT_NOTE.format(count=count, quantity=quantity) if split else "")
         checks: list[str] = []
+        if fork:
+            system += owner.PLAN
         if fork and fork.require_files:
             if adaptive or model_name(model) in TEAM_PLANNERS or self._has_recovery():
                 checks = team_recovery.red_checks(self.flow.task, self.context.get("baseline", {}))
@@ -2263,12 +2274,14 @@ class Engine:
                 if kept is None:
                     return "error", result.error or "the planner wrote nothing"
                 break
-            if not split:
-                kept = (result.text, [])
-                break
-            # The work is being shared out: the parts must be runnable, and a part that reads
-            # what another writes should say whether it needs the new version.
             try:
+                if fork and (code := owner.reserved(result.text, self.flow.task)):
+                    return self._team_blocked(log, owner.message(code, place), owner=code)
+                if not split:
+                    kept = (result.text, [])
+                    break
+                # The work is being shared out: the parts must be runnable, and a part that
+                # reads what another writes should say whether it needs the new version.
                 answer = extract_json_object(result.text)
                 if fork and fork.require_files and answer.get("blocked") is not None:
                     return self._team_blocked(

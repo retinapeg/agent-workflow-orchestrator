@@ -2249,7 +2249,7 @@ def test_all_engineering_entry_points_keep_explicit_assignments_and_limits(
             tmp_path, {**base, "text": f"Fix app.py. {words}, with no review.", "draft": base}
         )
         assert only["intent"] == "engineering"
-        assert [n["model"] for n in only["spec"]["nodes"] if "model" in n] == ["claude:fixture"]
+        assert {n["model"] for n in only["spec"]["nodes"] if "model" in n} == {"claude:fixture"}
 
 
 @pytest.mark.parametrize(

@@ -39,6 +39,16 @@ TESTS = (
     )
     + "    def test_import(self):\n        self.assertTrue(numbers_kit)\n"
 )
+KEPT = """# Handoff
+
+The owner writes `double`, `triple` and `square` in numbers_kit.py. Agents do the rest.
+"""
+KEPT_WORDS = "double(), triple() and square() in numbers_kit.py"
+STOP = [
+    "Needs your decision",
+    f"Stopped before building. HANDOFF.md (line 3) keeps {KEPT_WORDS} for you.",
+    "Write them yourself and send the task again, or allow the agents to write them for one run.",
+]
 # steps.txt says how many functions the builder has finished after each of its turns.
 PROVIDERS = (
     f"""
@@ -74,11 +84,19 @@ else:
         assert "part of this job" in prompt
         reply = {"action": "repair", "reason": "Some functions are still unfinished",
                  "task": "Finish the remaining functions", "files": ["numbers_kit.py"]}
+    elif "You are planning a change" in prompt:
+        if Path("HANDOFF.md").exists() and 'allowed in this run: ["' not in prompt:
+            kept = ["double", "triple", "square"]
+            reply = {"reserved": [{"file": "numbers_kit.py", "functions": kept,
+                                   "source": "HANDOFF.md"}]}
+        else:
+            reply = "Finish the unfinished functions in numbers_kit.py."
     else:
         assert "## Scope check" in prompt and "part of this job" in prompt
         reply = {"approved": True, "scope_ok": True, "findings": []}
     print(json.dumps({"type":"system","subtype":"init","model":"claude-fixture"}))
-    print(json.dumps({"type":"result","result":json.dumps(reply),"is_error":False,
+    text = reply if isinstance(reply, str) else json.dumps(reply)
+    print(json.dumps({"type":"result","result":text,"is_error":False,
                       "total_cost_usd":0.01}))
 """
 )
@@ -118,6 +136,29 @@ CASES: list[dict[str, Any]] = [
         "folder": "stuck",
         "say": "what's left to do?",
         "plan": ["Read-only question", "No code changes"],
+    },
+    {
+        "folder": "owned",
+        "steps": "6",
+        "files": {"HANDOFF.md": KEPT},
+        "say": "Make all the tests pass.",
+        "plan": ["part of this job"],
+        "during": [],
+        "end": STOP,
+        "accept": False,
+        "allow": f"You are allowing the agents to write {KEPT_WORDS}.",
+    },
+    {
+        "folder": "owned_team",
+        "steps": "6",
+        "files": {"HANDOFF.md": KEPT},
+        "say": "Use a team of agents to get this project working and tested.",
+        "plan": ["part of this job"],
+        "during": [],
+        "end": STOP,
+        "accept": False,
+        "type": "go ahead",
+        "asks": f"Allow the agents to write {KEPT_WORDS} for one run?",
     },
 ]
 
@@ -174,31 +215,44 @@ def exercise(home: Path, shots: Path | None) -> None:
             if being_written(log):
                 request_stop(log.parent)
                 wait_for("worker cleanup", lambda log=log: not being_written(log))
-    results = {}
-    for state in (home / "runs").glob("*/state.json"):
+    results: dict[str, list[Any]] = {}
+    for state in sorted((home / "runs").glob("*/state.json")):
         saved = json.loads(state.read_text())
-        results[Path(saved["repo"]).name] = (
-            saved,
-            list(read_events(state.parent / "events.jsonl")),
-        )
-    assert set(results) == set(bases)
+        log = list(read_events(state.parent / "events.jsonl"))
+        results.setdefault(Path(saved["repo"]).name, []).append((saved, log))
+    assert {name: len(runs) for name, runs in results.items()} == {
+        "progress": 1,
+        "stuck": 1,
+        "owned": 2,
+        "owned_team": 1,
+    }
 
-    saved, log = results["progress"]
+    [(saved, log)] = results["progress"]
     assert [e["status"] for e in log if e["kind"] == "check"] == ["FAIL", "FAIL", "PASS"]
-    assert saved["result"]["independent"] == {"b1.review": True} and saved["spent"]["calls"] == 6
+    assert saved["result"]["independent"] == {"b1.review": True} and saved["spent"]["calls"] == 7
     repo = home / "progress"
     assert git(repo, "rev-parse", "HEAD") == saved["result"]["revision"] != bases["progress"]
     after = original_tests(repo, env)
     assert after.returncode == 0 and "Ran 7 tests" in after.stderr, after.stderr
 
-    saved, log = results["stuck"]
-    assert saved["ended"]["state"] == "failed" and saved["spent"]["calls"] == 3
+    [(saved, log)] = results["stuck"]
+    assert saved["ended"]["state"] == "failed" and saved["spent"]["calls"] == 4
     assert "original revision" not in log[-1]["reason"]
     assert git(home / "stuck", "rev-parse", "HEAD") == bases["stuck"]
+
+    # Code kept for the owner. One planner ran, nothing was built, and only the button allowed it.
+    stopped, allowed = results["owned"]
+    for saved, log in (stopped, *results["owned_team"]):
+        assert [e["step"] for e in log if e["kind"] == "agent_started"] == ["plan"]
+        assert saved["ended"]["state"] == "failed" and "allowed in this run" not in log[0]["task"]
+    assert 'allowed in this run: ["numbers_kit.py::double"' in allowed[1][0]["task"]
+    assert allowed[0]["result"]["revision"] == git(home / "owned", "rev-parse", "HEAD")
+    assert original_tests(home / "owned", env).returncode == 0
+    assert git(home / "owned_team", "rev-parse", "HEAD") == bases["owned_team"]
     for name in bases:
         assert git(home / name, "status", "--porcelain") == ""
     print("Offline outcomes passed. A red project was finished, one without progress stopped,")
-    print("and an unclear sentence got one question first.")
+    print("an unclear sentence got one question first, and code kept for the owner was left alone.")
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ approval checks. The shipping UI lives in `stage/`. Historical prototypes under
 | Task-free Research | `stage/research.mjs` → `/api/research` → `research.py` → `flow.py` _research_turn and `agents.py` | `test_research.py`, `test_eval_auth.py`, `js/research.test.mjs` |
 | Sandbox and baseline | `loopback.py`, `_check/team_check_loopback.py`, `verification.py` compare | `test_check_sandbox.py`, `test_verification.py` |
 | Failures at the start and progress | `project_intent.py` failure_scope → `build.py` capture_baseline, run_build_checks → `verification.py` stalled → `flow.py` _route | `test_starting_failures.py`, `tools/stagecheck/outcomes.py` |
+| Code kept for the owner | `owner.py` → `flow.py` _do_plan, `build.py` kept_for_owner → `intent.py` _ask_owner, _failure_plan → `stage/timeline.mjs` | `test_owner_code.py`, `tools/stagecheck/outcomes.py` |
 | Evaluation | `stage/evals.mjs`, `evals/` plans → worker → trial → isolation | `test_evals.py`, `test_eval_auth.py` |
 
 **Routing limits.** “Get the demo working” proposes work. “Run the tests” proposes
@@ -62,7 +63,12 @@ progress, and `remaining` words what is left. While covered failures remain, the
 planner may name any tracked, unprotected file (`flow.py:_replan`). Otherwise repairs stay
 within the existing diff. A team request for a tested project on a red baseline still
 requires an assigned implementation target per failed suite.
-An owner reservation can stop the planner before builders start. Peers can exchange
+Every new build starts with a planner unless the request refuses one or its call limit
+leaves no room. If the request needs code that the project's notes keep for the owner, the
+planner names it and `flow.py:_do_plan` stops before any builder. `owner.py` checks the
+claim against the notes and words the stop. Permission is one line in the approved request
+with exact functions. **Allow for one run** writes it, and a request copied from that run
+loses it. A direct build checks this only when it has a planner. Peers can exchange
 bounded run-local notes through the context MCP server. They confer no permissions.
 The mailbox records the first retrieval under the same lock as sends. The controller
 mirrors both events into the journal. Agent logs replay recent events per dispatch,

@@ -399,7 +399,7 @@ def test_a_proposal_shows_the_repairs_and_the_failures_it_covers(
 ) -> None:
     whole = proposal(repo, ONE)
     assert whole["spec"]["limits"]["cycles"] == 3
-    assert whole["spec"]["limits"]["calls"] == 9  # a builder, three guided repairs, two reviews
+    assert whole["spec"]["limits"]["calls"] == 10  # plan, build, three guided repairs, two reviews
     assert "are part of this job" in whole["checked"]["failing_tests"]
     checked = workflow.validate(whole["spec"])
     assert checked.bounds["tests>recover:fail"] == 3 and checked.bounds["review>recover:fail"] == 1
@@ -410,7 +410,7 @@ def test_a_proposal_shows_the_repairs_and_the_failures_it_covers(
     team = proposal(repo, TEAM)["spec"]
     assert team["limits"]["calls"] == 11 and team["limits"]["cycles"] == 3
     # A smaller call limit leaves room for fewer repairs. The graph cannot exceed the limits.
-    small = workflow.validate(proposal(repo, ONE + " Limit to 6 calls.")["spec"])
+    small = workflow.validate(proposal(repo, ONE + " Limit to 7 calls.")["spec"])
     assert small.bounds["tests>recover:fail"] == 2 and small.limits.cycles == 2
     edges = {edge["from"]: edge for edge in whole["spec"]["edges"] if edge["to"] == "recover"}
     edges["tests"]["max"] = 9
