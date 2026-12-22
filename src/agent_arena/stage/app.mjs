@@ -2018,7 +2018,8 @@ function paintIntentCard() {
     const prereqs = (card.prerequisites || []).map((p) => `<li>${esc(p)}</li>`).join("");
     const projBtns = (card.projects || []).map((p) => `<button class="st-btn" type="button" data-do="pick-intent-repo" data-path="${esc(p.path)}">${ICON.folder}${esc(p.name)}</button>`).join("");
     const browse = card.kind === "engineering" ? '<button class="st-btn" type="button" data-do="project">Choose folder…</button>' : "";
-    const revise = card.kind === "clarify" && draft && !$("input").value && card.pendingText ?
+    const reading = (card.choices || []).some((c) => c.act === "reading");
+    const revise = card.kind === "clarify" && !reading && draft && !$("input").value && card.pendingText ?
       '<button class="st-btn" type="button" data-do="revise">Revise message</button>' : "";
     const choices = (card.choices || []).map((c, idx) => `<button class="st-btn${idx === 0 ? " is-main" : ""}" type="button" data-do="clarify-choice" data-index="${idx}">${esc(c.label)}</button>`).join("");
     html = `<div class="st-icard-h">${ICON.warn}<span>${esc(card.question || "Missing prerequisites")}</span>${dismiss}</div>
@@ -2905,7 +2906,7 @@ function openEvidenceLink(link) {
   } else go();
 }
 
-async function submit(override = "", rediscover = false, fromFailure = "") {
+async function submit(override = "", rediscover = false, fromFailure = "", reading = null) {
   const input = $("input");
   const text = override || input.value.trim();
   const mode = sayMode();
@@ -2941,7 +2942,8 @@ async function submit(override = "", rediscover = false, fromFailure = "") {
   if (draftSnap && !settleLimits()) return;
   const ticket = ++intentTicket;
   const beforeEdit = proposing;
-  S.pendingIntent = text;
+  const said = reading?.label || text;
+  S.pendingIntent = said;
   S.resolving = true;
   S.expanded = false;
   S.follow = true;
@@ -2953,6 +2955,7 @@ async function submit(override = "", rediscover = false, fromFailure = "") {
       text,
       ...(liveRun ? { live_steering: true } : {}),
       ...(fromFailure ? { from_failure: fromFailure } : {}),
+      ...(reading ? { reading: reading.reading } : {}),
       conversational: rediscover || !S.advanced,
       room: currentRoom,
       selected_run: currentRoom.kind === "run" ? currentRoom.name : "",
@@ -2994,7 +2997,7 @@ async function submit(override = "", rediscover = false, fromFailure = "") {
     if ((local || draftSnap) && (!rediscover || local)) {
       const evidence = decision.intent === "conversation";
       const answer = evidence ? decision.answer : local ? decision.question || decision.findings?.join("\n") : "";
-      turns.push({ text, answer: decision.display || answer, evidence, source: decision.source });
+      turns.push({ text: said, answer: decision.display || answer, evidence, source: decision.source });
     }
     if (!draftSnap && local) S.questions.set(currentRoom.name, turns);
 
@@ -3495,6 +3498,12 @@ root.addEventListener("click", (event) => {
       if ($("input").value.trim()) return hint("Send or clear your draft before opening this preview.");
       S.intentCard = null;
       return submit(choice.text);
+    }
+    if (choice?.act === "reading") {
+      if (S.resolving || S.busy) return;
+      if ($("input").value.trim()) return hint("Send or clear your draft before choosing.");
+      S.intentCard = null;
+      return submit(pendingText, false, "", choice);
     }
     S.intentCard = null;
     if (!choice) draw();

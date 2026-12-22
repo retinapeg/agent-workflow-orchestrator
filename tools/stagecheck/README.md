@@ -10,8 +10,9 @@ Run `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/outcomes.py .venv/outcom
 to type one ordinary sentence for each of several small projects in Chrome and follow it to
 the end. One project starts with six failing tests, needs two further repairs and is accepted.
 Its original tests then pass in the destination. In another the builder stops making progress,
-so the page has to say what still fails and offer nothing to accept. The stand-ins can only do
-what each case says. The screenshot directory is optional. It takes under a minute.
+so the page has to say what still fails and offer nothing to accept. Two sentences are neither
+clearly a question nor clearly work, so the page has to ask before it proposes anything. The
+stand-ins can only do what each case says. The screenshot directory is optional. It takes under a minute.
 
 Run `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/research.py .venv/notes-shots`
 for the task-free session and per-agent log journeys in Chrome. It compiles a local

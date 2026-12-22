@@ -67,7 +67,9 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
 - **Resolve intent locally with zero provider calls.** Previews for conversation, creation, graph
   modification, engineering and diagnostics never probe or call a model (`intent.py`). Ambiguous
   requests ask one focused question before mutating a draft; explanation follow-ups on a run answer
-  from recorded evidence without opening a new build draft.
+  from recorded evidence without opening a new build draft. With a project selected, a message that
+  is neither clearly a question nor clearly work asks whether to change the project or just answer
+  (`project_intent.action` returns `""`). It never silently becomes a read-only answer.
 - **Separate reusable role guidance from task objectives.** `node.role` carries reusable structural
   guidance; saved `instructions` carrying a conflicting task block preview and launch in both Stage
   and `launch.py`/`flow.py` (with explicit `Retain`, `Edit` or `Remove` for ambiguous instructions).

@@ -152,10 +152,6 @@ def _http_post(url: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         "Get the app running, no coding please.",
         "Get this working without changing any code.",
         "Don't get the server running. Only explain the setup.",
-        "Get the app running time from the log.",
-        "I need a working build ID.",
-        "Get a working demo URL from the README.",
-        "I need a usable version of this answer for my notes.",
         "Get the demo running without edits.",
         "Get the app running without code changes.",
         "Get this working without touching source code.",
@@ -173,13 +169,9 @@ def _http_post(url: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         "Start this app. Do not alter any files.",
         "Start the app in read-only mode.",
         "Don't start the app. Review the logs.",
-        "Run the app by me before changing anything.",
-        "Run the numbers for the app.",
-        "Start the application process for a grant.",
         "Review this app and recommend fixes.",
         "Review this project and explain how to fix the tests.",
         "Investigate the project and fix nothing.",
-        "I need the server running time.",
         "Explain the start up sequence.",
         "Spin up a list of demo ideas.",
         "How do I run a swarm of agents to fix app.py?",
@@ -212,6 +204,31 @@ def test_conversational_project_questions_never_propose_a_writer(
         assert decision["intent"] == "task" and decision["answer"] is True
         assert decision["cwd"] == decision["repo"] == repo
         assert "spec" not in decision
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Get a working demo URL from the README.",
+        "Get the app running time from the log.",
+        "I need a usable version of this answer for my notes.",
+        "I need a working build ID.",
+        "I need the server running time.",
+        "Run the app by me before changing anything.",
+        "Run the numbers for the app.",
+        "Start the application process for a grant.",
+    ],
+)
+def test_words_that_only_resemble_a_project_outcome_get_one_question(
+    tmp_path: Path, sample_repo: Path, text: str
+) -> None:
+    """None of these is clearly a question or clearly work. Guessing either way was wrong."""
+    body = {"conversational": True, "text": text, "models": CHAT_MODELS}
+    for explicit in (False, True):
+        draft = {"repo": str(sample_repo), "repo_explicit": explicit}
+        decision = intent.resolve(tmp_path, {**body, "draft": draft})
+        assert decision["intent"] == "clarify" and "spec" not in decision
+        assert [choice["reading"] for choice in decision["choices"]] == ["change", "answer"]
 
 
 @pytest.mark.parametrize(

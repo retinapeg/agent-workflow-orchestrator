@@ -52,7 +52,8 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   missing test command or edit a discovered one in the proposal. A dollar limit uses API
   list prices and the last call can exceed it.
 - **Ask for an outcome.** “Get the demo working” proposes engineering work. “How do I
-  get the demo working?” asks for advice. If an earlier request for a working project
+  get the demo working?” asks for advice. When a message could be either, Stage asks one
+  question first: **Change the project** or **Just answer**. If an earlier request for a working project
   received a read-only answer, **Preview engineering plan** reopens your original request
   for approval. The agent’s suggestions stay in the old conversation. Smoke tests end
   with the run. Stage does not host a persistent app server or merge GitHub branches or PRs.

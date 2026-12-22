@@ -34,6 +34,9 @@ approval checks. The shipping UI lives in `stage/`. Historical prototypes under
 
 **Routing limits.** “Get the demo working” proposes work. “Run the tests” proposes
 isolated checks without a writer. “How do I get the demo working?” stays read-only.
+“Take this over the finish line” is neither clearly a question nor clearly work. With a
+project selected, `intent.py:_ask_reading` asks once whether to change the project or just
+answer. `tests/test_work_or_question.py` holds a list of each kind.
 For an automatic split with review, `controls.py` reserves a reviewer outside all
 merged parts. Competing attempts are judged individually. Explicit roles take priority.
 For a team request, `project_intent.py` separates delegation from the underlying

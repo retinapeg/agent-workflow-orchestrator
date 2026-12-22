@@ -76,6 +76,7 @@ NO_WRITES = re.compile(
 _CHANGE = re.compile(
     r"^(?:add|build|change|create|delete|edit|extend|fix|implement|integrate|make|migrate|"
     r"modify|move|patch|refactor|remove|rename|repair|replace|rewrite|support|update|wire|"
+    r"finish|complete (?:the|this|that|it|all|my|our|every)|sort (?:[\w-]+ ){1,4}?out|sort out|"
     r"resolve (?:the |these |all )?(?:issues?|bugs?|errors?|failures?)|"
     r"slim (?:it|this|the \w+) down|clean up|improve|optimi[sz]e)\b"
 )
@@ -87,7 +88,9 @@ _APP = (
     r"frontend|backend|website|dashboard|harness)"
 )
 _PROJECT_TARGET = rf"(?:(?:the code in )?{_APP}|(?:the )?tests?|all (?:of )?this|this|that|it)"
-_WORKING_STATE = r"(?:running|working|passing|to (?:run|work|start)|use?able|functional)"
+_WORKING_STATE = (
+    r"(?:running|working|passing|to (?:run|work|start)|use?able|functional|done|finished|completed)"
+)
 OUTCOME = re.compile(
     r"^(?:(?:get|i (?:need|want|would like)|i'd like) (?:me |to see )?(?:"
     r"(?:a |the )?(?:use?able|working|functional|runnable) "
@@ -99,16 +102,44 @@ OUTCOME = re.compile(
     r"(?:state|shape|order|condition)"
     rf"|(?:start(?: up)?|launch|run|spin up|bring up) {_APP}"
     rf"|(?:bring|spin|start) {_PROJECT_TARGET} up"
-    rf"|(?:go|continue|keep (?:going|working)) until {_PROJECT_TARGET} "
+    rf"|(?:go|continue|keep (?:going|working)) until (?:{_PROJECT_TARGET}|everything) "
     rf"(?:works|runs|starts|passes|is (?:working|running|(?:a )?working (?:engineering )?{_APP})))"
     r"(?=$|[.,;:!?]| (?:again|locally|properly|now|here|for|on|in|with|without|using|so|please|"
-    r"end[- ]to[- ]end)\b)"
+    r"by(?! (?:me|us|them)\b)|today|tonight|tomorrow|overnight|end[- ]to[- ]end)\b)"
 )
 _QUESTION = re.compile(
     r"^(?:explain|describe|inspect|review|summari[sz]e|audit|suggest|propose|explore|"
-    r"show|tell|find|compare|analyse|analyze|list|outline|investigate|research|help me understand"
-    r"|(?:create|make|draft|write|prepare|give me) (?:an? |the )?(?:implementation |engineering )?"
-    r"(?:plan|outline|recommendations?|suggestions?|summary|report|list))\b"
+    r"show|tell|find|compare|analyse|analyze|list|outline|investigate|research|help me understand|"
+    r"discuss|clarify|elaborate|recommend|walk (?:me|us) through"
+    r"|(?:create|make|draft|write|prepare|get|give|spin up|come up with) (?:me |us )?"
+    r"(?:(?:an?|the|some|another|more) )?(?:implementation |engineering |short |quick )?"
+    r"(?:plan|outline|recommendations?|suggestions?|summary|report|list|examples?|overview|"
+    r"details?|explanation|idea|ideas|estimate))\b"
+)
+
+
+# Words that show a message asks something although it opens with none of the above.
+_ASKING = re.compile(
+    r"\b(?:see|check|look(?:ing)?(?: at| into| up)?|(?:figure|work|find) out|know|understand|learn|"
+    r"wonder(?:ing)?|curious|tell me|remind me|any idea|(?:not |un)sure|confused)"
+    r"(?: [\w-]+){0,2} (?:why|what|whether|if|how|which|where|who|when|about)\b"
+)
+# "Do" and "solve" can open an instruction. "Can we" and "why don't you" can suggest one.
+_DO_ASKS = re.compile(
+    r"^do (?:i|we|you|they|people|any)\b|^do (?:(?:the|these|those|our|my|its|all) )+"
+    r"(?:(?!(?:i|we|you|that|which|it)\b)[\w-]+ ){1,3}?(?:pass|run|work|need|have|use|cover|fail|"
+    r"exist|match|support|depend|require|still|all|actually|always|even|really)\b"
+)
+_SOLVE_WORK = re.compile(
+    r"^solve (?:[\w-]+ ){0,4}?"
+    r"(?:tests?|failures?|bugs?|issues?|errors?|conflicts?|it|this|that|them)\b"
+)
+_SUGGESTION = re.compile(
+    r"^(?:(?:can|could|shall) we|why (?:don't|not)(?: (?:you|we))?) (?:(?:just|also|please|now) )*"
+)
+_MEND_THEN = re.compile(
+    r"^(?:fix|repair|resolve|finish|solve|sort|do|handle|implement|build)"
+    r" (?:it|them|that|this|those|these|everything)\b"
 )
 
 
@@ -138,10 +169,14 @@ def _words(text: str) -> str:
     return re.sub(r"\bworking,? (?:(?:and|&) )?(?:fully |well[- ])?tested\b", "working", words)
 
 
+_CLI = r"(?:claude(?: code)?|codex)"
+
+
 def _clauses(text: str) -> list[str]:
+    words = re.sub(rf"\b{_CLI} (?:and|&) {_CLI}\b", "both agents", _words(text))  # one actor
     return [
         REQUEST_PREFIX.sub("", clause)
-        for clause in re.split(r"(?:[;,.!]\s+| (?:then|and|&) )(?:then |and )?", _words(text))
+        for clause in re.split(r"(?:[;,.!]\s+| (?:then|and|&) )(?:then |and )?", words)
     ]
 
 
@@ -190,7 +225,8 @@ def _objective(clause: str) -> str:
         goal = re.sub(r"^(?:to|that|who|which) ", "", clause[team.end() :].lstrip(" :,"))
         return _RELATIVE_VERB.sub(r"\1\2", goal)
     return re.sub(
-        r"^(?:ask|use|have) (?:only )?(?:(?:claude(?: code)?|codex)(?::\S+)?"
+        rf"^(?:get|let) (?:{_CLI}(?::\S+)?|both agents) to "
+        rf"|^(?:ask|use|have) (?:only )?(?:{_CLI}(?::\S+)?|both agents"
         r"|(?:an|another|the|one) agent|it|them) "
         r"(?:only )?(?:to )?",
         "",
@@ -442,17 +478,44 @@ def work_request(text: str) -> bool:
     return bool(OUTCOME.match(goal(text))) or team_size(text) is not None
 
 
+def _asks_for_work(words: str, lead: str) -> bool:
+    """A question that also asks for work, such as "can we finish this?" or "what broke? Fix it."
+
+    The answer alone would not do what it asks, and the work alone might not be wanted.
+    """
+    if lead.startswith("how about "):
+        return True
+    if suggestion := _SUGGESTION.match(lead):
+        return action(lead[suggestion.end() :], "") != "answer"
+    if NO_WRITES.search(words) or re.search(r"\b(?:how|to|way|steps)\b", lead):
+        return False  # "How do I find the bug and fix it?" asks for advice
+    sentences = re.split(r"(?<=[.!?])\s+", words)
+    return any(_MEND_THEN.match(clause) for clause in _requests(words)[1:]) or any(
+        _CHANGE.match(sentence) and _MEND_THEN.match(sentence) or OUTCOME.match(sentence)
+        for sentence in map(_objective, sentences[1:])
+    )
+
+
 def action(text: str, repo: str) -> str:
-    """Distinguish questions from requests for changes and preserve ambiguous draft edits."""
+    """Read a message as a question ("answer"), as work ("change"), or as neither ("").
+
+    With a project selected, the caller asks about a message that is neither. It never assumes.
+    """
     words = " ".join(text.lower().replace("’", "'").split())
     lead = REQUEST_PREFIX.sub("", words)
-    if PURE_QUESTION.match(lead) and not lead.startswith("do not "):
+    question = PURE_QUESTION.match(lead) and not lead.startswith("do not ")
+    if lead.startswith("do ") and question and "?" not in words and not _DO_ASKS.match(lead):
+        question = None
+    asks = question or _ASKING.match(lead) or _QUESTION.match(goal(text))
+    if (question and _SOLVE_WORK.match(lead)) or (asks and _asks_for_work(words, lead)):
+        return ""
+    if question:
         return "answer"
     request = goal(text) or lead
     if (
         NO_WRITES.search(words)
         or _QUESTION.match(request)
-        or (PURE_QUESTION.match(request) and not request.startswith("do not "))
+        or (request != lead and PURE_QUESTION.match(request) and not request.startswith("do "))
         or re.match(
             r"^(?:add \d+ (?:and|to) \d+|(?:create|make) (?:an? )?(?:list|summary|plan|outline))\b",
             request,
@@ -465,4 +528,8 @@ def action(text: str, repo: str) -> str:
         return "answer"
     if ENGINEERING.search(words) or (repo and re.match(r"^(?:write|redesign|style)\b", request)):
         return "change"
+    # "Can you handle the search bug?" asks for work, so its question mark proves nothing.
+    polite = re.match(r"^(?:(?:please|so|ok|hey),? )*(?:can|could|would|will) you\b", words)
+    if _ASKING.search(words) or ("?" in words and not polite):
+        return "answer"
     return ""

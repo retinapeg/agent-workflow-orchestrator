@@ -86,7 +86,9 @@ CASES: list[dict[str, Any]] = [
     {
         "folder": "progress",
         "steps": "3 5 6",
-        "say": "Make all the tests pass.",
+        "say": "get it to the point where i can demo it",
+        "ask": "Should the agents change progress, or just answer?",
+        "choose": "Change the project",
         "plan": ["Up to 3 repairs within these limits", "part of this job"],
         "during": ["Repair 2"],
         "end": ["Ready to accept"],
@@ -104,6 +106,18 @@ CASES: list[dict[str, Any]] = [
             "4 of the 6 tests that failed at the start now pass",
         ],
         "accept": False,
+    },
+    {
+        "folder": "stuck",
+        "say": "the triple function still looks wrong to me",
+        "ask": "Should the agents change stuck, or just answer?",
+        "choose": "Just answer",
+        "plan": ["Read-only question", "No code changes"],
+    },
+    {
+        "folder": "stuck",
+        "say": "what's left to do?",
+        "plan": ["Read-only question", "No code changes"],
     },
 ]
 
@@ -134,7 +148,7 @@ def planner(home: Path) -> None:
 def exercise(home: Path, shots: Path | None) -> None:
     env = environment(home, PROVIDERS)
     planner(home)
-    bases = {case["folder"]: make(home / case["folder"], case) for case in CASES}
+    bases = {c["folder"]: make(home / c["folder"], c) for c in CASES if "steps" in c}
     before = original_tests(home / "progress", env)
     assert before.returncode == 1 and "errors=6" in before.stderr, before.stderr
     with socket.socket() as sock:
@@ -183,7 +197,8 @@ def exercise(home: Path, shots: Path | None) -> None:
     assert git(home / "stuck", "rev-parse", "HEAD") == bases["stuck"]
     for name in bases:
         assert git(home / name, "status", "--porcelain") == ""
-    print("Offline outcomes passed. A red project was finished, and one without progress stopped.")
+    print("Offline outcomes passed. A red project was finished, one without progress stopped,")
+    print("and an unclear sentence got one question first.")
 
 
 if __name__ == "__main__":

@@ -611,6 +611,20 @@ _VAGUE_TARGET = re.compile(
 )
 
 
+def _ask_reading(repo: str) -> dict[str, Any]:
+    """One local question instead of a guess. A read-only answer could not do the work."""
+    name = Path(repo).expanduser().name
+    return {
+        "intent": "clarify",
+        "mutate_draft": False,
+        "question": f"Should the agents change {name}, or just answer? Nothing has started.",
+        "choices": [
+            {"act": "reading", "reading": "change", "label": "Change the project"},
+            {"act": "reading", "reading": "answer", "label": "Just answer"},
+        ],
+    }
+
+
 def _repository_limit(text: str, repo: str, *, fresh: bool = False) -> dict[str, Any]:
     """Explain the actual target using local refs only. Never fetch or switch branches."""
     context = ""
@@ -2641,6 +2655,12 @@ def _refined_task(previous: str, text: str, append: bool) -> str:
     return text
 
 
+def _run_task(root: Path, target: dict[str, Any]) -> str:
+    """The request that a finished run worked on, for a follow-up that names none."""
+    start = next(events.read_events(root / target["name"] / EVENTS_FILE), {})
+    return str(start.get("task") or start.get("question") or "").strip()
+
+
 def _failure_plan(
     root: Path, target: dict[str, Any], action: str, models: list[str]
 ) -> dict[str, Any]:
@@ -2748,6 +2768,12 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     models = _available_models(root, raw_models if isinstance(raw_models, list) else None)
     runs = History(root).runs()
     chat = body.get("conversational") is True
+    # His answer to "change or just answer?" about this same message.
+    chosen = body.get("reading") if body.get("reading") in ("change", "answer") else ""
+
+    def reading(repo: str) -> str:
+        return chosen or project_intent.action(text, repo)
+
     target_text = (
         project_intent.REQUEST_PREFIX.sub("", text.lower().replace("’", "'")) if chat else text
     )
@@ -2829,7 +2855,8 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         return _checks_proposal(root, text, str(draft.get("repo") or ""), draft)
 
     team = project_intent.team_size(text) if chat and not create_workflow else None
-    if team is not None and not project_intent.action(text, str(draft.get("repo") or "")):
+    in_project = bool(draft.get("repo")) and not selected_run  # there the choice below is offered
+    if team is not None and not in_project and not reading(""):
         raise controls.Clarify("What should the team change or get working in this project?")
 
     # 1. Viewing a finished run: default to local evidence conversation so an explanation request
@@ -2866,13 +2893,19 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
                             "The original project folder changed. Choose a project for a new task."
                         )
                     return _engineering_proposal(root, original, path, models)
-            if (
-                target["state"] != "running"
-                and not (evidence or create_workflow or diagnostic)
-                and not vague
-                and project_intent.action(text, path) == "change"
-            ):
-                return _engineering_proposal(root, text, path, models)
+            if target["state"] != "running" and not (evidence or create_workflow or diagnostic):
+                action = chosen or ("" if vague else project_intent.action(text, path))
+                short = len(text.split()) < 4
+                if action == "change":
+                    # "Fix it" and "try again" mean nothing without the request before them.
+                    leans = short and (chosen or re.search(r"\b(?:it|this|that|them)\W*$", text))
+                    task = _run_task(root, target) if vague or leans else ""
+                    return _engineering_proposal(
+                        root, _refined_task(task, text, True), path, models
+                    )
+                # A word or two after an answer, such as "Option 3", continues that conversation.
+                if not action and path and (vague or not short or target["mode"] != "ask"):
+                    return _ask_reading(path)
         if (
             target
             and target.get("state") != "running"
@@ -2994,7 +3027,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     draft_flow = _as_dict(draft.get("flow"))
     draft_spec = _as_dict(draft_flow.get("spec"))
     existing_task = str(draft.get("text") or draft_spec.get("task") or "").strip()
-    action = project_intent.action(text, repo) if chat else ""
+    action = reading(repo) if chat else ""
     refine = chat and not draft.get("replace")
     if (
         refine
@@ -3094,7 +3127,12 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         return _modify_workflow(lifted, text, models)
 
     # 6. Ambiguous bare pronoun / underspecified target with no context ("Fix it", "Run it").
-    if vague:
+    about_project = bool(chat and repo and not existing_task and not draft_flow) and bool(
+        re.match(r"(?:fix|repair|do|try)\b", target_text)
+    )
+    if vague and about_project and not chosen:
+        return _ask_reading(repo)
+    if vague and not about_project:
         choices = []
         if runs:
             choices.append(
@@ -3136,6 +3174,8 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
                 models = [m for m in allowed if not selected or m in selected]
                 text = _refined_task(existing_task, text, True)
             return _engineering_proposal(root, text, repo, models, settings=draft)
+        if not action and repo:
+            return _ask_reading(repo)
         question = _refined_task(existing_task, text, refine and pending.get("mode") == "ask")
         return _chat_answer(question, draft, models)
     if not flow_box and (

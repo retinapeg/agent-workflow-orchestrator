@@ -67,10 +67,21 @@ try {
     await click(input);
     await insert(test.say);
     await enter();
+    if (test.ask) {
+      await has(test.ask);
+      const labels = await page.eval(`[...document.querySelectorAll("[data-do=clarify-choice]")]
+        .filter((el) => el.getClientRects().length).map((el) => el.innerText)`);
+      assert.deepEqual(labels, ["Change the project", "Just answer"]);
+      assert.ok(!await shown(".chat-plan"), "Nothing is proposed before the answer");
+      await shot(test.folder + "-question");
+      await click(`[data-do=clarify-choice][data-index="${labels.indexOf(test.choose)}"]`);
+    }
     await visible(action("start"));
     const plan = await text(".chat-plan");
     for (const part of test.plan) assert.ok(plan.includes(part), `${part} missing in ${plan}`);
+    if (test.ask) assert.ok((await text(thread)).includes(test.say), "The request keeps its words");
     await shot(test.folder + "-plan");
+    if (!test.end) continue;
     await click(action("start"));
     for (const part of test.during) await has(part, 60000);
     await visible(".chat-result", 60000);
