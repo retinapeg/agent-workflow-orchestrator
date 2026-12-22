@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -22,7 +23,7 @@ from agent_arena import cli, ending, flow, intent, launch
 from agent_arena.errors import ArenaError
 from agent_arena.events import read_events
 from agent_arena.history import History
-from agent_arena.runs import request_pause, request_stop
+from agent_arena.runs import post, request_pause, request_stop
 
 from .test_flow import (  # noqa: F401
     IS_42,
@@ -38,7 +39,7 @@ from .test_flow import (  # noqa: F401
     resume,
     sh,
 )
-from .test_team_recovery import GOAL, SINGLE, propose, sample, team
+from .test_team_recovery import GOAL, PARTS, PLAN, SINGLE, propose, sample, team
 
 pytestmark = [
     pytest.mark.usefixtures("no_prices"),
@@ -53,6 +54,31 @@ SIGNED_OUT, NO_ALLOWANCE = (
 NEW_PLAN = "Open a new plan to try again, or finish the rest yourself."
 SAME = "Nothing in this run has changed since it stopped. Resume would run"
 NO = {"approved": False, "findings": ["Not enough"]}
+APART = {**PLAN, "parts": [PARTS[0], {**PARTS[1], "depends_on": []}]}  # neither needs the other
+BOOM = 'print("boom", file=sys.stderr); sys.exit(3)'
+BUDGET = """say("", 2.02, subtype="error_max_budget_usd", is_error=True); sys.exit(1)"""
+
+
+def paid(first: str, *, half: bool = False) -> str:
+    """Claude alone, with a cost for each call. ``first`` ends its first go at building."""
+    return f"""#!{PY}
+import json, sys, time
+from pathlib import Path
+if "--help" in sys.argv:
+    print("--model"); sys.exit()
+prompt, seen = sys.stdin.read(), Path(sys.argv[0]).with_name("built")
+def say(text, cost=0.01, **more):
+    print(json.dumps({{"type": "result", "result": text, "total_cost_usd": cost, **more}}))
+    sys.stdout.flush()
+if "You are planning a change" in prompt:
+    say("Change core.py."); sys.exit()
+if not seen.exists():
+    seen.touch()
+    Path("core.py").write_text("def value(): retur") if {half} else None
+    {first}
+Path("core.py").write_text("def value(): return 2\\n")
+say("Done.")
+"""
 
 
 class Bench:
@@ -69,17 +95,35 @@ class Bench:
         calls: int = 0,
         claude: str = "",
         codex: str = "",
+        models: list[str] | None = None,
         **agents: Any,
     ) -> dict[str, Any]:
         """The plan that Stage offers for a typed sentence."""
         sample(self.repo, value=start)
         team(self.tmp, self.patch, **agents)
-        spec: dict[str, Any] = propose(self.repo, text)["spec"]
+        spec: dict[str, Any] = propose(self.repo, text, models=models)["spec"]
         spec["limits"].update({"calls": calls} if calls else {})
         if claude:
             (self.tmp / "bin/claude").write_text(claude)
         if codex:
             install_codex(self.tmp, self.patch, codex)
+        return spec
+
+    def alone(self, claude: str, limit: str = " Spend at most $2.") -> dict[str, Any]:
+        """Claude Code is the only agent, so nobody can review. The limit is typed."""
+        return self.guided(SINGLE + limit, claude=claude, models=["claude:sonnet"])
+
+    def plain(self, repairs: int = 1) -> dict[str, Any]:
+        """The test passed at the start. The builder breaks it, never the same way twice."""
+        sample(self.repo, value=2)
+        install_codex(
+            self.tmp,
+            self.patch,
+            'now = f"def value(): return 0 # {time.time()}\\n"\n(work / "core.py").write_text(now)',
+        )
+        spec = build_spec(self.repo)
+        spec["nodes"][2]["command"] = f"{PY} -m pytest -q"
+        spec["edges"][3]["max"] = repairs
         return spec
 
     def looped(self, repairs: int = 3, takes: int = 1, **limits: int) -> dict[str, Any]:
@@ -256,6 +300,35 @@ CASES = {
         RAISE,
         "Nothing has changed: the limit is still 4 agent calls. Raise it to go on.",
         state="out of budget",
+    ),
+    "tests in a plain loop": End(
+        Bench.plain,
+        "1 test still fails (tests/test_it.py::test_it) after 1 repair.",
+        "It stopped at the tests step, on commit ",
+        resume="Resume runs tests again on commit ",
+        same=False,
+    ),
+    "two limits are used up": End(
+        lambda b: b.looped(repairs=1, cycles=1, calls=3),
+        "The tests command fails (exit 1) after 1 repair. "
+        "Another repair needs 2 more agent calls, and 0 of 3 are left. "
+        "It also needs 1 more loop cycle, and 0 of 1 are left.",
+        "It stopped at the tests step, on commit ",
+        "Raise the limits to at least 5 agent calls and 2 loop cycles, then resume.",
+        "Nothing has changed: the limits are still 3 agent calls and 1 loop cycles. "
+        "Raise them to at least 5 and 2 to go on.",
+    ),
+    "a crash under a dollar limit": End(
+        lambda b: b.alone(paid(BOOM)),
+        "Claude Code exited with code 3: boom.",
+        "It stopped at the build step.",
+        TRY_AGENT,
+    ),
+    "a planner crashes under a dollar limit": End(
+        lambda b: b.alone(f"#!{PY}\nimport sys\n{BOOM}\n"),
+        "Claude Code exited with code 3: boom.",
+        "It stopped at the plan step, before building.",
+        TRY_AGENT,
     ),
     "a run of checks": End(
         Bench.checks,
@@ -592,6 +665,275 @@ def test_an_older_run_that_can_go_on_says_so(
     assert summary["stop"]["next"] == (RAISE if how == "limit" else "Resume to go on from there.")
 
 
+@pytest.mark.parametrize("half", [False, True])
+def test_a_call_that_the_dollar_limit_ended_is_made_again_once_it_is_raised(
+    half: bool, bench: Bench, tmp_path: Path, capsys: Any
+) -> None:
+    """Claude Code ends a call by itself at the limit, perhaps with a file half-written."""
+    _, result = go(tmp_path, capsys, bench.alone(paid(BUDGET, half=half)))
+    assert result["stop"]["what"] == "The limit of $2 was exceeded."
+    assert result["stop"]["next"] == (
+        "Raise that limit to at least $2.04, then resume to go on from there."
+    )
+    code, after = resume(tmp_path, capsys, result["run_dir"], "--limit", "usd=9")
+    assert code == 0 and after["state"] == "passed", after["reason"]
+    assert after["calls"] == 3 and after["cost_usd"] == "2.04"
+    assert sh(bench.repo, "show", after["branch"] + ":core.py") == "def value(): return 2\n"
+
+
+@pytest.mark.parametrize("half", [False, True])
+def test_a_crash_on_the_last_allowed_call_blames_the_limit_only_if_that_helps(
+    half: bool, bench: Bench, tmp_path: Path, capsys: Any
+) -> None:
+    write = '(work / "core.py").write_text("def value(): retur"); ' if half else ""
+    codex = f"""
+seen, planning = work.parent / "seen", "You are planning a change" in prompt
+if not planning and not seen.exists():
+    seen.touch(); {write}{BOOM}
+if not planning:
+    (work / "core.py").write_text("def value(): return 2\\n")
+"""
+    text = SINGLE + " Limit to two calls."
+    spec = bench.guided(text, codex=codex, models=["codex:gpt-6.3-astra"])
+    _, result = go(tmp_path, capsys, spec)
+    if half:  # nobody may write over what it left, so a higher limit would change nothing
+        assert result["stop"]["what"].startswith("Codex exited with code 3: boom. Partial work")
+        assert result["stop"]["next"] == TRY_AGENT and not result["resumable"]
+        return
+    assert result["stop"]["what"] == "The limit of 2 agent calls was reached."
+    code, after = resume(tmp_path, capsys, result["run_dir"], "--limit", "calls=3")
+    assert code == 0 and after["state"] == "passed", after["reason"]
+
+
+def test_an_interrupted_call_under_a_dollar_limit_says_why_the_run_cannot_go_on(
+    bench: Bench, tmp_path: Path, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = bench.alone(paid("time.sleep(30)"))
+    spec["limits"]["minutes"] = 1
+    elapsed = flow.Engine._elapsed
+    monkeypatch.setattr(flow.Engine, "_elapsed", lambda engine: elapsed(engine) + 56)
+    _, result = go(tmp_path, capsys, spec)
+    assert result["stop"] == {
+        "what": "The limit of 1 minutes was reached.",
+        "where": "It stopped at the build step.",
+        "next": ending.UNPRICED,
+    }
+    assert not result["resumable"] and result["cost_usd"] is None
+
+
+@pytest.mark.parametrize("how", ["calls", "minutes", "quota", "pause", "stop"])
+def test_a_part_that_already_failed_is_named_and_never_offered_again(
+    how: str, bench: Bench, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One part breaks down. Then a limit or the owner ends the other one, which is fine."""
+    refused = (
+        'print(json.dumps({"type": "error", "message": "You\'ve hit your limit"})); sys.exit(1)'
+    )
+    other = {"quota": f"time.sleep(1); {refused}", "minutes": "time.sleep(30)"}.get(
+        how, "time.sleep(3)"
+    )
+    crash = f"""
+if "Fix the calculation" in prompt.split("## Your part")[1]: {BOOM}
+{other}
+(work / "client.py").write_text("from core import value\\n")
+"""
+    spec = bench.guided(GOAL, calls=2 if how == "calls" else 0, codex=crash, plan=APART)
+    if how == "minutes":
+        spec["limits"]["minutes"] = 1
+        elapsed = flow.Engine._elapsed
+        monkeypatch.setattr(flow.Engine, "_elapsed", lambda engine: elapsed(engine) + 54)
+    dispatch = flow.Engine._dispatch
+
+    def in_turn(engine: Any, walker: Any, *rest: Any) -> Any:
+        while how == "calls" and walker.lane == "b2" and engine.spent["calls"] < 2:
+            time.sleep(0.01)  # the part that breaks down takes the last call
+        return dispatch(engine, walker, *rest)
+
+    monkeypatch.setattr(flow.Engine, "_dispatch", in_turn)
+    folder = tmp_path / "runs/one-part"
+    folder.mkdir(parents=True)
+
+    def listen(event: dict[str, Any]) -> None:
+        if how in ("pause", "stop") and event["kind"] == "step_finished" and event["lane"] == "b1":
+            (request_stop if how == "stop" else request_pause)(folder)
+
+    base = sh(bench.repo, "rev-parse", "HEAD").strip()
+    result = flow.execute(flow.validate(spec), folder, repo=bench.repo, base=base, listener=listen)
+    mine = "The run was stopped before it finished, and part core had already failed: "
+    assert result["state"] == ("stopped" if how == "stop" else "failed"), result["reason"]
+    assert result["stop"] == {
+        "what": (mine if how == "stop" else "") + "Codex exited with code 3: boom.",
+        "where": "It stopped at the build step of part core.",
+        "next": TRY_AGENT,
+    }
+    assert not result["resumable"] and not result["paused"]
+
+
+@pytest.mark.parametrize("takes", [1, 2])
+def test_stopping_one_builder_offers_to_go_on_with_it(
+    takes: int, bench: Bench, tmp_path: Path, capsys: Any
+) -> None:
+    each = """time.sleep(3)
+mine = "Fix the calculation" in prompt.split("## Your part")[1]
+wrote = "def value(): return 2\\n" if mine else "from core import value\\n"
+(work / ("core.py" if mine else "client.py")).write_text(wrote)
+"""
+    spec = bench.guided(GOAL, codex=each, plan=APART)
+    folder = tmp_path / "runs/one-stopped"
+    folder.mkdir(parents=True)
+
+    def listen(event: dict[str, Any]) -> None:
+        if event["kind"] == "agent_started" and event["agent"] == "b1.build-1":
+            for lane in ("b1", "b2")[:takes]:
+                post(folder, "stop", lane)
+
+    base = sh(bench.repo, "rev-parse", "HEAD").strip()
+    result = flow.execute(flow.validate(spec), folder, repo=bench.repo, base=base, listener=listen)
+    assert result["resumable"] and result["stop"]["next"] == "Resume to go on from there."
+    code, after = resume(tmp_path, capsys, str(folder))
+    assert code == 0 and after["state"] == "passed", after["reason"]
+
+
+@pytest.mark.parametrize("how", ["minutes", "stop", "calls"])
+def test_work_that_passed_everything_is_named_when_the_run_ends_before_delivery(
+    how: str, bench: Bench, tmp_path: Path, capsys: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two attempts at the same work. The first passes. The second is still building."""
+    crash = "sys.exit(1)" if how == "calls" else "time.sleep(30)"
+    install_codex(
+        bench.tmp,
+        bench.patch,
+        f'if "b2" in Path(work).parts: time.sleep(3); {crash}\n'
+        '(work / "answer.txt").write_text("right")',
+    )
+    spec = {**build_spec(bench.repo, takes=2), "limits": {"retries": 1}}
+    if how == "calls":
+        spec["limits"]["calls"] = 4
+    clock = {"skip": 0.0}
+    elapsed = flow.Engine._elapsed
+    folder = tmp_path / "runs/ready"
+    folder.mkdir(parents=True)
+
+    def listen(event: dict[str, Any]) -> None:
+        if event["kind"] == "step_finished" and event["step"] == "review":
+            threading.Timer(1, lambda: request_stop(folder)).start() if how == "stop" else None
+
+    if how == "minutes":
+        spec["limits"]["minutes"] = 1
+        clock["skip"] = 53
+    base = sh(bench.repo, "rev-parse", "HEAD").strip()
+    with monkeypatch.context() as patch:
+        patch.setattr(flow.Engine, "_elapsed", lambda engine: elapsed(engine) + clock["skip"])
+        result = flow.execute(
+            flow.validate(spec), folder, repo=bench.repo, base=base, listener=listen
+        )
+    cause = {
+        "minutes": "The limit of 1 minutes was reached",
+        "stop": "The run was stopped before it finished",
+        "calls": "The limit of 4 agent calls was reached",
+    }[how]
+    stop = result["stop"]
+    assert stop["what"] == f"{cause}. Attempt 1 passed tests and review but was not delivered."
+    assert stop["where"].startswith("It stopped at the deliver step of attempt 1, on commit ")
+    assert stop["next"] == ("Raise that limit, then resume" if how == "minutes" else "Resume") + (
+        " to deliver it."
+    )
+    assert result["gates"] == {"tests": "pass", "review": "pass"}
+    if how != "minutes":
+        assert result["resume"]["say"] == "Resume delivers attempt 1. No agent starts."
+    before = dispatched(result)
+    extra = ["--limit", "minutes=9"] if how == "minutes" else []
+    code, after = resume(tmp_path, capsys, str(folder), *extra)
+    assert code == 0 and after["winner"] == "b1", after["reason"]
+    assert dispatched(after) == before
+
+
+@pytest.mark.parametrize("after", ["nothing", "his own commit"])
+def test_a_stopped_builder_that_had_committed_by_itself_starts_that_step_again(
+    after: str, bench: Bench, tmp_path: Path, capsys: Any
+) -> None:
+    """The unfinished commit is left out. A commit that the owner added is never thrown away."""
+    codex = f"""
+import subprocess
+if "You are planning a change" not in prompt and not os.path.exists({str(tmp_path / "hung")!r}):
+    os.mkdir({str(tmp_path / "hung")!r})
+    (work / "core.py").write_text("def value(): return 1\\n")
+    (work / "half.py").write_text("unfinished\\n")
+    subprocess.run(["git", "-C", str(work), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(work), "commit", "-qm", "work in progress"], check=True)
+    time.sleep(30)
+if "You are planning a change" not in prompt:
+    (work / "core.py").write_text("def value(): return 2\\n")
+"""
+    spec = bench.guided(SINGLE, codex=codex)
+    folder = tmp_path / "runs/committed"
+    folder.mkdir(parents=True)
+
+    def listen(event: dict[str, Any]) -> None:
+        if event["kind"] == "agent_started" and event.get("step") == "build":
+            threading.Timer(2, lambda: request_stop(folder)).start()
+
+    base = sh(bench.repo, "rev-parse", "HEAD").strip()
+    result = flow.execute(flow.validate(spec), folder, repo=bench.repo, base=base, listener=listen)
+    assert result["resumable"] and result["stop"]["next"] == "Resume to go on from there."
+    branch = result["lanes"][0]["branch"]
+    left = sh(bench.repo, "rev-parse", branch).strip()
+    assert left != base
+    if after == "his own commit":
+        tree = sh(bench.repo, "rev-parse", f"{branch}^{{tree}}").strip()
+        mine = sh(bench.repo, "commit-tree", tree, "-p", left, "-m", "Mine").strip()
+        sh(bench.repo, "update-ref", f"refs/heads/{branch}", mine)
+        command = ["flow", "--resume", str(folder), "--out", str(tmp_path / "runs")]
+        assert cli.main(command) != 0
+        assert "The recorded candidate for b1 changed or is missing." in capsys.readouterr().err
+        assert sh(bench.repo, "rev-parse", branch).strip() == mine
+        return
+    code, done = resume(tmp_path, capsys, str(folder))
+    assert code == 0 and done["state"] == "passed", done["reason"]
+    assert sh(bench.repo, "diff", "--name-only", base, done["branch"]).split() == ["core.py"]
+    notes = [e["message"] for e in events(done) if e["kind"] == "note"]
+    assert any(left[:8] in note and "starts again without it" in note for note in notes)
+
+
+def test_research_that_was_stopped_in_its_challenge_round_can_be_finished(
+    bench: Bench, tmp_path: Path, capsys: Any
+) -> None:
+    """The challenge that was cut off is made again. That is still one answer each."""
+    install_codex(
+        bench.tmp,
+        bench.patch,
+        f"""
+if "## Peers' frozen first reports" in prompt:
+    reply = "I stand by my finding."
+    try:
+        os.mkdir({str(tmp_path / "hung")!r})
+        time.sleep(30)
+    except FileExistsError:
+        pass
+elif "## Bounded peer challenges" in prompt:
+    reply = "## Evidence\\nThe logs.\\n## Agreement\\nThe disk.\\n## Dissent\\nNone."
+else:
+    reply = f"The disk is slow. Report {{os.getpid()}}"
+""",
+    )
+    crew = {"kind": "swarm", "model": "codex", "workers": ["codex"] * 3, "protocol": "independent"}
+    spec = {"task": "Why is our cache slow?", "nodes": [{"id": "research", **crew}]}
+    folder, asked = tmp_path / "runs/research", []
+    folder.mkdir(parents=True)
+
+    def listen(event: dict[str, Any]) -> None:
+        if event["kind"] == "agent_started" and event["agent"].endswith(":challenge"):
+            asked.append(event["agent"])
+            if len(asked) == 3:
+                threading.Timer(1.5, lambda: request_stop(folder)).start()
+
+    result = flow.execute(flow.validate(spec), folder, repo=None, base="", listener=listen)
+    assert result["stop"]["next"] == "Resume to go on from there." and result["calls"] == 6
+    _, after = resume(tmp_path, capsys, str(folder))
+    assert after["state"] == "unverified" and after["calls"] == 8, after["reason"]
+    assert "The disk." in (folder / "answer.md").read_text()
+
+
 def test_a_dollar_limit_must_cover_what_was_already_spent(
     bench: Bench, tmp_path: Path, capsys: Any, started: list[list[str]]
 ) -> None:
@@ -602,6 +944,73 @@ def test_a_dollar_limit_must_cover_what_was_already_spent(
     assert not started
     launch.resume(tmp_path / "runs", folder, {"usd": "5.31"})
     assert "usd=5.31" in started[0]
+
+
+def test_every_limit_that_is_used_up_has_to_be_raised(
+    bench: Bench, tmp_path: Path, capsys: Any, started: list[list[str]]
+) -> None:
+    _, result = go(tmp_path, capsys, bench.looped(repairs=1, cycles=1, calls=3))
+    folder = Path(result["run_dir"])
+    for limits in ({}, {"calls": 5}, {"cycles": 2}, {"calls": 4, "cycles": 2}):
+        with pytest.raises(ArenaError, match="Raise them to at least 5 and 2 to go on"):
+            launch.resume(tmp_path / "runs", folder, limits)
+    assert not started
+    launch.resume(tmp_path / "runs", folder, {"calls": 5, "cycles": 2})
+    before = dispatched(result)
+    _, after = resume(tmp_path, capsys, str(folder), "--limit", "calls=5", "--limit", "cycles=2")
+    assert dispatched(after) > before
+
+
+@pytest.mark.parametrize("how", ["dollars", "minutes", "plain"])
+def test_a_lost_worker_never_promises_a_resume_that_stops_at_once(
+    how: str,
+    bench: Bench,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    started: list[list[str]],
+) -> None:
+    """The worker dies during a call. Hours later the owner opens the page."""
+
+    class Killed(BaseException):
+        pass
+
+    def lost(asked: Any, *args: Any, **more: Any) -> Any:
+        if "build" in asked.agent_id:
+            raise Killed
+        return run_agent(asked, *args, **more)
+
+    run_agent, settle = flow.run_agent, flow.Engine._settle
+    spec = bench.alone(paid("pass"), " Spend at most $2." if how == "dollars" else "")
+    folder = tmp_path / "runs/20261222T000000Z-flow-aaaaaa"
+    folder.mkdir(parents=True)
+    base = sh(bench.repo, "rev-parse", "HEAD").strip()
+    with monkeypatch.context() as patch:
+        patch.setattr(flow, "run_agent", lost)
+        patch.setattr(
+            flow.Engine, "_settle", lambda e, key, got: settle(e, key, got) if got else None
+        )
+        with pytest.raises(Killed):
+            flow.execute(flow.validate(spec), folder, repo=bench.repo, base=base)
+    now = time.time
+    if how == "minutes":
+        monkeypatch.setattr(time, "time", lambda: now() + 8 * 3600)
+    summary = summary_of(tmp_path, folder.name)
+    assert summary["state"] == "interrupted"
+    assert summary["stop"]["what"] == "The worker ended without recording a result."
+    if how == "plain":
+        assert summary["resumable"] and summary["resume"]["same"] is False
+        launch.resume(tmp_path / "runs", folder)
+        return
+    if how == "dollars":
+        assert not summary["resumable"] and summary["stop"]["next"] == ending.UNPRICED
+        needed = "the cost of the interrupted call is not known"
+    else:
+        assert summary["resume"]["limit"] == "minutes" and summary["resume"]["least"] > 480
+        assert summary["stop"]["next"].startswith("Raise that limit to at least 48")
+        needed = "the limit is still 90 minutes. Raise it to at least 48"
+    with pytest.raises(ArenaError, match=needed):
+        launch.resume(tmp_path / "runs", folder)
+    assert not started
 
 
 def test_a_new_plan_repeats_the_request_from_the_current_commit(

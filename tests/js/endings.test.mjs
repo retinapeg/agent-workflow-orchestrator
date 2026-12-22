@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { stateLabel } from "../../src/agent_arena/stage/conversation.mjs";
 import { createRun, feedAll } from "../../src/agent_arena/stage/graph.mjs";
-import { resultHTML, resumeLabel } from "../../src/agent_arena/stage/timeline.mjs";
+import { limitToRaise, resultHTML, resumeLabel } from "../../src/agent_arena/stage/timeline.mjs";
 
 const spec = { nodes: [{ id: "build", kind: "build" }, { id: "tests", kind: "check" }] };
 const stop = {
@@ -31,6 +31,31 @@ test("Resume is the main action only when it would do something different", () =
   assert.equal(resumeLabel(same), "Recheck");
   assert.equal(resumeLabel({ same: true, limit: "calls" }), "Raise the limit");
   assert.equal(resumeLabel({ same: false, say: "Resume goes on from the build step." }), "Resume");
+});
+
+test("every limit that is used up has to be raised, and the first that is too low is named", () => {
+  const limits = { calls: 4, cycles: 2, usd: "5" };
+  const both = { same: true, limit: "calls", least: 6, also: { cycles: 3 } };
+  assert.deepEqual(limitToRaise(both, limits, {}), { key: "calls", least: 6 });
+  assert.deepEqual(limitToRaise(both, limits, { calls: 5, cycles: 3 }), { key: "calls", least: 6 });
+  assert.deepEqual(limitToRaise(both, limits, { calls: 6 }), { key: "cycles", least: 3 });
+  assert.equal(limitToRaise(both, limits, { calls: 6, cycles: 3 }), null);
+  // Without a known amount, any higher one will do.
+  const usd = { same: true, limit: "usd" };
+  assert.deepEqual(limitToRaise(usd, limits, { usd: "5" }), { key: "usd", least: 0 });
+  assert.equal(limitToRaise(usd, limits, { usd: "5.01" }), null);
+  for (const free of [null, { same: false, say: "Resume goes on." }]) assert.equal(limitToRaise(free, limits, {}), null);
+});
+
+test("a run that can never go on offers a new plan, whatever ended it", () => {
+  const again = /is-main" data-do="plan-again"/;
+  for (const state of ["stopped", "out of budget"]) {
+    const run = ended({ state, stopped: true });
+    assert.match(card(run, { state: "stopped", resumable: false, resume: undefined }), again);
+    assert.doesNotMatch(card(run, { state: "stopped" }), again);
+  }
+  assert.match(card(ended(null), { state: "interrupted", resumable: false, stop, resume: undefined }), again);
+  assert.doesNotMatch(card(ended(null), { state: "interrupted", stop }), again);
 });
 
 test("a new plan is offered when no more specific button fits", () => {

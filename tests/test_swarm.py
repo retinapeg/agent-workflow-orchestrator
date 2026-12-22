@@ -493,6 +493,42 @@ def test_independent_research_on_audit_timing_table_freezes_before_challenge_and
     assert "## Dissent" in result.answer and "44 s" in result.answer
 
 
+@pytest.mark.parametrize("answered", [True, False])
+def test_only_an_answered_challenge_uses_up_the_one_that_each_researcher_has(
+    answered: bool, tmp_path: Path
+) -> None:
+    """Resume makes a challenge again if it was cut off. A second opinion is never allowed."""
+    path = tmp_path / EVENTS_FILE
+    with EventLog(path) as log:
+        Swarm(
+            tree("1,2"),
+            "Evaluate claim X.",
+            log,
+            protocol="independent",
+            scripts={
+                "lead": ("## Evidence\nThe logs.\n## Agreement\nBoth.\n## Dissent\nNone.",),
+                "lead.1": ("Report 1",),
+                "lead.2": ("Report 2",),
+                "lead.1:challenge": ("I agree.",),
+                "lead.2:challenge": ("I agree too.",),
+            },
+        ).run()
+
+    def judge(events: list[dict[str, Any]]) -> Any:
+        return verify_independent_protocol(
+            events, root_id="lead", expected_workers=["lead.1", "lead.2"]
+        )
+
+    happened = list(read_events(path))
+    assert judge(happened).status == "PASS"
+    once = [e for e in happened if e.get("agent") == "lead.1:challenge"]
+    before = once if answered else [{**e, "ok": False, "text": ""} for e in once]
+    at = happened.index(once[0])
+    verdict = judge([*happened[:at], *before, *happened[at:]])
+    assert verdict.status == ("FAIL" if answered else "PASS"), verdict.detail
+    assert not answered or "unbounded peer challenge calls (2) for lead.1" in verdict.detail
+
+
 def test_independent_protocol_catches_missing_reports_leakage_and_budget_exhaustion(
     tmp_path: Path,
 ) -> None:

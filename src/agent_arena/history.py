@@ -385,7 +385,10 @@ class Summary:
             return "unverified"
         return "passed" if all(status == "PASS" for status in self.checks.values()) else "failed"
 
-    def as_dict(self, *, live: bool, modified: float) -> dict[str, Any]:
+    def as_dict(
+        self, *, live: bool, modified: float, saved: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """``saved`` is the last checkpoint of a workflow whose worker was lost."""
         ended = self.ended
         if ended is None:
             state = "running" if live else "interrupted"
@@ -457,13 +460,14 @@ class Summary:
                 fail = "fails" if count == 1 else "fail"
                 explanation = f"No files changed, so {tests.lower()} still {fail} on {target}."
         team = self._team_failure(ended) if state == "failed" and ended else ""
-        stop = None
+        stop, resume = None, ending.ahead(saved) if saved else ending.outlook(ended)
         over = state in ("failed", "stopped", "interrupted")
         if self.mode == "flow" and over and not (ended or {}).get("paused"):
-            stop = ending.recorded(ended, self._at, team or explanation)
+            stop = ending.recorded(ended, self._at, team or explanation, resume)
         # A workflow keeps a checkpoint, so one that did not finish can be carried on.
         resumable = self.mode == "flow" and (
-            state == "interrupted" or bool(ended and ended.get("resumable"))
+            (state == "interrupted" and not resume.get("never"))
+            or bool(ended and ended.get("resumable"))
         )
         return {
             "name": self.name,
@@ -477,7 +481,7 @@ class Summary:
             "reason": (ended or {}).get("reason"),
             "paused": bool(ended and ended.get("paused")),
             "resumable": resumable,
-            **({"resume": ending.outlook(ended)} if resumable else {}),
+            **({"resume": resume} if resumable else {}),
             **({"stop": stop} if stop else {}),
             "ok": bool(ended and ended.get("ok")),
             "started": self.started,
@@ -508,6 +512,14 @@ class Summary:
         }
 
 
+def _checkpoint(folder: Path) -> dict[str, Any] | None:
+    try:
+        saved = json.loads((folder / FLOW_STATE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return saved if isinstance(saved, dict) else None
+
+
 class History:
     """Summaries of every run under one root, kept current by reading only what is new."""
 
@@ -532,7 +544,9 @@ class History:
                 seen.add(path.name)
                 summary = self._refresh(path.name, log, stat.st_size)
                 live = summary.ended is None and being_written(log)
-                run = summary.as_dict(live=live, modified=stat.st_mtime)
+                lost = summary.ended is None and not live and summary.mode == "flow"
+                saved = _checkpoint(path) if lost else None
+                run = summary.as_dict(live=live, modified=stat.st_mtime, saved=saved)
                 run["can_pause"] = (
                     live
                     and summary.mode == "flow"

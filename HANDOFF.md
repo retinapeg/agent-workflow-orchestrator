@@ -154,12 +154,18 @@ Resume can spend remaining calls. Unknown charges block dollar-limited runs. Pau
 active steps finish. A held queue resumes separately. Stop cancels active work.
 
 **Endings.** `run_finished` records `stop` with `what`, `where` and `next`, and `resume` with
-`same`, `say` and any `limit` to raise, with the `least` that is enough. `ending.py` words both
-once for the page, the terminal and the history, also for runs recorded before this. `reason`
-keeps the engine's own words. `_culprit` picks the walk that ended the run. `_outlook` reads the
-walks that Resume would start, which can be others. `_cut_off` treats a call or check that the
-run's minutes ended as unfinished, so its reply is not kept and Resume makes it again.
-Stage refuses to resume a run while the limit that stopped it is unchanged. The page makes
+`same`, `say` and any `limit` to raise, with the `least` that is enough and any limits `also`
+used up. `ending.py` words both once for the page, the terminal and the history, also for runs
+recorded before this. `reason` keeps the engine's own words. `_culprit` picks the walk that
+ended the run. `_outlook` reads the walks that Resume would start, which can be others.
+`_unfinished` treats a call that the run's minutes or dollars ended as unfinished, so its reply
+is not kept and Resume makes it again. `_kept_back` holds the lanes that a limit really stopped.
+Any other failed step keeps its own reason, whatever limits were reached meanwhile. `_dead_end`
+finds a needed part that failed for good. Such a run ends as failed and is not resumable.
+`_ready` finds work that passed every step but was not delivered. Resume delivers it without an
+agent. `Walker.left` marks what a builder had committed by itself before it was cut off. Resume
+starts that step again without it. For a lost worker, `ending.cut_short` reads the checkpoint.
+Stage refuses to resume a run while a limit that stopped it is unchanged. The page makes
 Resume the main action only if something would be different. `test_endings.py` resumes each
 kind of ending unchanged and compares it with what Resume had said.
 
@@ -180,6 +186,16 @@ See [browser exercises](tools/stagecheck/README.md) for conversation and Evals c
 Run `env -u TEAM_LIVE .venv/bin/team eval offline --tasks 6 --repeats 2 --max-calls 60 --wait`
 for the scripted comparison. Follow [the protocol](docs/EVALS.md) for explicit billing,
 preflight and one-use approval. Keep live results separate. Gemini has no runtime.
+
+**Working project from one sentence (22 December 2026).** Offline stand-ins only. No model
+was called. In Chrome, one typed sentence on a project with failing tests led through
+repeated repairs to an accepted commit. The same exercise covered a stop without progress, a
+run that went on after its limit was raised, code kept for the owner with and without
+permission, and a failure that only the check sandbox caused
+(`tools/stagecheck/outcomes.py`). All offline gates passed, with 1,605 Python tests, 20
+opt-in skips and 119 tests under each Node command. Unverified: whether a real planner finds
+a reservation in ordinary notes, whether real builders keep making progress over three
+repairs and whether a real reviewer answers notes.
 
 **Peer exchange and observation (21 December 2026).** Two subscription Codex builders
 worked concurrently in separate worktrees on a synthetic library. A fixed plan assigned

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -16,6 +17,10 @@ from .verification import SANDBOX_BLOCKED, SANDBOX_HELP
 AGAIN = "Open a new plan to try again, or finish the rest yourself."
 SETTLE = "Ask for that to be settled in a new request, or change it yourself."
 NO_PRICE = "Nothing has changed: Stage has no price for this model, so Resume would stop again."
+UNPRICED = (
+    "Open a new plan to try again. This run cannot go on under its dollar limit, because the "
+    "cost of the interrupted call is not known."
+)
 _LESS = "Start again with one builder, or with parts that share no files."
 _MORE = "Say more exactly what should change, then send the request again."
 _LOST = "Bring the missing tests back, then start again."
@@ -159,7 +164,7 @@ def outlook(ended: Mapping[str, Any] | None) -> dict[str, Any]:
         return dict(ended["resume"])
     limit = limit_reached(str(ended.get("reason") or ""))
     if limit and ended.get("state") == "out of budget":
-        return limited(*limit)
+        return limited((*limit, 0))
     if ended.get("state") == "failed":
         return {
             "same": True,
@@ -172,57 +177,100 @@ def outlook(ended: Mapping[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def _to(key: str, least: float) -> str:
-    said = f"${least:.2f}" if key == "usd" else f"{least:g}"
-    return f" to at least {said}" if least else ""
+def cut_short(saved: Mapping[str, Any]) -> dict[str, Any]:
+    """What Resume would do for a run whose worker was lost, from its last checkpoint."""
+    try:
+        spent, limits = saved["spent"], saved["spec"]["limits"]
+        if limits.get("usd") and (spent.get("pending") or spent.get("unpriced")):
+            return {"same": True, "never": True, "say": UNPRICED}
+        # Nothing recorded when the worker was lost, so all the time since then counts.
+        used = (float(spent["seconds"]) + max(0.0, time.time() - saved["updated"])) / 60
+        if used >= limits["minutes"]:
+            return limited(("minutes", f"{limits['minutes']} minutes", int(used) + 2))
+    except (KeyError, TypeError, ValueError):
+        pass  # an older checkpoint: the engine checks it when it goes on
+    return outlook(None)
 
 
-def raised(key: str, least: float = 0) -> str:
-    return f"Raise that limit{_to(key, least)}, then resume to go on from there."
+def ahead(saved: Mapping[str, Any]) -> dict[str, Any]:
+    """What Resume would do for this checkpoint, whether its run ended or was lost."""
+    return outlook(saved["ended"]) if saved.get("ended") else cut_short(saved)
 
 
-def limited(key: str, amount: str, least: float = 0) -> dict[str, Any]:
-    """Resuming under the same limit stops again. ``least`` is the lowest one that would not."""
+def _least(key: str, least: float) -> str:
+    return f"${least:.2f}" if key == "usd" else f"{least:g}"
+
+
+def raised(key: str, least: float = 0, to: str = "go on from there") -> str:
+    enough = f" to at least {_least(key, least)}" if least else ""
+    return f"Raise that limit{enough}, then resume to {to}."
+
+
+def limited(*short: tuple[str, str, float]) -> dict[str, Any]:
+    """Resuming under the same limits stops again.
+
+    Each one is a limit, what it is now and the lowest amount that would do, or 0 if any higher
+    one would.
+    """
+    (key, _, least), *others = short
+    enough = " and ".join(_least(name, most) for name, _, most in short if most)
+    now = " and ".join(amount for _, amount, _ in short)
+    are, them = ("limits are", "them") if others else ("limit is", "it")
     return {
         "same": True,
         "limit": key,
         **({"least": least} if least else {}),
-        "say": f"Nothing has changed: the limit is still {amount}. "
-        f"Raise it{_to(key, least)} to go on.",
+        **({"also": {name: most for name, _, most in others}} if others else {}),
+        "say": f"Nothing has changed: the {are} still {now}. "
+        f"Raise {them}{f' to at least {enough}' if enough else ''} to go on.",
     }
 
 
 def unchanged(saved: Mapping[str, Any], limits: Mapping[str, Any] | None) -> str:
     """Why resuming this checkpoint would only stop again. Empty when something is different."""
-    resume = outlook(saved.get("ended"))
-    key = resume.get("limit")
-    if not key:
+    resume = ahead(saved)
+    if resume.get("never"):
+        return str(resume["say"])
+    if not resume.get("limit"):
         return ""
+    needed = {resume["limit"]: resume.get("least") or 0, **resume.get("also", {})}
     try:
-        new, old = float((limits or {}).get(key) or 0), float(saved["spec"]["limits"][key])
-        if new > old and new >= float(resume.get("least") or 0):
-            return ""
+        for key, least in needed.items():
+            new, old = float((limits or {}).get(key) or 0), float(saved["spec"]["limits"][key])
+            if new <= old or new < float(least):
+                return str(resume["say"])
     except (KeyError, TypeError, ValueError):
-        return ""  # the launcher words an unusable limit itself
-    return str(resume["say"])
+        pass  # the launcher words an unusable limit itself
+    return ""
 
 
 def before_resume(saved: Mapping[str, Any], limits: Mapping[str, Any]) -> str:
     """One line to print before a run is carried on."""
-    resume = outlook(saved.get("ended"))
+    resume = ahead(saved)
     if resume.get("limit") and not unchanged(saved, limits):
         return "The limit is higher now, so this run can go on."
     return str(resume["say"])
 
 
-def recorded(ended: Mapping[str, Any] | None, step: str = "", said: str = "") -> dict[str, str]:
+def recorded(
+    ended: Mapping[str, Any] | None,
+    step: str = "",
+    said: str = "",
+    resume: Mapping[str, Any] | None = None,
+) -> dict[str, str]:
     """How a flow run ended, also for one that was cut off or that an older version recorded.
 
     ``step`` is the last step it began. ``said`` is what its history already found out.
+    ``resume`` is what Resume would do for a run that was cut off.
     """
     if ended is None:
         cause = "The worker ended without recording a result"
-        return stop(cause, place(step), "Resume to go on from there")
+        advice, resume = "Resume to go on from there", resume or {}
+        if resume.get("never"):
+            advice = str(resume["say"])
+        elif resume.get("limit"):
+            advice = raised(resume["limit"], resume["least"])
+        return stop(cause, place(step), advice)
     if ended.get("stop"):
         return {key: str(ended["stop"].get(key) or "") for key in ("what", "where", "next")}
     reason = str(ended.get("reason") or "").removeprefix("after the merge: ")

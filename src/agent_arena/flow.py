@@ -443,6 +443,7 @@ class Walker:
     targeted_checks: list[str] = field(default_factory=list)
     attempts: dict[str, dict[str, Any]] = field(default_factory=dict)  # check -> its last result
     tip: str = ""  # last recorded candidate on this lane
+    left: str = ""  # where a step that was cut off had taken the branch by itself
     gates: dict[str, str] = field(default_factory=dict)  # gate -> how it last came out
     notes: list[str] = field(default_factory=list)
     objective_conflicts: int = 0
@@ -579,6 +580,7 @@ class Engine:
             )
         self._arrived = threading.Event()  # a take has reached deliver: the others may stop
         self._broke = ""  # which limit was reached
+        self._kept_back: set[str] = set()  # lanes whose step wants a call that a limit refused
         self._needed_calls = 0  # what a step that was not begun would have used in all
         self.spent.setdefault("pending", 0)
         # Only deliberate, manual resume clears a provider refusal.
@@ -720,6 +722,9 @@ class Engine:
                     identity = git(self.repo, "show", "-s", "--format=%P %T", actual).strip()
                     if identity == f"{commit['parent']} {commit['tree']}":
                         expected = commit["revision"] = actual
+            # Only what the unfinished step had saved by itself. ``_open`` leaves it out.
+            if actual and actual == w.left:
+                actual = expected
             if not actual or actual != expected:
                 raise ArenaError(f"The recorded candidate for {lane} changed or is missing.")
             # A legacy checkpoint may already include a repair made before scope checks.
@@ -783,6 +788,18 @@ class Engine:
             )
             if not self.recovering:
                 self._resume_stops()
+            for walker in self.walkers.values():
+                left = walker.left not in ("", walker.tip) and walker.left
+                if self.repo and left and self._revision(walker) == left:
+                    ref = f"refs/heads/{walker.branch}"
+                    git(self.repo, "update-ref", ref, walker.tip, left)
+                    self.log.emit(
+                        RUN,
+                        "note",
+                        message=f"The builder had saved unfinished work in commit "
+                        f"{left[:8]}. The step starts again without it.",
+                    )
+                walker.left = ""
             if strays:
                 self.log.emit(
                     RUN,
@@ -939,6 +956,8 @@ class Engine:
                     self._together(working)
                 elif not self._join(trunk):
                     break
+            if trunk.status == "waiting" and self._dead_end():
+                self._join(trunk)  # it cannot: this records which part failed
         except (ArenaError, OSError) as exc:
             trunk.status, trunk.reason = "failed", f"the run could not go on: {exc}"
         self._save()
@@ -1109,6 +1128,8 @@ class Engine:
                 state="stopped",
                 what="stop",
             )
+        elif w.lane not in (TRUNK, MERGED) and not self.flow.merge and self._arrived.is_set():
+            w.status, w.reason = "lost", "stopped: another take got there first"
         elif self._over(
             node,
             dispatch=not (
@@ -1120,8 +1141,6 @@ class Engine:
         ):
             # Replaying a settled call costs no slot. New dispatches always check again.
             w.status, w.reason = "broke", self._broke
-        elif w.lane not in (TRUNK, MERGED) and not self.flow.merge and self._arrived.is_set():
-            w.status, w.reason = "lost", "stopped: another take got there first"
         return w.status != "running"
 
     def _stopping(self, w: Walker) -> bool:
@@ -1173,6 +1192,21 @@ class Engine:
                 return False
             self._broke = self._broke or f"the limit of {minutes} minutes was reached"
             return True
+
+    def _unfinished(self, result: AgentResult) -> bool:
+        """Whether one of the run's own limits ended this call, so that Resume makes it again.
+
+        Claude Code stops by itself at the dollar limit that it is given.
+        """
+        most = self.flow.limits.usd
+        if result.ok or most is None or self.spent["unpriced"]:
+            return self._cut_off(result.error)
+        return Decimal(self.spent["usd"]) >= most or self._cut_off(result.error)
+
+    def _keep_back(self, w: Walker) -> None:
+        """This step stopped for a limit and not for a fault. Resume can go on with it."""
+        with self._lock:
+            self._kept_back.add(w.lane)
 
     def _journal_spend(self) -> None:
         """Persist the claim, never a half-finished step, before starting a provider.
@@ -1232,6 +1266,7 @@ class Engine:
                 if "research" in self.flow.spec and not spec.lounge:
                     raise ArenaError("Research requires an isolated client.")
                 if self._over() or self._stopping(w):
+                    self._keep_back(w)
                     raise ArenaError(self._broke or "stopped before dispatch")
                 ceiling = self.flow.limits.usd
                 if ceiling is not None:
@@ -1240,6 +1275,7 @@ class Engine:
                             f"Unknown cost for {spec.provider}:{spec.model}. "
                             "No call made under the dollar limit."
                         )
+                        self._keep_back(w)
                         raise ArenaError(self._broke)
                     spec = replace(spec, remaining_usd=str(ceiling - Decimal(self.spent["usd"])))
                 left = max(1, int(self.flow.limits.minutes * 60 - self._elapsed()))
@@ -1271,8 +1307,10 @@ class Engine:
                 with self._lock:
                     self._settle(key, result)
                     self._journal_spend()
-            if self._cut_off(result.error):
-                raise ArenaError(self._broke)  # an unfinished step: Resume makes this call again
+            if self._unfinished(result):
+                self._keep_back(w)
+                self._over()  # remember which limit it was
+                raise ArenaError(self._broke)
             return result
 
     def _settle(self, key: str, result: AgentResult | None) -> None:
@@ -1280,6 +1318,7 @@ class Engine:
         claim = self._claims.pop(key)
         # Even a writer whose files cannot be kept can have billed the call.
         self.spent["pending"] -= 1
+        timed_out = result is not None and self._cut_off(result.error)
         cost: Decimal | None = None
         if (
             result is not None
@@ -1310,7 +1349,7 @@ class Engine:
             cost = Decimal(0)
         if cost is None:
             self.spent["unpriced"] += 1
-            if self.flow.limits.usd is not None:
+            if self.flow.limits.usd is not None and not timed_out:
                 self._broke = f"Unknown cost for {key}. Stopped to enforce the dollar limit."
                 if (
                     claim["provider"] == "codex"
@@ -1329,11 +1368,13 @@ class Engine:
             if self.flow.limits.usd is not None and total > self.flow.limits.usd:
                 self._broke = f"the limit of ${self.flow.limits.usd} was exceeded"
         if result and result.error == CLAUDE_SIGN_IN:
+            self._keep_back(self.walkers[claim["lane"]])
             self.spent["sign_in_required"] = True
             self._broke = self._broke or CLAUDE_SIGN_IN
             self.log.emit(RUN, "note", message=CLAUDE_SIGN_IN, warning="authentication")
             return
         if result and not result.ok and quota_refusal(result.error):
+            self._keep_back(self.walkers[claim["lane"]])
             pause = f"{claim['provider']} usage limit reached. Resume after the allowance resets."
             if "research" in self.flow.spec:
                 pause = "Claude usage limit reached. Start a new session when it resets."
@@ -1346,7 +1387,7 @@ class Engine:
             result is not None
             and result.error != STOPPED
             and not quota_refusal(result.error)
-            and not self._cut_off(result.error)
+            and not self._unfinished(result)
         ):
             record = {**claim, "result": asdict(result)}
             if claim["before"]:
@@ -1663,6 +1704,8 @@ class Engine:
                 **tags,
             )
         began = time.monotonic()
+        with self._lock:
+            self._kept_back.discard(w.lane)
         decisions = (
             self.flow.spec.get("role_decisions")
             if isinstance(self.flow.spec.get("role_decisions"), dict)
@@ -1745,7 +1788,7 @@ class Engine:
                 outcome, detail = "error", str(exc)
         if outcome != "stopped" and self._stopping(w):
             outcome, detail = "stopped", ""
-        if outcome == "error" and self._over(dispatch=False):
+        if outcome == "error" and w.lane in self._kept_back:
             outcome, detail = "stopped", self._broke  # it was cut off by the limit, not by a fault
         if node.kind in GATES and outcome == "pass" and self._revision(w) != bound_rev:
             outcome, detail = "error", f"approved an earlier candidate ({bound_rev[:8]})"
@@ -1852,6 +1895,8 @@ class Engine:
             self._halted(w, node)
             if w.status == "running":  # neither stopped nor over a limit: it was cut off
                 w.status, w.reason = "stopped", detail or "stopped before it finished"
+            if w.branch and self.repo is not None and (now := self._revision(w)) != w.tip:
+                w.left = now  # an agent can commit by itself. Resume starts from the tip
             return
         w.visits[node.id] = w.visits.get(node.id, 0) + 1
         now_rev = self._revision(w)
@@ -2024,7 +2069,6 @@ class Engine:
                 or result.error == CLAUDE_SIGN_IN
                 or attempt == tries
                 or self._stopping(w)
-                or (f"{spec.agent_id}.try{attempt + 1}" not in self._replies and self._over())
             ):
                 break
             if (
@@ -2038,8 +2082,18 @@ class Engine:
                 break  # preserve the failed attempt before another writer can overwrite it
             if "timed out" in (result.error or ""):
                 break  # the same wait again would cost the same and likely end the same
+            if not self._another(w, f"{spec.agent_id}.try{attempt + 1}"):
+                break
             log.emit(RUN, "note", message=f"{spec.agent_id} failed ({result.error}); trying again.")
         return result
+
+    def _another(self, w: Walker, key: str) -> bool:
+        """Whether the limits allow one more try. If only they do not, Resume can still make it."""
+        if key in self._replies or not self._over():
+            return True
+        if self._resumable("out of budget"):
+            self._keep_back(w)
+        return False
 
     def _instructed(self, spec: AgentSpec) -> AgentSpec:
         """The same agent with the project's own instructions and skills put before it.
@@ -2309,9 +2363,9 @@ class Engine:
             if not result.ok or not result.text.strip():
                 if (
                     attempt < tries
-                    and (_attempt_id(name, attempt + 1) in self._replies or not self._over(node))
                     and "timed out" not in (result.error or "")
                     and result.error != CLAUDE_SIGN_IN
+                    and self._another(w, _attempt_id(name, attempt + 1))
                 ):
                     wrong = result.error or "the planner wrote nothing"
                     continue
@@ -2353,9 +2407,7 @@ class Engine:
             else:
                 kept = (result.text, parts)
                 wrong = "\n".join(f"- {open_.message}" for open_ in handoffs.handoffs(parts))
-            if not wrong or (
-                _attempt_id(name, attempt + 1) not in self._replies and self._over(node)
-            ):
+            if not wrong or not self._another(w, _attempt_id(name, attempt + 1)):
                 break
             if attempt < tries:
                 log.emit(RUN, "note", message=f"The plan was sent back to its planner: {wrong}")
@@ -2862,7 +2914,7 @@ class Engine:
                 if (
                     verdict is not None
                     or attempt == tries
-                    or (_attempt_id(name, attempt + 1) not in self._replies and self._over())
+                    or not self._another(w, _attempt_id(name, attempt + 1))
                 ):
                     break
                 why = result.error or "the reply was not the JSON that was asked for"
@@ -3336,7 +3388,9 @@ class Engine:
     def _gates(self) -> dict[str, str]:
         """Each gate in the workflow and how it stands on what was delivered."""
         seen = self._current(self.walkers[TRUNK])
-        if not self.result.get("winner"):
+        if ready := self._ready():
+            seen.update(self._current(ready))
+        elif not self.result.get("winner"):
             # With one candidate its earlier tests still count even if review failed.
             # Never combine passes from different candidates.
             for lane, walker in self.walkers.items():
@@ -3355,6 +3409,8 @@ class Engine:
             (self._paused or research_mode) and stop_requested(self.run_dir)
         ):
             return "stopped", "stopped before it finished"
+        if trunk.status == "failed" and self._dead_end():
+            return "failed", trunk.reason
         pending = bool(
             research_mode and self._paused and trunk.cursor and self.flow.nodes[trunk.cursor].model
         )
@@ -3453,8 +3509,31 @@ class Engine:
             f"{minutes}m {seconds}s",
         ]
 
+    def _dead_end(self) -> Walker | None:
+        """A walk that the run needs and that failed for good. Neither Resume nor a limit helps."""
+        walks = [w for lane, w in self.walkers.items() if lane != TRUNK]
+        if self.result.get("winner") or not walks:
+            walks = [self.walkers[TRUNK]]
+        again = [id(w) for w in self._startable()]
+        failed = [w for w in walks if w.status == "failed" and id(w) not in again]
+        # Attempts at the same work do not need each other.
+        rivals = len(self.flow.lanes) > 1 and not self.flow.merge
+        return failed[0] if failed and (not rivals or len(failed) == len(walks)) else None
+
+    def _ready(self) -> Walker | None:
+        """Work that passed every step before delivery, if the run ended just before that."""
+        if self.result.get("winner"):
+            return None
+        lanes = [str(self.result.get("merged") or "")] if self.flow.merge else self.flow.lanes
+        done = (self.walkers.get(lane) for lane in lanes if lane)
+        return next(
+            (w for w in done if w and w.status == "parked" and w.cursor == self.flow.deliver), None
+        )
+
     def _culprit(self, state: str) -> Walker:
         """The walk whose own step ended the run, never one that only waited for another."""
+        if dead := self._dead_end():
+            return dead
         trunk, down = self.walkers[TRUNK], ("failed", "broke", "stopped")
         if self.result.get("winner"):
             return trunk  # the work was ready, so whatever ended the run came after it
@@ -3472,7 +3551,8 @@ class Engine:
         """What stopped the run, where and what to do next, and what Resume would change."""
         if state in ("passed", "unverified"):
             return {}
-        w = self._culprit(state)
+        w, dead = self._culprit(state), self._dead_end()
+        ready = None if state == "failed" else self._ready()
         said = w.reason or reason
         red = next((gate for gate, how in self._gates().items() if how == "fail"), "")
         # A merge fails while the trunk is still at the builders, so trust the step it names.
@@ -3481,20 +3561,24 @@ class Engine:
         started = self.spent["calls"] or any(one.visits for one in self.walkers.values())
         step = node.id if node and started else ""
         cause, advice, commit, before = said, "", "", False
-        resume = self._outlook(w)
+        part, resume = self._part_of(w), self._outlook(w)
         if self._baseline_stop:
             step, cause = ending.baseline_stop(self._baseline_stop)
             commit, before = self.base, True
             resume = self._replay(step, commit)
         if state == "stopped":
             cause = "The run was stopped before it finished"
-            advice = "Resume to go on from there" if resumable else ""
+            if dead:
+                fault = ending.detail_of(step, said)[0]
+                cause += f", and {part or ending.at(step)} had already failed: {fault}"
+            else:
+                advice = "Resume to go on from there" if resumable else ending.UNPRICED
         elif state == "out of budget":
             cause = reason
             if limit := ending.limit_reached(reason):
                 least = self._least(limit[0])
-                advice = ending.raised(limit[0], least) if resumable else ""
-                resume = ending.limited(*limit, least)
+                advice = ending.raised(limit[0], least) if resumable else ending.UNPRICED
+                resume = ending.limited((*limit, least))
             elif "nknown cost" in reason:
                 resume = {"same": True, "say": ending.NO_PRICE}
         elif node and not self._baseline_stop:
@@ -3509,13 +3593,28 @@ class Engine:
                 what = "change" if self.flow.fork else "answer"
                 what += f" after {spent}" if spent else ""
                 cause, advice = f"The {who} refused the {what}: {cause}", ending.SETTLE
+            elif w.status == "stopped" and resumable:
+                advice = "Resume to go on from there"  # he stopped this one builder
         if "research" in self.flow.spec and not resumable:
             advice = "Start a new session"
         minutes = self.flow.limits.minutes
         if state == "failed" and self._elapsed() > minutes * 60 - 1:
             # Less than the shortest go is left, so resuming would only stop again.
-            resume = ending.limited("minutes", f"{minutes} minutes", self._least("minutes"))
-        part = self._part_of(w)
+            resume = ending.limited(("minutes", f"{minutes} minutes", self._least("minutes")))
+        if ready:
+            w, part, step = ready, self._part_of(ready), self.flow.deliver
+            commit = self._revision(ready)
+            passed = " and ".join(g for g, how in self._gates().items() if how == "pass")
+            who, cause = part or "the change", cause.partition(". Resume after")[0].rstrip(".")
+            cause += f". {ending.sentence(who)[:-1]} passed {passed or 'every step'}"
+            cause += " but was not delivered"
+            if resumable and resume.get("limit") in ("minutes", "usd"):
+                advice = ending.raised(resume["limit"], resume.get("least") or 0, "deliver it")
+            elif resumable:
+                advice = "Resume to deliver it"
+                last = all(edge.source != self.flow.deliver for edge in self.flow.edges)
+                free = " No agent starts." if last else ""
+                resume = {"same": False, "say": f"Resume delivers {who}.{free}"}
         where = ending.place(
             step,
             part=part,
@@ -3532,7 +3631,7 @@ class Engine:
             rivals = len(self.flow.lanes)
             stop["what"] = f"None of the {rivals} attempts passed. A{part[1:]}: {stop['what']}"
         return {
-            **({} if self._paused else {"stop": stop}),
+            **({} if self._paused and state == "stopped" else {"stop": stop}),
             **({"resume": resume} if resumable else {}),
         }
 
@@ -3588,14 +3687,22 @@ class Engine:
             not red  # it never gave a result that counts
             or not repairs
             or any(one.get("repair_blocked") for one in red)
-            or stalled(tried)
+            or self._no_progress(w, node)
             or (guided and w.visits.get(guided, 0) >= max(into))
         ):
             return self._replay(node.id, commit)
-        for key, need in (("calls", 3 if guided else 1), ("cycles", 1)):
+        # A guided repair is planned and reviewed within these calls. A plain one is reviewed too.
+        reviews = sum(n.kind == "review" and bool(n.model) for n in self.flow.nodes.values())
+        short = []
+        for key, start, need in (
+            ("calls", 3 if guided else 1, 3 if guided else 1 + reviews),
+            ("cycles", 1, 1),
+        ):
             most = getattr(self.flow.limits, key)
-            if most - self.spent[key] < need:
-                return ending.limited(key, f"{most} {_UNITS[key]}s", self.spent[key] + need)
+            if most - self.spent[key] < start:
+                short.append((key, f"{most} {_UNITS[key]}s", self.spent[key] + need))
+        if short:
+            return ending.limited(*short)
         of = f" of {part}" if (part := self._part_of(w)) else ""
         return {
             "same": False,
@@ -3627,15 +3734,18 @@ class Engine:
         if self.flow.checks_only:
             return cause, "Ask for this to be fixed, or fix it yourself"
         plan = self._again(w)
-        if not (key := plan.get("limit")):
+        if not plan.get("limit"):
             return cause, ""
-        most, unit = getattr(self.flow.limits, key), _UNITS[key]
-        need, spare = plan["least"] - self.spent[key], most - self.spent[key]
-        more = f"{need} more {unit}{'s' if need > 1 else ''}"
-        return (
-            f"{cause}. Another repair needs {more}, and {spare} of {most} are left",
-            f"Raise the limit to at least {plan['least']} {unit}s, then resume",
-        )
+        raised, who = [], "Another repair"
+        for key, least in {plan["limit"]: plan["least"], **plan.get("also", {})}.items():
+            most, unit = getattr(self.flow.limits, key), _UNITS[key]
+            need, spare = least - self.spent[key], most - self.spent[key]
+            more = f"{need} more {unit}{'s' if need > 1 else ''}"
+            cause += f". {who} needs {more}, and {spare} of {most} are left"
+            raised.append(f"{least} {unit}s")
+            who = "It also"
+        limits = "limits" if len(raised) > 1 else "limit"
+        return cause, f"Raise the {limits} to at least {' and '.join(raised)}, then resume"
 
     def _write_answer(self, text: str) -> None:
         (self.run_dir / "answer.md").write_text(text, encoding="utf-8")
@@ -3646,6 +3756,8 @@ class Engine:
     def _resumable(self, state: str) -> bool:
         if self.flow.limits.usd is not None and self.spent["unpriced"]:
             return False  # Even a larger limit cannot resolve an unknown charge.
+        if self._dead_end():
+            return False
         if state != "failed":
             return state in ("stopped", "out of budget")
         return bool(self._baseline_stop or self.flow.checks_only or self._startable())

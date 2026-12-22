@@ -5,7 +5,7 @@
 
 import { contextUsage, createRun, draftRun, feedAll, flatNodes, graphOf, transcript } from "./graph.mjs";
 import { canAdjustTeam, canApprove, limitSummary, projectName, promptHTML, proposalHTML, sidebarHTML, stageLabel, stageMark, startedRun, stateLabel, titleOf, welcomeHTML } from "./conversation.mjs";
-import { askHTML, canAccept, canContinue, currentChange, resultHTML, resumeLabel, timelineHTML, usageLabel } from "./timeline.mjs";
+import { askHTML, canAccept, canContinue, currentChange, limitToRaise, resultHTML, resumeLabel, timelineHTML, usageLabel } from "./timeline.mjs";
 import { diffHTML, queueSheetHTML, summarizeQueue, terminalDiffHTML, usageSheetHTML } from "./panels.mjs";
 import { mountEvals } from "./evals.mjs";
 import { mountResearch, researchHTML } from "./research.mjs";
@@ -1136,10 +1136,10 @@ function limitsPopover(anchor, resume = false) {
           if (!field.reportValidity()) return "stay";
           if (field.value) next[field.name] = field.name === "usd" ? field.value.trim() : field.valueAsNumber;
         }
-        const old = Number(baseLimits?.[again?.limit]);
-        if (again?.limit && !(Number(next[again.limit]) > old && Number(next[again.limit]) >= (again.least || 0))) {
-          el.querySelector("[data-el=limerr]").textContent = again.least ? `Enter at least ${again.least}.` : `Enter more than ${baseLimits[again.limit]}.`;
-          el.querySelector(`[name=${again.limit}]`)?.focus();
+        const low = limitToRaise(again, baseLimits, next);
+        if (low) {
+          el.querySelector("[data-el=limerr]").textContent = low.least ? `Enter at least ${low.least}.` : `Enter more than ${baseLimits[low.key]}.`;
+          el.querySelector(`[name=${low.key}]`)?.focus();
           return "stay";
         }
         resumeRun(run, next);

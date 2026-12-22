@@ -152,18 +152,21 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   Git, such as “upgrade to smarter models”, is not passed on as a note. Stage opens a new plan
   for you to approve, or says in one sentence why nothing changed. If you meant the code, as in
   “push it onto the stack”, you can still send it as a note. A project can have models and
-  agents of its own, so “the User model needs an email field” is simply sent. **Pause** finishes active
-  workflow steps and saves a checkpoint. **Stop** cancels active work. **Resume** is
-  available on eligible workflow checkpoints. A paused queued run also holds the queue.
+  agents of its own, so “the User model needs an email field” is simply sent. **Pause**
+  finishes active workflow steps and saves a checkpoint. **Stop** cancels active work.
+  **Resume** is available on eligible workflow checkpoints. A paused queued run also holds the
+  queue.
   If shutdown cannot be confirmed, inspect the retained checkout before resuming.
   Overnight supervision will not automatically replace that writer.
 - **When a run stops short.** The result says what stopped it, where, and what you can do
   next, in that order. It also says what **Resume** would change. If a limit stopped the run,
   the button reads **Raise the limit** and asks for a high enough number. A step that the time
-  limit cut off starts again after that, without the files it had not finished. If nothing has
-  changed, the button reads **Recheck**, because resuming would only run the same check on the
-  same commit again. **Open a new plan** then plans the same request from the current commit.
-  A permission you gave for one run is not carried over.
+  or dollar limit cut off starts again after that, without the files it had not finished. If
+  nothing has changed, the button reads **Recheck**, because resuming would only run the same
+  check on the same commit again. Resume is not offered when it cannot help. That is so when a
+  part that the run needs has failed for good, or when a run with a dollar limit lost the cost
+  of a call. **Open a new plan** then plans the same request from the current commit. A
+  permission you gave for one run is not carried over.
 - **Review the result.** Open **View changes** and **Summary**. **Accept changes**
   applies the verified commit to the clean original local branch. Ask about a completed
   check to open its exact failure output without calling a model. A failed review

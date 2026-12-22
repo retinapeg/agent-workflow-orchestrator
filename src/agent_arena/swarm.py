@@ -480,11 +480,13 @@ def verify_independent_protocol(
             for ev in events
             if ev.get("kind") == "code" and ev.get("agent") == f"{wid}:challenge"
         ]
-        if len(ch_starts[wid]) > 1 + len(code_events):
+        # One that was cut off gave no answer, so Resume can make it again.
+        answers = [f for f in ch_finishes[wid] if f.get("ok") and str(f.get("text") or "").strip()]
+        if len(answers) > 1 + len(code_events):
             return CheckResult(
                 "protocol",
                 "FAIL",
-                f"unbounded peer challenge calls ({len(ch_starts[wid])}) for {wid}",
+                f"unbounded peer challenge calls ({len(answers)}) for {wid}",
             )
         start_seq = int(ch_starts[wid][0].get("seq") or 0)
         end_seq = int(ch_finishes[wid][-1].get("seq") or 0)

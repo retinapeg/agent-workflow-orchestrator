@@ -409,6 +409,14 @@ export function resumeLabel(resume) {
   return resume?.limit ? "Raise the limit" : resume?.same ? "Recheck" : "Resume";
 }
 
+// The first limit that would only stop the run again. ``resume.also`` lists any others.
+export function limitToRaise(resume, limits, next) {
+  if (!resume?.limit) return null;
+  return Object.entries({ [resume.limit]: resume.least || 0, ...resume.also })
+    .map(([key, least]) => ({ key, least }))
+    .find(({ key, least }) => !(Number(next[key]) > Number(limits?.[key]) && Number(next[key]) >= least)) || null;
+}
+
 export function resultHTML(run, summary, change, totals, busy, answer) {
   const end = run.end;
   if (!end && !summary) return "";
@@ -424,7 +432,11 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
   const ref = String(run.meta?.destination?.ref || "").replace(/^refs\/heads\//, "");
   const baseline = end?.state === "failed" && !end.ok && summary?.baseline_failure;
   const diagnostic = run.mode === "flow" && checksOnly(run.meta?.spec);
-  const canReopen = end?.state === "failed" && !end.ok && run.meta?.destination?.checkout && run.meta.spec;
+  const opens = run.meta?.destination?.checkout && run.meta.spec;
+  const canReopen = end?.state === "failed" && !end.ok && opens;
+  // Under a dollar limit, a call whose cost was lost ends the run for good.
+  const cannotGoOn = opens && summary && !summary.resumable &&
+    (end ? ["stopped", "out of budget"].includes(end.state) : summary.state === "interrupted");
   const owned = teamBlock(run)?.owner?.length > 0;
   const canAllow = canReopen && owned;
   const canRecover = canReopen && !owned && run.mode === "flow" && fileTeam(run.meta.spec);
@@ -439,7 +451,7 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
       kept ? "Changes accepted" : ok ? "Ready to accept" : state;
   const again = summary?.resumable && summary.resume;
   // The same request from the current commit. Recovery needs the commit the run started on.
-  const canPlanAgain = canReopen && !diagnostic && !owned && !baseline && !again?.limit &&
+  const canPlanAgain = (canReopen || cannotGoOn) && !diagnostic && !owned && !baseline && !again?.limit &&
     run.mode === "flow" && run.meta.spec.nodes.some((node) => node.kind === "build");
   const planWork = run.mode === "ask" && run.canPlan && end?.ok && !end.stopped;
   const gates = Object.entries(end?.gates || {}).map(([name, status]) =>
