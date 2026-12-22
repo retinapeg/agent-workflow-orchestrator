@@ -36,6 +36,7 @@ DEFAULT_RUN_ROOT = Path("~/.team/runs")
 EVENTS_FILE = "events.jsonl"
 STOP_FILE = "STOP"
 PAUSE_FILE = "PAUSE"
+CHARGER_FILE = "CHARGER"  # there while an overnight run waits for power and its clock stands still
 FLOW_STATE_FILE = "state.json"
 INBOX_FILE = "inbox.jsonl"
 INBOX_KINDS = ("note", "effort", "model", "reviewer", "stop", "edit")

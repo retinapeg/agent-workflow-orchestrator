@@ -102,6 +102,7 @@ from . import (
     intent,
     night,
     owner,
+    power,
     research,
     team_mail,
     team_recovery,
@@ -159,6 +160,7 @@ from .pricing import PriceTable
 from .process import ProcessResult, ProcessRunner
 from .replies import extract_json_object
 from .runs import (
+    CHARGER_FILE,
     DEFAULT_RUN_ROOT,
     EVENTS_FILE,
     FLOW_STATE_FILE,
@@ -224,6 +226,7 @@ NIGHT_TIMEOUTS = {"build": 3600, "plan": 1800, "review": 1800}
 LIMIT_RETRY = 20 * 60.0
 LIMIT_MARGIN = 5.0
 LIMIT_REPEATS = 5
+CHARGER_POLL = 2.0  # seconds between two looks at the power source
 SMALL_CALL = "Reply with the word ready and nothing else."
 CUT_OFF = """
 ## Go on from here
@@ -519,6 +522,7 @@ class Engine:
         saved: dict[str, Any] | None = None,
         supervisor_pid: int | None = None,
         recovering: bool = False,
+        on_battery: bool = False,
         runner_factory: Callable[[Ledger], Tracked] | None = None,
     ) -> None:
         self.flow, self.run_dir, self.log, self.prices = flow, run_dir, log, prices
@@ -581,6 +585,13 @@ class Engine:
         # Tools that take no calls for now, and what a writer had done when it was refused.
         self.waiting: dict[str, dict[str, Any]] = saved.get("waiting", {}) if recovering else {}
         self._partial: dict[str, dict[str, Any]] = saved.get("partial", {})
+        # Overnight, a run starts on the charger. "needed" holds the next step until it is in,
+        # "ignored" is his own choice to start without it. Without either, a low battery decides.
+        self.charger = "ignored" if on_battery else "needed"
+        if self.resumed:
+            self.charger = saved.get("charger", "") if recovering else ""
+        self._resting: set[str] = set()  # walks that wait for the charger
+        self._rested, self._rested_at = 0.0, 0.0  # seconds that nothing ran because of that
         self._ending: dict[str, dict[str, Any]] = {}
         self._unpublished = saved.get("unpublished")
         # A dollar ceiling allows just one in-flight price. Otherwise several
@@ -912,6 +923,7 @@ class Engine:
                 checks=[node.id for node in flow.nodes.values() if node.kind == "check"],
             )
             self._note("objective", _first_line(flow.task), flow.task.strip())
+        (self.run_dir / CHARGER_FILE).unlink(missing_ok=True)
         if self.repo is not None:
             if self.resumed:
                 for lane in (TRUNK, *self.flow.lanes, MERGED):
@@ -945,6 +957,7 @@ class Engine:
             self._broke = issue
             return
         trunk = self.walkers[TRUNK]
+        self._await_charger(trunk)
         try:
             if self.flow.fork and "baseline" not in self.context and not self._pause_at_boundary():
                 approved_paths(self.flow.task)
@@ -1105,7 +1118,8 @@ class Engine:
                 if node.kind == "deliver":
                     self._arrived.set()
                 break
-            if self._halted(w, node):
+            self._await_charger(w)
+            if self._pause_at_boundary() or self._halted(w, node):
                 break
             replaying = any(r["lane"] == w.lane for r in self._replies.values())
             if not replaying:
@@ -1201,7 +1215,7 @@ class Engine:
     # ------------------------------------------------------------------ budget
 
     def _elapsed(self) -> float:
-        return self._carried + (time.monotonic() - self._began)
+        return self._carried + (time.monotonic() - self._began) - self._rested
 
     def _over(self, node: Node | None = None, *, dispatch: bool = True) -> bool:
         """Has a limit been reached? Remembers which, so every walk stops for the same reason.
@@ -1229,6 +1243,54 @@ class Engine:
             ):
                 self._broke = f"the limit of ${limits.usd} was reached"
             return bool(self._broke)
+
+    def _charger_needed(self) -> power.Power | None:
+        """The battery as it is now, if the next step has to wait for the charger."""
+        now = power.source()
+        if now.plugged or (self.charger == "ignored" and not now.low):
+            self.charger = ""
+        elif now.low and self.charger != "ignored":
+            self.charger = "needed"
+        return now if self.charger == "needed" else None
+
+    def _await_charger(self, w: Walker) -> bool:
+        """Overnight, hold the next step until there is power. Returns whether it had to wait."""
+        if not self.night or (now := self._charger_needed()) is None:
+            return False
+        with self._lock:
+            if not self._resting:
+                self._rested_at = time.monotonic()
+                begun = self.resumed or any(one.visits for one in self.walkers.values())
+                at = "" if now.percent is None else f" at {now.percent}%"
+                said = f"This Mac is on battery{at}. The run starts when the charger is in."
+                if begun:
+                    said = f"This Mac is on battery{at}. The work is saved. The run goes on when "
+                    said += "the charger is in."
+                self.log.emit(RUN, "note", what="waiting", warning="power", message=said)
+            self._resting.add(w.lane)
+            self._save()
+        while self._charger_needed() and not (
+            self._over(dispatch=False) or self._stopping(w) or self._pause_at_boundary()
+        ):
+            self.cancel.wait(CHARGER_POLL)
+            self._rest()
+        with self._lock:
+            self._resting.discard(w.lane)
+            if not self._resting:
+                (self.run_dir / CHARGER_FILE).unlink(missing_ok=True)
+                if not self.charger:
+                    said = "The charger is in. The run goes on."
+                    self.log.emit(RUN, "note", what="waited", message=said)
+        return True
+
+    def _rest(self) -> None:
+        """Stop the clock, and the supervisor's, while nothing runs because of the charger."""
+        with self._lock:
+            now = time.monotonic()
+            if self._inflight.keys() <= self._resting:
+                self._rested += now - self._rested_at
+                (self.run_dir / CHARGER_FILE).touch()
+            self._rested_at = now
 
     def _timeout(self, node: Node) -> int:
         """Seconds one go at this step may take: its own limit, or what is left of the run's."""
@@ -1344,6 +1406,8 @@ class Engine:
                 raise ArenaError(self._broke or "stopped while it waited")
             if (left := wait["next"] - time.time()) > 0:
                 self.cancel.wait(min(left, 1.0))
+                continue
+            if self._await_charger(w):
                 continue
             with self._lock:
                 if self.waiting.get(spec.provider) is not wait or wait["next"] > time.time():
@@ -4378,6 +4442,7 @@ class Engine:
             claims=self._claims,
             commits=self._commits,
             waiting=self.waiting,
+            charger=self.charger,
             partial=self._partial,
             active_notes={lane: notes for lane, notes in self._active_notes.items() if notes},
         )
@@ -4484,6 +4549,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="with --resume, repeat the failed Python check or group on the saved candidate "
         "and baseline in a disposable copy. No agents, changes to history or acceptance.",
+    )
+    parser.add_argument(
+        "--on-battery",
+        action="store_true",
+        help="start an overnight workflow now, without waiting for the charger",
     )
     parser.add_argument("--out", help=f"run directory root (default {DEFAULT_RUN_ROOT})")
     parser.add_argument("--pricing", help="pricing TOML used to cost Codex calls")
@@ -4652,6 +4722,7 @@ def execute(
     saved: dict[str, Any] | None = None,
     supervisor_pid: int | None = None,
     recover_owner: int | None = None,
+    on_battery: bool = False,
     runner_factory: Callable[[Ledger], Tracked] | None = None,
 ) -> dict[str, Any]:
     """Run the workflow in ``run_dir`` (new, or one being carried on) to its end."""
@@ -4696,6 +4767,7 @@ def execute(
                 saved=saved,
                 supervisor_pid=supervisor_pid,
                 recovering=recover_owner is not None,
+                on_battery=on_battery,
                 runner_factory=runner_factory,
             )
             return engine.run()
@@ -5081,6 +5153,7 @@ def run(
         saved=saved,
         supervisor_pid=supervisor_pid,
         recover_owner=recover_owner,
+        on_battery=args.on_battery,
     )
     if args.json:
         print(json.dumps(result, indent=2), file=stream)

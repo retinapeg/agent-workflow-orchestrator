@@ -127,7 +127,8 @@ def command(root: Path, body: dict[str, Any], request: Path) -> list[str]:
 
             research.check_models(root, spec["research"])
         spec_file = str(request.with_suffix(".json"))
-        return [*_flow_command(spec), spec_file, "--out", str(root), "--quiet"]
+        now = ["--on-battery"] if spec.get("overnight") and body.get("on_battery") is True else []
+        return [*_flow_command(spec), spec_file, *now, "--out", str(root), "--quiet"]
     argv = [sys.executable, "-m", "agent_arena", mode, str(request)]
     if mode == "ask":
         agents = _words(body, "agents")

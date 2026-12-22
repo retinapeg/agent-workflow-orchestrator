@@ -188,7 +188,7 @@ export function feed(run, event) {
         message: summary ? "" : String(event.message || ""),
       });
     } else if (kind === "note" || kind === "error") {
-      if (event.what === "waiting") run.waiting = { until: event.until, message: String(event.message || "") };
+      if (event.what === "waiting") run.waiting = { for: event.warning === "power" ? "power" : "tool", until: event.until || "", message: String(event.message || "") };
       if (event.what === "waited") run.waiting = null;
       if (Array.isArray(event.shared)) run.shared = event.shared; // who has which part, and who waits for whom
       // Older workers rendered an empty path list as a change. Trust the recorded paths.

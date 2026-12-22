@@ -217,6 +217,11 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   call every 20 minutes. An outage is handled in the same way. Waiting counts toward the hours.
   If the limit resets after them, the run ends and says when to resume. Stage never switches to
   an API key, another account or the other tool because of a limit, and it never buys credits.
+- **Power at night.** Leave the charger in and the lid open. On battery the plan says so and
+  the run waits for the charger before its first step. **Start on battery**, or `--on-battery`
+  in the terminal, starts it at once. If the charger comes out and the battery reaches 20
+  percent, the run finishes its current step, saves its place and goes on when there is power.
+  Waiting for the charger does not count toward the hours.
 - **Continuous** starts a supervised build with up to 480 minutes and 240 calls. Other
   workflows can opt in under Limits. It ends like any overnight run. The worker runs independently of the window. Its supervisor requests macOS
   idle-sleep prevention and replaces a lost worker at most twice within the same deadline.

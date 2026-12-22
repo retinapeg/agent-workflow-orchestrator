@@ -53,6 +53,7 @@ import shlex
 import shutil
 import subprocess
 import threading
+import time
 import webbrowser
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -69,6 +70,7 @@ from . import (
     intent,
     jobs,
     launch,
+    power,
     projects,
     recipe,
     registry,
@@ -443,6 +445,14 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
             tried[key] = recipe.try_checks(repo, list(checks))
         return {"checks": tried[key]}
 
+    looked: list[Any] = [0.0, {}]
+
+    def power_now() -> dict[str, Any]:
+        """An open plan for the night follows the charger. The page asks every few seconds."""
+        if not looked[1] or time.monotonic() - looked[0] > 4:
+            looked[:] = [time.monotonic(), power.source()._asdict()]
+        return dict(looked[1])
+
     def queue_action(body: dict[str, Any]) -> None:
         action, item = body.get("action"), str(body.get("id") or "")
         if action == "add":
@@ -571,6 +581,7 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
                             "api": API_VERSION,
                             "root": str(root),
                             "runs": sessions.decorate(history.runs(), root),
+                            "power": power_now(),
                         }
                     )
                 elif url.path == "/api/events":

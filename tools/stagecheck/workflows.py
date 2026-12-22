@@ -59,6 +59,9 @@ def environment(folder: Path, provider: str) -> dict[str, str]:
         binary = tools / name
         binary.write_text(f"#!{sys.executable}\n{provider}")
         binary.chmod(0o700)
+    charger = tools / "pmset"  # overnight runs wait for a charger that this Mac may not have in
+    charger.write_text("#!/bin/sh\necho \"Now drawing from 'AC Power'\"\n")
+    charger.chmod(0o700)
     (folder / "models_cache.json").write_text(
         json.dumps(
             {

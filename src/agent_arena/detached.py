@@ -23,7 +23,14 @@ from .awake import IdleSleepAssertion
 from .errors import ArenaError
 from .events import RUN, read_events
 from .process import ProcessTerminationError
-from .runs import DEFAULT_RUN_ROOT, EVENTS_FILE, new_run_dir, pause_requested, stop_requested
+from .runs import (
+    CHARGER_FILE,
+    DEFAULT_RUN_ROOT,
+    EVENTS_FILE,
+    new_run_dir,
+    pause_requested,
+    stop_requested,
+)
 from .workflow import validate
 
 RESTARTS = 2
@@ -119,11 +126,13 @@ def supervise(folder: Path, argv: list[str], deadline: float) -> int:
             with subprocess.Popen(command) as child:
                 while not stopping and time.time() < deadline:
                     awake.update()
+                    looked = time.time()
                     try:
-                        code = child.wait(timeout=min(1.0, max(0, deadline - time.time())))
+                        code = child.wait(timeout=min(1.0, max(0, deadline - looked)))
                         break
                     except subprocess.TimeoutExpired:
-                        continue
+                        if (folder / CHARGER_FILE).exists():
+                            deadline += time.time() - looked  # the run's own clock stands still
                 else:
                     # Only signal our own unreaped child. SIGTERM is a checkpointed stop.
                     if not stopping:

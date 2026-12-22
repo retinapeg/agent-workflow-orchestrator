@@ -31,6 +31,7 @@ export function canApprove(state, pendingText) {
 
 // Until when a run waits, on this Mac's clock.
 export function waitLabel(waiting) {
+  if (waiting?.for === "power") return "Waiting for the charger";
   const at = new Date(waiting?.until);
   return Number.isFinite(at.getTime())
     ? `Waiting until ${at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "Waiting";
@@ -211,6 +212,14 @@ export function nightRepairs(spec) {
   const stuck = second ? `If one makes no progress, ${person(second).name} gets one try. If that fails too, ` : "If one makes no progress, ";
   return `Repairs go on while they make progress. ${stuck}the run sets that failure aside and goes on with the rest. A failing check never passes.`;
 }
+// On battery, an overnight run waits for the charger, unless it is told to start anyway.
+export function batteryNote(spec, power) {
+  if (!spec?.overnight || power?.plugged !== false) return "";
+  const known = power.percent != null;
+  const then = known && power.percent <= 20 ? ". Plug the Mac in soon" : " and waits once the battery is at 20%";
+  return `This Mac is on battery${known ? ` at ${power.percent}%` : ""}. The run waits for the charger before it starts. ` +
+    `“Start on battery” starts it now${then}.`;
+}
 export function limitSummary(limits, builder) {
   if (!limits) return "";
   if (limits.calls === 0) return `${limits.minutes} min · No model calls`;
@@ -221,7 +230,7 @@ export function limitSummary(limits, builder) {
     capped ? `$${limits.usd} limit` : "No dollar limit"].filter(Boolean).join(" · ");
 }
 
-export function proposalHTML(draft, project, { ready, busy, input, resolving }) {
+export function proposalHTML(draft, project, { ready, busy, input, resolving, power }) {
   const proposal = draft.proposal;
   const request = proposal?.request;
   const spec = request?.spec || draft.flow?.spec;
@@ -267,6 +276,7 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
   const loops = spec?.edges?.some((e) => e.when === "fail" || e.when === "refused");
   const night = Boolean(spec?.overnight && limits);
   const goesOn = endless(spec);
+  const battery = batteryNote(spec, power);
   const extra = limits && !diagnostic ? [goesOn ? "No fixed number of repairs" : recovery ? repairs > 1 ? `Up to ${repairs} repairs within these limits` :
     "Up to one recovery within these limits" :
     loops ? limits.cycles != null && `${plural(limits.cycles, "repair")} in total` : "No repair loop",
@@ -315,10 +325,12 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
     ${proposal?.branch_notice ? `<p class="chat-warning">${esc(proposal.branch_notice)}</p>` : ""}
     ${proposal?.no_planner ? `<p class="chat-warning">${esc(proposal.no_planner)}</p>` : ""}
     ${message ? `<p class="${issue && !checking ? "chat-warning" : "chat-meta"}" role="status">${esc(message)}</p>` : ""}
+    ${battery ? `<p class="chat-warning">${esc(battery)}</p>` : ""}
     <div class="chat-actions">
       ${!draft.repo && needsRepo ? `<button class="st-btn is-main" data-do="project">${ICON.folder} Choose project</button>` : ""}
       ${draft.text && !draft.editing ? `<button class="st-btn" data-do="edit-request"${busy || input || resolving ? " disabled" : ""}>Edit request</button>` : ""}
-      <button class="st-btn is-main" data-do="start" data-revision="${esc(proposal?.revision)}"${ready ? "" : " disabled"}>${busy === "start" ? "Starting…" : ask ? "Approve & send" : "Approve & run"}${ICON.arrow}</button>
+      ${battery ? `<button class="st-btn" data-do="start-on-battery" data-revision="${esc(proposal?.revision)}"${ready ? "" : " disabled"}>Start on battery</button>` : ""}
+      <button class="st-btn is-main" data-do="start" data-revision="${esc(proposal?.revision)}"${ready ? "" : " disabled"}>${busy === "start" ? "Starting…" : ask ? "Approve & send" : battery ? "Approve & wait for the charger" : "Approve & run"}${ICON.arrow}</button>
     </div>
   </article>`;
 }

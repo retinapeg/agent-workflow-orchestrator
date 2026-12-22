@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from agent_arena import power
+
 
 @pytest.fixture(autouse=True)
 def isolate_git(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -15,6 +17,21 @@ def isolate_git(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Mo
         monkeypatch.delenv(key, raising=False)
     roots = [str(tmp_path_factory.getbasetemp()), os.environ.get("GIT_CEILING_DIRECTORIES")]
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", os.pathsep.join(filter(None, roots)))
+
+
+@pytest.fixture(scope="session")
+def charger_tool(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    tool = tmp_path_factory.mktemp("power") / "pmset"
+    tool.write_text("#!/bin/sh\necho \"Now drawing from 'AC Power'\"\n")
+    tool.chmod(0o700)
+    return tool
+
+
+@pytest.fixture(autouse=True)
+def on_charger(charger_tool: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Overnight runs read the power source. No test depends on this Mac's own battery."""
+    monkeypatch.setattr(power, "source", lambda: power.Power(True, 100))
+    monkeypatch.setenv("PATH", str(charger_tool.parent), prepend=os.pathsep)
 
 
 def git(repo: Path, *args: str) -> str:

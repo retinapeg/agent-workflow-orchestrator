@@ -83,6 +83,9 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
   time. The run keeps its place and a builder's unfinished files, shows the next try and makes the
   same call again. Small calls count as calls. Never switch to a key, another account or the other
   tool for this. By day a usage limit still ends the run.
+- **Overnight, begin a step only with enough power.** `power.py` reads `pmset`. On battery a new
+  run waits for the charger, unless he chose to start without it. At 20 percent every overnight
+  run waits after its current step. That wait stops the clock of the run and its supervisor.
 - **Bind launch to the exact proposal revision.** `/api/propose`, `/api/workflows/prepare`,
   `/api/flow/check`, `/api/start` and `/api/queue` bind `revision` and `repo_head` across task, graph,
   roles, checks, protected paths and limits. Queue execution, resume and live edits re-verify conflicts.
@@ -138,7 +141,7 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
 | `stage/graph.mjs`, `stage/layout.mjs`, `stage/view.mjs`, `stage/people.mjs` | Fold `events.jsonl` into live graph state (including independent swarm challenges and mail), layout and canvas rendering. |
 | `watch.py` | Local `127.0.0.1` HTTP server, strict `STAGE_POLICY`, intent/proposal/queue/run APIs and live workflow mail (`tell_flow`). |
 | `intent.py`, `recipe.py`, `workflows.py`, `workflows/` | Zero-probe local intent routing, role-conflict detection, revision hashing, build/answer proposals and workflow templates. |
-| `workflow.py`, `launch.py`, `jobs.py`, `detached.py`, `awake.py` | Workflow schema and budget checks, revision-bound subprocess launch/resume, persistent queue worker and overnight supervision. |
+| `workflow.py`, `launch.py`, `jobs.py`, `detached.py`, `awake.py`, `power.py` | Workflow schema and budget checks, revision-bound subprocess launch/resume, persistent queue worker, overnight supervision, idle sleep and the charger. |
 | `flow.py`, `night.py`, `verdicts.py`, `handoffs.py`, `owner.py`, `ending.py` | Graph execution engine, overnight repair rules, candidate-bound gate judging, rejection summaries, `sent`/`received`/`answered` mail, dependency handoffs, code kept for the owner and the last words of a run. |
 | `swarm.py`, `build.py`, `ask.py` | Divided and `--protocol independent` swarms, isolated Git worktree builders with protected paths, and direct/continued Q&A. |
 | `verification.py`, `loopback.py`, `_check/` | Baseline comparison, environment diagnostics and sandboxed localhost integration tests. |

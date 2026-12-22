@@ -4,7 +4,7 @@
 // that is drawn calls a route that exists.
 
 import { contextUsage, createRun, draftRun, feedAll, flatNodes, graphOf, transcript } from "./graph.mjs";
-import { canAdjustTeam, canApprove, limitSummary, projectName, promptHTML, proposalHTML, sidebarHTML, stageLabel, stageMark, startedRun, stateLabel, waitLabel, titleOf, welcomeHTML } from "./conversation.mjs";
+import { batteryNote, canAdjustTeam, canApprove, limitSummary, projectName, promptHTML, proposalHTML, sidebarHTML, stageLabel, stageMark, startedRun, stateLabel, waitLabel, titleOf, welcomeHTML } from "./conversation.mjs";
 import { askHTML, canAccept, canContinue, currentChange, limitToRaise, resultHTML, resumeLabel, timelineHTML, usageLabel } from "./timeline.mjs";
 import { diffHTML, queueSheetHTML, summarizeQueue, terminalDiffHTML, usageSheetHTML } from "./panels.mjs";
 import { mountEvals } from "./evals.mjs";
@@ -39,6 +39,7 @@ const $ = (name) => root.querySelector(`[data-el=${name}]`);
 const HEADERS = { "Content-Type": "application/json", "X-Team-Watch": "1" };
 
 const S = {
+  power: null, // the Mac's power source, as the server last saw it
   runs: [],
   queue: { held: false, worker: false, items: [] },
   usageDays: 30,
@@ -136,8 +137,8 @@ const canStart = () => !editingChecks() && canApprove(S, $("input").value);
 // Invalidate the visible approval immediately, even before the next animation frame.
 function updateApproval() {
   const ready = canStart();
-  for (const button of root.querySelectorAll('[data-do="start"], [data-do="enqueue"]')) {
-    button.disabled = !ready || (button.dataset.do === "start" && button.dataset.revision !== S.draft.proposal.revision);
+  for (const button of root.querySelectorAll('[data-do="start"], [data-do="start-on-battery"], [data-do="enqueue"]')) {
+    button.disabled = !ready || (button.dataset.do !== "enqueue" && button.dataset.revision !== S.draft.proposal.revision);
   }
   draw();
 }
@@ -534,7 +535,7 @@ async function findStartedRun(reply) {
   return null;
 }
 
-async function start() {
+async function start(onBattery = false) {
   if (S.room.kind !== "draft") return;
   const draft = S.draft;
   if (draft.pendingLimits?.dirty) {
@@ -552,6 +553,7 @@ async function start() {
     ...proposal.request,
     ...(rev ? { revision: rev, launch_key: `${draft.id}:${rev}` } : {}),
     ...(proposal.repo_head ? { repo_head: proposal.repo_head } : {}),
+    ...(onBattery ? { on_battery: true } : {}),
   };
   S.busy = "start";
   draw();
@@ -795,6 +797,7 @@ async function refreshRuns() {
     runsApplied = query;
     const old = S.room.kind === "run" ? summaryOf(S.room.name) : null;
     S.runs = data.runs || [];
+    S.power = data.power || null;
     const current = old && summaryOf(old.name);
     if (current && S.run?.end && S.changes.get(current.name)?.finalizing &&
         !changeRequests.has(current.name)) loadChange(current.name);
@@ -892,7 +895,7 @@ function chooseMode(name) {
     <label class="st-wfield">Git project<div class="st-wrow"><input class="st-field" name="repo" list="projects" value="${esc(draft.repo)}" placeholder="~/Projects/name" spellcheck="false">${browseBtn}</div></label>
     <datalist id="projects">${rows}</datalist>
     <label class="st-wfield">Checks · one name=command per line<textarea class="st-field is-code" name="checks" rows="4" spellcheck="false" placeholder="Discovered automatically, or enter tests=python3 -m unittest">${esc(lines.join("\n"))}</textarea></label>
-    <p class="st-icap">Each command must exit 0. Work starts from the last commit. Inspect the steps and change any model before starting.${name === "continuous" ? " Continuous goes on for as long as repairs help, up to its time limit. Keep this Mac plugged in with the lid open." : ""}</p>
+    <p class="st-icap">Each command must exit 0. Work starts from the last commit. Inspect the steps and change any model before starting.${name === "continuous" ? " Continuous goes on for as long as repairs help, up to its time limit. Leave the charger in and the lid open." : ""}</p>
     <p class="st-bad" role="alert"></p><div class="st-prow"><button class="st-btn is-main" data-do="prepare" data-name="${name}">Show workflow</button></div>`, { narrow: true });
   const repo = $("sheet").querySelector("[name=repo]");
   const checks = $("sheet").querySelector("[name=checks]");
@@ -1124,7 +1127,7 @@ function limitsPopover(anchor, resume = false) {
   const protect = hasBuild
     ? `<label class="st-wfield">Protect tracked files · one pattern per line<textarea class="st-field" name="protect" rows="2" spellcheck="false" placeholder="tests/*">${esc(shownProtect)}</textarea></label><p class="st-icap">Restore changes to these files before testing the build.</p>` : "";
   const extra = resume ? "<p>Leave blanks to keep the current limits. Supply new totals to extend a budget.</p>" :
-    `${protect}<label class="st-wtick"><input type="checkbox" name="overnight"${shownOvernight ? " checked" : ""}> Overnight supervision</label><p>Keep the Mac awake. Sleep interrupts work and shutdown ends the process.</p>`;
+    `${protect}<label class="st-wtick"><input type="checkbox" name="overnight"${shownOvernight ? " checked" : ""}> Overnight supervision</label><p>Leave the charger in and the lid open. On battery the run waits for the charger. Shutdown ends the process.</p>`;
   const discardBtn = !resume ? `<button class="st-btn" data-do="discard"${pending?.dirty ? "" : " hidden"}>Discard</button>` : "";
   const el = popover(anchor, `<b>${resume ? resumeLabel(again) : "Run limits"}</b>${again ? `<p>${esc(again.say)}</p>` : ""}${limitsHTML(shownLimits, resume, shownContext, checksOnly(spec))}${extra}
     <p class="st-bad" data-el="limerr" role="alert"></p>
@@ -1364,6 +1367,10 @@ function draftNotes(draft) {
   if (proposal.branch_notice) {
     notes.push({ id: "note.branch", kind: "note", icon: "branch", warm: true, title: "Check the branch", text: proposal.branch_notice });
   }
+  const battery = batteryNote(proposal.request?.spec, S.power);
+  if (battery) {
+    notes.push({ id: "note.battery", kind: "note", icon: "warn", warm: true, title: "On battery", text: battery });
+  }
   if (proposal.no_planner) {
     notes.push({ id: "note.planner", kind: "note", icon: "warn", title: "No planner", text: proposal.no_planner });
   }
@@ -1507,7 +1514,7 @@ function paintConversation(graph) {
       if (draft.text && !draft.turns.length) html += promptHTML(draft.text);
       if (draft.text || draft.flow) {
         const ready = canStart();
-        html += proposalHTML(draft, project, { ready, input, busy: S.busy, resolving: S.resolving });
+        html += proposalHTML(draft, project, { ready, input, busy: S.busy, resolving: S.resolving, power: S.power });
         status = ready ? "Proposal ready for approval." : draft.error || draft.proposal?.problems?.[0] || "";
       }
       if (local) html += promptHTML(S.intentCard.question);
@@ -1622,7 +1629,8 @@ function paintBar(graph) {
       <button class="st-btn" data-do="save-flow"${!proposal || draft.checking || pendingLim ? " disabled" : ""}>Save</button>` : "";
     const queueBtn = `<button class="st-btn" data-do="enqueue" title="Run after queued work"${ready && !S.busy ? "" : " disabled"}>${S.busy === "queue" ? "Queueing…" : "Add to queue"}</button>`;
     updateHTML($("tools"), `${edit}<button class="st-btn" data-do="load-flow">Open</button>${queueBtn}`);
-    updateHTML(actions, `${queuePill}${more}<button class="st-btn is-main is-big st-main" data-revision="${esc(proposal?.revision)}" data-do="start"${ready ? "" : " disabled"}>${S.busy === "start" ? "Starting…" : "Start"}</button>`);
+    const anyway = batteryNote(proposal?.request?.spec, S.power) ? `<button class="st-btn" data-revision="${esc(proposal.revision)}" data-do="start-on-battery"${ready ? "" : " disabled"}>Start on battery</button>` : "";
+    updateHTML(actions, `${queuePill}${more}${anyway}<button class="st-btn is-main is-big st-main" data-revision="${esc(proposal?.revision)}" data-do="start"${ready ? "" : " disabled"}>${S.busy === "start" ? "Starting…" : "Start"}</button>`);
     return;
   }
   const summary = summaryOf(S.room.name);
@@ -3443,8 +3451,8 @@ root.addEventListener("click", (event) => {
   } else if (action === "sidebar") toggleStrip();
   else if (action === "rename-open") renamePopover(button, S.room.name);
   else if (action === "add-seat") pickFor(button, button.dataset.slot, "", false);
-  else if (action === "start") {
-    if (S.draft?.proposal?.revision === button.dataset.revision) start();
+  else if (action === "start" || action === "start-on-battery") {
+    if (S.draft?.proposal?.revision === button.dataset.revision) start(action === "start-on-battery");
   } else if (action === "enqueue") {
     if ($("input").value.trim()) {
       submit().then(() => hint("Proposal updated. Review the steps and press Add to queue."));
