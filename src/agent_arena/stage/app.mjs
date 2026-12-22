@@ -31,6 +31,7 @@ import {
   renameStep,
   template,
   undoHistory,
+  withdrawn,
 } from "./composer.mjs";
 
 const root = document.getElementById("stage");
@@ -1362,6 +1363,9 @@ function draftNotes(draft) {
   }
   if (proposal.branch_notice) {
     notes.push({ id: "note.branch", kind: "note", icon: "branch", warm: true, title: "Check the branch", text: proposal.branch_notice });
+  }
+  if (proposal.no_planner) {
+    notes.push({ id: "note.planner", kind: "note", icon: "warn", title: "No planner", text: proposal.no_planner });
   }
   if (draft.flow) return notes;
   const checks = proposal.checks || { lines: [] };
@@ -3138,10 +3142,10 @@ function againFrom(name) {
   if (summaryOf(name)?.research || (name === S.run?.name && S.run?.meta?.spec?.research)) return showResearch();
   if (!S.advanced && S.run?.canPlan && S.run.end?.ok) return previewOriginal(name);
   const summary = summaryOf(name);
-  const task = S.run && S.run.meta ? String(S.run.meta.task || S.run.meta.question || "") : "";
+  const task = withdrawn(S.run?.meta?.task || S.run?.meta?.question);
   const spec = S.run?.meta?.spec;
-  openDraft({ text: task.trim() || (summary ? summary.title : ""), repo: summary?.project?.path || "", answer: S.run?.mode === "ask" });
-  if (spec?.nodes) editFlow(structuredClone(spec), "custom");
+  openDraft({ text: task || (summary ? summary.title : ""), repo: summary?.project?.path || "", answer: S.run?.mode === "ask" });
+  if (spec?.nodes) editFlow({ ...structuredClone(spec), task: task || withdrawn(spec.task) }, "custom");
 }
 
 const stage = new Stage(root, {

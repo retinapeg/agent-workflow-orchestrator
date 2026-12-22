@@ -30,9 +30,10 @@ _MODELS = re.compile(
     rf"(?:(?:{_MODEL})|(?:smarter|better|stronger|more capable) models?)"
     r"(?: too| as well| to plan| (?:for|as) (?:the )?(?:planner|planning|recovery))?"
 )
+_COUNT = rf"(?:\d+|{'|'.join(controls.NUMBERS)})"
 _TEAM = re.compile(
     r"(?:use|get|add|have|spin up|run|bring in) (?:the )?(?:"
-    rf"(?P<count>more|another|(?:optimal|best) number of|\d+|{'|'.join(controls.NUMBERS)})"
+    rf"(?P<count>(?:{_COUNT} )?more|another|(?:optimal|best) number of|{_COUNT})"
     r" (?:coding )?(?:agents?|builders?)"
     r"|(?:a )?(?:swarm|team)(?: of (?:coding )?agents?)?)"
     r"(?: working)?(?: on (?:this(?: work)?|it))?(?: together)?(?: as a swarm)?"
@@ -66,39 +67,69 @@ def control_like(text: str) -> bool:
             r"(?:budget|calls?|models?|limits?|parallelism|team size|agents?))\b",
             words,
         )
+        or _ALLOWANCE.fullmatch(words)
     )
 
 
 # What a run is made of. Agents at work can change none of it.
 _RUN = re.compile(r"\b(?:agents?|builders?|reviewers?|planner|models?|effort|budget)\b", re.I)
+_KNOWN = {"claude", "codex", "gemini", "gpt", "opus", "sonnet", "haiku", "fable", "astra"}
 _HALT = re.compile(
-    r"(?:stop|pause|cancel)"
-    r"(?: (?:the|this|that|it|run|team|everything|after|current|step|now|here))*"
+    r"(?:stop|pause|cancel|abort|kill|halt|quit|end|restart|start (?:over|again)|wait|hold on)"
+    r"(?: (?:the|this|that|it|run|team|everything|all|agents?|after|current|step|now|here|for|a|"
+    r"minute|moment|bit))*"
 )
+# "Allow two more repairs" and "give it more time". "Add more time to the countdown" is a task.
+_ALLOWANCE = re.compile(
+    r"(?:allow|grant|add|take|increase|extend|raise|reduce|lower|(?:give|let) (?:it|them|this|the "
+    r"(?:run|team|agents?|builders?))(?: have)?)"
+    rf" (?:(?:the|an?|some|{_COUNT}) )*(?:(?:more|extra|another|further|less|fewer) )?"
+    r"(?:(?:repair|call|round|time|dollar) )?(?:repairs?|retr(?:y|ies)|rounds?|attempts?|time|"
+    r"minutes?|hours?|limits?|deadline|calls?|budget)|let (?:it|them) run longer"
+)
+# "Push it onto the stack" and "merge defaults into config" can be about the code.
+_GIT = re.compile(
+    r"\b(?:branch(?:es)?|pull requests?|pr'?s?|commits?|origin|upstream|remote|git(?:hub|lab)?)\b"
+    r"|#\d+|^(?:merge|push|publish|switch|check ?out|rebase|pull)\b.*\b(?:main|master|staging|"
+    r"testing|develop)\b(?!-)"
+    r"|^(?:push|publish)(?: (?:it|this|that|them|now|when|done|everything|all|the|my|changes?|"
+    r"code|fix(?:es)?))*$"
+)
+_NO_GIT = "Agents cannot push, merge or switch branches, so this was not sent."
 
 
 def undeliverable(text: str) -> str:
     """One sentence for a message no agent can ever act on, whichever route it came by."""
     if _HALT.fullmatch(_words(text)):
         return "A note cannot stop a run, so use Pause or Stop above instead."
-    if project_intent.repository_action(text):
-        return "Agents cannot push, merge or switch branches, so this was not sent."
+    if project_intent.repository_action(text) and _GIT.search(_words(text)):
+        return _NO_GIT
     if requested(text):
         return "A run keeps the models and team you approved, so this was not sent."
     return ""
 
 
-def about_run(text: str, models: list[str]) -> bool:
-    """Whether a message is about the run itself. A project task or question in it goes through."""
-    names = {word for model in models for word in re.findall(r"[a-z]{4,}", model.lower())}
+def about_run(text: str, models: list[str]) -> str:
+    """Why a message may be about the run itself, in one sentence he can overrule.
+
+    A project task or question goes through, so this returns nothing for it.
+    """
+    if project_intent.repository_action(text):
+        return _NO_GIT
+    kept = "A run keeps the models, team, limits and steps you approved, so this was not sent."
+    names = _KNOWN | {word for model in models for word in re.findall(r"[a-z]{4,}", model.lower())}
     named = _RUN.search(text) or names & set(re.findall(r"[a-z]+", text.lower()))
     if named and not project_intent.goal(text):
-        return True
+        return kept
+    if re.search(
+        rf"\b(?:use|using|try|(?:switch|change|move) to) (?:{'|'.join(names)})\b", text, re.I
+    ):
+        return kept
     try:
         explicit = controls.parse(text, models).explicit
     except controls.Clarify:
         explicit = True
-    return explicit or control_like(text) or controls.limit_edit(text)
+    return kept if explicit or control_like(text) or controls.limit_edit(text) else ""
 
 
 def requested_model(text: str) -> str:
@@ -366,13 +397,12 @@ def adjust(spec: dict[str, Any], text: str, models: list[str]) -> str:
         if adaptive:
             takes = build.get("takes", 2)
         else:
-            takes = (
-                build.get("takes", 1) + 1
-                if count in ("more", "another")
-                else controls.NUMBERS.get(count)
-            )
-            if takes is None:
-                takes = int(count) if len(count) <= 3 else 0
+            number, _, more = count.partition(" ")
+            if count in ("more", "another"):
+                number, more = "1", "more"
+            takes = controls.NUMBERS.get(number) or (int(number) if len(number) <= 3 else 0)
+            if more:
+                takes += build.get("takes", 1)
             if not 2 <= takes <= MAX_TAKES:
                 raise controls.Clarify(f"Choose between 2 and {MAX_TAKES} builders for a team.")
         limits = spec["limits"]

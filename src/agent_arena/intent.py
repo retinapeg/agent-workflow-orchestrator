@@ -2881,7 +2881,9 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         project_intent.REQUEST_PREFIX.sub("", text.lower().replace("’", "'")) if chat else text
     )
     vague = _VAGUE_TARGET.fullmatch(target_text)
-    evidence = bool(_CONVERSATION_RE.search(text))
+    # "What failed? Fix it" asks for more than the history can answer.
+    about_run = bool(_CONVERSATION_RE.search(text))
+    evidence = about_run and not (chat and project_intent.action(text, "") != "answer")
     diagnostic = is_diagnostic_request(text) and not (chat and project_intent.work_request(text))
     create_workflow = bool(_CREATE_RE.search(text)) and not (
         chat and re.search(r"\b(?:github actions|flow chart)\b", text, re.I)
@@ -2925,12 +2927,11 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     if body.get("live_steering") and chat:
         if why := team_followup.undeliverable(text):
             raise controls.Clarify(why)
-        if team_followup.about_run(text, models):
+        if why := team_followup.about_run(text, models):
             return {
                 "intent": "clarify",
                 "mutate_draft": False,
-                "question": "A run keeps the models, team, limits and steps you approved, "
-                "so this was not sent.",
+                "question": why,
                 "choices": [{"act": "send-note", "label": "Send it to the agents as a note"}],
             }
         return {"intent": "steer", "mutate_draft": False}
@@ -3000,12 +3001,14 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             if target["state"] != "running" and not (evidence or create_workflow or diagnostic):
                 action = chosen or ("" if vague else project_intent.action(text, path))
                 kept = [] if action == "answer" else _kept_for_owner(root, target)
-                if kept and (not action or owner.mentioned(text, kept)):
+                if kept and owner.mentioned(text, kept):
                     return _ask_owner(kept)
                 short = len(text.split()) < 4
                 if action == "change":
                     # "Fix it" and "try again" mean nothing without the request before them.
-                    leans = short and (chosen or re.search(r"\b(?:it|this|that|them)\W*$", text))
+                    leans = about_run or (
+                        short and (chosen or re.search(r"\b(?:it|this|that|them)\W*$", text))
+                    )
                     task = _run_task(root, target) if vague or leans else ""
                     return _engineering_proposal(
                         root, _refined_task(task, text, True), path, models
@@ -3046,7 +3049,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         # A combined objective can start with a question and end with an edit.
         # Selecting its project should refresh checks, not reinterpret the first turn.
         if draft.get("rediscover") == "engineering":
-            if project_intent.NO_WRITES.search(text.lower().replace("’", "'")):
+            if project_intent.no_writes(text):
                 raise controls.Clarify("The request excludes edits. Ask a read-only question?")
             return _engineering_proposal(root, text, repo, models, settings=draft)
         local = _proposal_reply(draft, text)
@@ -3146,7 +3149,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             r"(?:modify|change|touch|edit|rename|remove|update)\b",
             text.lower().replace("’", "'"),
         )
-        and not project_intent.NO_WRITES.search(text.lower().replace("’", "'"))
+        and not project_intent.no_writes(text)
         and not project_intent.goal(text)
     ):
         # "Don't change the API" adds a constraint, unlike "Don't change anything".
@@ -3155,7 +3158,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         action == "answer"
         and draft_flow.get("mode") == "engineering"
         and not draft_flow.get("saved")
-        and project_intent.NO_WRITES.search(text.lower().replace("’", "'"))
+        and project_intent.no_writes(text)
     ):
         return _chat_answer(text, draft, models)
     explicit_graph_edit = bool(
@@ -3269,9 +3272,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     if chat and flow_box is None:
         if action == "change":
             if refine and pending.get("mode") == "ask" and existing_task:
-                if pending.get("continue") or project_intent.NO_WRITES.search(
-                    existing_task.lower().replace("’", "'")
-                ):
+                if pending.get("continue") or project_intent.no_writes(existing_task):
                     raise controls.Clarify(
                         "This question is read-only. Start a separate conversation for changes?"
                     )

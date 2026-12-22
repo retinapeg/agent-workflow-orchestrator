@@ -158,6 +158,12 @@ export function refreshProjectChecks(spec, detected) {
   return includeProjectChecks(spec, lines.join("\n"));
 }
 
+// Permission for code kept for the owner covers one run, so a copied request asks again.
+export function withdrawn(task) {
+  const allowed = "Owner work allowed in this run:";
+  return String(task || "").split("\n").filter((line) => !line.trim().startsWith(allowed)).join("\n").trim();
+}
+
 export function flowProposal(checked, models, requireCheck = false) {
   const { spec, shape, needs_repo } = checked;
   const problems = [];

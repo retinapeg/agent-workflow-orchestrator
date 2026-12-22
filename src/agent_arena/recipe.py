@@ -32,7 +32,7 @@ from itertools import chain
 from pathlib import Path
 from typing import Any
 
-from . import catalog, controls, launch, projects, registry, workflows
+from . import catalog, controls, launch, owner, projects, registry, workflows
 from .ask import earlier_sessions
 from .build import PYTEST_FILES, WRITERS, BuildJob, parse_agent, preflight
 from .errors import ArenaError
@@ -823,6 +823,8 @@ def propose(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     stamp = intent.proposal_stamp(plan["request"], head)
     if plan["kind"] == "build" and text and plan["checks"]["lines"]:
         stamp["failing_tests"] = intent.failing_tests_note(text)
+    if plan["kind"] == "build" and not plan["request"].get("plan"):
+        stamp["no_planner"] = owner.NO_PLANNER
     return {**plan, "models": models, "ready": not plan["problems"], **stamp}
 
 

@@ -93,7 +93,9 @@ def test_a_note_the_repair_builder_was_given_is_not_called_unused(
 
 @pytest.mark.parametrize("mode", ["flow", "build"])
 @pytest.mark.parametrize(
-    "text", ["upgrade to smarter models", OPTIMAL, "stop after this step", "Push it to main."]
+    "text",
+    ["upgrade to smarter models", OPTIMAL, "stop after this step", "Push it to main."]
+    + ["add 2 more agents", "abort", "kill it", "restart", "push it", "open a pull request"],
 )
 def test_no_route_hands_a_request_about_the_run_to_an_agent(
     tmp_path: Path, mode: str, text: str
@@ -104,14 +106,21 @@ def test_no_route_hands_a_request_about_the_run_to_an_agent(
             watch.tell(tmp_path, running, {"kind": "note", "to": to, "value": text})
         assert str(refused.value).count(".") == 1 and str(refused.value).endswith(".")
     assert not read_inbox(tmp_path)
-    watch.tell(tmp_path, running, {"kind": "note", "to": "b1", "value": "Accept tabs too."})
-    assert [e["value"] for e in read_inbox(tmp_path)] == ["Accept tabs too."]
+    # A note to one builder that only sounds like Git, or like a stop, goes through.
+    for said in (
+        "Accept tabs too.",
+        "Push it onto the undo stack.",
+        "Stop the crash on an empty cart",
+    ):
+        watch.tell(tmp_path, running, {"kind": "note", "to": "b1", "value": said})
+        assert read_inbox(tmp_path)[-1]["value"] == said
 
 
 def test_live_messages_about_the_run_are_declined_in_one_sentence_with_a_way_through(
     tmp_path: Path, start: dict[str, Any]
 ) -> None:
     root = tmp_path / "runs"
+    working = {"state": "running", "mode": "build"}
     body = {
         "conversational": True,
         "live_steering": True,
@@ -120,12 +129,37 @@ def test_live_messages_about_the_run_are_declined_in_one_sentence_with_a_way_thr
     }
     with EventLog(root / "first" / EVENTS_FILE) as log:
         log.emit("run", "run_started", **start)
-        for text in ("use opus for the review", "set effort to high", "add another reviewer"):
+        for text in (
+            "use opus for the review",
+            "set effort to high",
+            "add another reviewer",
+            "make it use opus",
+            "can we use opus instead",
+            "allow two more repairs",
+            "allow more retries",
+            "increase the time limit",
+            "give it more time",
+            # These may be about the code, so the sentence is true and he can still send them.
+            "push it onto the stack",
+            "merge defaults into config",
+            "publish it as an event",
+            "switch to master-detail layout",
+            "put the logo on main",
+        ):
             reply = intent.resolve(root, {**body, "text": text})
             assert reply["intent"] == "clarify", text
             assert reply["question"].count(".") == 1 and "?" not in reply["question"]
-            assert [c["act"] for c in reply["choices"]] == ["send-note"]
-        for text in ("Rename the User model to Account.", "How many agents are you using?"):
+            assert [c["act"] for c in reply["choices"]] == ["send-note"], text
+            posted = watch.tell(tmp_path, working, {"value": text})
+            assert posted["entry"]["value"] == text
+        for text in (
+            "Rename the User model to Account.",
+            "How many agents are you using?",
+            "Add more time to the countdown.",
+            "Increase the timeout of the request to 30 seconds.",
+            "Allow two more items in the cart.",
+            "Restart the server after the migration.",
+        ):
             assert intent.resolve(root, {**body, "text": text})["intent"] == "steer", text
 
 

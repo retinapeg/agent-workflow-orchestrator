@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from agent_arena import cli, flow, intent, owner, workflow
+from agent_arena import cli, flow, intent, owner, recipe, workflow
 from agent_arena.build import destination
 from agent_arena.errors import ArenaError
 from agent_arena.runs import post
@@ -79,8 +79,11 @@ def test_only_the_owner_allows_kept_code_and_only_for_one_run(
         assert asked["intent"] == "clarify" and "spec" not in asked, text
         assert "Allow the agents to write value() in core.py for one run?" in asked["question"]
         assert [choice["act"] for choice in asked["choices"]] == ["owner", "dismiss"]
-    other = about(repo, stopped, "Add a heading to the README.")
-    assert other["intent"] == "engineering" and owner.ALLOWED not in other["spec"]["task"]
+    for text in ("Add a heading to the README.", "Add a settings page and link it from the menu."):
+        other = about(repo, stopped, text)
+        assert other["intent"] == "engineering" and owner.ALLOWED not in other["spec"]["task"]
+    unsure = about(repo, stopped, "Show the total on the cart page")
+    assert [choice["act"] for choice in unsure["choices"]] == ["reading", "reading"]
 
     allowed = about(repo, stopped, "Allow for one run", from_failure="owner")
     assert allowed["spec"] == {**first["spec"], "task": f"{goal}\n\n{LINE}"}
@@ -159,9 +162,46 @@ def test_sample_data_in_a_plan_is_not_a_claim() -> None:
     assert owner.reserved(f"1. Return the booking as {sample} from the API.", SINGLE) == []
     assert owner.reserved("Change core.py so that value() returns 2.", SINGLE) == []
     claim = json.dumps({"reserved": [KEPT]})
-    for text in (claim, f"```json\n{claim}\n```", f"The notes keep this for the owner.\n{claim}"):
+    for text in (
+        claim,
+        f"```json\n{claim}\n```",
+        f"The notes keep this for the owner.\n{claim}",
+        f'The settings are {{"debug": false}}. {claim}',
+        f"total({{}}) needs {{file}}.\n\n{claim}",
+        f'{claim}\n{{"parts": []}}',
+        json.dumps({"plan": {"reserved": [KEPT]}}),
+    ):
         assert owner.reserved(text, SINGLE) == [KEPT], text
         assert owner.reserved(text, f"{SINGLE}\n{LINE}") == []
+
+
+def test_a_claim_that_cannot_be_read_stops_instead_of_being_ignored() -> None:
+    broken = str({"reserved": [KEPT]}) + " I stop here."  # single quotes are not JSON
+    for text in (broken, json.dumps({"reserved": [KEPT]}).replace("}]", "},]")):
+        with pytest.raises(ArenaError, match="did not name the file and functions"):
+            owner.reserved(text, SINGLE)
+    assert owner.reserved('Return {"reserved": true, ...} from the API.', SINGLE) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "about_it"),
+    [
+        ("go ahead", True),
+        ("Yes please, let the agents do it.", True),
+        ("I allow the agents to write value()", True),
+        ("Finish core.py", True),
+        ("fix it", True),
+        ("try again", True),
+        ("Get the project working.", True),
+        ("make the tests pass", True),
+        ("Add a settings page and link it from the menu.", False),
+        ("Rename the README heading so that it is shorter.", False),
+        ("Show the total on the cart page", False),
+        ("Let users pick a theme", False),
+    ],
+)
+def test_only_a_message_about_the_kept_code_asks_for_permission(text: str, about_it: bool) -> None:
+    assert owner.mentioned(text, [KEPT]) is about_it
 
 
 def test_a_direct_build_with_a_planner_stops_too(
@@ -197,3 +237,12 @@ def test_every_single_build_is_planned_unless_the_request_leaves_no_room(
         plain = propose(repo, SINGLE + extra)
         assert workflow.validate(plain["spec"]).start == "build"
         assert plain["rechecked"] == owner.NO_PLANNER
+
+
+def test_a_direct_build_says_that_no_planner_looks_for_kept_code(
+    repo: Path, tmp_path: Path, offline_cli: None
+) -> None:
+    body = {"text": SINGLE, "repo": str(repo), "models": ["codex:default", "claude:default"]}
+    plain = recipe.propose(tmp_path, {**body, "plan": ""})
+    assert plain["kind"] == "build" and plain["no_planner"] == owner.NO_PLANNER
+    assert "no_planner" not in recipe.propose(tmp_path, {**body, "plan": "claude:default"})

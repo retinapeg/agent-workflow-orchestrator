@@ -286,6 +286,7 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving }) 
     ${cappedCodex ? '<p class="chat-warning">If Codex does not confirm which model ran, Stage cannot verify the dollar limit and stops before another call.</p>' : ""}
     ${draft.rechecked ? `<p class="chat-warning">${esc(draft.rechecked)}</p>` : ""}
     ${proposal?.branch_notice ? `<p class="chat-warning">${esc(proposal.branch_notice)}</p>` : ""}
+    ${proposal?.no_planner ? `<p class="chat-warning">${esc(proposal.no_planner)}</p>` : ""}
     ${message ? `<p class="${issue && !checking ? "chat-warning" : "chat-meta"}" role="status">${esc(message)}</p>` : ""}
     <div class="chat-actions">
       ${!draft.repo && needsRepo ? `<button class="st-btn is-main" data-do="project">${ICON.folder} Choose project</button>` : ""}

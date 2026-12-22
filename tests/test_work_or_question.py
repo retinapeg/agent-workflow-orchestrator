@@ -89,6 +89,60 @@ UNFORESEEN = [
     "tidy the parser",
     "dark mode",
 ]
+# Work that reads like a question, a restriction or an inspection at first sight.
+MISREAD = [
+    "find and fix the bug",
+    "can you find and fix all the bugs in the cart",
+    "investigate and fix the crash",
+    "analyse and improve the performance",
+    "fix the cart but don't change anything else",
+    "fix the cart without changing anything else",
+    "add a login page, don't modify anything else",
+    "add a login page and don't touch the project structure",
+    "fix the bug, no changes to the tests",
+    "add tests, no code changes",
+    "what's missing? add it",
+    "why isn't there a login page? add one",
+    "why is this broken? please fix",
+    "why isnt this working fix it",
+    "the tests fail. why? fix it please",
+    "is there a dark mode? if not add one",
+    "why does it crash? stop it crashing",
+    "why does it crash? it needs to handle empty carts",
+    "what is left to do? do it",
+    "work out how to finish this and do it",
+    "how do i add dark mode? just do it for me",
+    "i don't know how to fix this, please do it for me",
+    "i want to know why it fails and get it fixed",
+    "explain what is wrong and then fix the cart",
+    "why did the tests fail? fix them",
+    "what failed? fix it",
+    "tell me what failed and fix it",
+    "why did the build fail, fix it",
+    "create a summary page",
+    "create a report page for sales",
+    "create an example config file",
+    "write a report generator",
+    "draft an explanation page for new users",
+    "write a summary in docs/summary.md",
+    "show the total on the cart page",
+    "show an error when the cart is empty",
+    "list the items on the home page",
+    "calculate the delivery cost when the cart changes",
+    "users should see how many items are in the cart",
+    "the page should check whether the email is valid",
+    "when the cart is empty show a message",
+    "review page needs a submit button",
+    "do not stop until the tests pass",
+    "don't ask me anything just finish it",
+    "hunt down the memory leak and kill it",
+    "polish the landing page but leave the footer alone",
+    "is the readme out of date? update it",
+    "who broke the header? put it back",
+    "every page needs a back link",
+    "tell visitors when the shop is closed",
+    "draft a contributing guide in CONTRIBUTING.md",
+]
 # Questions without a question mark, or that do not open with a question word.
 PLAIN = [
     "do the tests pass",
@@ -115,6 +169,48 @@ PLAIN = [
     "can you give an example?",
     "get a list of the unfinished functions",
     "let's discuss how to finish this",
+    "whats left to do",
+    "whats broken",
+    "wheres the entry point",
+    "whys the test failing",
+    "did the last run work",
+    "has this been tested",
+    "was the cart ever finished",
+    "have we got tests for the cart",
+    "should i use uv",
+    "will it run on linux",
+    "would this work on windows",
+    "so what is this",
+    "hey what does this do",
+    "ok so how does the cart work",
+    "i dont understand the cart",
+    "summary please",
+    "status of the project",
+    "i want an overview",
+    "do the docs explain this",
+    "what changed? keep it short",
+    "explain the cart. add some examples",
+    "what happens if we fix it",
+    "did the builder fix it",
+    "why do the add and remove buttons overlap",
+    "list the functions in cart.py",
+    "show the failing tests",
+    "list the tests that fail when the cart is empty",
+    "i need to know why the total is wrong",
+    "when does the cache expire",
+    "how do i change the theme? is there a setting?",
+    "create a list of the failing tests",
+    "write a plan for the login page",
+    "explain the parser, then the lexer",
+    "don't change anything yet, tell me what is wrong",
+    "what would you change? make no edits",
+    "don't change anything, what's the plan",
+    "should prices have two decimals",
+    "anything left on the list",
+    "have the tests been run",
+    "no idea how this works",
+    "where does the header get its name from",
+    "if i add a page will it break",
 ]
 
 
@@ -160,7 +256,7 @@ def choices(found: dict[str, Any]) -> list[str]:
     return [choice.get("reading", "") for choice in found.get("choices", [])]
 
 
-@pytest.mark.parametrize("text", WORK + UNFORESEEN)
+@pytest.mark.parametrize("text", WORK + UNFORESEEN + MISREAD)
 def test_work_is_proposed_or_asked_about_but_never_read_only(
     tmp_path: Path, sample_repo: Path, text: str
 ) -> None:
@@ -181,7 +277,9 @@ def test_a_plain_question_goes_straight_to_a_read_only_answer(
 @pytest.mark.parametrize(
     "text",
     ["Finish this project.", "please finish the search feature", "sort this out overnight"]
-    + ["i want this finished by tomorrow", "get codex and claude to finish this together"],
+    + ["i want this finished by tomorrow", "get codex and claude to finish this together"]
+    + ["find and fix the bug", "fix the cart but don't change anything else"]
+    + ["create a summary page", "create a report page for sales"],
 )
 def test_an_ordinary_instruction_needs_no_extra_question(
     tmp_path: Path, sample_repo: Path, text: str
@@ -271,7 +369,8 @@ def test_a_short_follow_up_keeps_the_objective_of_its_run(
     """ "Fix it" means nothing without the request that failed."""
     folder = run(tmp_path, sample_repo, "flow", False)
     room = {"room": {"kind": "run", "name": folder.name}, "draft": {}}
-    assert choices(read(tmp_path, None, "fix it", **room)) == ["change", "answer"]
+    for text in ("fix it", "why did the tests fail? fix them", "tell me what failed and fix it"):
+        assert choices(read(tmp_path, None, text, **room)) == ["change", "answer"], text
     change = read(tmp_path, None, "fix it", **room, reading="change")
     assert change["spec"]["task"] == "Get this working.\n\nfix it"
     assert read(tmp_path, None, "finish it", **room)["spec"]["task"].startswith("Get this working.")

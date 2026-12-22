@@ -52,8 +52,10 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   missing test command or edit a discovered one in the proposal. A dollar limit uses API
   list prices and the last call can exceed it.
 - **Ask for an outcome.** “Get the demo working” proposes engineering work. “How do I
-  get the demo working?” asks for advice. When a message could be either, Stage asks one
-  question first: **Change the project** or **Just answer**. If an earlier request for a working project
+  get the demo working?” asks for advice. When a message could be either, or is both, such as
+  “What failed? Fix it”, Stage asks one question first: **Change the project** or **Just
+  answer**. “Don’t change anything” keeps it to an answer. “Don’t change anything else” only
+  limits the work. If an earlier request for a working project
   received a read-only answer, **Preview engineering plan** reopens your original request
   for approval. The agent’s suggestions stay in the old conversation. Smoke tests end
   with the run. Stage does not host a persistent app server or merge GitHub branches or PRs.
@@ -102,8 +104,9 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   functions. If the request needs them, a build or a team stops before any builder starts.
   The result names the file, the functions and the line in your notes. Write them yourself
   and send the task again, or choose **Allow for one run** and approve the new plan. “Go
-  ahead” is not permission. Every build starts with this read-only plan. “No plan” or a
-  limit of two calls leaves it out, and the proposal says so. In a terminal, permission is
+  ahead” is not permission, and **Use this request again** asks again. Every build that you
+  type starts with this read-only plan. “No plan”, a limit of two calls or a Direct build
+  without a planner leaves it out, and the proposal says so. In a terminal, permission is
   a line in the task: `Owner work allowed in this run: ["src/example.py::name"]`.
 - **Automatic recovery.** Look for **Recovery plan** before approving. If a check fails
   or review finds a defect, Fable 5.2 or Astra 6.3 can inspect the exact candidate and
@@ -142,9 +145,10 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   lacks. Stage reads only local Git data and never fetches, so there may be more.
 - **Follow the work.** The timeline shows agent activity, test failures, repairs and
   reviews. Steering notes reach the next eligible agent step. If the run ends before a
-  builder could act on one, the note says so. A message about models, team size or limits,
-  such as “upgrade to smarter models”, is not passed on as a note. Stage opens a new plan
-  for you to approve, or says in one sentence why nothing changed. **Pause** finishes active
+  builder could act on one, the note says so. A message about models, team size, limits or
+  Git, such as “upgrade to smarter models”, is not passed on as a note. Stage opens a new plan
+  for you to approve, or says in one sentence why nothing changed. If you meant the code, as in
+  “push it onto the stack”, you can still send it as a note. **Pause** finishes active
   workflow steps and saves a checkpoint. **Stop** cancels active work. **Resume** is
   available on eligible workflow checkpoints. A paused queued run also holds the queue.
   If shutdown cannot be confirmed, inspect the retained checkout before resuming.

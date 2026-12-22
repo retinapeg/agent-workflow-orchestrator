@@ -19,6 +19,7 @@ import {
   renameStep,
   template,
   undoHistory,
+  withdrawn,
 } from "../../src/agent_arena/stage/composer.mjs";
 import { layout } from "../../src/agent_arena/stage/layout.mjs";
 
@@ -296,4 +297,13 @@ test("pointer node movement, pointer edge creation, and undo edit the exact same
   undoHistory(flow);
   undoHistory(flow);
   assert.deepEqual(flow.spec, beforeRemove);
+});
+
+test("a copied request asks again for code kept for the owner", () => {
+  const allowed = 'Finish it.\n\nOwner work allowed in this run: ["core.py::value"]';
+  assert.equal(withdrawn(allowed), "Finish it.");
+  assert.equal(withdrawn("Finish it.\n\nKeep the names."), "Finish it.\n\nKeep the names.");
+  assert.equal(withdrawn(undefined), "");
+  const words = readFileSync(new URL("../../src/agent_arena/owner.py", import.meta.url), "utf8");
+  assert.ok(words.includes('ALLOWED = "Owner work allowed in this run:"'), "the page and the engine use the same line");
 });

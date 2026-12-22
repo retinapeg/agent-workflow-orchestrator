@@ -45,6 +45,9 @@ not `main` or lacks commits saved from `origin/main`. It never fetches or blocks
 not part of the approved revision, so a fetch while a plan is open changes nothing.
 For an automatic split with review, `controls.py` reserves a reviewer outside all
 merged parts. Competing attempts are judged individually. Explicit roles take priority.
+`project_intent.py:action` reads a message as a question, as work or as neither. Neither
+includes a question with an instruction after it and a sentence that only describes the app.
+`intent.py` then asks. `no_writes` is a ban on every edit. A ban on one thing limits the work.
 For a team request, `project_intent.py` separates delegation from the underlying
 instruction. `intent.py` uses the existing plan → split build → merge → checks →
 review → deliver graph. New team proposals set `require_files` on the build step.
@@ -78,9 +81,11 @@ requires an assigned implementation target per failed suite.
 Every new build starts with a planner unless the request refuses one or its call limit
 leaves no room. If the request needs code that the project's notes keep for the owner, the
 planner names it and `flow.py:_do_plan` stops before any builder. `owner.py` checks the
-claim against the notes and words the stop. Permission is one line in the approved request
+claim against the notes and words the stop. A claim that it cannot read stops the run too.
+Permission is one line in the approved request
 with exact functions. **Allow for one run** writes it, and a request copied from that run
-loses it. A direct build checks this only when it has a planner. Peers can exchange
+loses it, on the page too (`composer.mjs:withdrawn`). A direct build checks this only when it
+has a planner, and its proposal says so otherwise. Peers can exchange
 bounded run-local notes through the context MCP server. They confer no permissions.
 The mailbox records the first retrieval under the same lock as sends. The controller
 mirrors both events into the journal. Agent logs replay recent events per dispatch,
@@ -99,9 +104,9 @@ Only Claude Code currently meets the tool-free requirement here.
 
 The automatic path uses the approved graph. Switching a guided build to a team or
 reconfiguring a team from its run needs fresh approval and revalidates the original
-checkout. A live source run continues. `team_followup.py` undeliverable and about_run
-decline other messages about the run itself in one sentence, on the page and in
-`watch.py:tell`. In `flow.py`, `received` says which step read a note. Only a reviewer's own
+checkout. A live source run continues. `team_followup.py:undeliverable` declines other
+messages about the run itself in one sentence, on the page and in `watch.py:tell`. `about_run`
+declines those that may be about the code, and the page can still send them as a note. In `flow.py`, `received` says which step read a note. Only a reviewer's own
 `reply` field counts as `answered`. A note that no builder could act on ends as `missed`
 (`test_live_messages.py`). Only plans with `suggested_limits` can
 automatically resize new guided proposals. The Limits form clears that flag. When

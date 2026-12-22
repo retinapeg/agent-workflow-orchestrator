@@ -44,34 +44,64 @@ PURE_QUESTION = re.compile(
     re.IGNORECASE,
 )
 
+# The same for a project in chat, where people also ask "did it work" and "should I use this".
+# "Should be 3" has no subject, and "when the cart is empty, show a message" is a condition.
+_SUBJECT = (
+    r"(?:i|we|you|he|she|it|they|this|that|these|those|the|an?|my|our|your|its|their|there|"
+    r"any\w*|every\w*|some\w*|no(?:body|thing)|all|both|each|codex|claude|pytest|"
+    r"(?!always\b|sometimes\b|less\b)[\w-]{2,}s)"
+)
+_MODAL = r"(?:is|are|was|were|does|did|do|can|could|should|shall|must|will|would|has|had|have)"
+_OPENER = re.compile(
+    r"^(?:(?:what|why|how|where|who|whose|which|is|are|does|do|can|could|calculate|compute|solve|"
+    r"derive|prove)\b"
+    rf"|(?!have\b)(?:{_MODAL}(?:n't)?|can't|won't|am|may) {_SUBJECT}\b"
+    r"|have (?:(?:i|we|you|they|there|any\w*)\b|(?:[\w-]+ ){1,4}?been\b)"
+    r"|(?:would|will|could|does|did)(?:n't)? \w+ing\b"
+    rf"|when(?:$|\?|'s\b| (?:{_MODAL}|to|exactly)\b)"
+    r"|(?:in|on|at|by|for|from|to|with|of|about) (?:what|which|whose)\b"
+    r"|(?:got )?any(?:thing|one|body)? (?!chance\b|way\b))"
+)
+
 # A chat question in a project is an ask with read tools. Only an instruction to
 # change code should propose a writer. Graph commands and saved roles are handled
 # separately, before this default is consulted.
 REQUEST_PREFIX = re.compile(
-    r"^(?:(?:please|actually,?|also|only|just|let's|lets|let us|(?:can|could|would|will) you|"
+    r"^(?:(?:please|actually|also|only|just|let's|lets|let us|"
+    r"(?:can|could|would|will) you(?! (?:say|think|agree|recommend|prefer)\b)|"
+    r"so|and|but|now|ok|okay|yes|well|oh|hmm|hey|hi|hello|thanks|thank you|"
     r"(?:(?:can|could) we|i (?:want|need) to|i'd like to)(?= get )|"
-    r"i(?:'d like| want| need) you to)\s+)+"
+    r"i(?:'d like| want| need) you to),?\s+)+"
+)
+# A ban on every edit ends with its object. "Don't change anything else", "don't touch the
+# project structure" and "no changes to the tests" go on, and only limit the work.
+_ANY_CODE = (
+    r"(?:(?:any|the|my|this|our) )?(?:source )?"
+    r"(?:files?|code(?:base)?|anything|a thing|it|source|repo(?:sitory)?|project|disk)"
+)
+_BAN_ENDS = (
+    r"(?=$|[.,!?:;)]| (?:yet|at all|whatsoever|please|now|just|only|or|and|until|before|while|"
+    r"for now|here|today|this time|right now|in (?:the|this|my|our) (?:project|repo(?:sitory)?|"
+    r"folder|code(?:base)?)|but (?!(?:the|an?|that|this|these|those|my|our|its)\b))\b)"
 )
 NO_WRITES = re.compile(
     r"\b(?:read[- ]only(?=$|[.,!?:;]|\s+"
     r"(?:please|instead|review|inspection|analysis|question|audit))"
-    r"|(?:^|in |use |stay in )read[- ]only mode"
+    r"|(?:^|in |use |stay in )read[- ]only mode\b"
     r"|(?:no|without|(?:don't|do not) want) (?:any )?(?:code |file )?"
-    r"(?:changes|edits|modifications|writes)"
-    r"|(?:no|without) (?:doing )?(?:any )?coding"
-    r"|(?:change|edit|fix|modify) nothing"
-    r"|(?:plan|advice|analysis|review|inspection|audit|research) only"
+    rf"(?:changes|edits|modifications|writes)(?: (?:to|in) {_ANY_CODE})?{_BAN_ENDS}"
+    r"|(?:no|without) (?:doing )?(?:any )?coding\b"
+    r"|(?:change|edit|fix|modify|implement|write|build|touch) nothing\b"
+    r"|(?:plan|advice|analysis|review|inspection|audit|research) only\b"
     r"|only (?:plan|advise|explain|describe|inspect|review|audit|report|outline)\b"
-    r"|(?:^|[.,;!] |but )(?:just|only) (?:explain how|show me how|tell me how)"
+    r"|(?:^|[.,;!] |but )(?:just|only) (?:explain how|show me how|tell me how)\b"
     r"|(?:do not|don't|never) (?:change|modify|edit|write|touch|update|implement|build|fix)"
     r"(?=$|[.,;:!?]| (?:yet|at all)\b)"
-    r"|(?:do not|don't) want (?:you )?to (?:modify|change|fix|edit|update|write)"
+    r"|(?:do not|don't) want (?:you )?to (?:modify|change|fix|edit|update|write)\b"
     r"|(?:do not|don't|never|without|stop before)\s+(?:"
-    r"mak(?:e|ing)\s+(?:any )?(?:code |file )?(?:changes?|edits?)"
+    rf"mak(?:e|ing)\s+(?:any )?(?:code |file )?(?:changes?|edits?)(?: (?:to|in) {_ANY_CODE})?"
     r"|(?:edit(?:ing)?|chang(?:e|ing)|writ(?:e|ing)|modify(?:ing)?|touch(?:ing)?|"
-    r"alter(?:ing)?|implement(?:ing)?|fix(?:ing)?)"
-    r"\s+(?:to )?(?:(?:any|the|my|this|our) )?(?:source )?"
-    r"(?:files?|code(?:base)?|anything|a thing|it|source|repo(?:sitory)?|project|disk)))\b"
+    rf"alter(?:ing)?|implement(?:ing)?|fix(?:ing)?)\s+(?:to )?{_ANY_CODE}){_BAN_ENDS})"
 )
 _CHANGE = re.compile(
     r"^(?:add|build|change|create|delete|edit|extend|fix|implement|integrate|make|migrate|"
@@ -107,39 +137,119 @@ OUTCOME = re.compile(
     r"(?=$|[.,;:!?]| (?:again|locally|properly|now|here|for|on|in|with|without|using|so|please|"
     r"by(?! (?:me|us|them)\b)|today|tonight|tomorrow|overnight|end[- ]to[- ]end)\b)"
 )
+# "Create a report" asks for text. "Create a report page" and "show the total on the cart page"
+# describe the app, and "review page is blank" only looks like a verb.
+_PAGE = (
+    r"(?:page|screen|view|header|footer|sidebar|menu|nav(?:bar)?|button|form|table|dashboard|card|"
+    r"row|column|dialog|popup|modal|panel|toolbar|tab|box|ui)"
+)
 _QUESTION = re.compile(
-    r"^(?:explain|describe|inspect|review|summari[sz]e|audit|suggest|propose|explore|"
-    r"show|tell|find|compare|analyse|analyze|list|outline|investigate|research|help me understand|"
-    r"discuss|clarify|elaborate|recommend|walk (?:me|us) through"
+    r"^(?:(?:explain|describe|inspect|review|summari[sz]e|audit|suggest|propose|explore|"
+    r"show|tell|find|compare|analyse|analyze|list|outline|investigate|research|"
+    r"help (?:me|us) (?:to )?(?:understand|choose|decide)|discuss|clarify|elaborate|recommend|"
+    r"(?:walk|talk|run|take) (?:me|us) through|(?:teach|advise|update) (?:me|us)|"
+    r"(?:finish|start|begin|keep)(?: by)? (?:explain|describ|summari[sz]|list)ing|"
+    r"(?:search|scan) (?:(?:the|this|my|our) )?(?:code(?:base)?|repo(?:sitory)?|project|docs|logs?)"
+    rf")\b(?! {_PAGE}\b)"
     r"|(?:create|make|draft|write|prepare|get|give|spin up|come up with) (?:me |us )?"
-    r"(?:(?:an?|the|some|another|more) )?(?:implementation |engineering |short |quick )?"
+    r"(?:(?:an?|the|some|another|more) )?"
+    r"(?:implementation |engineering |short |quick |rough |detailed |full |complete )?"
     r"(?:plan|outline|recommendations?|suggestions?|summary|report|list|examples?|overview|"
-    r"details?|explanation|idea|ideas|estimate))\b"
+    r"details?|explanation|description|rundown|breakdown|walkthrough|ideas?|estimate)"
+    r"(?=$|[.,;:!?]| (?:of|for|on|about|to|that|which|with|from|in|by|how|why|what|where|who|when|"
+    r"whether|if|showing|covering|explaining|describing|please|and|or|so|before|after|first|now|"
+    r"today|based|as|without|using|then|instead|only)\b))"
 )
 
 
 # Words that show a message asks something although it opens with none of the above.
 _ASKING = re.compile(
     r"\b(?:see|check|look(?:ing)?(?: at| into| up)?|(?:figure|work|find) out|know|understand|learn|"
-    r"wonder(?:ing)?|curious|tell me|remind me|any idea|(?:not |un)sure|confused)"
+    r"wonder(?:ing)?|curious|tell me|remind me|(?:any|no) idea|(?:not |un)sure|confused)"
     r"(?: [\w-]+){0,2} (?:why|what|whether|if|how|which|where|who|when|about)\b"
+    r"|\b(?:i|we)(?: don't| do not| can't| cannot| need help| want to| need to| would like to|"
+    r"'d like to) (?:\w+ly |quite )?understand(?:ing)?\b"
+    r"|^(?:(?:i|we)(?:'d like| want| need| would like) )?"
+    r"(?:(?:an?|the|some|my|quick|short|brief|full|complete|project|current) )*"
+    r"(?:summary|overview|explanation|recap|status|question|thoughts|opinions|list(?= of\b))"
+    r"(?=$|[.,:!?]| (?:of|on|for|about|please)\b)"
 )
+# A question inside a sentence: "the cart: how does it work", "if I add a page will it break".
+_EMBEDDED = re.compile(
+    r"\b(?:what|why|how|where|when)(?: many| much| long| often)? "
+    rf"(?:do|does|did|can|could|should|will|would) {_SUBJECT}\b"
+    r"|^(?:if|when|suppose) .+ (?:will|would|does|do|can|could|should) (?:it|this|that|they|i|we)\b"
+)
+# These describe the app, not the answer: "users should see how many items there are", "show an
+# error when the cart is empty", "show the total on the cart page".
+_REQUIRES = re.compile(
+    r"^(?!(?:i|we|you)\b)(?:(?!(?:what|why|how|which|that|whether|if)\b)[\w'/.-]+ ){1,5}?"
+    r"(?:should|must|needs? (?:to|an?|the|some|more|another|its)|ha(?:s|ve) to|ought to)\b"
+)
+_PEOPLE = r"(?:(?:the|all|our|new) )?(?:users?|people|customers?|visitors?|members?|admins?)"
+_BEHAVES = re.compile(
+    rf"^(?:when|whenever|if|once|after|before|while) (?!(?:{_MODAL}|to|exactly)\b)"
+    rf"|^(?:let|tell|show|ask|remind|help) {_PEOPLE}\b"
+    rf"|^(?:explain|describe|show)\b.* to {_PEOPLE}\b"
+    r"|^(?:show|display|list|tell|calculate|compute) (?!(?:me|us)\b)"
+    r"(?:(?!(?:what|why|how(?! many| much)|which|that|whether|who|where)\b)[\w'/.-]+ )+?"
+    r"(?:when|whenever|if|while|once|unless|until|after|before|during"
+    rf"|(?:on|in|at|under|above|below|beside|inside) (?:\w+ ){{0,3}}?{_PAGE})\b"
+    r"|^(?:show|display) an? (?!(?:quick |short |brief )?"
+    r"(?:list|summary|overview|example|diagram|table|breakdown|graph|tree|snippet|sample)\b)"
+)
+_DOCUMENT = re.compile(r"\b(?:in|into|to|as|called|named) [\w./-]+\.(?:md|txt|rst|html|csv|json)\b")
 # "Do" and "solve" can open an instruction. "Can we" and "why don't you" can suggest one.
 _DO_ASKS = re.compile(
-    r"^do (?:i|we|you|they|people|any)\b|^do (?:(?:the|these|those|our|my|its|all) )+"
+    r"^do (?:i|we|you|they|people|any)\b"
+    r"|^do (?:(?:(?:the|these|those|our|my|its|all|both) )+|(?=[\w-]+s ))"
     r"(?:(?!(?:i|we|you|that|which|it)\b)[\w-]+ ){1,3}?(?:pass|run|work|need|have|use|cover|fail|"
-    r"exist|match|support|depend|require|still|all|actually|always|even|really)\b"
+    r"exist|match|support|depend|require|explain|describe|say|mention|show|contain|include|handle|"
+    r"allow|affect|break|add|get|do|make|look|seem|agree|overlap|share|"
+    r"still|all|actually|always|even|really)\b"
 )
+_NO_SUM = re.compile(r"^(?:calculate|compute|derive) (?:the|an?|each|every|all) [^\d=]*$")
 _SOLVE_WORK = re.compile(
     r"^solve (?:[\w-]+ ){0,4}?"
     r"(?:tests?|failures?|bugs?|issues?|errors?|conflicts?|it|this|that|them)\b"
 )
 _SUGGESTION = re.compile(
-    r"^(?:(?:can|could|shall) we|why (?:don't|not)(?: (?:you|we))?) (?:(?:just|also|please|now) )*"
+    r"^(?:(?:can|could|shall)(?:n't)? we|can't we|why (?:don't|can't) (?:you|we)|why not|won't you|"
+    r"(?:is|would) it (?:be )?possible(?: for you)? to|"
+    r"(?:is there )?any chance (?:you|we) (?:can|could)) "
+    r"(?:(?:just|also|please|now) )*"
 )
 _MEND_THEN = re.compile(
-    r"^(?:fix|repair|resolve|finish|solve|sort|do|handle|implement|build)"
-    r" (?:it|them|that|this|those|these|everything)\b"
+    r"^(?:(?:fix|repair|resolve|finish|solve|sort|do|handle|implement|build|correct|stop)"
+    r" (?:it|them|that|this|those|these|everything)"
+    r"|get (?:it|them|that|this) (?:fixed|sorted|solved|working|running|passing|done|finished))\b"
+)
+# "Stop it crashing", "hide them", "add one". These words come before a pronoun without telling
+# anyone to do anything, or they only shape the answer: "keep it short", "show me an example".
+_TELLS = re.compile(
+    r"^(?!(?:is|are|was|were|be|do(?=es|n't)|does|did|has|have|had|can|could|will|would|should|may|might|"
+    r"must|if|because|but|and|or|nor|when|while|since|for|with|on|in|at|of|to|from|by|about|than|"
+    r"so|as|maybe|perhaps|though|although|unless|until|after|before|like|not|i|we|you|they|it|he|"
+    r"she|that|this|thanks?|hope|guess|think|thought|assume|keep|leave|check|see|read|call|"
+    r"explain|describe|show|tell|list|compare|find|review|summari[sz]e|give|say)\b)"
+    r"[a-z]+ (?:it|this|that|them|these|those|one|everything)\b"
+)
+_ABOUT_ANSWER = re.compile(
+    r"^(?:(?:keep|make) (?:it|this|that|(?:the|your) answer) (?:very |as )?"
+    r"(?:short|brief|quick|concise)"
+    r"|(?:add|include|use) (?:an? |the |some |any |more |your )?(?:\w+ )?"
+    r"(?:examples?|details?|diagrams?|links?|sources?|references?|bullet points|line numbers|"
+    r"snippets?))\b"
+)
+# "Why isn't this working fix it" tells someone to fix it. "Did the builder fix it" asks.
+_LAST_WORDS = re.compile(
+    r"^(?P<before>.*\S) (?:(?:please|just|then|now) )*(?:fix|repair|solve|sort|finish|correct) "
+    r"(?:it|this|that|them)(?: (?:out|please|now|for me))*[.!]*$"
+)
+_AUXILIARY = r"(?:can|could|do|does|did|will|would|should|must|may|might|shall)(?:n't)?"
+_GOVERNS = re.compile(
+    r"\b(?:to|and|or|not|never|i|we|you|they|it|he|she|who|that|which|if|"
+    rf"{_AUXILIARY}(?: (?:(?:the|an?|my|our|your|any|no) )?[\w-]+)?)$"
 )
 
 
@@ -165,6 +275,13 @@ _RELATIVE_VERB = re.compile(
 
 def _words(text: str) -> str:
     words = " ".join(text.lower().replace("’", "'").split())
+    # People leave the apostrophe out. Each of these means nothing else without it.
+    words = re.sub(r"\b(what|who|where|how|why|that|there)s\b", r"\1's", words)
+    words = re.sub(
+        r"\b(do|does|did|is|are|was|were|has|have|had|could|would|should|ca|wo)nt\b",
+        r"\1n't",
+        words,
+    )
     words = re.sub(r"\bup (?:and|&) running\b", "running", words)
     return re.sub(r"\bworking,? (?:(?:and|&) )?(?:fully |well[- ])?tested\b", "working", words)
 
@@ -176,7 +293,7 @@ def _clauses(text: str) -> list[str]:
     words = re.sub(rf"\b{_CLI} (?:and|&) {_CLI}\b", "both agents", _words(text))  # one actor
     return [
         REQUEST_PREFIX.sub("", clause)
-        for clause in re.split(r"(?:[;,.!]\s+| (?:then|and|&) )(?:then |and )?", words)
+        for clause in re.split(r"(?:[;,.!]\s+| (?:then|and|but|&) )(?:then |and |but )?", words)
     ]
 
 
@@ -309,7 +426,7 @@ _REPOSITORY_ACTION = re.compile(
 def repository_action(text: str) -> bool:
     requests = _requests(text)
     lead = requests[0]
-    if (PURE_QUESTION.match(lead) and not lead.startswith("do not ")) or re.match(
+    if (_OPENER.match(lead) and not lead.startswith("do not ")) or re.match(
         r"^(?:explain|show|tell|describe|outline|suggest|help me understand)\b", lead
     ):
         return False
@@ -352,12 +469,12 @@ def goal(text: str) -> str:
     """Recognise task clauses even when a provider or limit is named first."""
     inspection = ""
     for request in _requests(text):
-        if PURE_QUESTION.match(request) and not request.startswith("do not "):
+        if _OPENER.match(request) and not request.startswith("do not "):
             return request
         if MODIFY_VERB.match(request) or controls.limit_edit(request):
             continue
         # "Investigate and fix" includes work. "Explain how to fix" asks for advice.
-        if re.match(r"^(?:review|inspect|audit|investigate|find|analyse|analyze) .+", request):
+        if re.match(r"^(?:review .|(?:inspect|audit|investigate|find|analy[sz]e)\b)", request):
             inspection = inspection or request
         elif (
             _QUESTION.match(request)
@@ -505,6 +622,22 @@ def work_request(text: str) -> bool:
     return bool(OUTCOME.match(goal(text))) or team_size(text) is not None
 
 
+def no_writes(text: str) -> bool:
+    """Whether a message rules out every edit. Leaving one thing alone does not."""
+    return bool(NO_WRITES.search(_words(text)))
+
+
+def _instructs(sentence: str) -> bool:
+    """Whether a sentence tells the agents to change the project. "Keep it short" does not."""
+    said = re.sub(r"^if (?:not|so|(?:it|there) \S+(?: one| any)?),? ", "", sentence)
+    said = _objective(REQUEST_PREFIX.sub("", said))
+    if NO_WRITES.search(said) or _ABOUT_ANSWER.match(said) or _QUESTION.match(said):
+        return False
+    needs = r"^(?:it|this|that|they|the [\w-]+(?: [\w-]+)?) (?:needs? to|must|ha(?:s|ve) to)\b"
+    rules = (_CHANGE, OUTCOME, _MEND_THEN, _TELLS)
+    return any(rule.match(said) for rule in rules) or bool(re.match(needs, said))
+
+
 def _asks_for_work(words: str, lead: str) -> bool:
     """A question that also asks for work, such as "can we finish this?" or "what broke? Fix it."
 
@@ -514,12 +647,28 @@ def _asks_for_work(words: str, lead: str) -> bool:
         return True
     if suggestion := _SUGGESTION.match(lead):
         return action(lead[suggestion.end() :], "") != "answer"
-    if NO_WRITES.search(words) or re.search(r"\b(?:how|to|way|steps)\b", lead):
-        return False  # "How do I find the bug and fix it?" asks for advice
-    sentences = re.split(r"(?<=[.!?])\s+", words)
-    return any(_MEND_THEN.match(clause) for clause in _requests(words)[1:]) or any(
-        _CHANGE.match(sentence) and _MEND_THEN.match(sentence) or OUTCOME.match(sentence)
-        for sentence in map(_objective, sentences[1:])
+    first, *rest = re.split(r"(?<=[.!?;:])\s+", words)
+    if any(_instructs(sentence) for sentence in rest):
+        return True
+    # Inside one sentence, "how do I find the bug and fix it" asks for advice. "Why does it fail,
+    # fix it" and "tell me what is wrong and fix the cart" ask for work.
+    opener = _OPENER.match(lead)
+    advice = bool(re.search(r"\b(?:how(?! come)|way|steps)\b", first))
+    advice |= bool(opener and re.search(r"\bto\b", first))
+    last = _LAST_WORDS.match(first)
+    if last and not _GOVERNS.search(last["before"]) and (not advice or last["before"][-1] == ","):
+        return True
+    later = _requests(first)[1:]
+    if advice:
+        return any(re.match(r"do (?:it|that|this|so)\b", clause) for clause in later)
+    if any(_MEND_THEN.match(clause) for clause in later):
+        return True
+    if opener:
+        return first[-1] != "?" and any(_instructs(part) for part in first.split(", ")[1:])
+    thing = r"^\w+ (?:the|an?|all|any|every|each|my|our|this|that|these|those|what|whatever)\b"
+    return any(
+        _TELLS.match(clause) or (_CHANGE.match(clause) and re.match(thing, clause))
+        for clause in later
     )
 
 
@@ -527,36 +676,50 @@ def action(text: str, repo: str) -> str:
     """Read a message as a question ("answer"), as work ("change"), or as neither ("").
 
     With a project selected, the caller asks about a message that is neither. It never assumes.
+    A message that asks a question and also tells the agents to change something is neither.
     """
-    words = " ".join(text.lower().replace("’", "'").split())
+    words = _words(text)
     lead = REQUEST_PREFIX.sub("", words)
-    question = PURE_QUESTION.match(lead) and not lead.startswith("do not ")
-    if lead.startswith("do ") and question and "?" not in words and not _DO_ASKS.match(lead):
-        question = None
-    asks = question or _ASKING.match(lead) or _QUESTION.match(goal(text))
-    if (question and _SOLVE_WORK.match(lead)) or (asks and _asks_for_work(words, lead)):
+    request = goal(text) or lead
+    question = bool(_OPENER.match(lead)) and not lead.startswith("do not ")
+    if question and lead.startswith("do ") and "?" not in words and not _DO_ASKS.match(lead):
+        question = False
+    edits = _CHANGE.match(request) or (repo and re.match(r"^(?:write|redesign|style)\b", request))
+    works = bool(_CHANGE.match(request) or OUTCOME.match(request))
+    inquiry = question or bool(_QUESTION.match(request))
+    embedded = bool(_EMBEDDED.search(words))
+    asking = inquiry or embedded or bool(_ASKING.search(words))
+    describes = _BEHAVES.match(lead) or (not inquiry and _REQUIRES.match(lead))
+    if describes and not (works or embedded or "?" in words):
+        return ""  # it says what the app should do, although it may sound like a question
+    if question and (_SOLVE_WORK.match(lead) or (repo and _NO_SUM.match(lead))):
+        return ""
+    asks_too = inquiry or _OPENER.match(request) or (not works and (asking or "?" in words))
+    if asks_too and _asks_for_work(words, lead):
         return ""
     if question:
         return "answer"
-    request = goal(text) or lead
-    if (
-        NO_WRITES.search(words)
-        or _QUESTION.match(request)
-        or (request != lead and PURE_QUESTION.match(request) and not request.startswith("do "))
-        or re.match(
-            r"^(?:add \d+ (?:and|to) \d+|(?:create|make) (?:an? )?(?:list|summary|plan|outline))\b",
-            request,
-        )
+    if ban := NO_WRITES.search(words):
+        # "Add tests, no code changes" can mean either. "Fix it, read-only" and "plan only" cannot.
+        thing = edits and not re.match(rf"^\w+ (?:{_PRONOUN}|nothing|no)\b", request)
+        mode = re.search(r"\b(?:only|just|yet|at all|coding)\b", ban[0])
+        return "" if thing and not mode and not _QUESTION.match(request) else "answer"
+    if _QUESTION.match(request):
+        # A summary can be the answer, or a file that he wants in the project.
+        written = re.match(r"^(?:create|make|draft|write|prepare)\b", request)
+        return "" if written and _DOCUMENT.search(request) else "answer"
+    if (request != lead and _OPENER.match(request) and not request.startswith("do ")) or re.match(
+        r"^add \d+ (?:and|to) \d+\b", lead
     ):
         return "answer"
-    if _CHANGE.match(request) or OUTCOME.match(request):
+    if works:
         return "change"
     if re.match(r"^(?:don't|do not|never)\b", request):
-        return "answer"
-    if ENGINEERING.search(words) or (repo and re.match(r"^(?:write|redesign|style)\b", request)):
+        # "Don't stop until the tests pass" asks for work. "Do not run the tests" does not.
+        going = r"^\S+ (?:not )?(?:stop|quit|give up|rest|wait|ask|forget|hesitate)\b"
+        return "" if re.match(going, request) else "answer"
+    if ENGINEERING.search(words) or edits:
         return "change"
     # "Can you handle the search bug?" asks for work, so its question mark proves nothing.
     polite = re.match(r"^(?:(?:please|so|ok|hey),? )*(?:can|could|would|will) you\b", words)
-    if _ASKING.search(words) or ("?" in words and not polite):
-        return "answer"
-    return ""
+    return "answer" if asking or ("?" in words and not polite) else ""

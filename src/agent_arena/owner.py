@@ -13,8 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import handoffs
-from .errors import ArenaError, ProviderError
-from .replies import extract_json_object
+from .errors import ArenaError
 
 ALLOWED = "Owner work allowed in this run:"
 EXCEPT = f'except names on a task line starting "{ALLOWED}"'
@@ -66,19 +65,34 @@ def allow(task: str, code: list[dict[str, Any]]) -> str:
     return f"{withdraw(task)}\n\n{ALLOWED} {json.dumps(list(dict.fromkeys(names)))}"
 
 
-def _claim(text: str) -> Any:
-    """What the planner says is kept. Sample data inside a plan in prose is not a claim."""
-    try:
-        answer = extract_json_object(text)
-    except ProviderError:
-        return None
-    claim = answer.get("reserved")
-    named = all(
-        isinstance(item, dict) and {"file", "functions"} <= item.keys()
-        for item in (claim if isinstance(claim, list) else [claim])
+def _unnamed() -> ArenaError:
+    return ArenaError(
+        "The planner says this needs code kept for you, but did not name the file and functions."
     )
-    whole = "parts" in answer or re.match(r"\s*(?:```\w*\s*)?\{", text)
-    return claim if named or whole else None
+
+
+def _claim(text: str) -> Any:
+    """What the planner says is kept. Sample data inside a plan in prose is not a claim.
+
+    Other braces may come before it. One that cannot be read stops the run too, because a
+    missed claim would hand the owner's code to a builder.
+    """
+    first = re.match(r"\s*(?:```\w*\s*)?\{", text)
+    for brace in re.finditer(r"\{", text):
+        try:
+            answer = json.JSONDecoder().raw_decode(text, brace.start())[0]
+        except ValueError:
+            continue
+        claim = answer.get("reserved")
+        named = all(
+            isinstance(item, dict) and {"file", "functions"} <= item.keys()
+            for item in (claim if isinstance(claim, list) else [claim])
+        )
+        if claim and (named or "parts" in answer or (first and brace.end() == first.end())):
+            return claim
+    if re.search(r"""(["'])reserved\1\s*:\s*[\[{].*(["'])functions\2""", text, re.S):
+        raise _unnamed()
+    return None
 
 
 def reserved(text: str, task: str) -> list[dict[str, Any]]:
@@ -86,21 +100,18 @@ def reserved(text: str, task: str) -> list[dict[str, Any]]:
     claim = _claim(text)
     if not claim:
         return []
-    unnamed = ArenaError(
-        "The planner says this needs code kept for you, but did not name the file and functions."
-    )
     given = allowed(task)
     found = []
     for item in claim if isinstance(claim, list) else [claim]:
         names = item.get("functions") if isinstance(item, dict) else None
         if not isinstance(names, list) or not names:
-            raise unnamed
+            raise _unnamed()
         file = handoffs._paths([item.get("file")], "The planner's list of kept code")[0]
         names = [str(name).partition("(")[0].strip() for name in names]
         if not file.isprintable() or not all(
             re.fullmatch(r"[^\W\d][\w.$]{0,79}", name) for name in names
         ):
-            raise unnamed
+            raise _unnamed()
         if left := [name for name in dict.fromkeys(names) if f"{file}::{name}" not in given]:
             found.append({"file": file, "functions": left, "source": str(item.get("source") or "")})
     return found
@@ -126,14 +137,21 @@ def granted(task: str) -> str:
     return words([{"file": file, "functions": names} for file, names in files.items()])
 
 
+# "Go ahead", "let the agents do it" and "make the tests pass" would meet the same stop again.
+_SAME_AGAIN = re.compile(
+    r"(?:\W*\b(?:yes|ok(?:ay)?|sure|fine|please|just|go|ahead|on|do|it|this|that|them|these|those|"
+    r"all|both|let|allow|permit|approve|the|my|agents?|to|can|you|i|may|write|fix|finish|complete|"
+    r"build|implement|make|get|run|try|again|retry|continue|carry|proceed|for|one|time|once|me|and|"
+    r"now|then|so|functions?|code|tests?|pass(?:ing)?|work(?:ing)?|green|done|project|app|repo|"
+    r"everything|rest|failing|broken|missing)\b)+\W*",
+    re.I,
+)
+
+
 def mentioned(text: str, code: list[dict[str, Any]]) -> bool:
     """Whether a message in the stopped run is about the kept code and not another task."""
-    names = [name for item in code for name in item["functions"]]
-    return any(name in text for name in names) or bool(
-        re.search(
-            r"\b(?:allow|permit|let|go ahead|yes|it|this|that|them|those|functions?)\b", text, re.I
-        )
-    )
+    names = [name for item in code for name in [item["file"], *item["functions"]]]
+    return any(name in text for name in names) or bool(_SAME_AGAIN.fullmatch(text))
 
 
 def _said_at(item: dict[str, Any], root: Path) -> int:

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { proposalHTML } from "../../src/agent_arena/stage/conversation.mjs";
 import { flowProposal } from "../../src/agent_arena/stage/composer.mjs";
 
-const NOTICE = "practice is checked out, not main. The saved origin/main has 36 commits that this checkout lacks.";
+const NOTICE = "practice is checked out, not main. The saved origin/main has 3 commits that this checkout lacks.";
 const spec = {repo:"project",task:"Fix app",limits:{calls:3},nodes:[{kind:"build",model:"codex"}]};
 const page = (proposal, draft = {}) => proposalHTML({proposal,repo:"project",text:spec.task,...draft}, null, {ready:true,input:""});
 

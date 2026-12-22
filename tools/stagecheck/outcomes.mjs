@@ -161,6 +161,12 @@ try {
       await shot(test.folder + "-allowed");
       await click(action("start"));
       await ends(test.folder + "-allowed", ["Ready to accept"], true);
+      // The permission covered that run. The same request from the menu asks again.
+      await click(action("more"));
+      await click(".st-pop " + action("again"));
+      await visible(action("start"));
+      const copied = await text(thread);
+      assert.ok(copied.includes(test.say) && !copied.includes("Owner work allowed"), copied);
     }
   }
   assert.deepEqual(page.errors(), []);
