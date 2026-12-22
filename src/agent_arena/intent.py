@@ -26,7 +26,7 @@ from . import (
     workflows,
 )
 from .ask import folder_identity, format_usd
-from .build import destination
+from .build import destination, git, offline_git
 from .errors import ArenaError
 from .history import History
 from .runs import EVENTS_FILE
@@ -485,6 +485,50 @@ def proposal_revision(request: dict[str, Any], repo_head: str | None = None) -> 
     return _revision(canonical_proposal_payload(request, head))
 
 
+def branch_notice(folder: Path, head: str, branch: str) -> str:
+    """Compare the checkout with the main branch saved on this Mac. Never fetch or block."""
+    remote, local = "refs/remotes/origin/", "refs/heads/main"
+    places = (remote + "main", remote + "HEAD", local, remote + branch)
+    try:
+        with offline_git():
+            rows = git(
+                folder,
+                "for-each-ref",
+                "--format=%(refname) %(symref) %(committerdate:short)",
+                *places,
+            )
+            refs = {row.split(" ")[0]: row.split(" ")[1:] for row in rows.splitlines()}
+            saved = next((ref for ref in places if ref in refs), local)
+            if saved not in refs:
+                return ""  # nothing here says which branch is the main one
+            target, day = refs[saved]
+            new = git(folder, "rev-list", "--count", f"{head}..{saved}")
+            shallow = git(folder, "rev-parse", "--is-shallow-repository").strip() != "false"
+    except ArenaError:
+        return "Stage could not compare this checkout with the saved main branch."
+    missing = int(new)
+    main = (target or saved).removeprefix(remote).removeprefix("refs/heads/")
+    source = main if saved == local else f"The saved origin/{main}"
+    notice = ""
+    if branch == "detached HEAD":
+        notice = f"No branch is checked out, so this is not {main}. "
+    elif branch != main:
+        notice = f"{branch} is checked out, not {main}. "
+    if missing and shallow:
+        notice += (
+            "This is a shallow clone, so Stage cannot count the commits it lacks "
+            f"from {source.replace('The', 'the', 1)}."
+        )
+    elif missing:
+        notice += (
+            f"{source} (last commit {day}) has {missing} "
+            f"commit{'s' if missing > 1 else ''} that this checkout lacks. "
+            + ("There may be more since your last fetch. " if saved != local else "")
+            + "To include them, update this checkout before you approve."
+        )
+    return notice.strip()
+
+
 def proposal_stamp(request: dict[str, Any], head: str) -> dict[str, str]:
     """Show the exact branch that contributes to the approved revision."""
     payload = canonical_proposal_payload(request, head)
@@ -492,7 +536,11 @@ def proposal_stamp(request: dict[str, Any], head: str) -> dict[str, str]:
     if head:
         stamp["checkout_id"] = _revision(_as_dict(payload["destination"]))
         ref = _as_dict(payload["destination"]).get("ref", "")
-        stamp.update(repo_head=head, repo_branch=ref.removeprefix("refs/heads/") or "detached HEAD")
+        branch = ref.removeprefix("refs/heads/") or "detached HEAD"
+        stamp.update(repo_head=head, repo_branch=branch)
+        folder = _project(request)
+        if folder and (notice := branch_notice(Path(folder).expanduser(), head, branch)):
+            stamp["branch_notice"] = notice
     return stamp
 
 

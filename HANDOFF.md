@@ -21,6 +21,7 @@ approval checks. The shipping UI lives in `stage/`. Historical prototypes under
 |---|---|---|
 | Prompt to proposal | `stage/app.mjs` submit → `watch.py` /api/intent → `intent.py` _resolve and `project_intent.py` action, repository_action | `test_intent_safety.py` |
 | Project checks and recovery | `recipe.py` detect_checks → `intent.py` _checks_proposal, _failure_plan → `workflow.py` validate → `flow.py` _route | `test_project_checks.py`, `test_flow.py` |
+| Branch before approval | `intent.py` branch_notice, proposal_stamp → `stage/conversation.mjs` | `test_branch_notice.py`, `js/branch-notice.test.mjs` |
 | Draft, roles and limits | `stage/conversation.mjs` renders, `stage/composer.mjs` edits, `launch.py` checks the revision | `js/composer.test.mjs` |
 | History and execution | `stage/app.mjs` openRun → `stage/timeline.mjs`, `history.py`, `events.py` | `test_history.py`, `js/conversation.test.mjs` |
 | Changes, Queue and Usage | `stage/panels.mjs` diffHTML, terminalDiffHTML and sheet renderers | `js/panels.test.mjs` |
@@ -38,6 +39,9 @@ isolated checks without a writer. “How do I get the demo working?” stays rea
 “Take this over the finish line” is neither clearly a question nor clearly work. With a
 project selected, `intent.py:_ask_reading` asks once whether to change the project or just
 answer. `tests/test_work_or_question.py` holds a list of each kind.
+`intent.py:branch_notice` adds one sentence to every project proposal when the branch is
+not `main` or lacks commits saved from `origin/main`. It never fetches or blocks, and it is
+not part of the approved revision, so a fetch while a plan is open changes nothing.
 For an automatic split with review, `controls.py` reserves a reviewer outside all
 merged parts. Competing attempts are judged individually. Explicit roles take priority.
 For a team request, `project_intent.py` separates delegation from the underlying

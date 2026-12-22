@@ -1354,6 +1354,9 @@ function draftNotes(draft) {
   if (project && project.changes) {
     notes.push({ id: "note.project", kind: "note", icon: "branch", title: `${plural(project.changes, "uncommitted change")} in ${project.name}`, text: "They are left out: the work starts from the last commit." });
   }
+  if (proposal.branch_notice) {
+    notes.push({ id: "note.branch", kind: "note", icon: "branch", warm: true, title: "Check the branch", text: proposal.branch_notice });
+  }
   if (draft.flow) return notes;
   const checks = proposal.checks || { lines: [] };
   if (checks.lines.length) {

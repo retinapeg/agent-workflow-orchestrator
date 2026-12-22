@@ -134,6 +134,9 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   under **Request to approve**. Ask “What are the limits?” for a local answer. If the
   project moves to a new commit or switches branch, review the refreshed plan before
   approving again. Apply or discard pending command edits first.
+- **Check the branch.** Before you approve, the plan says when the checked-out branch is
+  not `main`. It also says how many commits the saved `origin/main` has that this checkout
+  lacks. Stage reads only local Git data and never fetches, so there may be more.
 - **Follow the work.** The timeline shows agent activity, test failures, repairs and
   reviews. Steering notes reach the next eligible agent step. **Pause** finishes active
   workflow steps and saves a checkpoint. **Stop** cancels active work. **Resume** is

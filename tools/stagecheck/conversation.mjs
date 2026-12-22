@@ -480,6 +480,7 @@ try {
   execFileSync("git", ["-C", join(folder,"other"), "checkout", "-qb", "different"]);
   await press("start");
   await has(".chat-plan","The checkout changed from main to different");
+  await has(".chat-plan","different is checked out, not main.");
   await visible(action("start"));
   assert.notEqual(await approval(), moved);
   await shot("switched-branch");
