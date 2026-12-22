@@ -438,8 +438,8 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
     : owned ? "Needs your decision" : teamBlock(run) ? "Team blocked" :
       kept ? "Changes accepted" : ok ? "Ready to accept" : state;
   const again = summary?.resumable && summary.resume;
-  // The same request from the current commit, when no more specific button fits.
-  const canPlanAgain = canReopen && !diagnostic && !owned && !canRecover && !baseline && !again?.limit &&
+  // The same request from the current commit. Recovery needs the commit the run started on.
+  const canPlanAgain = canReopen && !diagnostic && !owned && !baseline && !again?.limit &&
     run.mode === "flow" && run.meta.spec.nodes.some((node) => node.kind === "build");
   const planWork = run.mode === "ask" && run.canPlan && end?.ok && !end.stopped;
   const gates = Object.entries(end?.gates || {}).map(([name, status]) =>
@@ -481,7 +481,7 @@ export function resultHTML(run, summary, change, totals, busy, answer) {
       ${canAllow ? `<button class="st-btn is-main" data-do="preview-owner" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Allow for one run</button>` : ""}
       ${canRecover ? `<button class="st-btn is-main" data-do="preview-recovery" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview recovery</button>` :
         baseline && canReopen ? `<button class="st-btn is-main" data-do="preview-local" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview local task</button>` : ""}
-      ${canPlanAgain ? `<button class="st-btn is-main" data-do="plan-again" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Open a new plan</button>` : ""}
+      ${canPlanAgain ? `<button class="st-btn${canRecover ? "" : " is-main"}" data-do="plan-again" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Open a new plan</button>` : ""}
       ${canFix ? `<button class="st-btn is-main" data-do="preview-fix" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview a fix</button>` : ""}
       ${planWork ? `<button class="st-btn is-main" data-do="plan-work" data-run="${esc(run.name)}"${busy ? " disabled" : ""}>Preview engineering plan</button>` : ""}
       ${end?.branch ? `<button class="st-btn" data-do="change">${ICON.code} View changes</button>` : ""}

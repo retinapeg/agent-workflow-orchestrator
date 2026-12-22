@@ -148,8 +148,11 @@ Resume can spend remaining calls. Unknown charges block dollar-limited runs. Pau
 active steps finish. A held queue resumes separately. Stop cancels active work.
 
 **Endings.** `run_finished` records `stop` with `what`, `where` and `next`, and `resume` with
-`same`, `say` and any `limit` to raise. `ending.py` words both once for the page, the terminal
-and the history, also for runs recorded before this. `reason` keeps the engine's own words.
+`same`, `say` and any `limit` to raise, with the `least` that is enough. `ending.py` words both
+once for the page, the terminal and the history, also for runs recorded before this. `reason`
+keeps the engine's own words. `_culprit` picks the walk that ended the run. `_outlook` reads the
+walks that Resume would start, which can be others. `_cut_off` treats a call or check that the
+run's minutes ended as unfinished, so its reply is not kept and Resume makes it again.
 Stage refuses to resume a run while the limit that stopped it is unchanged. The page makes
 Resume the main action only if something would be different. `test_endings.py` resumes each
 kind of ending unchanged and compares it with what Resume had said.

@@ -49,6 +49,11 @@ test("a new plan is offered when no more specific button fits", () => {
   assert.doesNotMatch(card(kept, { resumable: false }), again);
   const checks = { nodes: [{ id: "tests", kind: "check", command: "pytest" }] };
   assert.doesNotMatch(card(ended({}, { spec: checks })), again);
+  // Recovery keeps a team's split, but only from the commit that the run started on.
+  const split = { task: "Finish it.", nodes: [{ id: "build", kind: "build", split: true, require_files: true, takes: 2 }] };
+  const team = card(ended({}, { spec: split }));
+  assert.match(team, again);
+  assert.match(team, /is-main" data-do="preview-recovery"/);
   // Without a known checkout there is nowhere to open it.
   assert.doesNotMatch(card(ended({}, { destination: null })), again);
 });

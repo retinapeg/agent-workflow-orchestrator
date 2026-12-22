@@ -168,7 +168,7 @@ test("failed file-scoped teams distinguish approving recovery from rechecking sa
   assert.match(html,/The same tests failed before and after the merge/);
   assert.match(html,/data-do="preview-recovery" data-run="sample"[^>]*>Preview recovery/);
   assert.match(html,/Nothing in this run has changed since it stopped/);
-  assert.doesNotMatch(html,/data-do="keep"|data-do="preview-local"|data-do="plan-again"/);
+  assert.doesNotMatch(html,/data-do="keep"|data-do="preview-local"/);
   assert.match(resultHTML(run,{},null,{},false), /Preview recovery/);
   assert.match(resultHTML(run,summary,null,{},"start"), /data-do="preview-recovery"[^>]*disabled/);
   run.meta.spec.nodes[1].require_files = false;

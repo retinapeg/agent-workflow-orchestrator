@@ -155,9 +155,10 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   Overnight supervision will not automatically replace that writer.
 - **When a run stops short.** The result says what stopped it, where, and what you can do
   next, in that order. It also says what **Resume** would change. If a limit stopped the run,
-  the button reads **Raise the limit** and asks for a high enough number. If nothing has
-  changed, it reads **Recheck**, because resuming would only run the same check on the same
-  commit again. **Open a new plan** then plans the same request from the current commit.
+  the button reads **Raise the limit** and asks for a high enough number. A step that the time
+  limit cut off starts again after that, without the files it had not finished. If nothing has
+  changed, the button reads **Recheck**, because resuming would only run the same check on the
+  same commit again. **Open a new plan** then plans the same request from the current commit.
   A permission you gave for one run is not carried over.
 - **Review the result.** Open **View changes** and **Summary**. **Accept changes**
   applies the verified commit to the clean original local branch. Ask about a completed

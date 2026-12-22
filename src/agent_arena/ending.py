@@ -15,7 +15,7 @@ from .verification import SANDBOX_BLOCKED, SANDBOX_HELP
 
 AGAIN = "Open a new plan to try again, or finish the rest yourself."
 SETTLE = "Ask for that to be settled in a new request, or change it yourself."
-RAISE = "Raise that limit, then resume to go on from there."
+NO_PRICE = "Nothing has changed: Stage has no price for this model, so Resume would stop again."
 _LESS = "Start again with one builder, or with parts that share no files."
 _MORE = "Say more exactly what should change, then send the request again."
 _LOST = "Bring the missing tests back, then start again."
@@ -159,7 +159,7 @@ def outlook(ended: Mapping[str, Any] | None) -> dict[str, Any]:
         return dict(ended["resume"])
     limit = limit_reached(str(ended.get("reason") or ""))
     if limit and ended.get("state") == "out of budget":
-        return {"same": True, "limit": limit[0], "say": still(limit[1])}
+        return limited(*limit)
     if ended.get("state") == "failed":
         return {
             "same": True,
@@ -172,9 +172,24 @@ def outlook(ended: Mapping[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def still(amount: str, least: int = 0) -> str:
-    more = f" to at least {least}" if least else ""
-    return f"Nothing has changed: the limit is still {amount}. Raise it{more} to go on."
+def _to(key: str, least: float) -> str:
+    said = f"${least:.2f}" if key == "usd" else f"{least:g}"
+    return f" to at least {said}" if least else ""
+
+
+def raised(key: str, least: float = 0) -> str:
+    return f"Raise that limit{_to(key, least)}, then resume to go on from there."
+
+
+def limited(key: str, amount: str, least: float = 0) -> dict[str, Any]:
+    """Resuming under the same limit stops again. ``least`` is the lowest one that would not."""
+    return {
+        "same": True,
+        "limit": key,
+        **({"least": least} if least else {}),
+        "say": f"Nothing has changed: the limit is still {amount}. "
+        f"Raise it{_to(key, least)} to go on.",
+    }
 
 
 def unchanged(saved: Mapping[str, Any], limits: Mapping[str, Any] | None) -> str:
@@ -216,7 +231,13 @@ def recorded(ended: Mapping[str, Any] | None, step: str = "", said: str = "") ->
     gates = ended.get("gates") or {}
     step = next((gate for gate, how in gates.items() if how == "fail"), step)
     cause = said or detail_of(step, reason)[0].partition(" · ")[0]
-    return stop(cause or "It ended without a reason", place(step, done=True))
+    advice = ""
+    if ended.get("resumable"):
+        limit = limit_reached(reason) if ended.get("state") == "out of budget" else None
+        advice = raised(limit[0]) if limit else ""
+        if ended.get("state") == "stopped":
+            advice = "Resume to go on from there"
+    return stop(cause or "It ended without a reason", place(step, done=True), advice)
 
 
 def unanswered(lost: Sequence[tuple[str, str | None]]) -> dict[str, str]:
