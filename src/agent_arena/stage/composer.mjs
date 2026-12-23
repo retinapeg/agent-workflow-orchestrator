@@ -362,6 +362,7 @@ function repairMerged(spec, overnight) {
   if (!overnight && added) removeStep(spec, "repair");
   const [builder] = kind("build"), [first] = kind("check");
   if (!overnight || added || !builder || !first || edges.some(failure)) return;
+  if (spec.named_limits?.repairs === 0) return; // he asked for none
   for (const gate of [...kind("check"), ...kind("review")]) edges.push({ from: gate.id, to: "repair", when: "fail" });
   edges.push({ from: "repair", to: first.id });
   nodes.push({ id: "repair", kind: "build", model: builder.models?.[0] || builder.model });

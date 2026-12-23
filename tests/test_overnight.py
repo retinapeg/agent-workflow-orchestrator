@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -168,6 +169,58 @@ STILL_NIGHT = [
     "Split app.py into two modules overnight.",
     "Add a function to convert the units overnight",
     "Add a flag for verbose output overnight",
+    "Get this project working overnight. Don't wake me before 7am.",
+    "Get this project working overnight. Don't ask me anything overnight.",
+    "Finish this project tonight. I will not be back until 8am.",
+    "Fix the failing tests and don't spend more than $10 overnight.",
+    "Finish the app overnight, but don't push anything tonight.",
+]
+# What he adds about the night itself, or about himself, does not take the night back.
+FOR_THE_NIGHT = [
+    "without asking me anything until morning",
+    "without waking me before 7am",
+    "Do not change the API tonight",
+    "Do not change, rename or delete the tests overnight",
+    "Do not wait for me until morning",
+    "Don't ask or wake me overnight",
+    "Don't push, commit or merge anything overnight",
+    "Don't deploy anything overnight",
+    "Don't use more than 50 calls overnight",
+    "I do not want to be woken before 7am",
+    "I will not be able to answer until morning",
+    "I will not be at my desk until 8am",
+    "Never push anything tonight",
+    "You don't need to ask me anything until morning",
+    "I don't need it until 9am",
+    "It doesn't have to be done by morning",
+    "I don't want to wait until morning",
+    "Don't touch the README tonight",
+]
+NOT_THE_NIGHT = [
+    "Do not build, test or deploy overnight",
+    "Do not leave it running overnight",
+    "Do not let it run overnight",
+    "Do not, under any circumstances, run this overnight",
+    "Don't change it overnight",
+    "Don't go all night",
+    "Don't schedule it overnight",
+    "Don't spend the whole night on it",
+    "Don't start the agents overnight",
+    "Don't touch it overnight",
+    "Don't use the whole night",
+    "Don't let Claude run overnight",
+    "Don't let the team work overnight",
+    "Don't leave my Mac running overnight",
+    "Don't keep the agents busy all night",
+    "I don't want my Mac on all night",
+    "I do not want this to take all night",
+    "I do not want you to work overnight",
+    "I don't want an overnight run",
+    "It must not run overnight",
+    "It should not be overnight",
+    "This does not need to run overnight",
+    "You do not have to work overnight",
+    "Actually no, don't work on it overnight",
 ]
 STILL_DAY = [
     "Don't run this or work on it overnight",
@@ -197,6 +250,40 @@ def test_a_request_for_the_night_is_heard_in_any_word_order(
 @pytest.mark.parametrize("text", STILL_DAY)
 def test_what_the_project_does_at_night_is_still_ordinary_work(text: str) -> None:
     assert not project_intent.overnight(text)
+
+
+def test_a_wish_for_the_night_is_told_from_a_no_to_it() -> None:
+    for wish in FOR_THE_NIGHT:
+        assert project_intent.overnight(f"Get this project working overnight. {wish}."), wish
+        assert not project_intent.not_overnight(wish), wish
+    for no in NOT_THE_NIGHT:
+        assert not project_intent.overnight(f"Finish the parser tonight. {no}."), no
+        assert project_intent.not_overnight(no), no
+
+
+@pytest.mark.parametrize(
+    "ban",
+    [
+        "Do not push anything tonight.",
+        "Do not wake me before 7am.",
+        "Do not send emails before 8am.",
+        "Do not merge it until I wake up.",
+        "Never deploy overnight.",
+        "Tonight, do not touch the API.",
+    ],
+)
+def test_a_ban_for_the_night_asks_for_no_overnight_run(
+    tmp_path: Path, project: Path, ban: str
+) -> None:
+    assert not project_intent.overnight(ban) and not project_intent.not_overnight(ban)
+    assert not project_intent.overnight(f"Fix the parser. {ban}")
+    for text, night in (("Get this project working.", None), ("Finish this overnight.", True)):
+        spec = ask(tmp_path, project, text)["spec"]
+        assert spec.get("overnight") is night
+        draft = {"text": spec["task"], "flow": {"mode": "engineering", "spec": spec}}
+        found = ask(tmp_path, project, ban, draft)
+        after = found.get("spec", spec)
+        assert (after.get("overnight"), after["limits"]) == (night, spec["limits"]), found
 
 
 def test_one_failed_call_does_not_end_a_night_of_a_team(tmp_path: Path, project: Path) -> None:
@@ -285,7 +372,45 @@ def test_a_clock_time_sets_the_hours() -> None:
     assert until("Fix the tests overnight. New orders stop at 5pm", night) is None
     assert until("Work on this until morning", night) is None
     assert until("Work on this until 25am", night) is None
+    assert until("Finish this tonight and stop at 06:00", night) == 420
+    assert until("Get this working overnight, until 06:30", night) == 450
+    assert until("Fix the tests overnight. The run should stop at 5am.", night) == 360
+    assert until("Fix the tests overnight. I want it to stop at 5am.", night) == 360
+    assert until("Fix the tests overnight. I'd like it to finish by 6am.", night) == 420
     # The time in a feature is not a limit.
+    for about_the_project in (
+        "Fix the sale banner overnight. It should end at 11pm.",
+        "Fix the timer overnight. It must stop at 6pm.",
+        "Overnight, fix the alarm. It should stop at 7pm.",
+        "Fix the office lights overnight. They should stop at 11pm.",
+        "Fix the shop overnight. We finish at 5pm.",
+        "Overnight, add an option to mute alerts until 11pm",
+        "Fix the rota page overnight. Shifts start at 09:00 and finish at 17:30.",
+        "Fix the countdown overnight. It should start at 8pm and stop at 11pm.",
+        "Fix the export overnight. It must be ready by 6am every day.",
+        "Fix the shop overnight. We must finish at 5pm on Fridays.",
+        "Work on this tonight until 11:30.",  # this evening or tomorrow morning
+        "Fix the scheduler tonight. Do not send emails before 8am.",
+    ):
+        assert until(about_the_project, night) is None, about_the_project
+    for words, minutes in {
+        "Fix the tests overnight. It should stop at 5am.": 360,
+        "Fix the tests overnight. We need to finish by 5am.": 360,
+        "Keep fixing the tests until midnight tonight.": 60,
+        "Fix the tests tonight, until midnight at the latest.": 60,
+        "Until midnight tonight, keep fixing the tests.": 60,
+        "Fix the parser tonight. Let it run until midnight.": 60,
+        "Finish this tonight. It can run until midnight.": 60,
+        "Finish this tonight. My Mac is on until midnight.": 60,
+        "Finish this tonight. I only have until midnight.": 60,
+        "Tonight you can work until midnight.": 60,
+        "Fix the tests tonight. Stop at 23:45.": 45,
+    }.items():
+        assert until(words, night) == minutes, words
+    # A long list of opening hours is read in no time.
+    began, hours = time.monotonic(), ", ".join(f"shop {n} until 18:00" for n in range(240))
+    assert until(f"Overnight, add these: {hours}", night) is None
+    assert time.monotonic() - began < 2
     assert until("Fix the report that goes out by 7am, overnight", night) is None
 
 
@@ -529,6 +654,67 @@ def test_an_open_plan_becomes_overnight_and_back(tmp_path: Path, project: Path) 
     # A limit from the first message still holds.
     capped = ask(tmp_path, project, "Get this project working with at most 30 calls.")["spec"]
     assert reply("do it overnight", capped)["spec"]["limits"]["calls"] == 30
+
+
+def test_a_later_message_moves_the_end_of_the_night(tmp_path: Path, project: Path) -> None:
+    spec = ask(tmp_path, project, "Get this project working overnight.")["spec"]
+    for words in ("stop at 5am", "until 6am", "It must be ready by 6am", "stop at 06:00"):
+        limits = reply(tmp_path, project, words, spec, MODELS)["limits"]
+        expected = project_intent.minutes_until(words)
+        assert expected is not None and abs(limits["minutes"] - expected) <= 1, words
+        assert limits["calls"] == limits["cycles"] == intent._night_calls(limits["minutes"], 1)
+    longer = reply(tmp_path, project, "10 hours", spec, MODELS)["limits"]
+    assert (longer["minutes"], longer["calls"], longer["cycles"]) == (600, 300, 300)
+    # A number of calls that he named stays, and so does the end if the time is about his app.
+    for calls in (40, 240):  # 240 is also what he gets without naming one
+        capped = f"Get this project working overnight, at most {calls} calls."
+        spec_with = ask(tmp_path, project, capped)["spec"]
+        for words in ("stop at 5am", "10 hours"):
+            limits = reply(tmp_path, project, words, spec_with, MODELS)["limits"]
+            assert limits["calls"] == calls, words
+    draft = {"text": spec["task"], "flow": {"mode": "engineering", "spec": spec}}
+    for words in ("also mute the alerts until 10pm", "New orders stop at 5pm"):
+        assert ask(tmp_path, project, words, draft)["intent"] == "task", words
+
+
+@pytest.mark.parametrize("models", [MODELS, ONE_TOOL], ids=["planner", "direct"])
+def test_a_limit_from_a_message_of_its_own_holds_when_the_night_is_added_or_dropped(
+    tmp_path: Path, project: Path, models: list[str]
+) -> None:
+    def after(*messages: str) -> dict[str, Any]:
+        spec = ask(tmp_path, project, "Get this project working.", models=models)["spec"]
+        for words in messages:
+            spec = reply(tmp_path, project, words, spec, models)
+        return spec
+
+    assert after("use 20 calls", "do it overnight")["limits"]["calls"] == 20
+    assert after("3 hours", "do it overnight")["limits"]["minutes"] == 180
+    assert way_most(after("at most 4 repairs", "do it overnight")) == {4}
+    back = after("do it overnight", "at most 20 calls", "not overnight")
+    assert "overnight" not in back and back["limits"]["calls"] == 20
+    # What he sets in the form afterwards is newer than the message.
+    spec = after("use 20 calls")
+    spec["limits"]["calls"] = 60
+    assert reply(tmp_path, project, "do it overnight", spec, models)["limits"]["calls"] == 240
+
+
+def test_by_day_more_repairs_get_the_calls_that_they_need(tmp_path: Path, project: Path) -> None:
+    for text, words, calls, repairs in (
+        ("Get this project working.", "up to 6 repairs", 16, 6),
+        ("Fix the parser", "up to 3 repairs", 10, 3),
+        ("Get this project working.", "up to 6 repairs and 12 calls", 12, 4),
+        ("Get this project working. At most 12 calls.", "up to 6 repairs", 12, 4),
+        ("Get this project working. At most 10 calls.", "up to 6 repairs", 10, 3),
+        ("Fix the parser", "at most 2 at a time, up to 6 repairs", 16, 6),
+    ):
+        spec = reply(tmp_path, project, words, ask(tmp_path, project, text)["spec"], MODELS)
+        limits = spec["limits"]
+        assert (limits["calls"], limits["cycles"]) == (calls, repairs), (text, words)
+        assert way_most(spec) == {repairs}
+    spec = ask(tmp_path, project, "Fix the parser")["spec"]
+    for words in ("at most 2 at a time", "up to 6 repairs"):
+        spec = reply(tmp_path, project, words, spec, MODELS)
+    assert (spec["limits"]["calls"], spec["limits"]["cycles"]) == (16, 6)
 
 
 def test_the_direct_form_proposes_it_too(tmp_path: Path, project: Path) -> None:

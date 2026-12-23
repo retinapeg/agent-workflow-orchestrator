@@ -47,6 +47,7 @@ time without affecting a run or the queue.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import re
 import shlex
@@ -648,7 +649,12 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
                 return
             try:
                 if url.path == "/api/stop":
-                    request_stop(resolve_run(root, parse_qs(url.query).get("run", [""])[0]))
+                    name = parse_qs(url.query).get("run", [""])[0]
+                    folder = resolve_run(root, name)
+                    with contextlib.suppress(OSError):  # nothing may keep his Stop from working
+                        # The queue worker, which holds the queue afterwards, may be gone by now.
+                        jobs.hold_for_pause(root, history.get(name) or {"name": name})
+                    request_stop(folder)
                     self._json({"stop_requested": True})
                 elif url.path == "/api/pause":
                     name = parse_qs(url.query).get("run", [""])[0]

@@ -738,6 +738,7 @@ def _run_codex(
 
     def handle(event: dict[str, Any]) -> None:
         kind = event.get("type")
+        state["away"] = codex_reconnects(event)  # until it says something else
         if state.get("completed"):
             state["failed"] = "unexpected event after turn completion"
         if codex_reconnects(event) and not state.get("completed"):
@@ -814,6 +815,8 @@ def _run_codex(
     )
     outcome.error = _process_failure(result, "Codex")
     lost = state.get("dropped") if outcome.error or not state.get("completed") else None
+    if result.timed_out and not state.get("away"):
+        lost = None  # it had come back, and then its step time ran out
     if said := state["failed"] or lost:  # Codex's own message says more than its exit code
         outcome.error = f"Codex reported: {said}"
     if outcome.error is None and not outcome.text:

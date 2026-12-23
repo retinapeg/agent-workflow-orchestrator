@@ -296,3 +296,18 @@ def test_a_codex_call_that_did_not_finish_after_a_drop_has_failed(
     result = asked(tmp_path, "codex", rows, code)
     assert not result.ok and result.error
     assert allowance.unreachable(result.error) or rows[0] is DONE[0], result.error
+
+
+def test_a_codex_call_that_ran_out_of_time_after_a_drop_is_no_outage(tmp_path: Path) -> None:
+    """It came back and went on until its step time was over. Waiting would not help."""
+    path = Path(tool(tmp_path, "codex", [DROPPED, DONE[0]], 0))
+    path.write_text(
+        path.read_text().replace("sys.exit(0)", "sys.stdout.flush()\nimport time\ntime.sleep(60)")
+    )
+    spec = AgentSpec(
+        "a", "codex", "m", "task", executable=str(path), cwd=tmp_path, timeout_seconds=2
+    )
+    with EventLog(tmp_path / "events.jsonl") as log:
+        result = run_agent(spec, log)
+    assert not result.ok and "timed out after" in str(result.error)
+    assert not allowance.unreachable(result.error)

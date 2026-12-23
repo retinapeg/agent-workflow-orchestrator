@@ -634,6 +634,7 @@ def validate(spec: object, *, checks_pending: bool = False) -> Flow:
             "layout",
             "role_decisions",
             "suggested_limits",
+            "named_limits",
             "research",
         },
         "the workflow",
@@ -871,6 +872,13 @@ def validate(spec: object, *, checks_pending: bool = False) -> Flow:
         if not isinstance(spec["suggested_limits"], bool):
             raise ArenaError("suggested_limits must be true or false")
         out["suggested_limits"] = spec["suggested_limits"]
+    if "named_limits" in spec:  # what his messages set, which a change to overnight keeps
+        named = spec["named_limits"]
+        numbers = named.values() if isinstance(named, dict) else [None]
+        if not all(isinstance(n, (int, float)) and not isinstance(n, bool) for n in numbers):
+            raise ArenaError("named_limits must hold numbers")
+        only_known(named, {*LIMIT_RANGES, "usd", "repairs"}, "named_limits")
+        out["named_limits"] = dict(named)
     if spec.get("about"):  # a line saying what the workflow is for, shown where it is chosen
         out["about"] = _words(spec["about"], "about").strip()
     if repo is not None:

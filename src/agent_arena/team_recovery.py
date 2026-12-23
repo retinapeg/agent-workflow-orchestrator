@@ -86,17 +86,28 @@ def decision(text: str) -> dict[str, Any]:
     return value
 
 
-def eligible(files: list[str], wider: list[str]) -> str:
-    """The files a repair may name. Those already part of the work come first."""
+def eligible(
+    files: list[str], wider: list[str], *, unfinished: bool = False, new: bool = False
+) -> str:
+    """The files a repair may name. Those already part of the work come first.
+
+    ``unfinished``: the builder ran out of time, so what is missing can be anywhere.
+    ``new``: overnight, a repair may also write a file that is not there yet.
+    """
     shown = [*files, *wider][:MAX_FILES]
     text = f"\n## Only eligible repair files\n{json.dumps(shown)}\n"
     if hidden := len(files) + len(wider) - len(shown):
         text += f"{hidden} more tracked project files are eligible too.\n"
     if wider:
         text += (
-            "The failures from the start are part of this job, wherever in these files the fix "
-            "belongs. Choose the repair that makes the most of the remaining tests pass.\n"
+            "The builder ran out of time before it had finished. What is still missing is part of "
+            "this job, wherever in these files it belongs.\n"
+            if unfinished
+            else "The failures from the start are part of this job, wherever in these files the "
+            "fix belongs. Choose the repair that makes the most of the remaining tests pass.\n"
         )
+        if new:
+            text += "It may also name a file that does not exist yet.\n"
     return text
 
 

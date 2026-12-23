@@ -184,7 +184,7 @@ def hold(root: Path, held: bool) -> None:
 
 
 def hold_for_pause(root: Path, run: dict[str, Any]) -> None:
-    """Hold the owning queue before signalling the workflow, even if either worker dies."""
+    """Hold the owning queue before a pause or his Stop, even if either worker is gone."""
     if not (root / STORE).is_file():
         return
     with _editing(root) as data:

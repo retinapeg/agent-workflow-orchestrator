@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timedelta
+from itertools import islice
 
 from . import controls
 
@@ -506,8 +507,8 @@ _MENDS = (
     r"(?:fix|finish|complete|get|make|build|add|implement|create|write|rewrite|refactor|repair|"
     r"resolve|solve|sort|debug|correct|tackle|address|deal with|clean|tidy|polish|improve|"
     r"optimi[sz]e|update|upgrade|change|migrate|port|convert|integrate|wire|modify|patch|redesign|"
-    r"restyle|remove|delete|replace|rename|move|extend|handle|work|do|pass|succeed|try|develop|"
-    r"code|prepare|wrap up|see to|take care of|look into|"
+    r"restyle|remove|delete|replace|rename|move|extend|handle|work|do(?! not\b)|pass|succeed|try|"
+    r"develop|code|prepare|wrap up|see to|take care of|look into|"
     r"keep (?:going|working|at it|trying|fixing|repairing|testing|building|improving))"
 )
 _SUITES = r"(?:tests|checks|test suite|pytest)"
@@ -589,6 +590,13 @@ _IT_SHOULD = re.compile(
     r"^(?:it|this|that|the run) (?:can|may|should|could|will|must|might|has to|needs to) "
     r"(?:run|go|work|take|continue|carry on|keep (?:going|running|working))(?: on)?$"
 )
+# "I have until midnight" and "my Mac is on until 11pm" limit the run.
+_TIME_LEFT = re.compile(
+    r"^(?:(?:i|we|you)(?:'ve| have| only have| have only)(?: got)?(?: time)?"
+    r"|there(?:'s| is)(?: only)? time|use the time"
+    r"|use (?:my|the|this) (?:mac|laptop|computer|machine)"
+    r"|(?:my|the|this) (?:mac|laptop|computer|machine) (?:is|stays)(?: only)? (?:on|open|awake))$"
+)
 _OTHER_LEAD = re.compile(
     r"^(?:(?:let|show|display|list|send|email|notify|remind|support|allow|enable|offer|keep|hide|"
     r"open|close|charge|book|store|save|sync|back up|schedule|play|turn|switch|leave|tell|ask|"
@@ -599,9 +607,10 @@ _OTHER_LEAD = re.compile(
     r"runs?|goes|dies|hangs?|loses|drops|restarts?|resets?|disappears?|expires?|slows?)\b)"
 )
 _AFTER_NIGHT = re.compile(
-    r"\s*(?:$|[.,;:!?)\]]|[-–—]\s|(?:until|till?|and|or|so|then|please|if|while|when|with|without|"
+    r"\s*(?:$|[.,;:!?)\]]|[-–—]\s|(?:tonight|at the latest|"
+    r"until|till?|and|or|so|then|please|if|while|when|with|without|"
     r"using|but|because|even|no matter|thanks?|cheers|again|now|unless|not|i|we|you|it|on|in|via|"
-    r"like|max|only|rather|instead|starting|as (?:long|much|many|a)|at (?:most|least)|up to|"
+    r"like|max|only|sharp|rather|instead|starting|as (?:long|much|many|a)|at (?:most|least)|up to|"
     rf"for (?:me|us|up to|at|as|about|around|the next|an? |\d+|{'|'.join(controls.NUMBERS)})|"
     rf"to {_MENDS})\b)"
 )
@@ -636,7 +645,20 @@ def _pieces(before: str) -> list[str]:
     """The clause that a phrase ends, first alone and then with more of its sentence."""
     sentence = re.split(r"[.!?;:](?:\s+|$)|[()]", before)[-1]
     parts = [part.strip() for part in re.split(r",\s*| (?:and|but|then|or) ", sentence)]
-    return [" and ".join(parts[start:]).strip() for start in range(len(parts) - 1, -1, -1)]
+    # In a long list the last few clauses decide, or else the whole sentence.
+    starts = [*range(len(parts) - 1, max(len(parts) - 9, 0), -1), 0]
+    return [" and ".join(parts[start:]).strip() for start in starts]
+
+
+def _besides(clause: str) -> str:
+    """The clause without another night phrase at either end, as in "tonight you can work"."""
+    return re.sub(rf"^(?:{_NIGHT.pattern})[, ]+|[, ]+(?:{_NIGHT.pattern})$", "", clause).strip()
+
+
+def _asks_for_night(rest: str) -> bool:
+    """Whether another sentence puts work at night, so that "let it run" is about the agents."""
+    said = [REQUEST_PREFIX.sub("", one.strip(" ,")) for one in re.split(r"[.!?;]\s+", rest)]
+    return any(_NIGHT.search(one) and _AT_WORK.match(_objective(one)) for one in said)
 
 
 def _works_then(before: str, after: str, phrase: str, rest: str) -> bool:
@@ -647,25 +669,31 @@ def _works_then(before: str, after: str, phrase: str, rest: str) -> bool:
     for piece in _pieces(before):
         said = _SUGGESTION.sub("", REQUEST_PREFIX.sub("", piece + " ").strip())
         both = _LETS_AGENTS.match(said)  # "have Codex and Claude work on this"
-        lead = said[both.end() :] if both else _objective(said).strip()
+        lead = _besides(said[both.end() :] if both else _objective(said).strip())
         if may := _MAY.match(lead) or _LETS_AGENTS.match(lead):
             lead = lead[may.end() :]
         if not lead or lead in ("please", "make that", "then"):
             # It opens the sentence. "Overnight, the server crashes" reports a fault.
-            told = REQUEST_PREFIX.sub("", after.strip(" ,:"))
+            told = _besides(REQUEST_PREFIX.sub("", after.strip(" ,:")))
             told = re.sub(r"^(?:we|i|you) (?:need|want|have|should|must|can)(?: to)? ", "", told)
             alone = re.match(r"(?:please|thanks?)?\W*(?:$|[.!?])", told)
-            return bool(_AT_WORK.match(told) or alone)
+            if _AT_WORK.match(told) or alone:
+                return True
+            if piece or _OTHER_LEAD.match(told):
+                return False
+            continue  # "Fix the tests, until 11pm at most" has its verb in the clause before
         if _READY_FOR.search(lead):
             return _whole_project(re.sub(r" for$", "", lead))
+        if phrase.startswith(("until", "til")) and _TIME_LEFT.match(lead):
+            return True
         if _NAMED.search(lead) and not _GOES_ON.search(lead):
             return False
         if _GIVEN.match(lead):
             return True
         if _LET_IT.match(lead):
-            return not rest or _whole_project(rest)
+            return not rest or _whole_project(rest) or _asks_for_night(rest)
         if _IT_SHOULD.match(lead):
-            return _whole_project(rest)
+            return _whole_project(rest) or _asks_for_night(rest)
         if phrase.startswith(("over", "all night")) and _HAPPENS_THEN.search(lead):
             return False
         if clause := _CLAUSE.search(lead):
@@ -687,17 +715,21 @@ def _works_then(before: str, after: str, phrase: str, rest: str) -> bool:
     return False
 
 
-def _nights(words: str) -> list[tuple[int, int]]:
-    """Where a paragraph tells the agents to work through the night."""
+def _nights(words: str, when: re.Pattern[str] = _NIGHT) -> list[tuple[int, int]]:
+    """Where a paragraph tells the agents to work through the night, or ``when`` else."""
     said = _QUOTED.sub(lambda quoted: " " * len(quoted[0]), words)
-    found = [match.span() for match in _NIGHT_RUN.finditer(said)]
-    for match in _NIGHT.finditer(said):
+    found = [match.span() for match in _NIGHT_RUN.finditer(said)] if when is _NIGHT else []
+    for match in islice(when.finditer(said), 30):  # more of them are data, not a request
         if any(start <= match.start() < end for start, end in found):
             continue
         before, after = said[: match.start()], said[match.end() :]
         rest = re.sub(r"[^.!?;]*$", "", before) + re.sub(r"^[^.!?;]*", "", after)
         rest += " , " + " , ".join(_pieces(before)[1:])
-        if _works_then(before.rstrip(), after, match[0], rest.strip(" ,.!?;")):
+        # "Do not push anything tonight" asks for nothing, and it does not forbid the night. A
+        # limit such as "don't spend more than $10 overnight" is part of the request before it.
+        ban = _refused(before.rstrip())
+        asked = ban is None or bool(re.match(r"\w+ (?:any )?(?:more than|over|above)\b", ban))
+        if asked and _works_then(before.rstrip(), after, match[0], rest.strip(" ,.!?;")):
             found.append(match.span())
     return sorted(found)
 
@@ -713,8 +745,26 @@ def _by_day(words: str) -> str:
     return words
 
 
-def _denied(before: str) -> bool:
-    """Whether a "not" or "without" reaches the words that end here. A new clause stops it."""
+# What a "not" has to be about to keep the agents from working at night. "Don't wake me before
+# 7am" and "don't spend more than $10 overnight" are wishes for the night itself.
+_OWN_WORK = re.compile(
+    r"(?:(?:a|agents?|all|an|and|any|anything|at|attempt|awake|be|being|both|bother(?:ing)?|"
+    r"build(?:ing)?|busy|by|computer|laptop|let(?:ting)? (?:claude|codex)|mac|machine|swarm|team|"
+    r"carry|(?:change|touch) (?:it|this|that|them|anything)|continue|do|doing|done|ever|"
+    r"everything|finish(?:ing)?|fix(?:ing)?|for|get|getting|go|going|have|having|in|into|it|its|"
+    r"job|just|keep(?:ing)?|launch|leav(?:e|ing)|"
+    r"let(?:ting)?|like|make|making|mode|my|need(?:ed)?|of|off|on|only|or|our|plan|please|project|"
+    r"run(?:s|ning)?|schedule|session|spend|start(?:ed|ing)?|suite|supervision|switch|take|taking|"
+    r"task|test(?:s|ing)?|that|the|them|these|this|those|through|to|try(?:ing)?|turn|"
+    r"us(?:e|ing)|want(?:ing)?|we|with|work(?:s|ing)?|you)\b[^\w']*)*"
+)
+
+
+def _refused(before: str) -> str | None:
+    """What a "not" or "without" is about if it reaches the phrase that follows, else None.
+
+    A new clause stops it.
+    """
     sentence = re.split(r"[.!?;:](?:\s+|$)|[()]", before)[-1]
     parts = (part.strip() for part in re.split(r",\s*| (?:and|but|then) ", sentence))
     *rest, last = [part for part in parts if part] or [""]
@@ -724,15 +774,23 @@ def _denied(before: str) -> bool:
         last = rest[-1] if rest else last
     # "Do not, under any circumstances, run this" has its verb in a later clause.
     alone = any(_NOT_THEN.fullmatch(part) for part in rest)
-    return alone or bool(_NOT_THEN.match(last))
+    found = _NOT_THEN.match(last)
+    if not alone and not found:
+        return None
+    return (last[found.end() :] if found else last).strip()
 
 
 def not_overnight(text: str) -> bool:
     """Whether he says that the agents must not work through the night."""
     for part in _PARAGRAPH.split(text):
         words = _QUOTED.sub("", _spelled(part))
-        for match in _NIGHT.finditer(words):
-            if _denied(words[: match.start()].rstrip()):
+        for match in islice(_NIGHT.finditer(words), 30):
+            said = _refused(words[: match.start()].rstrip())
+            if said is None or not _OWN_WORK.fullmatch(said):
+                continue
+            # "I don't need it until 9am" gives the night more time.
+            patient = match[0].startswith(("until", "til", "before", "by"))
+            if not (patient and re.search(r"\b(?:have|like|need|want)\b", said)):
                 return True
     return False
 
@@ -745,15 +803,43 @@ def overnight(text: str) -> bool:
     return bool(_nights(parts[0])) and not not_overnight(text)
 
 
-# "Stop at 5am" and "it must be ready by 6:30 am". "New orders stop at 5pm" is about the project.
+# "Stop at 5am" and "it must be ready by 6:30 am". "New orders stop at 5pm" is about the project,
+# and so are "it should end at 11pm" after "fix the banner" and "ready by 6am every day".
+_MUST = r"(?:'d| would)? (?:must|should|has to|have to|needs? to|wants? to|like to) "
+_MODAL = rf"(?:{_MUST}|(?:'d| would)? (?:(?:can|may|want it to|like it to) )?)"
+_ANY_CLOCK = re.sub(r"\?P<\w+>", "", _CLOCK)
+# "06:00" and "23:30" need no am or pm. "11:30" could be either, so it sets nothing.
+_ITS_TIME = (
+    rf"(?:(?:0\d|1[3-9]|2[0-3]):\d\d(?! ?[ap]\.?m)\b|{_ANY_CLOCK}(?:am|pm|a\.m|p\.m))"
+    r"(?!\S* (?:every|each|daily|a day|on (?:\w+days|weekends))\b)"
+)
+# Only "06:00" and "5am".
+_MORNING_TIME = _ITS_TIME.replace("|1[3-9]|2[0-3]", "").replace("(?:am|pm|a\\.m|p\\.m)", "a\\.?m")
 _ENDS_AT = re.compile(
     r"(?:^|[.,;:!?(]\s+|\b(?:and|then|but) )(?:(?:please|just|and|then|but) )*"
-    r"(?:(?:it|this|that|you|they|everything|the (?:run|agents?|work)|i|we)(?:'d| would)? "
-    r"(?:(?:must|should|can|may|has to|have to|needs? to|wants? to|want it to|like it to) )?)?"
-    r"(?:stop|finish|end|wrap up|be (?:ready|done|finished|over|back)"
-    r"|(?:have|get) (?:it|this|that|everything|the work) (?:ready|done|finished|working)) "
-    rf"(?:at|by|before|around) (?:{_CLOCK})(?:am|pm|a\.m|p\.m)"
+    rf"(?:(?:(?:(?:you|the (?:run|agents?|work)){_MODAL}|(?:i|we){_MUST}"
+    r"|(?:i|we)(?:'d| would)? (?:want|need|like) (?:it|you|them|the (?:run|agents?|work)) to )?"
+    r"(?:stop|finish|end|wrap up)"
+    rf"|(?:(?:it|this|that|you|they|everything|the (?:run|agents?|work)|i|we){_MODAL})?"
+    r"(?:be (?:ready|done|finished|back)"
+    r"|(?:have|get) (?:it|this|that|everything|the work) (?:ready|done|finished|working))) "
+    rf"(?:at|by|before|around) {_ITS_TIME}"
+    # "It" can be the project, which closes at 11pm. A night that ends in the morning is safe.
+    rf"|(?:it|this|that){_MODAL}(?:stop|finish|end|be over) "
+    rf"(?:at|by|before|around) {_MORNING_TIME})"
 )
+# "Until 10pm" and "until 06:00", which say when to stop but not that it is a night.
+_UNTIL_CLOCK = re.compile(rf"\b(?:until|till?) (?:midnight|{_ITS_TIME})(?!\w)")
+
+
+def _of_the_run(words: str, ends: re.Match[str]) -> bool:
+    """Whether an end belongs to the run. "Shifts start at 9am and stop at 5pm" is the project."""
+    if not re.match(r"[,(]|(?:and|then|but)\b", ends[0]) or re.search(
+        r"\b(?:you|the (?:run|agents?|work)|i|we)\b", ends[0]
+    ):
+        return True
+    clause = REQUEST_PREFIX.sub("", _pieces(words[: ends.start()])[0])
+    return bool(_AT_WORK.match(_objective(clause)))
 
 
 def minutes_until(text: str, now: datetime | None = None) -> int | None:
@@ -763,20 +849,32 @@ def minutes_until(text: str, now: datetime | None = None) -> int | None:
     for part in _PARAGRAPH.split(text):
         words = _spelled(part)
         phrases += [words[start:end] for start, end in _nights(words)]
-        phrases += re.findall(r"\buntil (?:\S+ ){0,2}?(?:midnight|\d[\d:.]* ?(?:pm|p\.m))", words)
-        phrases += [found[0] for found in _ENDS_AT.finditer(words)]
+        phrases += [words[start:end] for start, end in _nights(words, _UNTIL_CLOCK)]
+        phrases += [found[0] for found in _ENDS_AT.finditer(words) if _of_the_run(words, found)]
     for phrase in phrases:
         hour = minute = 0
         if "midnight" not in phrase:
             clock = re.search(_CLOCK + r"(?P<half>\w?)", phrase)
-            if not clock or not 1 <= int(clock["hour"]) <= 12 or int(clock["minute"] or 0) > 59:
+            if not clock or int(clock["hour"]) > 23 or int(clock["minute"] or 0) > 59:
                 continue
-            hour = int(clock["hour"]) % 12 + 12 * (clock["half"] == "p")
-            minute = int(clock["minute"] or 0)
+            hour, minute = int(clock["hour"]), int(clock["minute"] or 0)
+            if clock["half"] or not clock["minute"]:  # else "06:00", which needs no half
+                if not 1 <= hour <= 12:
+                    continue
+                hour = hour % 12 + 12 * (clock["half"] == "p")
         end = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
         end += timedelta(days=end <= now)
         return max(1, int((end - now).total_seconds() // 60))
     return None
+
+
+def new_end(text: str) -> int | None:
+    """Minutes until the end that a message sets for an overnight plan, if it is about that."""
+    words = _spelled(text).strip(" .!")
+    only = _ENDS_AT.match(words) or _UNTIL_CLOCK.match(words)
+    rest = words[only.end() :] if only else "more"
+    alone = re.fullmatch(r"\W*(?:please|tomorrow|(?:in the|tomorrow) morning)?", rest)
+    return minutes_until(text) if alone or overnight(text) else None
 
 
 def checks_only(text: str) -> bool:

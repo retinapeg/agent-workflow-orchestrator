@@ -7,12 +7,14 @@ import argparse
 import json
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from agent_arena import flow
+from agent_arena import allowance, flow
 from agent_arena.events import read_events
 from agent_arena.history import Summary
 from agent_arena.runs import request_pause, request_stop
@@ -582,3 +584,38 @@ def test_a_later_limit_names_the_attempt_that_it_stopped(
     assert "of attempt 2" in result["stop"]["where"], result["stop"]
     told_so = [e["message"] for e in events(result) if e.get("warning") == "quota"]
     assert told_so[0].endswith("Attempt 1 stops here. The rest goes on."), told_so
+
+
+@pytest.mark.parametrize("says", ["codex", "claude", "claude on Tuesday"])
+def test_a_clock_time_that_a_tool_repeats_is_the_old_one(
+    monkeypatch: pytest.MonkeyPatch, says: str
+) -> None:
+    """At 03:20 "resets 3am" is not about tomorrow, so a small call asks again."""
+    three = datetime(2026, 1, 6, 3).timestamp()  # a Tuesday
+    limits = SimpleNamespace(minutes=480)
+    engine: Any = SimpleNamespace(waiting={}, _overdue={}, _broke="", _elapsed=lambda: 3600.0)
+    engine.flow, engine._tell_wait = SimpleNamespace(limits=limits), lambda provider: None
+
+    def refused(at: float, until: str = "3") -> dict[str, Any]:
+        monkeypatch.setattr(flow.time, "time", lambda: at)
+        words = f"You've hit your usage limit. Try again at {until}:00 AM."
+        if says != "codex":  # its own words are turned into a date before they get here
+            day = "Tue " if "Tuesday" in says else ""
+            resets = allowance.resets(f"You've hit your limit · resets {day}{until}am", at)
+            assert resets
+            words = f"Claude Code reported usage limit reached, resets {allowance.iso(resets)}"
+        claim = {"provider": "codex", "model": "m"}
+        assert flow.Engine._wait_for(engine, claim, words) == "", "the night is not over"
+        found: dict[str, Any] = engine.waiting["codex"]
+        return found
+
+    assert refused(three - 7200)["next"] == three + flow.LIMIT_MARGIN
+    engine._overdue["codex", "m"] = three
+    for minutes in (0, 20, 40):
+        now = three + 60 * minutes + 5
+        wait = refused(now)
+        assert wait["next"] == now + flow.LIMIT_RETRY and wait["still"] == three
+    engine._overdue.clear()  # after a crash only the checkpoint still knows it
+    assert refused(three + 3600)["next"] == three + 3600 + flow.LIMIT_RETRY
+    wait = refused(three + 4000, "8")  # a new time is waited for as usual
+    assert wait["next"] == three + 5 * 3600 + flow.LIMIT_MARGIN and "still" not in wait

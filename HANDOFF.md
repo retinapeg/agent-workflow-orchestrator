@@ -54,6 +54,11 @@ not part of the approved revision, so a fetch while a plan is open changes nothi
 work or what the project does. It looks at the verb that leads the clause and at the words on
 both sides. `_words` then drops an accepted phrase, so “keep going all night until it works”
 routes like “keep going until it works”. `tests/test_overnight.py` holds a list of each kind.
+`_refused` says what a “not” is about. “Don't push anything tonight” asks for no night, and
+“don't wake me before 7am” keeps one. `not_overnight` hears only a “not” about the agents' own
+work. `new_end` reads a later message such as “stop at 5am”, and `_of_the_run` tells it from the
+hours of a shop. `named_limits` in a plan holds the numbers that such messages set, so they
+survive a change to overnight and back.
 An overnight plan has `overnight: true`, its own hours and calls, and no `max` on the edges
 that send a refused result back. `workflow.py` accepts a missing `max` there only overnight.
 `limits.cycles` follows the calls there. A smaller number is a cap that the owner chose
@@ -69,13 +74,19 @@ check that ran at the start and cannot run any more, which a repair can undo. `a
 an objection that a repair settled. The note `partial` marks a build whose step time ran out. The
 checks judge what it finished, and `delivery.py` accepts that only overnight. `_ask_later` asks
 again for a review without a verdict and for a plan that neither tool can give. `_go_without`
-merges the finished parts if neither tool could build another one. `_review_evidence` names that
-part to the reviewer, and `_morning` names it if no step reviewed the change. `_morning` writes
+merges the finished parts if neither tool could build another one. `_left_out` lets repairs after
+the merge touch the files of that part. `Walker.night` marks it as `unfinished`, and as `cut_off`
+a first build that ran out of time. `_review_evidence` tells the reviewer of both, and `_morning`
+says it if no step reviewed the change. `_morning` writes
 what works and what is left into the last event, for the version that `_best` picks: the newest
 whose earlier failures now pass, even if the run ended before its review. If both tools wrote
 part of the change, `_do_review` needs both approvals and `delivery.py` checks both.
 `Engine.waiting` holds one wait per tool, and `_tell_wait` words each one. `history.py` and
 `graph.mjs` keep one per tool and one for the charger, and show it only while nothing works.
+`Engine._overdue` holds the reset time that came for a model. A tool that repeats it at 03:20
+as “3:00 AM” is asked with small calls and does not mean tomorrow.
+`detached.py:_interrupted` decides whether an interrupted run may go on. A part that was set
+aside does not count against the ones that can still finish.
 For an automatic split with review, `controls.py` reserves a reviewer outside all
 merged parts. Competing attempts are judged individually. Explicit roles take priority.
 `project_intent.py:action` reads a message as a question, as work or as neither. Neither
@@ -238,7 +249,7 @@ repeated repairs to an accepted commit. The same exercise covered a stop without
 run that went on after its limit was raised, code kept for the owner with and without
 permission, and a project whose six real failures were repaired before the run stopped on a
 test that the check sandbox blocks (`tools/stagecheck/outcomes.py`). All offline gates passed, with
-2,248 Python tests, 146 Node tests and 20 opt-in skips.
+2,308 Python tests, 146 Node tests and 20 opt-in skips.
 Unverified: whether a real planner finds a reservation in ordinary notes, whether real builders
 keep making progress over three repairs and whether a real reviewer answers notes.
 

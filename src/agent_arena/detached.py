@@ -129,16 +129,31 @@ def _interrupted(folder: Path, owner: int, deadline: float, cut: str = "") -> bo
             (folder / STOP_FILE).unlink()
         flow.write_checkpoint(folder, saved)
         over = ("failed", "broke") if restart and not his else ("stopped", "failed", "broke")
+        parts = {lane: w for lane, w in walkers.items() if lane != flow.TRUNK}
         works = any(
-            lane != flow.TRUNK and w["status"] in ("running", "stopped") and w["status"] not in over
-            for lane, w in walkers.items()
+            w["status"] in ("running", "stopped") and w["status"] not in over
+            for w in parts.values()
         )
-        # A part whose tool is away until after the night does not hold up one that still works.
+        # Repairs after the merge can finish a part that neither tool could build. Without a
+        # merge the parts are rivals, and one that passes is enough.
+        nodes = saved["spec"].get("nodes") or []
+        spares = bool(nodes) and len(parts) > 1
+        if any(node.get("kind") == "merge" for node in nodes):
+            spares = any(node.get("id") == "repair" for node in nodes)
+            spares = spares and not (saved.get("result") or {}).get("merged")
+        spares = spares and (works or any(w["status"] == "parked" for w in parts.values()))
+        # None of these holds up another one that still works.
         away = {
             lane
-            for lane, w in walkers.items()
-            if works and w["status"] == "broke" and "usage limit" in w.get("reason", "")
+            for lane, w in parts.items()
+            if w["status"] in ("merged", "parked", "lost")
+            or (works and w["status"] == "broke" and "usage limit" in w.get("reason", ""))
+            or (spares and w["status"] == "failed")
         }
+        for lane, w in walkers.items():  # the other tool was about to try, or the next failure
+            on = w.get("night") or {}
+            if w["status"] == "running" and (on.get("tried") or on.get("aside")):
+                away.add(lane)
         if (
             stop_requested(folder)
             or pause_requested(folder)

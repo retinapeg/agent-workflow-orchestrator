@@ -2066,7 +2066,9 @@ def test_engineering_controls_survive_check_prepare_and_draft_edits(
             root, {**body, "text": edit + " Set the call limit to 3.", "draft": active}
         )
         assert result["intent"] == "modify"
-        assert result["spec"] == {**saved, "limits": {**limits, "calls": 3}}
+        # The plan also keeps that he named this number.
+        kept = {"named_limits": {"calls": 3}}
+        assert result["spec"] == {**saved, "limits": {**limits, "calls": 3}, **kept}
     change = "Set the budget to $1.50, time limit to 5 minutes and retries to two."
     edited = intent.resolve(root, {**body, "text": change, "draft": active})
     assert edited["spec"]["limits"] == {**limits, "minutes": 5, "usd": "1.50", "retries": 2}

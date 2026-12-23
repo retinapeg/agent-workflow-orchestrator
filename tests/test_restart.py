@@ -24,6 +24,7 @@ from typing import Any
 import pytest
 
 from agent_arena import app, awake, detached, ending, flow, jobs, launch
+from agent_arena.errors import ArenaError
 from agent_arena.events import RUN, EventLog, being_written, read_events
 from agent_arena.history import History
 from agent_arena.runs import (
@@ -418,6 +419,73 @@ def test_a_part_whose_tool_is_away_does_not_hold_up_the_other_after_a_crash(
     assert detached._interrupted(tmp_path, 123, time.time() + 600, why) is (why in after)
 
 
+@pytest.mark.parametrize("why", ["", "restart", "crash"])
+@pytest.mark.parametrize(
+    ("first", "second", "steps", "goes_on"),
+    [
+        ("failed", "running", "merge repair", True),
+        ("failed", "parked", "merge repair", True),
+        ("failed", "running", "merge", False),  # the merge needs every part then
+        ("failed", "failed", "merge repair", False),
+        ("merged", "merged", "merge repair", True),  # a repair of the merged work was under way
+        ("failed", "running", "", True),  # rivals: one that passes is enough
+        ("failed", "parked", "", True),
+        ("failed", "failed", "", False),
+    ],
+)
+def test_a_part_that_neither_tool_could_build_does_not_end_the_night_after_a_crash(
+    tmp_path: Path, first: str, second: str, steps: str, goes_on: bool, why: str
+) -> None:
+    checkpoint(tmp_path, 123)
+    saved = detached._checkpoint(tmp_path)
+    kinds = {"build": "build", "merge": "merge", "repair": "build"}
+    saved["spec"]["nodes"] = [{"id": n, "kind": kinds[n]} for n in ["build", *steps.split()]]
+    saved["result"] = {"merged": first == "merged"}
+    saved["walkers"] = {
+        "": {"status": "waiting", "cursor": "build"},
+        "b1": {"status": first, "cursor": "build", "reason": "build: boom"},
+        "b2": {"status": second, "cursor": "merge", "reason": ""},
+    }
+    if first == "merged":
+        saved["walkers"]["m"] = {"status": "running", "cursor": "repair"}
+    flow.write_checkpoint(tmp_path, saved)
+    with EventLog(tmp_path / EVENTS_FILE) as log:
+        log.emit(RUN, "step_finished", lane="b1", step="build", outcome="error")
+    assert detached._interrupted(tmp_path, 123, time.time() + 600, why) is goes_on
+
+
+@pytest.mark.parametrize("lane", ["b1", flow.TRUNK], ids=["a builder", "the planner"])
+def test_a_run_goes_on_after_a_crash_if_the_other_tool_was_about_to_try(
+    tmp_path: Path, lane: str
+) -> None:
+    checkpoint(tmp_path, 123)
+    saved = detached._checkpoint(tmp_path)
+    walker = {"status": "running", "cursor": "build"}
+    tried, aside = {"tried": [{"by": "codex"}]}, {"aside": {"tests": "a failure that was left"}}
+    for night, goes_on in ((tried, True), (aside, True), ({}, False)):
+        saved["walkers"] = {lane: {**walker, "night": night}}
+        flow.write_checkpoint(tmp_path, saved)
+        with EventLog(tmp_path / EVENTS_FILE) as log:
+            log.emit(RUN, "step_finished", lane=lane, step="build", outcome="error")
+        assert detached._interrupted(tmp_path, 123, time.time() + 600, "crash") is goes_on
+
+
+def test_a_blank_process_record_does_not_hold_up_a_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a power cut leaves one, and no process survives that."""
+    ledger, synced = flow.Ledger(tmp_path / flow.CHILDREN_FILE), []
+    for blank in ("", "\n", "\0" * 40):
+        ledger.path.write_text(blank)
+        assert ledger.stop_strays() == 0
+    ledger.path.write_text("{")
+    with pytest.raises(ArenaError, match="process ledger"):
+        ledger.stop_strays()
+    monkeypatch.setattr(os, "fsync", synced.append)
+    ledger.add(os.getpid())
+    assert len(synced) == 1 and str(os.getpid()) in ledger.path.read_text()
+
+
 def test_a_power_cut_leaves_the_old_record_or_the_new_one_whole(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -523,6 +591,7 @@ def test_time_while_the_mac_was_off_does_not_count(
         "_supervise",
         lambda _, argv, deadline, why, **more: taken.append((argv, deadline, why, more)),
     )
+    monkeypatch.setattr(detached, "booted", lambda: time.time() - 3600)  # it was off all day
     detached._adopt(folder)
     ((argv, deadline, why, more),) = taken
     assert more == {"limit": 600, "grace": detached.GRACE}

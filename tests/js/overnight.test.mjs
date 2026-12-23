@@ -268,6 +268,10 @@ test("the overnight box gives merged work a repair step and takes it back", () =
   assert.ok(!flow.spec.edges.some((e) => e.max));
   commitPendingLimits(flow, pending(false), true);
   assert.deepEqual([flow.spec.nodes, flow.spec.edges], [byDay().nodes, byDay().edges]);
+  // He asked for no repairs, so the box adds none.
+  const none = { spec: { ...byDay(), named_limits: { repairs: 0 } }, history: [] };
+  commitPendingLimits(none, pending(true), true);
+  assert.ok(none.spec.overnight && !none.spec.nodes.some((n) => n.id === "repair"));
   // A plan that he is still editing can lack a builder or a check. Then there is nothing to add.
   for (const kind of ["build", "check"]) {
     const { nodes, edges } = byDay();

@@ -1631,7 +1631,7 @@ def _set_overnight(
     if build is None or night == bool(spec.get("overnight")):
         return
     earlier = str(spec.get("task") or "").removesuffix(text)
-    named, number = _named_so_far(earlier, models, choices)
+    named, number = _named_so_far(spec, limits, text, models, choices)
     builders, planned = build.get("takes", 1), any(n.get("kind") == "plan" for n in nodes)
     plan = {**spec, "nodes": nodes, "edges": edges}
     guided = any(n.get("recovery") for n in nodes)
@@ -1664,21 +1664,51 @@ def _set_overnight(
         edge.setdefault("max", 1 if guided and edge["from"] == "review" else repairs)
 
 
+def _new_end(
+    spec: dict[str, Any],
+    limits: dict[str, Any],
+    text: str,
+    models: list[str],
+    choices: controls.Controls,
+) -> None:
+    """Other hours for an open overnight plan. The calls follow them until he sets a number."""
+    minutes = choices.limits.get("minutes") or project_intent.new_end(text)
+    if not minutes:
+        return
+    builders = next((n.get("takes", 1) for n in spec["nodes"] if n.get("kind") == "build"), 1)
+    calls, named = limits.get("calls"), _named_so_far(spec, limits, text, models, choices)[0]
+    usual = _night_calls(limits.get("minutes") or NIGHT_MINUTES, builders)
+    if calls == usual and "calls" not in named:
+        if (limits.get("cycles") or 0) >= calls:
+            limits.pop("cycles", None)
+        limits["calls"] = _night_calls(minutes, builders)
+    limits["minutes"] = minutes
+
+
 def _named_so_far(
-    earlier: str, models: list[str], choices: controls.Controls
+    spec: dict[str, Any],
+    limits: dict[str, Any],
+    text: str,
+    models: list[str],
+    choices: controls.Controls,
 ) -> tuple[dict[str, Any], int | None]:
     """The limits and the number of repairs that his messages name. A later message wins."""
     said = []
-    for message in earlier.split("\n\n"):
+    for message in str(spec.get("task") or "").removesuffix(text).split("\n\n"):
         with contextlib.suppress(controls.Clarify):
             said.append(controls.parse(message, models))
-    limits: dict[str, Any] = {}
+    named: dict[str, Any] = {}
     number = None
-    for one in (*said, choices):
-        limits.update(one.limits)
+    for one in said:
+        named.update(one.limits)
         if (found := _named_repairs(one)) is not None:
             number = found
-    return limits, number
+    # A message that only sets a limit is not part of the task. A form can have changed it since.
+    kept = _as_dict(spec.get("named_limits"))
+    named.update({k: v for k, v in kept.items() if k != "repairs" and limits.get(k) == v})
+    named.update(choices.limits)
+    found = _named_repairs(choices)
+    return named, kept.get("repairs", number) if found is None else found
 
 
 def _named_repairs(choices: controls.Controls) -> int | None:
@@ -1767,6 +1797,8 @@ def _changed_workflow(
 
     if project_intent.overnight(text) or project_intent.not_overnight(text):
         _set_overnight(spec, nodes, edges, limits, text, models, choices)
+    if before_spec.get("overnight") and spec.get("overnight"):
+        _new_end({**spec, "nodes": nodes}, limits, text, models, choices)
 
     # 2. Remove retry / return / repair loops.
     remove_retry = bool(
@@ -1966,7 +1998,27 @@ def _changed_workflow(
                         edges.append(
                             {"from": node["id"], "to": builder, "when": "fail", "max": repairs}
                         )
+            if guides and not night:  # by day he approves a number of calls, so the two must agree
+                builders = next((n.get("takes", 1) for n in nodes if n["kind"] == "build"), 1)
+                planned = any(n["kind"] == "plan" and not n.get("recovery") for n in nodes)
+                calls = choices.limits.get("calls") or limits.get("calls") or 0
+                usual = recovery_calls(builders, limits.get("cycles") or 1, planned=planned)
+                named, _ = _named_so_far(spec, limits, text, models, choices)
+                if calls == usual and "calls" not in named:
+                    limits["calls"] = recovery_calls(builders, repairs, planned=planned)
+                elif calls:
+                    fits = affordable_repairs(calls, builders, repairs, planned=planned)
+                    repairs = max(1, fits)
+                for edge in edges:
+                    if edge.get("when") == "fail" and (edge.get("max") or 0) > repairs:
+                        edge["max"] = repairs
             limits.update(rounds=repairs, cycles=repairs)
+    named = {**choices.limits}
+    if (number := _named_repairs(choices)) is not None:
+        named["repairs"] = number
+    named = {k: v for k, v in named.items() if isinstance(v, (int, float))}
+    if named:
+        spec["named_limits"] = {**_as_dict(spec.get("named_limits")), **named}
     limits = {**open_limits({**spec, "limits": limits}), **choices.limits}
     if {"calls", "parallel"}.intersection(choices.limits) and any(
         n.get("require_files") or n.get("recovery") for n in nodes
@@ -2084,6 +2136,11 @@ NIGHT_MINUTES = 480
 MINUTES_PER_CALL = 2
 
 
+def _night_calls(minutes: int, builders: int) -> int:
+    calls = max(minutes // MINUTES_PER_CALL, recovery_calls(builders, 1, planned=True))
+    return int(min(calls, LIMIT_RANGES["calls"][1]))
+
+
 def _night_limits(
     text: str, named: dict[str, Any], builders: int, repairs: int | None
 ) -> dict[str, int]:
@@ -2092,8 +2149,7 @@ def _night_limits(
     Without a number of repairs or loop cycles there are as many as calls, which caps nothing.
     """
     minutes = named.get("minutes") or project_intent.minutes_until(text) or NIGHT_MINUTES
-    calls = max(minutes // MINUTES_PER_CALL, recovery_calls(builders, 1, planned=True))
-    calls = named.get("calls") or min(calls, LIMIT_RANGES["calls"][1])
+    calls = named.get("calls") or _night_calls(minutes, builders)
     cycles = named.get("cycles") or repairs or min(calls, LIMIT_RANGES["cycles"][1])
     return {"minutes": minutes, "calls": calls, "cycles": cycles}
 
@@ -2661,6 +2717,8 @@ def _engineering_proposal(
     }
     if night:
         spec["overnight"] = True
+    if choices.repairs == 0:  # the box for overnight supervision must not add one
+        spec["named_limits"] = {"repairs": 0}
     choices.apply_roles(nodes, models)
     review = next((n for n in nodes if n["kind"] == "review"), None)
     judge = review["model"].partition(":")[0] if review else ""
@@ -3627,9 +3685,11 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             )
         if (chat or workflows.needs_repo(active_spec)) and not ambiguous:
             options = controls.parse(text, models)
-            hours = project_intent.overnight(text) != bool(active_spec.get("overnight")) and (
+            night = bool(active_spec.get("overnight"))
+            hours = project_intent.overnight(text) != night and (
                 project_intent.overnight(text) or project_intent.not_overnight(text)
             )
+            hours = hours or (night and project_intent.new_end(text) is not None)
             if options.explicit or (
                 hours and any(n.get("kind") == "build" for n in active_spec.get("nodes", []))
             ):

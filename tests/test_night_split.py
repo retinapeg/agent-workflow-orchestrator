@@ -264,3 +264,30 @@ def test_resume_goes_on_with_the_merged_work_after_a_limit(
     code, result = resume(tmp_path, capsys, result["run_dir"], "--limit", "calls=99")
     assert code == 0, result["reason"]
     assert repairs(tmp_path) == [f"codex {n}" for n in (1, 2, 4, 5)]
+
+
+@pytest.mark.parametrize("models", [GUIDED, DIRECT], ids=["planner", "direct"])
+def test_a_repair_may_touch_the_part_that_neither_tool_could_build(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+    models: list[str],
+) -> None:
+    """No test misses that part and nobody has touched its file. Only the reviewer notices."""
+    two_files(repo, 1)
+    sh(repo, "rm", "-q", "tests/test_maths.py")
+    sh(repo, "commit", "-qm", "no test covers the first file")
+    crew(tmp_path, monkeypatch)
+    fail_in_the_first_part(tmp_path)
+    old = 'wrong = rules["refuse"][turn - 1] if turn <= len(rules["refuse"]) else []'
+    left = '"NotImplementedError" in (work / "maths.py").read_text()'
+    for name in ("codex", "claude"):
+        tool = tmp_path / "bin" / name
+        assert tool.read_text().count(old) == 1
+        new = f'wrong = ["maths.py is not finished"] if {left} else []'
+        tool.write_text(tool.read_text().replace(old, new))
+    code, result = go(tmp_path, capsys, plan(repo, SPLIT, models))
+    assert code == 0, result["reason"]
+    assert result["winner"] == "m" and result["night"]["Left"] == "Nothing."
+    delivery.accept(Path(result["run_dir"]), result["revision"], ["maths.py", "words.py"])

@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from agent_arena import delivery, flow, night
+from agent_arena import delivery, flow, night, workflow
 
 from .test_flow import events, go, no_prices, repo, resume, sh  # noqa: F401
 from .test_night import DIRECT, GUIDED, calls, crew, notes, plan
@@ -112,6 +112,102 @@ def test_a_build_that_ran_out_of_its_step_time_is_judged_by_the_checks(
     said = [e["message"] for e in events(result) if e.get("what") == "partial"]
     assert said == ["The time for the build step ran out. The checks judge what it finished."]
     delivery.accept(Path(result["run_dir"]), result["revision"], ["maths.py"])
+
+
+def cut_off(tmp_path: Path) -> None:
+    """The first build writes what it can and then goes on until its step time is over."""
+    tool = tmp_path / "bin/codex"
+    text, end = tool.read_text(), '\nsay("done")\n'
+    assert text.count(end) == 1
+    slow = '\nif job == "build" and turn == 1:\n    time.sleep(60)'
+    tool.write_text(text.replace(end, slow + end))
+
+
+def seen_by_reviewers(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    evidence, told = flow.Engine._review_evidence, []
+
+    def seen(*args: Any) -> str:
+        told.append(str(evidence(*args)))
+        return told[-1]
+
+    monkeypatch.setattr(flow.Engine, "_review_evidence", seen)
+    return told
+
+
+@MAC
+@pytest.mark.parametrize("reviewed", [True, False])
+def test_a_build_that_ran_out_of_time_is_not_called_complete_without_a_review(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, reviewed: bool
+) -> None:
+    """The tests pass and miss the functions that it had no time for."""
+    monkeypatch.setitem(flow.NIGHT_TIMEOUTS, "build", 4)
+    project(repo, 4)
+    (repo / "tests/test_maths.py").write_text(
+        "import maths\n\n\ndef test_it():\n    assert maths\n"
+    )
+    sh(repo, "commit", "-qam", "the tests pass")
+    crew(tmp_path, monkeypatch, codex={"pace": 2})
+    cut_off(tmp_path)
+    told = seen_by_reviewers(monkeypatch)
+    text = "Finish the four functions in maths.py overnight." + " No review." * (not reviewed)
+    code, result = go(tmp_path, capsys, plan(repo, text, DIRECT))
+    assert code == 0, result["reason"]
+    if reviewed:
+        assert "The builder ran out of time before it had finished. Reject the change" in told[-1]
+        assert result["night"]["Left"] == "Nothing."
+    else:
+        left = "The time for the build step ran out, and no step reviewed whether something is"
+        assert result["night"]["Left"] == f"{left} missing."
+
+
+@MAC
+@pytest.mark.parametrize("models", [GUIDED, DIRECT], ids=["planner", "direct"])
+@pytest.mark.parametrize("why", ["the reviewer misses them", "a test needs them"])
+def test_a_repair_may_finish_files_that_a_cut_off_build_never_reached(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+    why: str,
+    models: list[str],
+) -> None:
+    """One file exists and one does not. Nobody has touched either of them yet."""
+    monkeypatch.setitem(flow.NIGHT_TIMEOUTS, "build", 4)
+    project(repo, 1)
+    (repo / "words.py").write_text("def word():\n    raise NotImplementedError\n")
+    test = "import maths\n\n\ndef test_it():\n    assert maths\n"
+    if why == "a test needs them":
+        test += "\n\ndef test_more():\n    import fresh, words\n    assert fresh and words.word()\n"
+    (repo / "tests/test_maths.py").write_text(test)
+    sh(repo, "add", "-A")
+    sh(repo, "commit", "-qm", "two more files")
+    crew(tmp_path, monkeypatch)
+    cut_off(tmp_path)
+    changes = {
+        '"files": [holds(focus)]': '"files": ["words.py", "fresh.py"]',
+        "given = re.search(r'Files assigned": (
+            'if job == "build" and turn > 1:\n'
+            '    (work / "words.py").write_text("def word():\\n    return 1\\n")\n'
+            '    (work / "fresh.py").write_text("NEW = 1\\n")\n'
+            '    say("done")\n'
+            "given = re.search(r'Files assigned"
+        ),
+        'wrong = rules["refuse"][turn - 1] if turn <= len(rules["refuse"]) else []': (
+            'wrong = [] if (work / "fresh.py").exists() else ["words.py is not finished"]'
+        ),
+    }
+    for name in ("codex", "claude"):
+        tool = tmp_path / "bin" / name
+        text = tool.read_text()
+        for old, new in changes.items():
+            assert text.count(old) == 1, old
+            text = text.replace(old, new)
+        tool.write_text(text)
+    code, result = go(tmp_path, capsys, plan(repo, models=models))
+    assert code == 0, result["reason"]
+    assert notes(result) == []
+    changed = sh(repo, "diff", "--name-only", f"main..{result['revision']}").split()
+    assert changed == ["fresh.py", "maths.py", "words.py"]
 
 
 @MAC
@@ -262,3 +358,44 @@ def test_a_settled_objection_counts_for_a_few_rounds_only() -> None:
     for _ in range(night.GUESSES - 1):
         assert night.answered(one_left, first)
     assert not night.answered(one_left, first), "a reviewer can find something new for ever"
+
+
+@MAC
+@pytest.mark.parametrize("after", ["_commit", "_tell"], ids=["the commit", "the note"])
+def test_a_crash_right_after_a_cut_off_build_keeps_what_the_run_knew(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, after: str
+) -> None:
+    """The commit is there and the last checkpoint is not. The build still ran out of time."""
+    monkeypatch.setitem(flow.NIGHT_TIMEOUTS, "build", 4)
+    project(repo, 4)
+    (repo / "tests/test_maths.py").write_text(
+        "import maths\n\n\ndef test_it():\n    assert maths\n"
+    )
+    sh(repo, "commit", "-qam", "the tests pass")
+    crew(tmp_path, monkeypatch, codex={"pace": 2})
+    cut_off(tmp_path)
+    text = "Finish the four functions in maths.py overnight. No review."
+    folder = tmp_path / "runs" / "night"
+    folder.mkdir(parents=True)
+    spec = workflow.validate(plan(repo, text, DIRECT))
+    real, saved = getattr(flow.Engine, after), folder / flow.STATE_FILE
+    kept: list[bytes] = []
+
+    def interrupt(*args: Any, **facts: Any) -> Any:
+        done = real(*args, **facts)
+        if after == "_commit" or args[2] == "partial":
+            kept.append(saved.read_bytes())
+            raise RuntimeError("the power went out")
+        return done
+
+    monkeypatch.setattr(flow.Engine, after, interrupt)
+    with pytest.raises(RuntimeError, match="the power went out"):
+        flow.execute(spec, folder, repo=repo, base=sh(repo, "rev-parse", "HEAD").strip())
+    monkeypatch.setattr(flow.Engine, after, real)
+    saved.write_bytes(kept[0])  # what was on the disk at that moment
+    code, result = resume(tmp_path, capsys, str(folder))
+    assert code == 0, result["reason"]
+    assert calls(tmp_path) == ["codex"], "nothing is built again"
+    assert result["night"]["Left"].startswith("The time for the build step ran out")
+    told = [e for e in events(result) if e["kind"] == "note" and e.get("what") == "partial"]
+    assert len(told) == 1, "it is said once"

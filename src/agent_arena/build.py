@@ -417,6 +417,7 @@ class WriterEvidence:
         self.providers: dict[str, set[str]] = {}
         self._attempts: dict[tuple[str, str, int], tuple[str, int | None]] = {}
         self.errors: dict[tuple[str, str, int], str] = {}
+        self.late: set[tuple[str, str, int]] = set()  # visits that ran out of time
 
     def feed(self, event: dict[str, Any]) -> None:
         agent = event["agent"]
@@ -427,10 +428,13 @@ class WriterEvidence:
             self.providers.setdefault(lane, set()).add(event["provider"])
             self._attempts[key] = attempt
             self.errors[key] = "missing writer completion"
+            self.late.discard(key)
         elif event["kind"] == "agent_finished" and self._attempts.get(key) == attempt:
             self.errors[key] = event.get("error") or (
                 "" if event.get("ok") is True else "writer failed"
             )
+            if "timed out after" in self.errors[key]:
+                self.late.add(key)
 
     def put_back(self, lane: str, authors: Collection[str]) -> None:
         """Only ``authors`` wrote what is in this lane, and no error of theirs counts any more.

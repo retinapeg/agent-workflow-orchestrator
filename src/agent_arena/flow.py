@@ -233,6 +233,7 @@ LIMIT_PASSED = 60.0  # the first wait after a refusal whose reset time has just 
 LIMIT_MARGIN = 5.0
 LIMIT_REPEATS = 5
 CHARGER_POLL = 2.0  # seconds between two looks at the power source
+OUT_OF_TIME = "The builder ran out of time before it had finished."
 SAME_SIGNAL = 0.3  # seconds in which a signal reaches every program when the Mac shuts down
 WENT_ON = {  # why an overnight run goes on without anyone asking for it
     "restart": "The Mac restarted during this run",
@@ -337,15 +338,16 @@ class Ledger:
             self._write()
 
     def _write(self) -> None:
-        scratch = self.path.with_suffix(".tmp")
         with contextlib.suppress(OSError):
-            scratch.write_text(json.dumps({str(pid): born for pid, born in self._live.items()}))
-            os.replace(scratch, self.path)
+            write_whole(self.path, json.dumps({str(pid): born for pid, born in self._live.items()}))
 
     def stop_strays(self, grace: float = 5.0) -> int:
         """Stop whatever an earlier process of this run left going. Returns how many."""
         try:
-            left = json.loads(self.path.read_text(encoding="utf-8"))
+            text = self.path.read_text(encoding="utf-8")
+            if not text.strip("\0 \n"):  # only a power cut leaves it blank, and it ends them all
+                return 0
+            left = json.loads(text)
         except FileNotFoundError:
             return 0
         except (OSError, ValueError) as exc:
@@ -597,7 +599,7 @@ class Engine:
         # Tools that take no calls for now, and what a writer had done when it was refused.
         self.waiting: dict[str, dict[str, Any]] = saved.get("waiting", {}) if recovering else {}
         self._held_up: set[str] = set()  # tools a step waited for when a limit ended the run
-        self._overdue: set[tuple[str, str]] = set()  # models whose reset time came, but no call
+        self._overdue: dict[tuple[str, str], float] = {}  # models whose reset time came, and when
         self._short: dict[str, str] = {}  # lanes whose tool is away for longer than this run
         self._partial: dict[str, dict[str, Any]] = saved.get("partial", {})
         # Overnight, a run starts on the charger. "needed" holds the next step until it is in,
@@ -798,6 +800,7 @@ class Engine:
             # A legacy checkpoint may already include a repair made before scope checks.
             first = self._first_checked.get(lane)
             if first and first != actual and self._in_scope.get(lane) != actual:
+                guided, anywhere = self._has_recovery(), w.targeted_checks or w.night.get("cut_off")
                 check_scope(
                     self.repo,
                     self.flow.task,
@@ -805,8 +808,10 @@ class Engine:
                     first,
                     actual,
                     None,
-                    repair=self._has_recovery() or not w.targeted_checks,
-                    files=self.context.get("recovery", {}).get("files", ()),
+                    repair=guided or not anywhere,
+                    files=self.context.get("recovery", {}).get("files", ())
+                    if guided
+                    else self._left_out(w),
                 )
             w.tip = actual
 
@@ -1445,7 +1450,12 @@ class Engine:
         provider, now, limited = claim["provider"], time.time(), quota_refusal(error)
         model = (provider, claim.get("model", ""))
         at = allowance.resets(error, now) if limited else None
-        still = at is not None and model in self._overdue and at - now < LIMIT_RETRY
+        came = self._overdue.get(model) or self.waiting.get(provider, {}).get("still")
+        if came and at and at - now >= LIMIT_RETRY:
+            # At 03:20 "resets 3am" reads as tomorrow, and "resets Thu 3am" as next week.
+            again = any(abs(at - came - days * 86400) < 600 for days in (1, 7))
+            came = came if again else None  # else it is a new time
+        still = came if at else None
         if still:
             at = None  # its own time came and it refused again, so ask with small calls
         if at is not None and at - now > self.flow.limits.minutes * 60 - self._elapsed():
@@ -1456,8 +1466,8 @@ class Engine:
         soon = now + LIMIT_RETRY
         if at is not None:
             soon = max(at + LIMIT_MARGIN, now + LIMIT_PASSED * (at <= now))
-        wait = {"next": soon, "resets": at is not None, "limited": limited}
-        self.waiting[provider] = {**wait, "still": True} if still else wait
+        wait = {"next": soon, "resets": at, "limited": limited}
+        self.waiting[provider] = {**wait, "still": still} if still else wait
         self._tell_wait(provider)
         return ""
 
@@ -1516,7 +1526,7 @@ class Engine:
                 with self._lock:
                     self.waiting.pop(spec.provider, None)
                     if wait["resets"] and wait["limited"]:
-                        self._overdue.add((spec.provider, spec.model))
+                        self._overdue[spec.provider, spec.model] = float(wait["resets"])
                     self._journal_spend()
                     said = f"The wait for {night.tool(spec.provider)} is over. The step goes on."
                     self.log.emit(RUN, "note", what="waited", provider=spec.provider, message=said)
@@ -1720,7 +1730,7 @@ class Engine:
                 self._broke = self._broke or pause
             self.log.emit(RUN, "note", message=said, warning="quota", **ends)
         if result is not None and result.ok and not claim.get("small"):
-            self._overdue.discard((claim["provider"], claim.get("model", "")))
+            self._overdue.pop((claim["provider"], claim.get("model", "")), None)
 
         if away and claim["before"]:
             self._keep_partial(key, claim)
@@ -2098,8 +2108,9 @@ class Engine:
                 ):
                     raise ArenaError("the candidate changed protected acceptance files")
                 repair = bool(w.feedback) or w.builds > 0
-                decided = w.files if node.id == "repair" and self._has_recovery() else []
-                if w.targeted_checks and not self._has_recovery():
+                guided = self._has_recovery()
+                decided = w.files if node.id == "repair" and guided else self._left_out(w)
+                if (w.targeted_checks or w.night.get("cut_off")) and not guided:
                     repair = False  # what is left of the job can be in any project file
                 outcome, detail = getattr(self, f"_do_{node.kind}")(
                     w, node, visit, self.log.tagged(**tags), model, effort
@@ -2791,6 +2802,12 @@ class Engine:
         w.night["settled"] = settled
         return "error", reason
 
+    def _left_out(self, w: Walker) -> list[str]:
+        """The files of parts that no builder finished. Repairs after the merge still can."""
+        parts = self.walkers.values() if w.lane == MERGED else ()
+        short = [p for p in parts if p.night.get("unfinished") or p.night.get("cut_off")]
+        return sorted({path for part in short for path in part.files})
+
     def _replan(
         self, w: Walker, node: Node, visit: int, log: EventLog, model: Any, effort: str | None
     ) -> tuple[str, str]:
@@ -2826,9 +2843,11 @@ class Engine:
                 )
             )
 
+        changed.update(self._left_out(w))
         near = editable(assigned if paths is not None else assigned & changed)
         wider: list[str] = []
-        if w.targeted_checks:
+        cut_off = bool(w.night.get("cut_off")) and not w.targeted_checks
+        if w.targeted_checks or cut_off:
             # What is left of the job can sit in a file that nobody has touched yet.
             tracked = set(git(place, "ls-files", "-z").split("\0")[:-1])
             wider = editable((tracked | assigned) - set(near))
@@ -2841,7 +2860,7 @@ class Engine:
             self._brief(w, node)
             + self._review_evidence(w)
             + review_change(place, self.base, revision, self.context.get("baseline", {}))
-            + team_recovery.eligible(near, wider)
+            + team_recovery.eligible(near, wider, unfinished=cut_off, new=self.night)
             + self._where_to_start(w)
         )
         with verification_tree(place, revision) as clean:
@@ -2876,6 +2895,10 @@ class Engine:
                 return self._no_repair(
                     w, log, f"Recovery planner reported: {why}", settled=owner.keeps(why)
                 )
+            named = decision.get("files")
+            if wider and self.night and isinstance(named, list):  # or in one still to be written
+                absent = [f for f in named if isinstance(f, str) and not os.path.lexists(place / f)]
+                allowed.update(editable(absent))
             part = team_recovery.repair_part(decision, allowed)
             self._check_assignments(place, [part])
         except (ProviderError, ArenaError) as exc:
@@ -3294,12 +3317,7 @@ class Engine:
         if not result.ok and not late:
             return "error", result.error or "the agent failed"
         if late:
-            self._tell(
-                w,
-                "partial",
-                f"The time for the {node.id} step ran out. The checks judge what it finished.",
-                authors=sorted({name.partition(":")[0] for name in w.built_by}),
-            )
+            self._out_of_time(w, node)
         if recovering and not changed:
             return self._no_repair(w, log, self._idle_repair(w))
         if node.require_files:
@@ -3307,6 +3325,19 @@ class Engine:
         w.builds += 1
         w.feedback = ""
         return "pass", f"{changed} file(s) changed"
+
+    def _out_of_time(self, w: Walker, node: Node, told: bool = False) -> None:
+        """Overnight, the checks judge a build that its time limit cut off."""
+        # A first build has the whole job. A repair is only sent back for what failed.
+        if not w.builds and w.lane != MERGED:
+            w.night["cut_off"] = node.id
+        if not told:
+            self._tell(
+                w,
+                "partial",
+                f"The time for the {node.id} step ran out. The checks judge what it finished.",
+                authors=sorted({name.partition(":")[0] for name in w.built_by}),
+            )
 
     def _committed_visit(
         self, w: Walker, node: Node, visit: int, log: EventLog
@@ -3327,7 +3358,11 @@ class Engine:
             w.built_by.append(committed["by"])
         w.warned = committed["warned"]
         self._last_output[w.lane] = committed["text"]
-        if error := self._writers.errors.get((w.lane, node.id, visit), "Missing writer completion"):
+        call = (w.lane, node.id, visit)
+        error = self._writers.errors.get(call, "Missing writer completion")
+        if self.night and call in self._writers.late:
+            self._out_of_time(w, node, told=not error)  # its note clears the error
+        elif error:
             raise ArenaError(f"{error}. Partial work kept on {w.branch} at {w.tip[:8]}.")
         return committed
 
@@ -3601,6 +3636,8 @@ class Engine:
                 lines.append(f"- {check.name} {w.gates[check.name].upper()} {command}")
         if len(lines) == 1:
             lines.append("No command verdicts on this revision.")
+        if w.night.get("cut_off"):
+            lines.append(f"{OUT_OF_TIME} Reject the change if something of the task is missing.")
         if w.lane == MERGED and self.flow.nodes[self.flow.fork].split:
             lines.append(
                 "## Parts before merging\nTreat assignments as context only. Verify the complete "
@@ -3620,6 +3657,8 @@ class Engine:
                 }
                 if why := part.night.get("unfinished"):
                     evidence["note"] = f"Neither tool could finish this part. {why}"
+                elif part.night.get("cut_off"):
+                    evidence["note"] = OUT_OF_TIME
                 lines.append(json.dumps(evidence))
         return "\n".join(lines) + "\n"
 
@@ -4490,13 +4529,19 @@ class Engine:
         names = night.left(results)
         said = {"Works now": night.works(remaining(results)[1], passing)}
         if state == "passed":
-            short = [
-                one.name or one.lane for one in self.walkers.values() if one.night.get("unfinished")
-            ]
-            if short and all(self.flow.nodes[gate].kind == "check" for gate in passing):
+            built = list(self.walkers.values()) if self.flow.merge else [w]
+            short = [one.name or one.lane for one in built if one.night.get("unfinished")]
+            late = [one.night["cut_off"] for one in built if one.night.get("cut_off")]
+            left = "Nothing."
+            if any(self.flow.nodes[gate].kind != "check" for gate in passing):
+                pass  # a review judged the whole change
+            elif short:
                 left = f"{', '.join(short)} could not be finished as a separate part, and no step "
-                return {**said, "Left": left + "reviewed whether something of it is missing."}
-            return {**said, "Left": "Nothing."}
+                left += "reviewed whether something of it is missing."
+            elif late:
+                left = f"The time for the {late[0]} step ran out, and no step reviewed whether "
+                left += "something is missing."
+            return {**said, "Left": left}
         refused = good.get("gate") and self.flow.nodes[good["gate"]].kind != "check"
         blocked = [one["repair_blocked"] for one in results.values() if one.get("repair_blocked")]
         blocked += [one["partly_blocked"] for one in results.values() if one.get("partly_blocked")]

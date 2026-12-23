@@ -1064,6 +1064,45 @@ def test_pause_holds_only_the_owning_queue_even_if_the_worker_dies(
         assert queue["items"][1]["state"] == "waiting"
 
 
+@pytest.mark.parametrize(("pid", "held"), [(222, True), (333, False)])
+def test_his_stop_holds_the_queue_of_a_run_that_went_on_after_a_restart(
+    server: str, root: Path, pid: int, held: bool
+) -> None:
+    """The worker that would hold the queue afterwards ended with the restart."""
+    before = "2026-12-01T00:00:00+00:00"
+    items = [{"id": "a", "mode": "flow", "state": "stopped", "pid": 111, "started": before}]
+    items.append({"id": "b", "mode": "flow", "state": "waiting", "pid": None, "started": None})
+    (root / jobs.STORE).write_text(json.dumps({"held": False, "items": items}))
+    folders = {222: root / "ours", 333: root / "another"}
+    history = History(root)
+    with (
+        EventLog(folders[222] / EVENTS_FILE) as ours,
+        EventLog(folders[333] / EVENTS_FILE) as other,
+    ):
+        other.emit("run", "run_started", mode="flow", pid=333)
+        ours.emit("run", "run_started", mode="flow", pid=111)
+        ours.emit("run", "run_resumed", pid=222, why="restart", automatic=1, message="It went on.")
+        assert jobs._take(root, history) == (None, True)
+        assert post(f"{server}/api/stop?run={folders[pid].name}", {}, PAGE)[0] == 200
+        assert (folders[pid] / "STOP").exists()
+        ours.emit("run", "run_finished", stopped=True, state="stopped", ok=False)
+    assert jobs.snapshot(root, history)["held"] is held
+    assert (jobs._take(root, history)[0] is None) is held
+
+
+def test_his_stop_works_even_if_the_queue_cannot_be_held(
+    server: str, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*args: Any) -> None:
+        raise PermissionError("the queue file cannot be written")
+
+    monkeypatch.setattr(jobs, "hold_for_pause", broken)
+    with EventLog(root / "workflow" / EVENTS_FILE) as log:
+        log.emit("run", "run_started", mode="flow", pid=42)
+        assert post(f"{server}/api/stop?run=workflow", {}, PAGE)[0] == 200
+    assert (root / "workflow" / "STOP").exists()
+
+
 def test_pause_finishes_current_step_and_resumes_with_pending_mail(server: str, root: Path) -> None:
     folder = root / "workflow"
     folder.mkdir()

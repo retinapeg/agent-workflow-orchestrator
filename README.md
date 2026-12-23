@@ -205,8 +205,9 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   of eight hours, with one agent call for every two minutes so that calls do not end it early.
   The first line of the plan shows both before you approve. Another limit wins if you name it,
   such as “for 5 hours”, “until 7am”, “at most 60 calls” or “at most 5 repairs”. “Do it
-  overnight” and “not overnight” change an open plan. “Add an overnight shipping option” is
-  ordinary work. Stage reads only the words, so check that first line.
+  overnight”, “not overnight”, “stop at 5am” and “10 hours” change an open plan. “Add an
+  overnight shipping option” is ordinary work. Stage reads only the words, so check that first
+  line.
 - **Repairs at night** have no fixed number. They go on while they make progress. One that
   makes none is undone, and the other tool, Claude or Codex, gets one try. If that fails too,
   the run sets that failure aside and goes on with the rest. It returns to it if the code has
@@ -219,7 +220,8 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   commit that it names, not the branch. If both tools wrote part of the change, both have to
   approve it. With one tool installed there is no second try. Work split between builders is
   repaired on the merged branch, including a part that neither tool could build. The reviewer is
-  told which part that was, and without a review the last message names it. A planner guides each
+  told which part that was, and without a review the last message names it. The same goes for a
+  build whose step time ran out. The checks judge what it finished. A planner guides each
   repair if Fable 5.2 or Astra 6.3 is available and the reviewer's provider built nothing.
   Otherwise a builder repairs it directly.
 - **Limit the repairs of a night** by naming a number, or set **Total loop cycles** under Limits
@@ -248,7 +250,8 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   `team watch` all do this. A call or a check that the shutdown ended has not failed, and the run
   makes it again. That happens at most three times per run, counting the workers that its
   supervisor replaced. Time while the Mac was off or asleep does not count. A run that you
-  stopped or paused, that ended or that has no time left stays as it is. Stage does not start the
+  stopped or paused, that ended or that has no time left stays as it is. A part that neither tool
+  could build does not keep the other parts from going on. Stage does not start the
   Mac, log in or open the app. To open it when you log in, add it under Login Items in System
   Settings. Other runs need **Resume**.
 - The revision in the header identifies the server at startup. `/api/version` also gives
