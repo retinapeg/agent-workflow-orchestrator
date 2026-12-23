@@ -307,7 +307,9 @@ def _original(start: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
     }
     if "recover" in nodes or "repair" in nodes:
         standard.update(recover="plan", repair="build")
-        if not any(n["id"] == "recover" and n.get("recovery") is True for n in raw["nodes"]):
+        if flow.merge and flow.spec.get("overnight") and "recover" not in nodes:
+            del standard["recover"]  # overnight, merged work is repaired without a planner too
+        elif not any(n["id"] == "recover" and n.get("recovery") is True for n in raw["nodes"]):
             raise controls.Clarify(_UNSAFE)
         if not flow.merge:  # validate() already requires the exact guided single-builder graph.
             del standard["merge"]

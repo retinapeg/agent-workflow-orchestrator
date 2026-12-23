@@ -123,7 +123,7 @@ def recorded(folder: Path) -> Delivery:
                 assignments[event.get("lane"), event.get("step")] = event
             elif kind == "step_finished":
                 steps[event.get("lane"), event.get("step")] = event
-            elif overnight and kind == "note" and event.get("what") == "put_back":
+            elif overnight and kind == "note" and event.get("what") in ("put_back", "partial"):
                 writers.put_back(event["lane"], event["authors"])
         elif kind in ("agent_started", "agent_finished"):
             writers.feed(event)

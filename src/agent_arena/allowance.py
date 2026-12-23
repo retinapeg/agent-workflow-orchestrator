@@ -24,6 +24,7 @@ _UNREACHABLE = re.compile(
     r"\boverloaded\b|\berror:? 5\d\d\b|\b5\d\d (?:internal|bad|service|gateway)\b|"
     r"unable to connect|connection (?:error|refused|reset|closed)|could not (?:connect|resolve)|"
     r"\b(?:ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b|stream disconnected|"
+    r"\breconnecting\b|"
     r"network (?:error|is unreachable)|(?:high|heavy) (?:load|demand)|"
     r"temporarily (?:unavailable|limiting)|service unavailable",
     re.IGNORECASE,

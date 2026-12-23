@@ -181,6 +181,14 @@ def outlook(ended: Mapping[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def time_limit(saved: Mapping[str, Any], sign: Mapping[str, Any]) -> float:
+    """The seconds from which ``left`` in the sign of life was counted.
+
+    A higher limit reaches the sign before the checkpoint, so each sign names its own.
+    """
+    return float(sign.get("limit") or saved["spec"]["limits"]["minutes"] * 60)
+
+
 def used(saved: Mapping[str, Any], sign: Mapping[str, Any]) -> float:
     """The seconds of run time that this checkpoint has used.
 
@@ -191,7 +199,7 @@ def used(saved: Mapping[str, Any], sign: Mapping[str, Any]) -> float:
     if saved.get("ended") or not saved.get("updated"):
         return spent
     if sign:
-        return max(spent, saved["spec"]["limits"]["minutes"] * 60 - float(sign["left"]))
+        return max(spent, time_limit(saved, sign) - float(sign["left"]))
     return spent + max(0.0, time.time() - saved["updated"])
 
 

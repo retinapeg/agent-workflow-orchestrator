@@ -195,6 +195,7 @@ export function flowProposal(checked, models, requireCheck = false) {
     ...(checked.checkout_id ? { checkout_id: checked.checkout_id } : {}),
     ...(checked.branch_notice ? { branch_notice: checked.branch_notice } : {}),
     ...(checked.failing_tests ? { failing_tests: checked.failing_tests } : {}),
+    ...(checked.repairs_named ? { repairs_named: true } : {}),
     ...(checked.conflicts ? { conflicts: checked.conflicts } : {}),
     ...(checked.ambiguous_roles ? { ambiguous_roles: checked.ambiguous_roles } : {}),
     request: { mode: "flow", spec, text: spec.task, repo: spec.repo || "" },
@@ -235,7 +236,7 @@ export function composerGraph(spec, shape) {
   return { mode: "flow", state: "draft", columns, links, seats: [], totals: {}, task: spec.task, positions: spec.layout || null };
 }
 
-const label = (title, el) => `<label class="st-wfield">${esc(title)}${el}</label>`;
+const label = (title, el, hidden = false) => `<label class="st-wfield"${hidden ? " hidden" : ""}>${esc(title)}${el}</label>`;
 const option = (value, current, text) => `<option value="${esc(value)}"${value === current ? " selected" : ""}>${esc(text)}</option>`;
 const select = (name, current, choices, attrs = "") =>
   `<select name="${name}" aria-label="${name}" ${attrs}>${choices.map((item) => Array.isArray(item) ? option(item[0], current, item[1]) : option(item, current, item)).join("")}</select>`;
@@ -310,7 +311,7 @@ export function inspector(spec, step, models, effortsOf) {
     body += `<div class="st-wrow">${when}${select("to", edge.to, targets, attr)}${input("max", edge.max, attr + ' type="number" min="1" max="50" placeholder="Max" title="Maximum traversals"')}${remove("edge", i)}</div>`;
   }
   if (targets.length) body += select("connect", "", [["", "+ Connect to…"], ...targets]);
-  body += '<p class="st-icap">First available route wins. Set Max to limit it. Loops use the round limit by default.</p>';
+  body += `<p class="st-icap">First available route wins. Set Max to limit it. ${spec.overnight ? "Overnight, a failure goes back for as long as repairs make progress." : "Loops use the round limit by default."}</p>`;
   return body;
 }
 
@@ -321,17 +322,49 @@ export const LIMITS = {
   usd: ["Spend in USD", 0.000001],
 };
 
-export function limitsHTML(limits, resume = false, context = "selective", diagnostics = false) {
+// Overnight, fewer loop cycles than calls are a number of repairs that he set. 0 if there is none.
+export function repairCap(spec, limits = spec?.limits) {
+  return spec?.overnight && limits?.cycles && !(limits.cycles >= limits.calls) ? limits.cycles : 0;
+}
+
+// The limits as the form shows them: no number where the plan has none.
+export function formLimits(spec, limits = spec.limits) {
+  return spec.overnight && !repairCap(spec, limits) ? { ...limits, cycles: "" } : limits;
+}
+
+// Overnight no failure counts rounds. Only a loop that goes on after a pass still does.
+export function countsRounds(spec, bounds) {
+  return (spec.edges || []).some((edge) => !failure(edge) && edge.max == null && bounds?.[`${edge.from}>${edge.to}:pass`]);
+}
+
+export const cyclesHint = (overnight) => overnight ? "No fixed number" : "Default";
+
+export function limitsHTML(limits, resume = false, context = "selective", diagnostics = false, overnight = false, rounds = true) {
   const inputs = Object.entries(LIMITS).map(([key, [title, min, max]]) => {
     if (diagnostics && key !== "minutes") return "";
-    const keepHint = resume && limits && limits[key] != null && limits[key] !== "" ? `Keep (${limits[key]})` : "Keep";
-    return label(title, input(key, resume ? "" : limits[key], `type="number" min="${min}" ${max ? `max="${max}"` : 'step="any"'} placeholder="${resume ? keepHint : "Default"}"`));
+    const none = overnight && key === "cycles" ? cyclesHint(overnight) : resume ? "Keep" : "Default";
+    const hint = resume && limits && limits[key] != null && limits[key] !== "" ? `Keep (${limits[key]})` : none;
+    return label(title, input(key, resume ? "" : limits[key], `type="number" min="${min}" ${max ? `max="${max}"` : 'step="any"'} placeholder="${hint}"`), key === "rounds" && !rounds);
   }).join("");
   if (diagnostics) return `<div class="st-wlimits">${inputs}</div><p class="st-icap">These checks run without model calls.</p>`;
   const records = resume ? "" : label("Shared project records", select("context", context, [
     ["selective", "Select relevant records"], ["all", "Include all shareable records"], ["none", "Off for this run"],
   ]));
   return `<div class="st-wlimits">${inputs}</div><p class="st-icap">A USD limit runs one call at a time and stops on unknown cost. The last call can exceed the limit. Amounts use API prices, separate from subscription allowances.</p>${records}`;
+}
+
+// Overnight, a builder repairs what was merged. By day that takes a planner.
+function repairMerged(spec, overnight) {
+  const { nodes, edges } = spec;
+  const kind = (name) => nodes.filter((n) => n.kind === name);
+  if (!kind("merge").length || nodes.some((n) => n.recovery)) return;
+  const added = nodes.some((n) => n.id === "repair");
+  if (!overnight && added) removeStep(spec, "repair");
+  const [builder] = kind("build"), [first] = kind("check");
+  if (!overnight || added || !builder || !first || edges.some(failure)) return;
+  for (const gate of [...kind("check"), ...kind("review")]) edges.push({ from: gate.id, to: "repair", when: "fail" });
+  edges.push({ from: "repair", to: first.id });
+  nodes.push({ id: "repair", kind: "build", model: builder.models?.[0] || builder.model });
 }
 
 // Overnight, a step that gets nowhere hands over to the other tool once. A plan that becomes
@@ -341,11 +374,50 @@ export function nameOtherTools(spec, overnight = true) {
   const own = (n) => n.models?.length ? n.models : [n.model];
   const from = (kind, not) => steps.filter((n) => n.kind === kind).flatMap(own)
     .find((m) => /^(claude|codex):/.test(m) && !not.some((o) => provider(o) === provider(m)));
-  const picks = steps.map((n) => from({ build: "review", review: "build" }[n.kind] || "plan", own(n)));
+  const picks = steps.map((n) => from({ build: "review", review: "build" }[n.kind] || "plan", own(n)) ||
+    (n.kind === "build" && from("build", own(n))));
   steps.forEach((n, i) => {
     delete n.other_tool;
     if (overnight && picks[i]) n.other_tool = picks[i];
   });
+}
+
+// The numbers of repairs that he set after the plan was made, in a message or in an editor:
+// "cycles" for the total, or a route. The plan's versions show it, from the "first" one on. A plan
+// for the night has no number of its own. One for the day has, so there only a change is his.
+function ownRepairs({ history = [], first = 0, spec }) {
+  const numbers = ({ overnight, limits, edges = [] }) => new Map([
+    ["cycles", overnight ? repairCap({ overnight, limits }) : limits?.cycles ?? 30],
+    ...edges.filter(failure).map((edge) => [`${edge.from}>${edge.to}`, edge.max ?? 0]),
+  ]);
+  const plans = [...history.slice(first).map((snap) => JSON.parse(snap).spec), spec];
+  return new Set(plans.flatMap((plan, i) => {
+    const before = i && !plans[i - 1].overnight ? numbers(plans[i - 1]) : new Map();
+    return [...numbers(plan)].filter(([key, most]) =>
+      plan.overnight ? most : before.has(key) && before.get(key) !== most).map(([key]) => key);
+  }));
+}
+
+// What the form says for the loop cycles once he ticks or clears the overnight box. The usual
+// number of a day plan goes, in view. One that he named, set or just typed stays.
+export function switchCycles(flow, typed, shown, overnight) {
+  if (!overnight) return typed || shown;
+  return flow.repairsNamed || typed !== shown || ownRepairs(flow).has("cycles") ? typed : "";
+}
+
+// Overnight a failure goes back for as long as repairs make progress. By day it needs a number.
+function switchNight(flow, limits, overnight) {
+  const { spec, repairsNamed } = flow;
+  const own = ownRepairs(flow);
+  repairMerged(spec, overnight);
+  const back = (spec.edges || []).filter(failure);
+  const guided = (id) => spec.nodes.some((node) => node.id === id && node.recovery);
+  for (const edge of back) {
+    if (!overnight) edge.max ??= edge.from === "review" && guided(edge.to) ? 1 : Math.min(limits.cycles ?? 3, 50);
+    else if (!repairsNamed && !own.has(`${edge.from}>${edge.to}`)) delete edge.max;
+  }
+  if (!overnight && back.length) limits.cycles ??= Math.max(...back.map((edge) => edge.max));
+  nameOtherTools(spec, overnight);
 }
 
 export function commitPendingLimits(flow, pending, hasBuild = false, selected = "") {
@@ -365,6 +437,9 @@ export function commitPendingLimits(flow, pending, hasBuild = false, selected = 
     next[key] = key === "usd" ? raw : num;
   }
   pushHistory(flow, selected);
+  const overnight = Boolean(pending.overnight);
+  if (overnight !== Boolean(flow.spec.overnight)) switchNight(flow, next, overnight);
+  flow.spec.overnight = overnight;
   flow.spec.limits = next;
   if ("suggested_limits" in flow.spec || flow.spec.nodes?.some(n=>n.require_files || n.recovery))
     flow.spec.suggested_limits = false;
@@ -374,18 +449,5 @@ export function commitPendingLimits(flow, pending, hasBuild = false, selected = 
     if (patterns.length) flow.spec.protect = patterns;
     else delete flow.spec.protect;
   }
-  const overnight = Boolean(pending.overnight);
-  if (overnight !== Boolean(flow.spec.overnight)) {
-    // Overnight a failed check goes back for as long as repairs make progress. Otherwise the
-    // plan needs a number again.
-    for (const edge of flow.spec.edges || []) {
-      if (edge.when !== "fail" && edge.when !== "refused") continue;
-      const guided = (id) => flow.spec.nodes.some((n) => n.id === id && n.recovery);
-      if (overnight) delete edge.max;
-      else edge.max ??= edge.from === "review" && guided(edge.to) ? 1 : 3;
-    }
-    nameOtherTools(flow.spec, overnight);
-  }
-  flow.spec.overnight = overnight;
   return { ok: true, applied: true };
 }

@@ -33,11 +33,11 @@ approval checks. The shipping UI lives in `stage/`. Historical prototypes under
 | Failures at the start and progress | `project_intent.py` failure_scope → `build.py` capture_baseline, run_build_checks → `verification.py` stalled → `flow.py` _route | `test_starting_failures.py`, `tools/stagecheck/outcomes.py` |
 | Code kept for the owner | `owner.py` → `flow.py` _do_plan, `build.py` kept_for_owner → `intent.py` _ask_owner, _failure_plan → `stage/timeline.mjs` | `test_owner_code.py`, `tools/stagecheck/outcomes.py` |
 | How a run ends, and Resume | `flow.py` _stopped_by → `ending.py` → `history.py` as_dict → `stage/timeline.mjs` resultHTML, `launch.py` resume | `test_endings.py`, `js/endings.test.mjs`, `tools/stagecheck/outcomes.py` |
-| Overnight runs | `project_intent.py` overnight → `intent.py` _night_limits, _set_overnight → `workflow.py` validate → `detached.py` | `test_overnight.py`, `test_detached.py`, `js/overnight.test.mjs` |
-| Repairs at night | `intent.py` _other_tools → `flow.py` _carry_on, _put_back, _morning → `night.py` | `test_night.py` |
-| Usage limits at night | `agents.py` → `allowance.py` → `flow.py` _wait_for, _stand_by, _carried_on | `test_waiting.py`, `test_allowance.py` |
+| Overnight runs | `project_intent.py` overnight → `intent.py` _night_limits, _set_overnight → `workflow.py` validate → `detached.py` | `test_overnight.py`, `test_detached.py`, `js/overnight.test.mjs`, `tools/stagecheck/overnight.py` |
+| Repairs at night | `intent.py` _other_tools, _add_recovery → `flow.py` _carry_on, _put_back, _morning → `night.py` | `test_night.py`, `test_night_rules.py`, `test_night_split.py`, `tools/stagecheck/overnight.py` |
+| Usage limits at night | `agents.py` → `allowance.py` → `flow.py` _wait_for, _stand_by, _carried_on, _without_tool | `test_waiting.py`, `test_allowance.py`, `tools/stagecheck/overnight.py` |
 | Power at night | `power.py` → `flow.py` _await_charger, _rest → `detached.py` supervise → `stage/conversation.mjs` batteryNote | `test_power.py`, `js/power.test.mjs` |
-| After a restart | `app.py` _carry_on → `detached.py` carry_on, _cut_off, _adopt, with the supervisor's `alive.json` and lock → `flow.py` _open | `test_restart.py`, `test_detached.py`, `js/restart.test.mjs` |
+| After a restart | `app.py` serve and run, `watch.py` run → `detached.py` carry_on, _cut_off, _adopt, with the supervisor's `alive.json` and lock → `flow.py` _open, _going_down, _recover_results | `test_restart.py`, `test_detached.py`, `js/restart.test.mjs`, `tools/stagecheck/overnight.py` |
 | Evaluation | `stage/evals.mjs`, `evals/` plans → worker → trial → isolation | `test_evals.py`, `test_eval_auth.py` |
 
 **Routing limits.** “Get the demo working” proposes work. “Run the tests” proposes
@@ -56,13 +56,26 @@ both sides. `_words` then drops an accepted phrase, so “keep going all night u
 routes like “keep going until it works”. `tests/test_overnight.py` holds a list of each kind.
 An overnight plan has `overnight: true`, its own hours and calls, and no `max` on the edges
 that send a refused result back. `workflow.py` accepts a missing `max` there only overnight.
+`limits.cycles` follows the calls there. A smaller number is a cap that the owner chose
+(`workflow.py:Flow.loops`, `open_limits`, `composer.mjs:repairCap` and `switchCycles`).
+`_add_recovery` gives merged work a `repair` step, with a planner or without. `_unguide` drops
+the planner if a later message leaves no room for one.
 `other_tool` on a step names the second tool. `flow.py:_carry_on` judges each try, which is one
 plan with its repair or one build, against the best version so far. `night.py` holds the rules
 as plain data in `Walker.night`, so a restart goes on from the same decision. `_put_back`
 undoes a try that helped nothing with a commit of its own and never rewrites history. A try
-that fixed one thing and broke another is kept for the second tool. `_morning` writes what
-works and what is left into the last event. If both tools wrote part of the change,
-`_do_review` needs both approvals and `delivery.py` checks both.
+that fixed one thing and broke another is kept for the second tool. `night.py:_broken` finds a
+check that ran at the start and cannot run any more, which a repair can undo. `answered` counts
+an objection that a repair settled. The note `partial` marks a build whose step time ran out. The
+checks judge what it finished, and `delivery.py` accepts that only overnight. `_ask_later` asks
+again for a review without a verdict and for a plan that neither tool can give. `_go_without`
+merges the finished parts if neither tool could build another one. `_review_evidence` names that
+part to the reviewer, and `_morning` names it if no step reviewed the change. `_morning` writes
+what works and what is left into the last event, for the version that `_best` picks: the newest
+whose earlier failures now pass, even if the run ended before its review. If both tools wrote
+part of the change, `_do_review` needs both approvals and `delivery.py` checks both.
+`Engine.waiting` holds one wait per tool, and `_tell_wait` words each one. `history.py` and
+`graph.mjs` keep one per tool and one for the charger, and show it only while nothing works.
 For an automatic split with review, `controls.py` reserves a reviewer outside all
 merged parts. Competing attempts are judged individually. Explicit roles take priority.
 `project_intent.py:action` reads a message as a question, as work or as neither. Neither
@@ -84,13 +97,13 @@ Stage found. A login shell may have a different PATH. Only the checks Stage runs
 the merged revision count for acceptance.
 New team and single-builder proposals can include a read-only recovery plan before
 each repair and a full return through all checks and independent review. See
-`workflow.py:_check_recovery`. A request for a whole working project gets up to three
+`workflow.py:_check_recovery`. By day a request for a whole working project gets up to three
 repairs, other requests one, and a refused review one. All failure edges share the
 recovery allowance (`workflow.py:recovery_calls` sizes the calls for it).
 `project_intent.py:failure_scope` reads whether failures at the start belong to the
 request. The baseline record keeps that answer. `verification.py:compare` then separates
-cleared, remaining, new and lost tests. `stalled` ends the run after a repair without
-progress, and `remaining` words what is left. If a command names no tests, only a repair that
+cleared, remaining, new and lost tests. By day `stalled` ends the run after a repair without
+progress. `remaining` words what is left. If a command names no tests, only a repair that
 changed its output earns the next one. A test file that could not be loaded at the start and
 that the project then skips itself is judged by its name (`_runs`), so it does not hold back
 finished work unless the change touched it. While covered failures remain, the recovery
@@ -159,13 +172,16 @@ could mask a suite, automatic discovery asks for the full command list. Explicit
 commands and saved custom wrappers remain available. The conversation checks new
 commits for additions before renewing approval of automatic plans.
 New grouped engineering plans evaluate the series before taking a repair edge.
-Environment or baseline blockers take precedence. A failed or empty writer cannot
+Baseline blockers take precedence. A suite that the sandbox or the system refused
+(`environment` on its attempt) does not hold back the repair of another and never
+passes (`flow.py:_route`). A failed or empty writer cannot
 win a race or start a review. Preserve the isolated branch for inspection.
 
 **Acceptance.** Stage asks for confirmation of the full file list. The printed
 `team accept` command pins `--revision` and repeats `--approve-path` for each file.
-A positive code review must include `"scope_ok": true`. At least one reviewer must
-be independent of every provider that wrote the candidate. Both entry points check the
+A positive code review must include `"scope_ok": true`. Every provider that wrote part of
+the candidate needs an approval from another provider. By day that takes a reviewer whose
+provider wrote none of it. Overnight, if both wrote, both approve. Both entry points check the
 original checkout, destination branch, clean base, chosen branch and full commit.
 They match the command, reviewer identity, dispatch and reply to that commit in the
 run log, then lock both Git refs before updating files. Older runs without this evidence,
@@ -190,7 +206,9 @@ Any other failed step keeps its own reason, whatever limits were reached meanwhi
 finds a needed part that failed for good. Such a run ends as failed and is not resumable.
 `_ready` finds work that passed every step but was not delivered. Resume delivers it without an
 agent. `Walker.left` marks what a builder had committed by itself before it was cut off. Resume
-starts that step again without it. For a lost worker, `ending.cut_short` reads the checkpoint.
+starts that step again without it. For a lost worker, `ending.cut_short` reads the checkpoint
+and, for a supervised run, its supervisor's last sign of life. `runs.py:write_whole` syncs both
+before they replace the old ones, so a power cut leaves no half of either.
 Stage refuses to resume a run while a limit that stopped it is unchanged. `team flow --resume`
 does not. The page makes Resume the main action only if something would be different.
 `test_endings.py` takes each kind of ending that offers Resume, resumes it unchanged and
@@ -218,11 +236,24 @@ preflight and one-use approval. Keep live results separate. Gemini has no runtim
 was called. In Chrome, one typed sentence on a project with failing tests led through
 repeated repairs to an accepted commit. The same exercise covered a stop without progress, a
 run that went on after its limit was raised, code kept for the owner with and without
-permission, and a failure that only the check sandbox caused
-(`tools/stagecheck/outcomes.py`). All offline gates passed, with 1,719 Python tests, 20
-opt-in skips and 119 tests under each Node command. Unverified: whether a real planner finds
-a reservation in ordinary notes, whether real builders keep making progress over three
-repairs and whether a real reviewer answers notes.
+permission, and a project whose six real failures were repaired before the run stopped on a
+test that the check sandbox blocks (`tools/stagecheck/outcomes.py`). All offline gates passed, with
+2,248 Python tests, 146 Node tests and 20 opt-in skips.
+Unverified: whether a real planner finds a reservation in ordinary notes, whether real builders
+keep making progress over three repairs and whether a real reviewer answers notes.
+
+**A night with nobody there (22 December 2026).** Offline stand-ins only. In Chrome,
+`tools/stagecheck/overnight.py` types one sentence and approves the plan for eight hours and
+240 calls. Nothing touches the run after that. It needed five repairs, waited for a usage
+limit of Claude and one of Codex, and lost its worker during a test. Then the supervisor and
+the worker were killed in the middle of a builder's turn and the app was closed. When the app
+opened again, the run went on from its checkpoint by itself. Its commit passed the project's
+own tests in a fresh clone. `tools/stagecheck/endurance.py` ran for eight hours on an earlier
+version of the engine (`docs/overnight-2026-12-15.json`). After a change to the engine, repeat it
+with `--seconds 3600`.
+Unverified: a real restart of the Mac (the time of its last start came from a stand-in), a real
+battery at 20 percent, the words that the real tools use for their limits, which come from their
+documentation and from reports, and whether real builders fill a night with progress.
 
 **Peer exchange and observation (21 December 2026).** Two subscription Codex builders
 worked concurrently in separate worktrees on a synthetic library. A fixed plan assigned

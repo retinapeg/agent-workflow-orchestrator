@@ -358,6 +358,37 @@ def test_preserved_team_to_fresh_recovery_proposal(
     assert intent.resolve(root, {**body, "text": MORE})["intent"] == "clarify"
 
 
+def test_an_overnight_team_that_repaired_alone_can_get_a_planner(
+    tmp_path: Path, start: dict[str, Any]
+) -> None:
+    """Overnight, merged work is repaired without a planner too. Its next plan can have one."""
+    spec = start["spec"]
+    spec["overnight"] = True
+    spec["limits"] = {"minutes": 480, "calls": 240, "parallel": 2, "retries": 1}
+    spec["nodes"].append({"id": "repair", "kind": "build", "model": "codex:builder"})
+    ways = [{"from": key, "to": "repair", "when": "fail"} for key in ("tests", "web", "review")]
+    spec["edges"] += [*ways, {"from": "repair", "to": "tests"}]
+    start["spec"] = validate(spec).spec
+    root = tmp_path / "runs"
+    with EventLog(root / "first" / EVENTS_FILE) as log:
+        log.emit("run", "run_started", **start)
+        log.emit("run", "run_finished", ok=False, state="failed", reason="stopped after tests")
+    room = {"kind": "run", "name": "first"}
+    for models, planner in ((MODELS, team.FABLE), (["codex:builder", "claude:reviewer"], "")):
+        body = {"conversational": True, "room": room, "models": models}
+        again = {**body, "text": "Preview recovery", "from_failure": "team"}
+        found = intent.resolve(root, again)
+        assert found["intent"] == "engineering", found.get("question")
+        flow = validate(found["spec"])
+        assert [n for n in flow.nodes if n in ("recover", "repair")] == (
+            ["recover", "repair"] if planner else ["repair"]
+        )
+        first = "recover" if planner else "repair"
+        assert {e.target for e in flow.edges if e.when == "fail"} == {first}
+        if planner:
+            assert flow.spec["nodes"][-2]["model"] == planner
+
+
 def test_team_draft_edits_keep_explicit_limits_disablement_and_custom_roles(
     tmp_path: Path,
     start: dict[str, Any],

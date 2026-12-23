@@ -101,7 +101,7 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   test runs again and passes. Deleting, renaming or skipping it stops the run. If the
   tests import a module of your project that nobody has written yet, asking for the whole
   project or naming that file makes it part of the work. A missing dependency still stops
-  the run before building.
+  the run before building, unless the request covers failures in another suite.
 - **Code you keep for yourself.** Your project notes can say that you write certain
   functions. If the request needs them, a build or a team stops before any builder starts.
   That depends on the planner finding the line, which only stand-ins have done so far.
@@ -114,17 +114,18 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
 - **Automatic recovery.** Look for **Recovery plan** before approving. If a check fails
   or review finds a defect, Fable 5.2 or Astra 6.3 can inspect the exact candidate and
   direct an in-scope repair. All checks and independent review must then pass on the new
-  commit. A request for a whole working project allows up to three repairs. After the first,
-  each starts only if the last one made more tests pass and broke nothing. If a command does
+  commit. By day, a request for a whole working project allows up to three repairs. After the
+  first, each starts only if the last one made more tests pass and broke nothing. If a command does
   not name its tests, new output counts as progress. Otherwise the run stops and lists what
   still fails. These plans allow ten starts for one builder and eleven
   for a team of two. Other requests get one repair, with six starts for one builder
   and seven for a team of two. A clean first pass uses three or four. A repair stays in
   the files already changed, or in any unprotected project file while failures that
-  belong to the request remain. Provider retries default
+  belong to the request remain. By day, provider retries default
   to zero on guided plans. A dollar cap serializes calls. Explicit limits,
   unavailable models or “No repairs” can leave guided recovery out.
-  Missing permissions, environmental failures and unrelated baseline failures stop work.
+  Missing permissions, missing dependencies and unrelated baseline failures stop work. Tests
+  that the check sandbox or this Mac refuses are left out, and the others are still repaired.
   Only you can accept a passing candidate.
 - **Change the team.** “Use Astra 6.3 for recovery” or “Use more agents” can open
   a fresh proposal. A guided single build can become a team with “Spin up a swarm”.
@@ -138,7 +139,8 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
 - **Choose a custom split.** Ask Stage to split the work across two builders. When another
   provider can review, Stage keeps that provider out of the edits. If you explicitly
   assign both providers to write the merged change, neither can independently approve
-  it. The preview warns when you will only be able to inspect the result.
+  it. The preview warns when you will only be able to inspect the result. Overnight both have
+  to approve it, so it can be accepted.
 - **Refine the plan.** Send a follow-up to add requirements. Only a clear question or your
   own choice of **Just answer** closes an open plan. “Maybe a captcha?” does not. Use
   **Edit request** to replace the request and **Cancel edit** to leave it as it was. Check
@@ -167,7 +169,8 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   next, in that order. It also says what **Resume** would change. If a limit stopped the run,
   the button reads **Raise the limit** and asks for a high enough number. A step that the time
   limit, the dollar limit or a provider's allowance cut off starts again after that, without the
-  files it had not finished. A commit that was made while its builder worked is left out too,
+  files it had not finished. Only an overnight run keeps the files of a builder that an allowance
+  cut off. A commit that was made while its builder worked is left out too,
   and kept on a branch of its own. If nothing has changed, the button reads **Recheck**, because
   resuming would only run the same check on the same commit again. Resume is not offered when it cannot help. That is so when a
   part that the run needs has failed for good, or when a run with a dollar limit lost the cost
@@ -206,17 +209,31 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   ordinary work. Stage reads only the words, so check that first line.
 - **Repairs at night** have no fixed number. They go on while they make progress. One that
   makes none is undone, and the other tool, Claude or Codex, gets one try. If that fails too,
-  the run sets that failure aside and goes on with the rest. It returns to it once more if the
-  code has changed since. The run ends when every check passes, when nothing is left that
-  agents can repair, or at its limits. A failing check never passes. The last message says
-  what works now, what is left and which branch holds the work. If both tools wrote part of
-  the change, both have to approve it. With one tool installed there is no second try.
+  the run sets that failure aside and goes on with the rest. It returns to it if the code has
+  changed since. If a repair settles what the reviewer objected to and the reviewer finds
+  something else, that counts as progress, up to five times. A review without a verdict, or a
+  plan that neither tool can give, is asked for again every 20 minutes, up to four times. The run
+  ends when every check passes, when nothing is left that agents can repair, or at its limits. A
+  failing check never passes. The last message says what works now, what is left and which branch
+  holds the work. If newer commits there have not passed every step, it says so. Then take the
+  commit that it names, not the branch. If both tools wrote part of the change, both have to
+  approve it. With one tool installed there is no second try. Work split between builders is
+  repaired on the merged branch, including a part that neither tool could build. The reviewer is
+  told which part that was, and without a review the last message names it. A planner guides each
+  repair if Fable 5.2 or Astra 6.3 is available and the reviewer's provider built nothing.
+  Otherwise a builder repairs it directly.
+- **Limit the repairs of a night** by naming a number, or set **Total loop cycles** under Limits
+  to fewer than the calls. When they are used up, the run ends as it does by day. A number that
+  you named or set also holds when you add **Overnight supervision** later.
 - **Usage limits at night** make the run wait instead of ending. It saves its place, shows the
   next try and then goes on with the same step, including files that a builder had not finished.
-  It waits until the time that Claude Code or Codex gives. If there is none, it makes one small
-  call every 20 minutes. An outage is handled in the same way. Waiting counts toward the hours.
-  If the limit resets after them, the run ends and says when to resume. Stage never switches to
-  an API key, another account or the other tool because of a limit, and it never buys credits.
+  It waits until the time that Claude Code or Codex gives. If there is none, or if the tool still
+  refuses after it, the run makes one small call every 20 minutes. An outage is handled in the
+  same way. Waiting counts toward the hours. The page shows a wait only while nothing else in the
+  run works. If a limit resets only after those hours, the part that needs the tool stops and the
+  rest goes on. Then the run ends and says when to resume. Stage never switches to an API key,
+  another account or the other tool because of a limit, and it never buys credits. The other tool
+  plans or builds only if the same call is refused five times although small calls pass.
 - **Power at night.** Leave the charger in and the lid open. On battery the plan says so and
   the run waits for the charger before its first step. **Start on battery**, or `--on-battery`
   in the terminal, starts it at once. If the charger comes out and the battery reaches 20
@@ -225,13 +242,15 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
 - **Continuous** starts a supervised build with up to 480 minutes and 240 calls. Other
   workflows can opt in under Limits. It ends like any overnight run. The worker runs
   independently of the window. Its supervisor requests macOS idle-sleep prevention and
-  replaces a lost worker at most twice within the same deadline.
+  replaces a lost worker at most twice within the same hours.
 - **Restarts at night.** If a restart, crash or power cut interrupts an overnight run, the run
-  goes on from its last checkpoint when the app starts, and says so. That happens at most three
-  times per run, counting the workers that its supervisor replaced. Time while the Mac was off
-  or asleep does not count. A run that you stopped or paused, that ended or that has no time
-  left stays as it is. Stage does not start the Mac, log in or open the app. To open it when you
-  log in, add it under Login Items in System Settings. Other runs need **Resume**.
+  goes on from its last checkpoint when Stage opens, and says so. The app, `team app` and
+  `team watch` all do this. A call or a check that the shutdown ended has not failed, and the run
+  makes it again. That happens at most three times per run, counting the workers that its
+  supervisor replaced. Time while the Mac was off or asleep does not count. A run that you
+  stopped or paused, that ended or that has no time left stays as it is. Stage does not start the
+  Mac, log in or open the app. To open it when you log in, add it under Login Items in System
+  Settings. Other runs need **Resume**.
 - The revision in the header identifies the server at startup. `/api/version` also gives
   its full Git revision, source status and Python source hash. The model menu shows what
   the installed tools list. Only **Check selected** makes probe calls. Each consumes
@@ -278,7 +297,8 @@ Builds start from committed files on separate local branches. Inspect the diff b
 choosing **Accept changes** or using the printed `team accept` command. Confirm the complete
 file list in Stage or repeat `--approve-path=FILE` for each changed path. Acceptance requires
 passing tests, every configured gate and a separate provider's explicit review of correctness
-and scope on that exact commit. A tests-only run or a second look by the builder can finish
+and scope on that exact commit. If both tools wrote part of the change overnight, both have to
+approve it. A tests-only run or a second look by the builder can finish
 but cannot be accepted. Moving either branch, switching checkout, leaving local changes or
 losing verification evidence blocks acceptance. Older runs remain viewable. Nothing is pushed.
 
@@ -316,7 +336,8 @@ once reached. An in-flight call can exceed it.
 `build`, `check`, `review`, `verify`, `merge`, `deliver` and `summary`; each has its own model,
 effort and instructions. `check`, `review` and `verify` are gates: an edge out of one says
 whether it is taken on a pass or on a failure, which is how a failed test loops back to the
-builder, at most `max` times. `flow.py` starts with a whole example.
+builder, at most `max` times. Only an overnight workflow may leave `max` out of a failure edge.
+`flow.py` starts with a whole example.
 
 ```bash
 team flow verified-answer --task "..."      # comes with the tool: one model answers, another must verify
@@ -379,9 +400,12 @@ in a log and one that a test compares are ordinary failures. Some libraries hide
 SQLite only says “unable to open database file”, so Stage treats that as an ordinary failure.
 
 New multi-suite engineering plans collect
-the required results on the same candidate before deciding on repair. A suite that cannot run
-at all prevents an automatic repair even when another suite reveals a regression. Inspect both.
-An empty change or a failed writer cannot advance to paid review or acceptance.
+the required results on the same candidate before deciding on repair. A suite that the check
+sandbox or this Mac refuses, for example because it writes to the home folder, does not hold
+back the repair of another. It never passes. By day a missing dependency, a timeout or an old
+failure outside the request still prevents an automatic repair, even when another suite reveals
+a regression. Inspect both. An empty change or a failed writer cannot advance to paid
+review or acceptance.
 
 Use `team flow --resume RUN --verify-only` on macOS for one candidate stopped at
 a sandboxed pytest or unittest gate. For a grouped plan, every command must be a
@@ -469,6 +493,10 @@ env -u TEAM_LIVE .venv/bin/python tools/stagecheck/engineering.py
 After a change to routing, recovery or final messages, also run
 `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/outcomes.py`. It types a sentence for each
 of several small projects in headless Chrome and follows it to the end with stand-ins.
+After a change to overnight runs, run
+`env -u TEAM_LIVE .venv/bin/python tools/stagecheck/overnight.py` as well. One typed sentence
+has to become a tested result there without anyone touching the run, through five repairs, two
+usage limits, a lost worker and a simulated power cut.
 
 ## Earlier work
 

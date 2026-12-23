@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from .allowance import unreachable
+
 CATEGORIES = ("input", "cache_read", "cache_write", "output", "reasoning")
 
 
@@ -191,10 +193,26 @@ def _quota_delta(samples: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def codex_error(event: dict[str, Any]) -> str:
+    """What an error event of Codex says, in its own words."""
+    item = event.get("item")
+    said = item.get("message") if isinstance(item, dict) else None
+    message: Any = event.get("error") or event.get("message") or said
+    if isinstance(message, dict):
+        message = message.get("message") or json.dumps(message)
+    return str(message or event.get("type"))
+
+
+def codex_reconnects(event: dict[str, Any]) -> bool:
+    """Codex lost its connection and tries again by itself. Only the end of the turn decides."""
+    return event.get("type") == "error" and unreachable(codex_error(event))
+
+
 def parse_codex_stream(stdout: str, declared_model: str) -> dict[str, Any]:
     records: list[dict[str, Any]] = []
     final_text: str | None = None
     failure: str | None = None
+    dropped: str | None = None
     quota: list[dict[str, Any]] = []
     for line in stdout.splitlines():
         try:
@@ -207,13 +225,16 @@ def parse_codex_stream(stdout: str, declared_model: str) -> dict[str, Any]:
         if primary is not None:
             quota.append(primary)
         kind = event.get("type")
-        if kind in {"turn.failed", "error"}:
+        if codex_reconnects(event):
+            dropped = "codex lost its connection"
+        elif kind in {"turn.failed", "error"}:
             failure = "codex emitted a failure/error event"
         if kind == "item.completed" and isinstance(event.get("item"), dict):
             item = event["item"]
             if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
                 final_text = item["text"]
         if kind == "turn.completed":
+            dropped = None  # it came back and finished
             usage = event.get("usage") if isinstance(event.get("usage"), dict) else None
             records.append(
                 {
@@ -236,6 +257,7 @@ def parse_codex_stream(stdout: str, declared_model: str) -> dict[str, Any]:
                     "wall_time_s": None,
                 }
             )
+    failure = failure or dropped
     return {
         "calls": records,
         "summary": {

@@ -514,6 +514,8 @@ _SUITES = r"(?:tests|checks|test suite|pytest)"
 _AT_WORK = re.compile(
     rf"^(?:{_MENDS}|go|carry on|continue|(?:crack|press|push|plough|stay|keep) on|iterate|test|"
     r"(?:don't|do not|never) (?:stop|give up|quit|pause|rest)|"
+    r"(?:split|share|divide|spread) (?:up |out )?(?:(?:the|this|that|all) )*"
+    r"(?:work|it|this|that|jobs?|tasks?|load|project|rest)|split (?:[\w'/.-]+ ){1,6}?into|"
     r"set up|bring|put|(?:run|keep running)(?=$| (?:on|until|for|with)\b)|"
     r"run (?:(?:the|both|all) )*(?:agents?|team|swarm|codex|claude)$|"
     rf"run (?:(?:all|the|our|my|project|unit|integration) )*{_SUITES}$)\b"
@@ -526,7 +528,8 @@ _NAMED = re.compile(
 _GOES_ON = re.compile(r"\b(?:carry|keep|go|crack|press|push|plough|stay|work|working) on$")
 # "Let the agents work on this" is about them. "Let people book" is about the project.
 _LETS_AGENTS = re.compile(
-    rf"^(?:let|have|get|leave) (?:(?:the|both|all|your|my) )*(?:agents?|team|swarm|them|{_CLI})"
+    rf"^(?:let|have|get|leave|use|ask|tell) (?:(?:the|both|all|your|my) )*"
+    rf"(?:agents?|team|swarm|them|{_CLI})"
     rf"(?: and {_CLI})?(?: to)? "
 )
 # "Add a countdown until morning" and "make alarms silent until 7am".
@@ -551,14 +554,23 @@ _STILL_BAD = re.compile(
 )
 _TO_DO = re.compile(r"\bto (?P<verb>\w+(?: \w+)?)(?: [\w'/.-]+){0,4}$")
 _BEHAVES_SO = re.compile(
-    r"^(?:make|get|have) .*\b(?:runs?|running|ship|stay|sleep|sync|start|stop|restart|refresh|"
-    r"back up|send|open|close|charge|park|book|last|arrive|deliver|happen|play|trigger|fire|"
-    r"rebuild|reload|expire|persist|(?:turn|switch) (?:on|off))$"
+    r"^(?:make|get|have) .*\b(?:runs?|running|ship|stay(?: \w+)?|sleep|sync|start|stop|restart|"
+    r"refresh|back up|send|open|close|charge|park|book|last|arrive|deliver|happen|play|trigger|"
+    r"fire|rebuild|reload|expire|persist|(?:turn|switch) (?:on|off))$"
 )
 _NIGHT_THING = re.compile(
     r"^(?:add|create|build|make|implement|support|offer|write|change|update)\b.*"
     r"\b(?:shipping|deliver(?:y|ies)|parking|stays?|guests?|rates?|flights?|trains?|buses|jobs?|"
-    r"batch|backups?|charging|bookings?|fees?|hire|care|modes?|processing|pricing)$"
+    r"backups?|charging|bookings?|fees?|hire|care)$"
+)
+# "Fix the server so it runs", "the crash we saw" and "a button to update prices", all of them
+# overnight, say when the project does something or when it happened.
+_HAPPENS_THEN = re.compile(
+    r"\bso (?:that )?(?:it|this|they|(?:the|my|our) \w+) (?:\w+ly |always |still |also )?"
+    r"(?:runs?|works?|stays?|keeps?|lasts?|survives?|starts?|stops?)(?: \w+){0,3}$"
+    r"|\b(?:we|i|you|they|users?|people|customers?) (?:saw|had|got|found|noticed|hit|lost)$"
+    r"|^(?:add|create|build|make|implement|write|support|offer)\b.* "
+    r"(?:options?|settings?|buttons?|switch|toggle|jobs?|cron|tasks?|scripts?) to \w+"
 )
 _GIVEN = re.compile(
     r"^(?:(?:you|they|(?:the |both )?agents|codex|claude)(?: (?:both|all|also|still))? "
@@ -590,7 +602,7 @@ _AFTER_NIGHT = re.compile(
     r"\s*(?:$|[.,;:!?)\]]|[-–—]\s|(?:until|till?|and|or|so|then|please|if|while|when|with|without|"
     r"using|but|because|even|no matter|thanks?|cheers|again|now|unless|not|i|we|you|it|on|in|via|"
     r"like|max|only|rather|instead|starting|as (?:long|much|many|a)|at (?:most|least)|up to|"
-    rf"for (?:me|us|up to|at|as|about|around|the next|an? |\d|{'|'.join(controls.NUMBERS)})|"
+    rf"for (?:me|us|up to|at|as|about|around|the next|an? |\d+|{'|'.join(controls.NUMBERS)})|"
     rf"to {_MENDS})\b)"
 )
 # "Not overnight" and "it must not run overnight". "Don't stop until morning" is the opposite.
@@ -633,7 +645,9 @@ def _works_then(before: str, after: str, phrase: str, rest: str) -> bool:
         opens = _pieces(before)[0] == "" and _AT_WORK.match(REQUEST_PREFIX.sub("", after.strip()))
         return bool(opens)
     for piece in _pieces(before):
-        lead = _objective(_SUGGESTION.sub("", REQUEST_PREFIX.sub("", piece + " ").strip())).strip()
+        said = _SUGGESTION.sub("", REQUEST_PREFIX.sub("", piece + " ").strip())
+        both = _LETS_AGENTS.match(said)  # "have Codex and Claude work on this"
+        lead = said[both.end() :] if both else _objective(said).strip()
         if may := _MAY.match(lead) or _LETS_AGENTS.match(lead):
             lead = lead[may.end() :]
         if not lead or lead in ("please", "make that", "then"):
@@ -652,6 +666,8 @@ def _works_then(before: str, after: str, phrase: str, rest: str) -> bool:
             return not rest or _whole_project(rest)
         if _IT_SHOULD.match(lead):
             return _whole_project(rest)
+        if phrase.startswith(("over", "all night")) and _HAPPENS_THEN.search(lead):
+            return False
         if clause := _CLAUSE.search(lead):
             return bool(_AT_WORK.match(lead)) and bool(
                 _STILL_BAD.search(clause["said"]) or _whole_project(clause["said"].strip())
@@ -697,12 +713,26 @@ def _by_day(words: str) -> str:
     return words
 
 
+def _denied(before: str) -> bool:
+    """Whether a "not" or "without" reaches the words that end here. A new clause stops it."""
+    sentence = re.split(r"[.!?;:](?:\s+|$)|[()]", before)[-1]
+    parts = (part.strip() for part in re.split(r",\s*| (?:and|but|then) ", sentence))
+    *rest, last = [part for part in parts if part] or [""]
+    if re.match(r"(?:\w+ )?or\b", last):  # "Do not build, test or deploy" denies all three
+        while rest and re.fullmatch(r"\w+", rest[-1]):
+            rest.pop()
+        last = rest[-1] if rest else last
+    # "Do not, under any circumstances, run this" has its verb in a later clause.
+    alone = any(_NOT_THEN.fullmatch(part) for part in rest)
+    return alone or bool(_NOT_THEN.match(last))
+
+
 def not_overnight(text: str) -> bool:
     """Whether he says that the agents must not work through the night."""
     for part in _PARAGRAPH.split(text):
         words = _QUOTED.sub("", _spelled(part))
         for match in _NIGHT.finditer(words):
-            if any(_NOT_THEN.match(piece) for piece in _pieces(words[: match.start()].rstrip())):
+            if _denied(words[: match.start()].rstrip()):
                 return True
     return False
 
@@ -715,6 +745,17 @@ def overnight(text: str) -> bool:
     return bool(_nights(parts[0])) and not not_overnight(text)
 
 
+# "Stop at 5am" and "it must be ready by 6:30 am". "New orders stop at 5pm" is about the project.
+_ENDS_AT = re.compile(
+    r"(?:^|[.,;:!?(]\s+|\b(?:and|then|but) )(?:(?:please|just|and|then|but) )*"
+    r"(?:(?:it|this|that|you|they|everything|the (?:run|agents?|work)|i|we)(?:'d| would)? "
+    r"(?:(?:must|should|can|may|has to|have to|needs? to|wants? to|want it to|like it to) )?)?"
+    r"(?:stop|finish|end|wrap up|be (?:ready|done|finished|over|back)"
+    r"|(?:have|get) (?:it|this|that|everything|the work) (?:ready|done|finished|working)) "
+    rf"(?:at|by|before|around) (?:{_CLOCK})(?:am|pm|a\.m|p\.m)"
+)
+
+
 def minutes_until(text: str, now: datetime | None = None) -> int | None:
     """Minutes until the clock time that he names as the end of the run, if he names one."""
     now = now or datetime.now().astimezone()
@@ -723,6 +764,7 @@ def minutes_until(text: str, now: datetime | None = None) -> int | None:
         words = _spelled(part)
         phrases += [words[start:end] for start, end in _nights(words)]
         phrases += re.findall(r"\buntil (?:\S+ ){0,2}?(?:midnight|\d[\d:.]* ?(?:pm|p\.m))", words)
+        phrases += [found[0] for found in _ENDS_AT.finditer(words)]
     for phrase in phrases:
         hour = minute = 0
         if "midnight" not in phrase:

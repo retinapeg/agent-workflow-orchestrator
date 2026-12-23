@@ -197,6 +197,16 @@ test("a merged candidate can pass without ever running its optional recovery ste
   assert.deepEqual(recovery.map((seat)=>seat.role),["plans","builds"]);
   assert.deepEqual(recovery.map((seat)=>seat.state),["planned","planned"]);
   assert.doesNotMatch(resultHTML(run,{},null,{},false),/Preview recovery/);
+  // Overnight, merged work can have a repair step without a planner.
+  const spec = structuredClone(teamSpec);
+  spec.nodes = spec.nodes.filter((n)=>n.id!=="recover");
+  spec.edges = [...spec.edges.filter((e)=>![e.from,e.to].includes("recover")), {from:"tests",to:"repair",when:"fail"}];
+  const plain = fold(start("flow",{repo:"project",spec,lanes:["b1","b2"]}),
+    event("run_finished",{ok:true,state:"passed",branch:"saved"}));
+  const [repair] = graphOf(plain, false, []).seats.filter((seat)=>seat.step==="repair");
+  assert.deepEqual([repair.state,repair.part],["planned","repairs the merged change"]);
+  const step = {lane:"m",step:"repair",type:"build",model:"codex:x",visit:1};
+  assert.match(timelineHTML(fold(start("flow",{spec}),event("step_started",step)),[],true),/Repairing the change/);
 });
 
 test("recovery work and blockers are shown once for the appropriate attempt", () => {

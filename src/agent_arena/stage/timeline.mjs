@@ -210,7 +210,7 @@ function stepEntry(step, agents, live, end, scope, split, recovery) {
   const gate = ["review", "verify"].includes(step.type);
   const agent = agents.at(-1);
   const planning = recovery && step.step === recovery.id && step.type === "plan";
-  const repairing = recovery && step.step === "repair" && step.type === "build";
+  const repairing = step.step === "repair" && step.type === "build";
   const who = step.type === "plan" && step.model?.startsWith("claude:claude-fable-") ? (agent?.reportedModel ?
     recoveryName("claude:" + agent.reportedModel) : recoveryName(step.model) + " requested") :
     agent && step.type !== "swarm" ? agentName(agent) : requestedName(step.model);

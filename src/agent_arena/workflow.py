@@ -192,6 +192,7 @@ class Flow:
     merge: str
     deliver: str
     bounds: dict[str, int | None]  # edge key -> how often it may be taken
+    loops: frozenset[str]  # keys of the edges that each use up one of limits.cycles
     spec: dict[str, Any]  # the same workflow as plain JSON, as checked
 
     @property
@@ -443,7 +444,9 @@ def _node(raw: object) -> tuple[Node, dict[str, Any]]:
     return Node(id=node_id, kind=kind, **fields), out
 
 
-def _limits(raw: object, *, checks_only: bool = False) -> tuple[Limits, dict[str, Any]]:
+def _limits(
+    raw: object, *, checks_only: bool = False, overnight: bool = False
+) -> tuple[Limits, dict[str, Any]]:
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
@@ -465,6 +468,10 @@ def _limits(raw: object, *, checks_only: bool = False) -> tuple[Limits, dict[str
             raise ArenaError("limits: usd must be more than nothing")
     if checks_only:
         values.update(calls=0, retries=0, parallel=1)
+    elif overnight and "cycles" not in values:
+        # Every repair takes a call, so this many sets no number of repairs. Fewer is his own.
+        calls = values.get("calls", Limits.calls)
+        values["cycles"] = min(calls, LIMIT_RANGES["cycles"][1])
     limits = Limits(**values)
     out = {name: getattr(limits, name) for name in LIMIT_RANGES}
     if limits.usd is not None:
@@ -496,6 +503,21 @@ def _order(start: str, edges: Sequence[Edge]) -> list[str]:
                 seen.append(edge.target)
                 waiting.append(edge.target)
     return seen
+
+
+def open_limits(spec: dict[str, Any]) -> dict[str, Any]:
+    """A copy of the limits of a plan that is about to get new ones.
+
+    Overnight the loop cycles follow the calls, and only fewer cycles are his own cap. Any other
+    number is left out, so that more calls don't turn the old one into a cap.
+    """
+    limits = dict(spec.get("limits") or {})
+    calls, cycles = limits.get("calls"), limits.get("cycles")
+    if not spec.get("overnight") or not isinstance(calls, int) or not isinstance(cycles, int):
+        return limits
+    if cycles >= calls:
+        del limits["cycles"]
+    return limits
 
 
 def recovery_calls(builders: int, repairs: int, *, planned: bool) -> int:
@@ -674,7 +696,9 @@ def validate(spec: object, *, checks_pending: bool = False) -> Flow:
         edges.append(edge)
 
     checks_only = all(node.kind == "check" for node in nodes.values())
-    limits, limits_out = _limits(spec.get("limits"), checks_only=checks_only)
+    limits, limits_out = _limits(
+        spec.get("limits"), checks_only=checks_only, overnight=spec.get("overnight") is True
+    )
     protect = spec.get("protect") or []
     if not isinstance(protect, list) or not all(isinstance(item, str) for item in protect):
         raise ArenaError("protect is a list of file patterns such as tests/*")
@@ -704,13 +728,19 @@ def validate(spec: object, *, checks_pending: bool = False) -> Flow:
     if not overnight and any(node.other_tool for node in nodes.values()):
         raise ArenaError("other_tool needs an overnight run")
     met = {name: place for place, name in enumerate(_order(start, edges))}
+    # Overnight that ends a loop through a repair step too, so its way back has no number.
+    counted = [
+        e
+        for e in edges
+        if not (overnight and e.when == "fail" and nodes[e.source].kind in ("check", "review"))
+    ]
     bounds = {
         edge.key: edge.max
         if edge.max is not None
         else (
             limits.rounds
             if met[edge.target] <= met[edge.source]
-            and edge.source in _reach(edge.target, edges)
+            and edge.source in _reach(edge.target, counted)
             and not (overnight and edge.when == "fail")
             else None
         )
@@ -729,6 +759,14 @@ def validate(spec: object, *, checks_pending: bool = False) -> Flow:
         # Only the edges into recovery count as a cycle. The validated return
         # through repair to the first check must not consume a second cycle.
         bounds = {edge.key: edge.max and min(edge.max, limits.cycles) for edge in edges}
+    # Without a number, a failure that comes back to the same gate still counts as a loop. So he
+    # can cap an overnight run with fewer loop cycles than calls.
+    loops = frozenset(
+        edge.key
+        for edge in edges
+        if bounds[edge.key] is not None
+        or (overnight and edge.when == "fail" and edge.source in _reach(edge.target, edges))
+    )
 
     def only(kind: str) -> str:
         found = [node.id for node in nodes.values() if node.kind == kind]
@@ -926,6 +964,7 @@ def validate(spec: object, *, checks_pending: bool = False) -> Flow:
         merge=merge,
         deliver=deliver,
         bounds=bounds,
+        loops=loops,
         spec=out,
     )
 
@@ -978,8 +1017,10 @@ def describe(flow: Flow) -> list[str]:
         when = f" when it {'passes' if edge.when == 'pass' else 'fails'}" if gate else ""
         most = flow.bounds[edge.key]
         often = f", at most {most} time{'s' if most != 1 else ''}" if most else ""
-        if not most and edge.when == "fail" and flow.spec.get("overnight"):
+        if not most and edge.key in flow.loops:  # only overnight
             often = ", as long as repairs make progress"
+            if flow.limits.cycles < flow.limits.calls:
+                often += f", at most {flow.limits.cycles} in all"
         lines.append(f"  {edge.source} -> {edge.target}{when}{often}")
     limits = flow.limits
     spend = f" · ${limits.usd} at most" if limits.usd is not None else ""

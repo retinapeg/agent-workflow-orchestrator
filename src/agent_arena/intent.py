@@ -7,6 +7,7 @@ have one source of truth.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -38,6 +39,7 @@ from .workflow import (
     TEAM_PLANNERS,
     Node,
     affordable_repairs,
+    open_limits,
     recovery_calls,
 )
 
@@ -1629,20 +1631,24 @@ def _set_overnight(
     if build is None or night == bool(spec.get("overnight")):
         return
     earlier = str(spec.get("task") or "").removesuffix(text)
-    try:
-        named = {**controls.parse(earlier, models).limits, **choices.limits}
-    except controls.Clarify:
-        named = dict(choices.limits)
+    named, number = _named_so_far(earlier, models, choices)
     builders, planned = build.get("takes", 1), any(n.get("kind") == "plan" for n in nodes)
-    back = [e for e in edges if e.get("when") == "fail"]
+    plan = {**spec, "nodes": nodes, "edges": edges}
     guided = any(n.get("recovery") for n in nodes)
+    if not night and not guided:
+        _remove_recovery(plan)  # by day, merged work is not repaired without a planner
+    back = [e for e in edges if e.get("when") == "fail"]
     if night:
         spec["overnight"] = True
-        limits.update(_night_limits(text, named, builders))
+        limits.update(_night_limits(text, named, builders, number))
         limits["retries"] = max(1, limits.get("retries") or 0)
         for edge in back:
-            if choices.repairs is None:
+            if number is None:
                 edge.pop("max", None)
+            elif number and not (guided and edge["from"] == "review"):
+                edge["max"] = number
+        if not back and _merges(nodes) and number != 0:
+            _add_recovery(plan, "", build, number)
         return
     spec.pop("overnight")
     for node in nodes:
@@ -1650,11 +1656,36 @@ def _set_overnight(
     repairs = WHOLE_PROJECT_REPAIRS if guided else 2
     if guided and project_intent.failure_scope(earlier) != "all":
         repairs = 1
+    repairs = number or repairs
     calls = recovery_calls(builders, repairs, planned=planned)
     limits.update(minutes=90, calls=calls, cycles=repairs, retries=0 if guided else 1)
     limits.update(named)
     for edge in back:
         edge.setdefault("max", 1 if guided and edge["from"] == "review" else repairs)
+
+
+def _named_so_far(
+    earlier: str, models: list[str], choices: controls.Controls
+) -> tuple[dict[str, Any], int | None]:
+    """The limits and the number of repairs that his messages name. A later message wins."""
+    said = []
+    for message in earlier.split("\n\n"):
+        with contextlib.suppress(controls.Clarify):
+            said.append(controls.parse(message, models))
+    limits: dict[str, Any] = {}
+    number = None
+    for one in (*said, choices):
+        limits.update(one.limits)
+        if (found := _named_repairs(one)) is not None:
+            number = found
+    return limits, number
+
+
+def _named_repairs(choices: controls.Controls) -> int | None:
+    """The number of repairs that a message names. Loop cycles cap the whole run instead."""
+    if choices.repairs is not None:
+        return choices.repairs
+    return choices.limits.get("rounds")
 
 
 def _other_tools(spec: dict[str, Any], models: list[str]) -> None:
@@ -1687,6 +1718,29 @@ def _modify_workflow(
     text: str,
     models: list[str],
     choices: controls.Controls | None = None,
+) -> dict[str, Any]:
+    """Apply one message to an open plan.
+
+    Overnight, shared-out work has a planner for its repairs if that is possible. If the change
+    leaves no room for one, such as "No review", the builder repairs without it.
+    """
+    try:
+        return _changed_workflow(before_spec, text, models, choices)
+    except ArenaError:
+        plain = copy.deepcopy(before_spec)
+        if not _unguide(plain):
+            raise
+    changed = _changed_workflow(plain, text, models, choices)
+    changed["before_spec"] = before_spec
+    changed["diff"] = compute_graph_diff(before_spec, changed["spec"])
+    return changed
+
+
+def _changed_workflow(
+    before_spec: dict[str, Any],
+    text: str,
+    models: list[str],
+    choices: controls.Controls | None,
 ) -> dict[str, Any]:
     spec = copy.deepcopy(before_spec)
     choices = choices or controls.parse(text, models)
@@ -1724,9 +1778,7 @@ def _modify_workflow(
         )
     )
     if remove_retry or choices.repairs == 0:
-        _remove_recovery(spec)
-        nodes = [n for n in nodes if n in spec["nodes"]]
-        edges = [e for e in edges if e in spec["edges"]]
+        _remove_recovery({**spec, "nodes": nodes, "edges": edges})
     if remove_retry:
         order = {str(n.get("id")): idx for idx, n in enumerate(nodes)}
         edges = [
@@ -1844,7 +1896,10 @@ def _modify_workflow(
                 )
             edges.append({"from": gate_id, "to": "deliver", "when": "approved"})
 
-        if not remove_retry and any(e.get("when") in ("fail", "refused") for e in edges):
+        ways = [e for e in edges if e.get("when") in ("fail", "refused")]
+        if ways and not remove_retry and spec.get("overnight"):
+            edges.append({**ways[0], "from": gate_id})  # as open as the way back from the checks
+        elif ways and not remove_retry:
             return_target = next(
                 (str(n["id"]) for n in nodes if n.get("kind") in ("build", "agent", "swarm")),
                 "",
@@ -1872,10 +1927,11 @@ def _modify_workflow(
     if re.search(r"\b(?:add|insert|include)\s+(?:a\s+)?summary(?:\s+step)?\b", low) and not any(
         n.get("kind") == "summary" for n in nodes
     ):
-        last_id = str(nodes[-1]["id"]) if nodes else ""
+        # The repair step of an overnight plan stands behind the last one. Nothing follows it.
+        line = [n for n in nodes if not (spec.get("overnight") and n.get("id") == "repair")]
+        last_id, last_kind = (str(line[-1]["id"]), line[-1].get("kind")) if line else ("", "")
         nodes.append({"id": "summary", "kind": "summary", "model": parts["lead"]})
         if last_id:
-            last_kind = nodes[-2].get("kind")
             edges.append(
                 {
                     "from": last_id,
@@ -1889,10 +1945,16 @@ def _modify_workflow(
         if repairs == 0:
             edges = [e for e in edges if e.get("when") not in ("fail", "refused")]
         else:
+            night = bool(spec.get("overnight"))
+            if night and choices.repairs and _merges(nodes) and not _repairs(nodes):
+                build = next(n for n in nodes if n["kind"] == "build")
+                _add_recovery({"nodes": nodes, "edges": edges}, "", build, repairs)
+            guides = {n["id"] for n in nodes if n.get("recovery")}
             for edge in edges:
                 if edge.get("when") in ("fail", "refused"):
-                    edge["max"] = repairs
-            if choices.repairs is not None and has_build:
+                    once = edge["to"] in guides and edge["from"] == "review"
+                    edge["max"] = 1 if once else repairs
+            if choices.repairs is not None and has_build and not (night and _repairs(nodes)):
                 if any(n["kind"] == "merge" for n in nodes):
                     raise controls.Clarify("Which step should repair a failed merged build?")
                 builder = next(n["id"] for n in nodes if n["kind"] == "build")
@@ -1905,7 +1967,7 @@ def _modify_workflow(
                             {"from": node["id"], "to": builder, "when": "fail", "max": repairs}
                         )
             limits.update(rounds=repairs, cycles=repairs)
-    limits.update(choices.limits)
+    limits = {**open_limits({**spec, "limits": limits}), **choices.limits}
     if {"calls", "parallel"}.intersection(choices.limits) and any(
         n.get("require_files") or n.get("recovery") for n in nodes
     ):
@@ -2022,12 +2084,17 @@ NIGHT_MINUTES = 480
 MINUTES_PER_CALL = 2
 
 
-def _night_limits(text: str, named: dict[str, Any], builders: int) -> dict[str, int]:
-    """The hours and calls of an overnight run, unless he names his own."""
+def _night_limits(
+    text: str, named: dict[str, Any], builders: int, repairs: int | None
+) -> dict[str, int]:
+    """The hours and calls of an overnight run, unless he names his own.
+
+    Without a number of repairs or loop cycles there are as many as calls, which caps nothing.
+    """
     minutes = named.get("minutes") or project_intent.minutes_until(text) or NIGHT_MINUTES
     calls = max(minutes // MINUTES_PER_CALL, recovery_calls(builders, 1, planned=True))
     calls = named.get("calls") or min(calls, LIMIT_RANGES["calls"][1])
-    cycles = named.get("cycles") or min(calls, LIMIT_RANGES["cycles"][1])
+    cycles = named.get("cycles") or repairs or min(calls, LIMIT_RANGES["cycles"][1])
     return {"minutes": minutes, "calls": calls, "cycles": cycles}
 
 
@@ -2037,7 +2104,7 @@ def _guided_repairs(task: str, choices: controls.Controls) -> int | None:
     None is an overnight run: as many as make progress, unless he names a number.
     """
     if project_intent.overnight(task):
-        return choices.repairs or choices.limits.get("rounds") or choices.limits.get("cycles")
+        return _named_repairs(choices) or None
     if project_intent.failure_scope(task) != "all":
         return 1
     return choices.repairs or WHOLE_PROJECT_REPAIRS
@@ -2136,8 +2203,10 @@ def _team_recovery(
     if preferred and preferred not in models:
         raise controls.Clarify(f"{preferred} is unavailable. Which listed planner should be used?")
     planner = preferred or next((name for name in TEAM_PLANNERS if name in models), "")
+    # Overnight, merged work is repaired without a planner as well, so nothing has to be asked.
+    wanted = (needs_recovery or choices.repairs) and not spec.get("overnight")
     if not planner:
-        if choices.repairs or needs_recovery:
+        if wanted:
             raise controls.Clarify(
                 "Automatic team recovery needs Fable 5.2 or Astra 6.3 for planning."
             )
@@ -2157,41 +2226,84 @@ def _team_recovery(
         default_calls=default_calls and not spec.get("overnight"),
     )
     if repairs is not None and repairs < 1:
-        if choices.repairs or needs_recovery:
+        if wanted:
             minimum = recovery_calls(build["takes"], 1, planned=True) - 1
             raise controls.Clarify(
                 f"One team repair needs at least {minimum} calls including verification review."
             )
         return
+    _remove_recovery(spec)
     _add_recovery(spec, planner, build, repairs)
 
 
 def _add_recovery(
     spec: dict[str, Any], planner: str, build: dict[str, Any], repairs: int | None
 ) -> None:
+    """Send failed work to a repair step and from there back to the first check.
+
+    A planner guides each repair. Without one, which only merged work overnight can have, the
+    builder gets the failure itself.
+    """
     nodes, edges = spec["nodes"], spec["edges"]
     checks = [n["id"] for n in nodes if n["kind"] == "check"]
-    nodes.extend(
-        [
-            {"id": "recover", "kind": "plan", "model": planner, "recovery": True},
-            {
-                "id": "repair",
-                "kind": "build",
-                "model": (build.get("models") or [build["model"]])[0],
-            },
-        ]
-    )
-    most, once = ({"max": repairs}, {"max": 1}) if repairs else ({}, {})
-    edges.extend({"from": key, "to": "recover", "when": "fail", **most} for key in checks)
-    edges.append({"from": "review", "to": "recover", "when": "fail", **once})
-    edges.extend([{"from": "recover", "to": "repair"}, {"from": "repair", "to": checks[0]}])
+    judges = [n["id"] for n in nodes if n["kind"] == "review"]
+    if not checks or _repairs(nodes):
+        return  # a plan of his own can have no check, or its own step with this name
+    first, model = "recover" if planner else "repair", (build.get("models") or [build["model"]])[0]
+    if planner:
+        nodes.append({"id": "recover", "kind": "plan", "model": planner, "recovery": True})
+    nodes.append({"id": "repair", "kind": "build", "model": model})
+    most = {"max": repairs} if repairs else {}
+    once = {"max": 1} if repairs and planner else most
+    edges.extend({"from": key, "to": first, "when": "fail", **most} for key in checks)
+    edges.extend({"from": key, "to": first, "when": "fail", **once} for key in judges)
+    if planner:
+        edges.append({"from": "recover", "to": "repair"})
+    edges.append({"from": "repair", "to": checks[0]})
+
+
+def _unguide(spec: dict[str, Any]) -> bool:
+    """Turn overnight repairs of shared-out work into those of a plan without a planner.
+
+    A team that he asked for keeps its planner and its independent review.
+    """
+    nodes, edges = spec.get("nodes") or [], spec.get("edges") or []
+    guides = {n["id"] for n in nodes if n.get("recovery")}
+    task = str(spec.get("task") or "")
+    if not (spec.get("overnight") and guides and _merges(nodes)):
+        return False
+    if project_intent.team_size(task) is not None:
+        return False
+    # The planner needs these. An independent review can also be his own wish.
+    needed = {"require_files", "adaptive"}
+    if not controls.independent_review(task.lower()):
+        needed.add("independent")
+    nodes[:] = [
+        {key: value for key, value in n.items() if key not in needed}
+        for n in nodes
+        if n["id"] not in guides
+    ]
+    edges[:] = [
+        {**e, "to": "repair"} if e["to"] in guides else e for e in edges if e["from"] not in guides
+    ]
+    return True
+
+
+def _merges(nodes: list[dict[str, Any]]) -> bool:
+    return any(n.get("kind") == "merge" for n in nodes)
+
+
+def _repairs(nodes: list[dict[str, Any]]) -> bool:
+    return any(n.get("id") == "repair" for n in nodes)
 
 
 def _remove_recovery(spec: dict[str, Any]) -> None:
-    if any(n.get("recovery") for n in spec["nodes"]):
+    unguided = spec.get("overnight") and _merges(spec["nodes"])
+    if unguided or any(n.get("recovery") for n in spec["nodes"]):
         extra = {"recover", "repair"}
-        spec["nodes"] = [n for n in spec["nodes"] if n["id"] not in extra]
-        spec["edges"] = [e for e in spec["edges"] if not extra.intersection((e["from"], e["to"]))]
+        spec["nodes"][:] = [n for n in spec["nodes"] if n["id"] not in extra]
+        ends = [e for e in spec["edges"] if not extra.intersection((e["from"], e["to"]))]
+        spec["edges"][:] = ends
 
 
 def _reconfigure_team(
@@ -2455,11 +2567,12 @@ def _engineering_proposal(
         else choices.limits.get("rounds", 1 if creating else 2)
     )
     night = project_intent.overnight(text)
-    # Overnight a failed check may go back for as long as repairs make progress.
-    endless = night and choices.repairs is None and not {"rounds", "cycles"} & choices.limits.keys()
+    # Overnight, the number of repairs that he names, or None for as many as make progress.
+    number = _guided_repairs(text, choices) if night else None
     if (
         choices.repairs
         and wants_split
+        and not night
         and (workers is None or choices.repairs > (_guided_repairs(text, choices) or 0))
     ):
         raise controls.Clarify(
@@ -2502,7 +2615,7 @@ def _engineering_proposal(
 
     # Integrated whole-project test gate(s).
     check_ids: list[str] = []
-    most = {} if endless else {"max": repairs}
+    most = {} if night and number is None else {"max": repairs}
     # Missing commands become empty, unlaunchable fields after graph validation below.
     for step in workflows.check_nodes(checks or ["tests=true"], reserved={"recover", "repair"}):
         cid = step["id"]
@@ -2541,25 +2654,31 @@ def _engineering_proposal(
             "parallel": min(4, max(1, takes)),
             "rounds": max(1, repairs),
             "cycles": max(1, repairs) if repairs > 0 else 1,
-            "retries": 0 if repairs == 0 else 1,
-            **(_night_limits(text, choices.limits, takes) if night else {}),
+            "retries": 1 if repairs or night else 0,
+            **(_night_limits(text, choices.limits, takes, number) if night else {}),
             **choices.limits,
         },
     }
     if night:
         spec["overnight"] = True
     choices.apply_roles(nodes, models)
-    if wants_review:
-        judge = next(n["model"] for n in nodes if n["kind"] == "review").partition(":")[0]
-        writers = build_node.get("models") or [build_node["model"]]
-        providers = {m.partition(":")[0] for m in writers}
-        if judge in providers and (wants_split or len(providers) == 1):
-            missing_prereqs.append(
-                f"Both roles use {judge}. This review is a second look by the builder's provider."
-            )
+    review = next((n for n in nodes if n["kind"] == "review"), None)
+    judge = review["model"].partition(":")[0] if review else ""
+    providers = {m.partition(":")[0] for m in build_node.get("models") or [build_node["model"]]}
+    second_look = judge in providers and (wants_split or len(providers) == 1)
+    # Overnight, all shared-out work can be repaired once it is merged, as a team's can by day.
+    shared = night and wants_split and takes > 1 and choices.repairs != 0
+    if (
+        shared
+        and review
+        and not second_look
+        and not creating
+        and any(m in TEAM_PLANNERS for m in models)
+    ):
+        build_node["require_files"] = review["independent"] = True
     if protect:
         spec["protect"] = protect
-    if workers is not None:
+    if build_node.get("require_files"):
         preferred = team_followup.planner_for_task(text)
         recovery_only = team_followup.planner_role(text) == "recover"
         if preferred and not recovery_only and choices.roles.get("plan", preferred) != preferred:
@@ -2572,11 +2691,13 @@ def _engineering_proposal(
             choices,
             preferred=preferred,
             default_calls="calls" not in choices.limits,
-            adaptive=project_intent.adaptive_team(text),
+            adaptive=workers is not None and project_intent.adaptive_team(text),
             recovery_only=recovery_only and "plan" in choices.roles,
         )
     elif takes == 1 and not creating and not wants_split:
         _single_recovery(spec, models, choices)
+    if shared and not any(n.get("recovery") for n in nodes):
+        _add_recovery(spec, "", build_node, number)
     if workers is not None or any(n.get("recovery") for n in nodes):
         spec["suggested_limits"] = not {"calls", "parallel"}.intersection(choices.limits)
     for node in nodes:
@@ -2587,6 +2708,10 @@ def _engineering_proposal(
                 node["effort"] = effort
     if night:
         _other_tools(spec, models)
+    if review and second_look and not review.get("other_tool"):
+        missing_prereqs.append(
+            f"Both roles use {judge}. This review is a second look by the builder's provider."
+        )
     checked = workflows.check(spec, task, resolved_repo, checks_pending=not checks)
     # If checks were missing, remove the temporary 'true' command so Stage blocks honestly until
     # the user gives a real test command!

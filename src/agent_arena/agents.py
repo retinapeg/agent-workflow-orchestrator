@@ -38,7 +38,7 @@ from .events import EventLog
 from .pricing import PriceTable, price_calls
 from .process import ProcessRunner, ProcessTerminationError, sanitized_environment
 from .replies import unique_fields
-from .streams import parse_claude_stream, parse_codex_stream
+from .streams import codex_error, codex_reconnects, parse_claude_stream, parse_codex_stream
 from .team_mail import Mailbox
 
 PROVIDERS = ("claude", "codex", "anthropic", "openai", "scripted")
@@ -496,6 +496,7 @@ def _run_claude(
 ) -> _Outcome:
     state: dict[str, Any] = {"streamed": False, "final": None, "failed": None, "session": None}
     state["resets"] = None  # when a usage limit ends, if Claude Code says so
+    state["limited"] = False  # it refused a call for a limit and has not gone on since
     verdicts: set[str] = set()
     deltas: list[str] = []
 
@@ -546,8 +547,10 @@ def _run_claude(
         kind = event.get("type")
         if kind == "rate_limit_event":
             limit = _dict(event.get("rate_limit_info"))
-            if limit.get("status") == "rejected":
+            # With extra usage that he has switched on, the same call goes through all the same.
+            if limit.get("status") == "rejected" and not limit.get("isUsingOverage"):
                 state["resets"] = allowance.epoch(limit.get("resetsAt"))
+                state["limited"] = True
             return
         if kind == "system" and event.get("subtype") == "init" and (spec.remember or spec.session):
             state["session"] = event.get("session_id") or None
@@ -573,6 +576,10 @@ def _run_claude(
             finish_block()
             if event.get("error"):
                 state["failed"] = str(event["error"])
+                state["limited"] = state["limited"] or state["failed"] == "rate_limit"
+            elif state["limited"]:  # it goes on, so that limit has passed
+                state["limited"] = False
+                state["failed"] = None if state["failed"] == "rate_limit" else state["failed"]
             content = _dict(event.get("message")).get("content")
             for block in content if isinstance(content, list) else []:
                 if not isinstance(block, dict):
@@ -611,7 +618,8 @@ def _run_claude(
                 if _LOGIN_FAILURE.search(diagnostics):
                     state["sign_in"] = True
                 state["failed"] = _own_words(event, spec.lounge is not None)
-                if quota_refusal(diagnostics):
+                other = str(event.get("subtype") or "").startswith("error_max_")
+                if quota_refusal(diagnostics) or (state["limited"] and not other):
                     state["failed"] = "usage limit reached"
                     state["resets"] = state["resets"] or allowance.resets(diagnostics, time.time())
 
@@ -639,6 +647,8 @@ def _run_claude(
         session=state["session"] or spec.session or session,
     )
     outcome.error = _process_failure(result, "Claude Code")
+    if state["limited"] and not state.get("completed") and outcome.error:
+        state["failed"] = "usage limit reached"
     if spec.lounge and (not state.get("isolated") or not state["final"] or len(outcome.calls) != 1):
         outcome.error = "Claude Code did not confirm the Research turn."
     if verdicts and verdicts != {outcome.text.strip()}:
@@ -730,6 +740,9 @@ def _run_codex(
         kind = event.get("type")
         if state.get("completed"):
             state["failed"] = "unexpected event after turn completion"
+        if codex_reconnects(event) and not state.get("completed"):
+            state["dropped"] = codex_error(event)
+            return
         if kind == "turn.completed":
             state["completed"] = True
             if (
@@ -776,10 +789,7 @@ def _run_codex(
         elif kind in {"turn.failed", "error"} or (
             kind == "item.completed" and item_type == "error"
         ):
-            message: Any = event.get("error") or event.get("message") or item.get("message")
-            if isinstance(message, dict):
-                message = message.get("message") or json.dumps(message)
-            state["failed"] = str(message or kind)
+            state["failed"] = codex_error(event)
 
     feed = _LineFeed(handle)
     result = runner.run(
@@ -802,10 +812,10 @@ def _run_codex(
         calls=parsed["calls"],
         session=state["session"] or spec.session,
     )
-    if state["failed"]:  # Codex's own message says more than its exit code
-        outcome.error = f"Codex reported: {state['failed']}"
-    else:
-        outcome.error = _process_failure(result, "Codex")
+    outcome.error = _process_failure(result, "Codex")
+    lost = state.get("dropped") if outcome.error or not state.get("completed") else None
+    if said := state["failed"] or lost:  # Codex's own message says more than its exit code
+        outcome.error = f"Codex reported: {said}"
     if outcome.error is None and not outcome.text:
         outcome.error = "Codex ended without an answer"
     if outcome.error is None and (

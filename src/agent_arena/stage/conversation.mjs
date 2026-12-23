@@ -2,7 +2,7 @@
 // This module is deliberately pure. It cannot launch, validate or mutate a workflow.
 import { person, plural } from "./people.mjs";
 import { ICON, esc } from "./view.mjs";
-import { checksOnly } from "./composer.mjs";
+import { checksOnly, repairCap } from "./composer.mjs";
 
 export const stageMark = `<svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
   <path d="M5 9l11 11L5 31"/><path d="M17 9l11 11-11 11" opacity=".56"/><path d="M27 31h8"/></svg>`;
@@ -83,10 +83,12 @@ export function sidebarHTML({ projects, runs, room, draft, selectedRepo, parked 
     const dot = run.paused ? "paused" : run.state;
     const path = run.project?.path;
     const where = [run.group, path ? projectName(projects.find((p) => p.path === path), path) : run.project?.name].filter(Boolean).join(" · ");
+    // While a run waits, the time comes first. A row has too little room for all of it.
+    const facts = run.state === "running" && run.waiting ? [state, where] : [where, state, when(run.started)];
     return `<div class="chat-row${active ? " is-here" : ""}">
       <button class="chat-run" data-do="open-run" data-name="${esc(run.name)}" title="${esc(title)}"${active ? ' aria-current="page"' : ""}>
         <i class="chat-dot is-${esc(dot)}" aria-label="${esc(state)}"></i>
-        <span>${esc(title)}<small>${esc([where, state, when(run.started)].filter(Boolean).join(" · "))}</small></span>
+        <span>${esc(title)}<small>${esc(facts.filter(Boolean).join(" · "))}</small></span>
       </button><button class="st-ib" data-do="session-menu" data-name="${esc(run.name)}" aria-label="Options for ${esc(title)}">${ICON.more}</button></div>`;
   }
   const pinned = show.filter((r) => r.pinned);
@@ -189,7 +191,7 @@ function roleRows(spec, request) {
     if (node.kind === "swarm") who += ` · ${node.protocol === "independent" ? "Independent reports and peer challenge" : "Lead and workers"}`;
     if (node.independent) who += " · Independent review required";
     if (node.access === "write") who += " · Can write files";
-    const role = recovery && node.id === "repair" && node.kind === "build" ? "Repair" :
+    const role = node.id === "repair" && node.kind === "build" ? "Repair" :
       node.kind === "agent" && node.access === "write" ? "Edit files" : roleNames[node.kind];
     rows.push([role || node.id, who]);
   }
@@ -208,9 +210,12 @@ export function endless(spec) {
 }
 // What happens when a check fails at night, with the tool that gets the second try.
 export function nightRepairs(spec) {
-  const second = spec.nodes.findLast((n) => n.kind === "build")?.other_tool;
-  const stuck = second ? `If one makes no progress, ${person(second).name} gets one try. If that fails too, ` : "If one makes no progress, ";
-  return `Repairs go on while they make progress. ${stuck}the run sets that failure aside and goes on with the rest. A failing check never passes.`;
+  const step = spec.nodes.findLast((n) => n.kind === "build");
+  const both = new Set((step?.models || []).map((m) => m.split(":")[0])).size > 1;
+  const second = step?.other_tool ? person(step.other_tool).name : both ? "the other tool" : "";
+  const stuck = second ? `If one makes no progress, ${second} gets one try. If that fails too, ` : "If one makes no progress, ";
+  const cap = repairCap(spec);
+  return `Repairs go on while they make progress${cap ? `, up to ${cap} in total` : ""}. ${stuck}the run sets that failure aside and goes on with the rest. A failing check never passes.`;
 }
 // On battery, an overnight run waits for the charger, unless it is told to start anyway.
 export function batteryNote(spec, power) {
@@ -241,7 +246,9 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving, po
   const merged = builder?.split || spec?.nodes.some((n) => n.kind === "merge");
   const reviewers = spec ? spec.nodes.filter((n) => n.kind === "review").map((n) => n.model)
     : split(request?.review);
-  const lacksReview = builds && !reviewers.some((reviewer) => {
+  // Overnight, a review with a second tool goes to the one that did not write the part.
+  const covered = spec?.overnight && spec.nodes.some((n) => n.kind === "review" && n.other_tool);
+  const lacksReview = builds && !covered && !reviewers.some((reviewer) => {
     if (!reviewer || !writers.length) return false;
     const different = (writer) => writer.split(":")[0] !== reviewer.split(":")[0];
     return merged ? writers.every(different) : writers.some(different);
@@ -273,13 +280,16 @@ export function proposalHTML(draft, project, { ready, busy, input, resolving, po
   const cappedCodex = limits?.usd && spec.nodes.some((node) =>
     [...assigned(node), ...(node.workers || [])].some((m) => /^codex(:|$)/.test(m)));
   const caps = limits ? limitSummary(limits, builder) : proposal?.calls ? plural(proposal.calls, "call") + (request?.rounds ? ` · up to ${plural(request.rounds, "round")}` : "") : "";
-  const loops = spec?.edges?.some((e) => e.when === "fail" || e.when === "refused");
+  const back = spec?.edges?.filter((e) => e.when === "fail" || e.when === "refused") || [];
   const night = Boolean(spec?.overnight && limits);
   const goesOn = endless(spec);
   const battery = batteryNote(spec, power);
-  const extra = limits && !diagnostic ? [goesOn ? "No fixed number of repairs" : recovery ? repairs > 1 ? `Up to ${repairs} repairs within these limits` :
+  const cap = repairCap(spec);
+  // Overnight the loop cycles can be as many as the calls. Then the routes hold the number.
+  const total = Math.min(limits?.cycles ?? Infinity, night ? back.reduce((sum, e) => sum + (e.max ?? Infinity), 0) : Infinity);
+  const extra = limits && !diagnostic ? [goesOn ? cap ? `Up to ${plural(cap, "repair")} in total` : "No fixed number of repairs" : recovery ? repairs > 1 ? `Up to ${repairs} repairs within these limits` :
     "Up to one recovery within these limits" :
-    loops ? limits.cycles != null && `${plural(limits.cycles, "repair")} in total` : "No repair loop",
+    back.length ? Number.isFinite(total) && `${plural(total, "repair")} in total` : "No repair loop",
     limits.retries != null && plural(limits.retries, "provider retry", "provider retries"),
     ].filter(Boolean).join(" · ") : "";
   const checking = draft.checking || resolving;

@@ -92,7 +92,8 @@ class Summary:
         self.went_on: dict[str, str] | None = None  # by itself, after a restart or a crash
         self.ended: dict[str, Any] | None = None
         self.can_pause = False
-        self.waiting: dict[str, str] | None = None  # for a tool or the charger
+        self._waits: dict[str, dict[str, str]] = {}  # by tool. "" is the charger
+        self._busy: set[tuple[str, int | str]] = set()  # agents in a step, steps without one
         self._at = ""  # the last step that began
         self.project: dict[str, str] | None = None
         self.continues: str | None = None
@@ -122,6 +123,14 @@ class Summary:
         self._models: dict[str, None] = {}  # provider:model as asked for, in first-seen order
         self._usage: dict[tuple[str, str], dict[str, Any]] = {}
 
+    @property
+    def waiting(self) -> dict[str, str] | None:
+        """What the whole run waits for. Nothing for as long as one of its steps works."""
+        if self._busy or not self._waits:
+            return None
+        # He can end the wait for the charger himself. Of the tools, the next try counts.
+        return self._waits.get("") or min(self._waits.values(), key=lambda one: one["until"])
+
     def _agent(self, agent_id: str) -> _Agent:
         if agent_id not in self._agents:
             self._agents[agent_id] = _Agent()
@@ -136,14 +145,22 @@ class Summary:
         kind = event.get("kind")
         if event.get("agent") == RUN:
             what = event.get("what") if kind == "note" else None
-            if kind in ("run_started", "run_resumed", "run_finished") or what == "waited":
-                self.waiting = None
+            tool, lane = str(event.get("provider") or ""), str(event.get("lane") or "")
+            if kind in ("run_started", "run_resumed", "run_finished"):
+                self._waits.clear()
+                self._busy.clear()
             elif what == "waiting":
-                self.waiting = {
+                self._waits[tool] = {
                     "for": "power" if event.get("warning") == "power" else "tool",
                     "until": str(event.get("until") or ""),
                     "message": str(event["message"]),
                 }
+            elif what == "waited":
+                self._waits.pop(tool, None)
+            elif kind == "step_started" and not event.get("model"):
+                self._busy.add(("", lane))  # tests, a merge or the delivery
+            elif kind == "step_finished":
+                self._busy.discard(("", lane))
             if kind in ("run_started", "run_resumed"):
                 self.can_pause = event.get("can_pause") is True
             if kind == "run_started":
@@ -240,11 +257,14 @@ class Summary:
         slot = (name, _count(event.get("dispatch")))
         if kind == "agent_started":
             self._pending.add(slot)
+            if event.get("step"):  # the small call that asks whether a wait is over has none
+                self._busy.add(slot)
             self._asked_for(event)
             if not self.title:  # `team ask` does not repeat the question at run level
                 self.title = _title(event.get("task"))
         elif kind == "agent_finished":
             self._pending.discard(slot)
+            self._busy.discard(slot)
             self._finished(agent, event)
 
     def _started(self, event: dict[str, Any]) -> None:

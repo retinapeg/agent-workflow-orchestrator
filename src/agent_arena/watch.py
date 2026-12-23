@@ -66,6 +66,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import (
     catalog,
     delivery,
+    detached,
     flow,
     intent,
     jobs,
@@ -801,6 +802,7 @@ def run(args: argparse.Namespace) -> int:
         server = make_server(root, args.port)
     except OSError as exc:
         raise ArenaError(f"cannot listen on port {args.port}: {exc.strerror or exc}") from exc
+    detached.carry_on(root)
     url = f"http://127.0.0.1:{server.server_address[1]}/" + (f"#{selected}" if selected else "")
     print(f"Watching runs in {root}")
     print(f"Open {url}   (Ctrl-C to close)")

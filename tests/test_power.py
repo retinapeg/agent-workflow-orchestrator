@@ -135,6 +135,21 @@ def test_start_waits_for_the_charger_and_that_time_does_not_count(
 
 
 @MAC
+def test_the_supervisors_clock_stops_as_soon_as_the_wait_begins(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, mac: Mac
+) -> None:
+    project(repo)
+    crew(tmp_path, monkeypatch)
+    spec = plan(repo, models=DIRECT)
+    monkeypatch.setattr(flow, "CHARGER_POLL", 30.0)  # it must not take a first look to stop it
+    mac.now = Power(False, 60)
+    helper, began = meanwhile(tmp_path, request_stop), time.monotonic()
+    code, _ = go(tmp_path, capsys, spec)
+    helper.join()
+    assert code == 3 and time.monotonic() - began < 20
+
+
+@MAC
 def test_started_on_battery_it_finishes_the_step_at_20_percent_and_then_waits(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any, mac: Mac
 ) -> None:

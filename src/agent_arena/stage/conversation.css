@@ -30,8 +30,11 @@
 .st button:disabled { cursor: default; opacity: .5; }
 .st.in-advanced:has(.st-tools:not([hidden])) .st-hint { top: 100px; }
 .st .st-sb > :is(.st-il, .st-icap, .st-kv, .chat-actions, p) { padding-inline: 22px; }
-.st .st-hint { top: 64px; max-width: min(640px, 92%); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
+/* Over the conversation, not over the sidebar next to it. */
+.st .st-hint { left: calc(50% + var(--st-left) / 2); top: 64px; width: max-content; max-width: min(640px, calc(100% - var(--st-left) - 24px)); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
 .st .st-over:has(.st-hint) { z-index: 44; }
+/* A notice that stays for a while never covers a form that is opened meanwhile. */
+.st .st-hint[data-stays] { z-index: -1; }
 .st .st-pop { max-width: calc(100% - 16px); }
 .in-advanced:has(.st-tools:not([hidden])) .st-pop.is-wide { max-height: calc(100% - 108px); }
 .st .st-pop.is-wide .st-prow:last-child { position: sticky; bottom: -12px; z-index: 1; background: var(--st-tile); padding: 10px 12px; margin: 8px -12px -12px; border-top: 1px solid var(--st-line); }

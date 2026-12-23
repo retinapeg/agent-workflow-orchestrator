@@ -38,7 +38,8 @@
 .st-bar .st-btn.agent-open svg { display: block; }
 .st-bar .st-btn.agent-open { min-width: 32px; flex: none; justify-content: center; }
 .in-advanced .agent-open span { display: none; }
-@media (max-width: 800px) { .agent-open span { display: none; } }
+/* The title and the state of the run need this room more than the button's label does. */
+@media (max-width: 900px) { .agent-open span { display: none; } }
 @media (max-width: 580px) {
   .rs-options { grid-template-columns: repeat(2, minmax(0,1fr)); }
   .rs-people { grid-template-columns: minmax(0,1fr); }

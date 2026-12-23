@@ -20,7 +20,10 @@ import {
   commitPendingLimits,
   composerGraph,
   connect,
+  countsRounds,
+  cyclesHint,
   flowProposal,
+  formLimits,
   includeProjectChecks,
   refreshProjectChecks,
   inspector,
@@ -29,6 +32,7 @@ import {
   pushHistory,
   removeStep,
   renameStep,
+  switchCycles,
   template,
   undoHistory,
   withdrawn,
@@ -124,7 +128,7 @@ function hint(text, bad = false, stay = 0) {
   if (!text) return;
   const el = document.createElement("div");
   el.className = `st-hint st-glass${bad ? " is-bad" : ""}`;
-  el.style.cssText = "left:50%;transform:translate(-50%,0);animation:st-pop .2s ease";
+  el.style.cssText = "transform:translate(-50%,0);animation:st-pop .2s ease";
   el.textContent = text;
   el.setAttribute("role", bad ? "alert" : "status");
   over.appendChild(el);
@@ -369,6 +373,7 @@ async function propose() {
       }
     }
     draft.proposal = proposal;
+    if (flow) flow.repairsNamed = Boolean(proposal.repairs_named);
     draft.error = "";
     draft.checking = false;
   } catch (error) {
@@ -805,8 +810,8 @@ async function refreshRuns() {
     const news = S.runs.filter((run) => run.went_on && !S.told.has(run.name + run.went_on.time));
     for (const run of news) S.told.add(run.name + run.went_on.time);
     const said = news.filter((run) => Date.now() - Date.parse(run.went_on.time) < 600000)
-      .map((run) => `${titleOf(run)}: ${run.went_on.message}`);
-    if (said.length) hint(said.join("\n"), false, 15000);
+      .map((run) => `${shortTitle(titleOf(run))}\n${run.went_on.message}`);
+    if (said.length) hint(said.join("\n\n"), false, 15000);
     const current = old && summaryOf(old.name);
     if (current && S.run?.end && S.changes.get(current.name)?.finalizing &&
         !changeRequests.has(current.name)) loadChange(current.name);
@@ -846,7 +851,8 @@ async function loadCatalog() {
   S.workflows = data.workflows;
 }
 
-function editFlow(spec, mode, saved = "", { builtin = false, history = [] } = {}) {
+// "first" is where this plan begins in the history. A new plan can be put on top of an older one.
+function editFlow(spec, mode, saved = "", { builtin = false, history = [], first = history.length } = {}) {
   const draft = S.draft;
   draft.text = spec.task || draft.text;
   draft.answer = false;
@@ -854,7 +860,7 @@ function editFlow(spec, mode, saved = "", { builtin = false, history = [] } = {}
   draft.earlier = [];
   draft.repo = spec.repo || draft.repo || "";
   if (spec.repo) draft.repoExplicit = true;
-  draft.flow = { spec, mode, saved, builtin, history, requireCheck: projectModes.includes(mode) || mode === "checks" };
+  draft.flow = { spec, mode, saved, builtin, history, first, requireCheck: projectModes.includes(mode) || mode === "checks" };
   draft.pendingLimits = null;
   draft.proposal = null;
   S.selected = "";
@@ -1124,7 +1130,7 @@ function limitsPopover(anchor, resume = false) {
   const run = S.room.name;
   const again = resume ? summaryOf(run)?.resume : null;
   const spec = resume ? S.run.meta.spec : S.draft.flow.spec;
-  const baseLimits = resume ? spec.limits : S.draft.proposal?.request.spec.limits || spec.limits;
+  const baseLimits = formLimits(spec, resume ? spec.limits : S.draft.proposal?.request.spec.limits || spec.limits);
   const pending = !resume ? S.draft.pendingLimits : null;
   const shownLimits = pending
     ? Object.fromEntries(Object.keys(LIMITS).map((k) => [k, pending.invalid === k ? baseLimits[k] ?? "" : pending.values[k] ?? ""]))
@@ -1132,13 +1138,14 @@ function limitsPopover(anchor, resume = false) {
   const shownContext = pending ? pending.context : spec.context;
   const shownProtect = pending && pending.protect !== null ? pending.protect : (spec.protect || []).join("\n");
   const shownOvernight = pending ? pending.overnight : Boolean(spec.overnight);
+  const nightRounds = countsRounds(spec, (resume ? S.run.meta.shape : S.draft.proposal?.shape)?.bounds);
   const hasBuild = !resume && spec.nodes.some((step) => step.kind === "build");
   const protect = hasBuild
     ? `<label class="st-wfield">Protect tracked files · one pattern per line<textarea class="st-field" name="protect" rows="2" spellcheck="false" placeholder="tests/*">${esc(shownProtect)}</textarea></label><p class="st-icap">Restore changes to these files before testing the build.</p>` : "";
   const extra = resume ? "<p>Leave blanks to keep the current limits. Supply new totals to extend a budget.</p>" :
     `${protect}<label class="st-wtick"><input type="checkbox" name="overnight"${shownOvernight ? " checked" : ""}> Overnight supervision</label><p>Leave the charger in and the lid open. On battery the run waits for the charger. After a restart it goes on when this app starts.</p>`;
   const discardBtn = !resume ? `<button class="st-btn" data-do="discard"${pending?.dirty ? "" : " hidden"}>Discard</button>` : "";
-  const el = popover(anchor, `<b>${resume ? resumeLabel(again) : "Run limits"}</b>${again ? `<p>${esc(again.say)}</p>` : ""}${limitsHTML(shownLimits, resume, shownContext, checksOnly(spec))}${extra}
+  const el = popover(anchor, `<b>${resume ? resumeLabel(again) : "Run limits"}</b>${again ? `<p>${esc(again.say)}</p>` : ""}${limitsHTML(shownLimits, resume, shownContext, checksOnly(spec), shownOvernight, !shownOvernight || nightRounds)}${extra}
     <p class="st-bad" data-el="limerr" role="alert"></p>
     <div class="st-prow"><button class="st-btn is-main" data-do="apply">${!resume ? "Apply" : again?.same && !again.limit ? "Recheck" : "Resume"}</button>${discardBtn}</div>`, {
     apply: () => {
@@ -1173,7 +1180,16 @@ function limitsPopover(anchor, resume = false) {
   }, true);
   el.dataset.pop = resume ? "resume" : "limits";
   if (!resume) {
-    const syncPending = () => {
+    const syncPending = (event) => {
+      const cycles = el.querySelector("[name=cycles]");
+      if (cycles && event.type === "change" && event.target.name === "overnight") {
+        const overnight = event.target.checked;
+        cycles.value = switchCycles(S.draft.flow, cycles.value, String(baseLimits.cycles ?? ""), overnight);
+        cycles.placeholder = cyclesHint(overnight);
+        el.querySelector("[name=rounds]").parentElement.hidden = overnight && !nightRounds;
+        // The form can be a row longer now. Its buttons have to stay in the window.
+        el.style.top = `${Math.max(8, Math.min(el.offsetTop, root.clientHeight - el.offsetHeight - 8))}px`;
+      }
       S.draft.pendingLimits = readLimitsForm(el, hasBuild);
       const disc = el.querySelector("[data-do=discard]");
       if (disc) disc.hidden = false;
@@ -1651,7 +1667,7 @@ function paintBar(graph) {
   const where = summary?.project?.path ? projectName(projectOf(summary.project.path), summary.project.path) : "";
   const state = live ? S.stopAsked ? "Stopping…" : S.pauseAsked ? "Pausing…" : S.run.waiting ? waitLabel(S.run.waiting) : "Working"
     : S.run.end?.paused ? "Paused" : summary ? stateLabel(summary) : "";
-  t2.textContent = [where, state].filter(Boolean).join(" · ");
+  t2.textContent = (live && S.run.waiting ? [state, where] : [where, state]).filter(Boolean).join(" · ");
   read.textContent = S.advanced && totals.calls ? usageLabel(S.run, totals, isLive()) : "";
   let main = "";
   if (live) {
@@ -3063,6 +3079,7 @@ async function submit(override = "", rediscover = false, fromFailure = "", readi
       editFlow(decision.spec, draft.flow?.mode || "custom", draft.flow?.saved || "", {
         builtin: Boolean(draft.flow?.builtin),
         history: historyList,
+        first: draft.flow?.first || 0,
       });
       return;
     }

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import secrets
 import threading
 from collections.abc import Callable, Iterator
@@ -53,6 +54,19 @@ def new_run_dir(root: Path, label: str) -> Path:
     return run_dir
 
 
+def write_whole(path: Path, text: str) -> None:
+    """Replace a small record. A power cut or a full disk leaves the old one or the new one.
+
+    Without the sync the new name can reach the disk before the words do.
+    """
+    scratch = path.with_name(path.name + ".tmp")
+    with scratch.open("w", encoding="utf-8") as file:
+        file.write(text)
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(scratch, path)
+
+
 def request_stop(run_dir: Path, *, by_signal: bool = False) -> None:
     """``by_signal``: the system ended the process, as a restart does. It never hides his stop."""
     if by_signal:
@@ -70,8 +84,9 @@ def stopped_by_signal(run_dir: Path) -> bool:
 
 
 def sign_of_life(run_dir: Path) -> dict[str, Any]:
-    """What a supervisor last wrote: its ``pid``, when (``at``), the seconds ``left`` and how
-    often the run went on by itself (``resumes``). Empty for a run that never had one."""
+    """What a supervisor last wrote: its ``pid``, when (``at``), the seconds ``left`` of the time
+    ``limit`` and how often the run went on by itself (``resumes``). Empty for a run that never
+    had one."""
     try:
         sign = json.loads((run_dir / ALIVE_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):

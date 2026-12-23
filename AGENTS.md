@@ -77,19 +77,27 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
   and the plan shows the hours and calls before approval. A feature for the night is ordinary work.
 - **Overnight, a failure gets two tries and never holds up the rest.** `night.py` decides. A try
   without progress is undone by a new commit, the other tool gets one, and then the failure is
-  set aside until the code changes. A failing check never passes. The last message says what
-  works and what is left.
+  set aside until the code changes. A failing check never passes. A settled objection counts as
+  progress, at most five times per run. An answer that does not come is asked for again, at most
+  five rounds, and never counts as a pass. Fewer loop cycles than calls are his own cap, and it
+  holds. The last message says what works and what is left, for the newest version whose earlier
+  failures now pass, even if the run ended before its review.
 - **Overnight, wait for a tool that takes no calls.** `allowance.py` reads the refusal and its reset
   time. The run keeps its place and a builder's unfinished files, shows the next try and makes the
-  same call again. Small calls count as calls. Never switch to a key, another account or the other
-  tool for this. By day a usage limit still ends the run.
+  same call again. Small calls count as calls. A refusal is a failed try only right after a small
+  call that passed, and only for a step that the other tool can take over. If the tool comes back
+  too late for this run, only the part that needs it stops. Never switch to a key, another account
+  or the other tool for this. By day a usage limit still ends the run.
 - **Overnight, begin a step only with enough power.** `power.py` reads `pmset`. On battery a new
-  run waits for the charger, unless he chose to start without it. At 20 percent every overnight
-  run waits after its current step. That wait stops the clock of the run and its supervisor.
+  run waits for the charger, unless he chose to start without it. At 20 percent an overnight run
+  waits after its current step, unless he started it on a battery that low. That wait stops the
+  clock of the run and its supervisor.
 - **Overnight, go on after a restart, once and by itself.** A supervisor holds a lock and leaves a
-  sign of life (`alive.json`). When the app starts, `detached.py:carry_on` takes over a run whose
+  sign of life (`alive.json`). When Stage opens, `detached.py:carry_on` takes over a run whose
   supervisor vanished, at most three times per run. A restart ends programs with a signal, which
-  is not his stop. His Stop and Pause always hold. Time while the Mac was off does not count.
+  is not his stop. What that signal ends has not failed and is done again (`flow.py:_going_down`).
+  His Stop and Pause always hold. Time while the Mac was off does not count. The worker ends at
+  its own time limit, and the supervisor steps in 30 seconds later.
 - **Bind launch to the exact proposal revision.** `/api/propose`, `/api/workflows/prepare`,
   `/api/flow/check`, `/api/start` and `/api/queue` bind `revision` and `repo_head` across task, graph,
   roles, checks, protected paths and limits. Queue execution, resume and live edits re-verify conflicts.
@@ -109,7 +117,7 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
 - **Decide from the request whether failures at the start are part of the job.**
   `project_intent.failure_scope` answers `all`, `related` or `none` for single builds and teams.
   A failure is cleared only if that same test runs again and passes. A deleted, renamed, skipped or
-  uncollected test is lost evidence. Another repair needs progress since the last one
+  uncollected test is lost evidence. By day, another repair needs progress since the last one
   (`verification.stalled`) and an approved allowance. A failing required check never passes. A
   test that the check sandbox blocks is left out of repairs and never counts as passed.
 - **Say what stopped a run, where and what to do next, in that order.** `flow.py:_stopped_by`
@@ -133,7 +141,7 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
 - **Account before dispatch and respect stops.** Missing tools and unpriced models under `limits.usd`
   fail before spending. Nested calls and retries share the parent budget; unknown or interrupted USD
   charges halt across resume; unknown costs never render as `$0`. Only supervised runs replace a lost
-  worker (at most twice within the original deadline), respecting `STOP` and quota pauses.
+  worker (at most twice, within the run's own hours), respecting `STOP` and quota pauses.
 
 ## Request-to-result file map
 

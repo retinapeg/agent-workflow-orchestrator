@@ -433,7 +433,10 @@ class WriterEvidence:
             )
 
     def put_back(self, lane: str, authors: Collection[str]) -> None:
-        """An overnight run undid a try, so only ``authors`` wrote what is left in this lane."""
+        """Only ``authors`` wrote what is in this lane, and no error of theirs counts any more.
+
+        An overnight run undid a try, or it let the checks judge a build that ran out of time.
+        """
         self.providers[lane] = set(authors)
         self.errors = {key: "" if key[0] == lane else why for key, why in self.errors.items()}
 

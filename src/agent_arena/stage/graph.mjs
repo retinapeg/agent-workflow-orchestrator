@@ -41,7 +41,14 @@ export function createRun(name = "") {
     meta: null, // the run_started event
     implementation: null, // most recent start or resume, independent of the current window
     end: null, // the run_finished event
-    waiting: null, // for a tool that takes no calls: {until, message}
+    waits: new Map(), // for a tool that takes no calls, or for the charger (""): {for, until, message}
+    busy: new Set(), // agents at work in a step, and steps that need no agent
+    // What the whole run waits for. Nothing for as long as one of its steps works. He can end the
+    // wait for the charger himself. Of the tools, the next try counts.
+    get waiting() {
+      if (this.busy.size || !this.waits.size) return null;
+      return this.waits.get("") || [...this.waits.values()].reduce((a, b) => (b.until < a.until ? b : a));
+    },
     agents: new Map(), // the engine's agent id -> what that agent did
     logs: new Map(), // agent-specific views of the same durable log
     steps: [], // a workflow's steps as they were visited: {step, type, lane, visit, outcome, ...}
@@ -99,12 +106,15 @@ export function feed(run, event) {
   const kind = event.kind;
   if (!run.meta?.spec?.research) recordAgentEvent(run.logs, event);
   if (event.agent === "run") {
+    if (kind === "run_resumed" || kind === "run_finished") {
+      run.waits.clear();
+      run.busy.clear();
+    }
     if (kind === "run_started") {
       run.meta = event;
       run.implementation = event.implementation || null;
       run.mode = event.mode || run.mode;
     } else if (kind === "run_resumed") {
-      run.waiting = null;
       if (run.end) run.boundaries.push(run.end);
       run.boundaries.push(event);
       run.end = null; // carried on from its checkpoint: it has not ended after all
@@ -113,6 +123,7 @@ export function feed(run, event) {
       // A step the earlier process never finished was cut short; it is visited again.
       for (const step of run.steps) if (!step.finished) Object.assign(step, { finished: event.time, endSeq: event.seq, outcome: "stopped", detail: "cut short" });
     } else if (kind === "step_started") {
+      if (!event.model) run.busy.add(` ${event.lane || ""}`); // tests, a merge or the delivery
       run.steps.push({
         seq: event.seq,
         revision: event.revision || "",
@@ -130,6 +141,7 @@ export function feed(run, event) {
         detail: "",
       });
     } else if (kind === "step_finished") {
+      run.busy.delete(` ${event.lane || ""}`);
       const open = [...run.steps].reverse().find((step) => !step.finished && step.step === event.step && step.lane === String(event.lane || ""));
       if (open) Object.assign(open, {
         finished: event.time, endSeq: event.seq, outcome: String(event.outcome || ""), detail: String(event.detail || ""),
@@ -137,7 +149,6 @@ export function feed(run, event) {
       });
     } else if (kind === "run_finished") {
       run.end = event;
-      run.waiting = null;
     } else if (kind === "check") {
       run.checks.push({
         seq: event.seq,
@@ -188,8 +199,8 @@ export function feed(run, event) {
         message: summary ? "" : String(event.message || ""),
       });
     } else if (kind === "note" || kind === "error") {
-      if (event.what === "waiting") run.waiting = { for: event.warning === "power" ? "power" : "tool", until: event.until || "", message: String(event.message || "") };
-      if (event.what === "waited") run.waiting = null;
+      if (event.what === "waiting") run.waits.set(event.provider || "", { for: event.warning === "power" ? "power" : "tool", until: event.until || "", message: String(event.message || "") });
+      if (event.what === "waited") run.waits.delete(event.provider || "");
       if (Array.isArray(event.shared)) run.shared = event.shared; // who has which part, and who waits for whom
       // Older workers rendered an empty path list as a change. Trust the recorded paths.
       const empty = event.what === "scope" && Array.isArray(event.paths) && !event.paths.length;
@@ -203,7 +214,9 @@ export function feed(run, event) {
     agent = blankAgent(id);
     run.agents.set(id, agent);
   }
+  const call = `${id} ${event.dispatch ?? ""}`;
   if (kind === "agent_started") {
+    if (event.step) run.busy.add(call); // the small call that asks whether a wait is over has none
     // The same agent can be started again (a swarm worker after its code has run): its earlier
     // work stays in `parts`, and it counts as working once more.
     if (agent.started) push(agent, { kind: "again", time: event.time });
@@ -262,6 +275,7 @@ export function feed(run, event) {
       note: event,
     });
   } else if (kind === "agent_finished") {
+    run.busy.delete(call);
     agent.finished = event.time;
     agent.canContinue = Boolean(event.session);
     agent.ok = Boolean(event.ok);
@@ -1024,8 +1038,9 @@ function flowGraph(run, live, said) {
   const lastVisit = (id, lane) => visitsOf(id, lane).reduce((highest, step) => Math.max(highest, step.visit), 0);
   const stateOf = (last) => (!last ? (meta.draft || over ? "planned" : "waiting") : !last.finished ? (live ? "working" : "stopped") : last.outcome === "pass" ? "done" : last.outcome === "stopped" ? "stopped" : "failed");
   const recovery = nodes.some((node) => node.kind === "plan" && node.recovery);
+  const repairs = (id) => id === "repair" && kind(id) === "build";
   const partOf = (node, last, lane) => (last && last.job) || jobLine(node.instructions || "") ||
-    (node.recovery ? "plans recovery" : recovery && node.id === "repair" ? (merge ? "repairs the merged change" : "repairs the change") : STEP_WORDS[node.kind] || node.kind);
+    (node.recovery ? "plans recovery" : repairs(node.id) ? (merge ? "repairs the merged change" : "repairs the change") : STEP_WORDS[node.kind] || node.kind);
 
   const trunkHeard = saidTo(run, said, "trunk", live && !run.end, true);
 
@@ -1160,7 +1175,7 @@ function flowGraph(run, live, said) {
         members.push(worker);
         // An optional repair must not appear to be running or done just
         // because the merged candidate is being tested or has passed.
-        if (!(recovery && lane === "m")) first = first || worker;
+        if (!(lane === "m" && (recovery || repairs(id)))) first = first || worker;
       }
     }
     if (first) {

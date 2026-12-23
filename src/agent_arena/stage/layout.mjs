@@ -52,6 +52,12 @@ function grid(count, density) {
 
 // ---------------------------------------------------------------- measuring, bottom up
 
+// A note is as tall as its text needs, at 28 characters to a line of 15 pixels. It never scrolls.
+export function noteHeight(note) {
+  const lines = Math.ceil(String(note.text || "").length / 28);
+  return Math.max(SIZE.note[1], 44 + 15 * lines + (note.actions?.length ? 34 : 0));
+}
+
 function measure(node, context) {
   const { folded, density, crowded } = context;
   if (node.kind === "step") return { node, mode: "card", w: 182, h: 74 + Math.max(node.routes.length, 1) * 17, kids: [] };
@@ -68,7 +74,8 @@ function measure(node, context) {
     const [w, h] = context.mode === "line" ? SIZE.testsLine : SIZE.tests;
     return { node, mode: context.mode === "line" ? "line" : "card", w, h, kids: [] };
   }
-  const [w, h] = SIZE[node.kind] || SIZE.tile;
+  const [w, least] = SIZE[node.kind] || SIZE.tile;
+  const h = node.kind === "note" ? noteHeight(node) : least;
   return { node, mode: density.get(node.id) || "card", w, h, kids: [] };
 }
 

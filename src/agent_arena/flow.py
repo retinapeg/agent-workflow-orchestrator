@@ -176,6 +176,8 @@ from .runs import (
     sign_of_life,
     stop_requested,
     stoppable,
+    stopped_by_signal,
+    write_whole,
 )
 from .swarm import CheckSpec, Swarm, build_tree, count_calls, extract_final
 from .verdicts import (
@@ -205,6 +207,7 @@ from .workflow import (
     describe,
     model_name,
     only_known,
+    open_limits,
     priceable,
     shape,
     validate,
@@ -226,9 +229,11 @@ NIGHT_TIMEOUTS = {"build": 3600, "plan": 1800, "review": 1800}
 # Overnight, a tool that takes no calls is waited for: until the time it gives, or with one small
 # call now and then. If small calls pass and the same call is still refused, it has failed.
 LIMIT_RETRY = 20 * 60.0
+LIMIT_PASSED = 60.0  # the first wait after a refusal whose reset time has just passed
 LIMIT_MARGIN = 5.0
 LIMIT_REPEATS = 5
 CHARGER_POLL = 2.0  # seconds between two looks at the power source
+SAME_SIGNAL = 0.3  # seconds in which a signal reaches every program when the Mac shuts down
 WENT_ON = {  # why an overnight run goes on without anyone asking for it
     "restart": "The Mac restarted during this run",
     "crash": "This run was cut off",
@@ -591,6 +596,9 @@ class Engine:
         self._down: set[tuple[str, bool]] = set()  # tools that could not run, and if they write
         # Tools that take no calls for now, and what a writer had done when it was refused.
         self.waiting: dict[str, dict[str, Any]] = saved.get("waiting", {}) if recovering else {}
+        self._held_up: set[str] = set()  # tools a step waited for when a limit ended the run
+        self._overdue: set[tuple[str, str]] = set()  # models whose reset time came, but no call
+        self._short: dict[str, str] = {}  # lanes whose tool is away for longer than this run
         self._partial: dict[str, dict[str, Any]] = saved.get("partial", {})
         # Overnight, a run starts on the charger. "needed" holds the next step until it is in,
         # "ignored" is his own choice to start without it. Without either, a low battery decides.
@@ -699,8 +707,9 @@ class Engine:
                 self._in_scope[str(lane)] = str(event.get("revision"))
             if kind in ("agent_started", "agent_finished"):
                 self._writers.feed(event)
-            if kind == "note" and event.get("what") == "put_back":
-                self._in_scope[str(lane)] = str(event.get("revision"))
+            if kind == "note" and event.get("what") in ("put_back", "partial"):
+                if event["what"] == "put_back":
+                    self._in_scope[str(lane)] = str(event.get("revision"))
                 self._writers.put_back(str(lane), event["authors"])
             if kind == "run_finished":
                 if event.get("state") in ("passed", "unverified"):
@@ -713,7 +722,8 @@ class Engine:
                 if kind in ("step_started", "step_finished"):
                     self._checked.pop(lane, None)
                 elif kind == "check" and "command" in event:
-                    self._checked[lane] = event
+                    if event["status"] == "PASS" or _named(event) or not self.recovering:
+                        self._checked[lane] = event
                     if event.get("revision"):
                         self._first_checked.setdefault(lane, event["revision"])
         for key, claim in list(self._claims.items()):
@@ -730,8 +740,10 @@ class Engine:
                     agent_id=reply["agent"],
                     **{f.name: reply[f.name] for f in fields(AgentResult) if f.name != "agent_id"},
                 )
-            if result is None:
-                del self._claims[key]  # a lost response may still have been billed
+            if result is None or (self.recovering and not result.ok and result.cost_usd is None):
+                # A lost response may still have been billed. So may a call that a shutdown ended,
+                # and that one can have reached the log. Both are made again.
+                del self._claims[key]
             else:
                 self._settle(key, result)
         # Older checkpoints can have claimed calls without any reply identity.
@@ -999,7 +1011,10 @@ class Engine:
                             task=self.flow.task,
                         )
                     )
-                if self.cancel.is_set() or self._over(dispatch=False):
+                unnamed = any(r["status"] != "PASS" and not _named(r) for r in records.values())
+                if self._stopping(trunk) or (unnamed and self._going_down()):
+                    return
+                if self._over(dispatch=False):
                     return
                 self._baseline_stop = baseline_blocker(records)
                 if self._baseline_stop:
@@ -1025,7 +1040,7 @@ class Engine:
                     working = self._release()  # carried on: what they needed was already there
                 if working:
                     self._together(working)
-                elif not self._join(trunk):
+                elif self._without_tool() or not self._join(trunk):
                     break
             if trunk.status == "waiting" and self._dead_end():
                 self._join(trunk)  # it cannot: this records which part failed
@@ -1059,6 +1074,17 @@ class Engine:
                 ),
             )
             self._mail_seq += 1
+
+    def _without_tool(self) -> bool:
+        """End the run when nothing is left to do but a part whose tool is away until too late."""
+        lanes = [w for lane, w in self.walkers.items() if lane != TRUNK]
+        short = [w for w in lanes if w.status == "broke"]
+        if not short or (not self.flow.merge and any(w.status == "parked" for w in lanes)):
+            return False
+        with self._lock:
+            self._broke = self._broke or short[0].reason
+            self.spent["quota_pause"] = self._broke
+        return True
 
     def _together(self, walkers: list[Walker]) -> None:
         """The takes, each on a thread of its own. One can be stopped without the others.
@@ -1208,7 +1234,9 @@ class Engine:
                 state="stopped",
                 what="stop",
             )
-        elif w.lane not in (TRUNK, MERGED) and not self.flow.merge and self._arrived.is_set():
+        elif w.lane in self._short:
+            w.status, w.reason = "broke", self._short[w.lane]
+        elif self._beaten(w):
             w.status, w.reason = "lost", "stopped: another take got there first"
         elif self._over(
             node,
@@ -1223,8 +1251,27 @@ class Engine:
             w.status, w.reason = "broke", self._broke
         return w.status != "running"
 
+    def _beaten(self, w: Walker) -> bool:
+        return w.lane not in (TRUNK, MERGED) and not self.flow.merge and self._arrived.is_set()
+
     def _stopping(self, w: Walker) -> bool:
-        return self.cancel.is_set() or (w.lane in self.halts and self.halts[w.lane].is_set())
+        return self._stop_asked() or (w.lane in self.halts and self.halts[w.lane].is_set())
+
+    def _stop_asked(self) -> bool:
+        if stop_requested(self.run_dir):
+            self.cancel.set()  # the watcher does it too, but a result can arrive before its look
+        return self.cancel.is_set()
+
+    def _going_down(self) -> bool:
+        """Whether this worker has to end too, so that what has just ended was not at fault.
+
+        Before a restart the Mac sends every program a signal, in no fixed order. An agent or a
+        check can be gone a moment before this worker hears of it.
+        """
+        end = time.monotonic() + SAME_SIGNAL
+        while self.night and not self._stop_asked() and time.monotonic() < end:
+            time.sleep(0.02)
+        return self._stop_asked()
 
     # ------------------------------------------------------------------ budget
 
@@ -1283,6 +1330,7 @@ class Engine:
                 self.log.emit(RUN, "note", what="waiting", warning="power", message=said)
             self._resting.add(w.lane)
             self._save()
+        self._rest()  # the supervisor's clock stands still from here too
         while self._charger_needed() and not (
             self._over(dispatch=False) or self._stopping(w) or self._pause_at_boundary()
         ):
@@ -1374,26 +1422,42 @@ class Engine:
             index = self._occurrences.get(spec.agent_id, 0) + 1
             self._occurrences[spec.agent_id] = index
         key = spec.agent_id if index == 1 else f"{spec.agent_id}#{index}"
-        for _ in range(LIMIT_REPEATS):
-            if key not in self._replies:
-                self._stand_by(w, spec)
-            result = self._attempt(w, self._carried_on(w, spec, key, binding), log, key, binding)
-            if result.ok or self._broke or not self._out_of_reach(result.error):
-                break
-        return result
+        tries, step = 0, self.flow.nodes.get(w.cursor or "")
+        # A step is given up on only if the other tool can do it. Any other waits all night.
+        other = step is not None and self._other(step, spec.provider) is not None
+        while True:
+            passed = key not in self._replies and self._stand_by(w, spec)
+            tries += tries == 0 or bool(passed)  # a refusal at its reset time is only a wait
+            carried = self._carried_on(w, spec, key, binding)
+            last = other and tries >= LIMIT_REPEATS
+            result = self._attempt(w, carried, log, key, binding, last=last)
+            if result.ok or last or self._broke or w.lane in self._short:
+                return result
+            if not self._out_of_reach(result.error):
+                return result
 
     def _out_of_reach(self, error: str | None) -> bool:
         """Overnight, a tool without allowance or connection is waited for."""
         return self.night and (quota_refusal(error) or allowance.unreachable(error))
 
-    def _wait_for(self, provider: str, error: str) -> str:
+    def _wait_for(self, claim: dict[str, Any], error: str) -> str:
         """Remember when to try this tool again. Returns the reset time if that is too late."""
-        now, limited = time.time(), quota_refusal(error)
+        provider, now, limited = claim["provider"], time.time(), quota_refusal(error)
+        model = (provider, claim.get("model", ""))
         at = allowance.resets(error, now) if limited else None
+        still = at is not None and model in self._overdue and at - now < LIMIT_RETRY
+        if still:
+            at = None  # its own time came and it refused again, so ask with small calls
         if at is not None and at - now > self.flow.limits.minutes * 60 - self._elapsed():
+            self.waiting.pop(provider, None)  # any other step that waits for it asks for itself
             return f" until {allowance.clock(at, now)}, after this run's time limit"
-        soon = now + LIMIT_RETRY if at is None else max(at + LIMIT_MARGIN, now + 60 * (at <= now))
-        self.waiting[provider] = {"next": soon, "resets": at is not None, "limited": limited}
+        if claim.get("last") or self._broke:
+            return ""  # nobody makes this call again. A later step asks for itself, at once
+        soon = now + LIMIT_RETRY
+        if at is not None:
+            soon = max(at + LIMIT_MARGIN, now + LIMIT_PASSED * (at <= now))
+        wait = {"next": soon, "resets": at is not None, "limited": limited}
+        self.waiting[provider] = {**wait, "still": True} if still else wait
         self._tell_wait(provider)
         return ""
 
@@ -1402,22 +1466,42 @@ class Engine:
         at = allowance.clock(wait["next"], time.time())
         what = f"{name}'s usage limit is reached" if wait["limited"] else f"{name} is out of reach"
         after = "" if wait["resets"] or not wait["limited"] else ". It did not say until when"
+        after = ". It still refuses calls after the time that it gave" if "still" in wait else after
         self.log.emit(
             RUN,
             "note",
             what="waiting",
-            warning="quota" if wait["limited"] else "network",
+            warning="quota" if wait["limited"] else "verdict" if "said" in wait else "network",
             provider=provider,
             until=allowance.iso(wait["next"]),
-            message=f"{what}{after}. The work is saved. The next try is at {at}.",
+            message=f"{wait.get('said') or what + after}. The work is saved. "
+            f"The next try is at {at}.",
         )
 
-    def _stand_by(self, w: Walker, spec: AgentSpec) -> None:
-        """Wait until a tool that refused calls may take them again, in every step that needs it."""
+    def _ask_later(self, node: Node, provider: str, why: str = "gave no verdict") -> None:
+        """Overnight, a step that got no answer is worth another try after a while."""
+        with self._lock:  # the time is known, so no small call has to find it out
+            wait = {"next": time.time() + LIMIT_RETRY, "resets": True, "limited": False}
+            self.waiting[provider] = {**wait, "said": f"The {node.id} step {why}"}
+            self._journal_spend()
+            self._tell_wait(provider)
+
+    def _stand_by(self, w: Walker, spec: AgentSpec) -> bool:
+        """Wait until a tool that refused calls may take them again, in every step that needs it.
+
+        Returns whether a small call has just passed. A refusal after that is a failed try.
+        """
+        asked = False
         while wait := self.waiting.get(spec.provider):
+            asked = not wait["resets"]
             if self._over(dispatch=False) or self._stopping(w) or self._pause_at_boundary():
                 self._keep_back(w)
+                if self._broke:
+                    self._held_up.add(spec.provider)
                 raise ArenaError(self._broke or "stopped while it waited")
+            if w.lane in self._short or self._beaten(w):
+                self._keep_back(w)
+                raise ArenaError(self._short.get(w.lane) or "stopped: another take got there first")
             if (left := wait["next"] - time.time()) > 0:
                 self.cancel.wait(min(left, 1.0))
                 continue
@@ -1431,11 +1515,14 @@ class Engine:
             if wait["resets"] or self._answers(w, spec):
                 with self._lock:
                     self.waiting.pop(spec.provider, None)
+                    if wait["resets"] and wait["limited"]:
+                        self._overdue.add((spec.provider, spec.model))
                     self._journal_spend()
                     said = f"The wait for {night.tool(spec.provider)} is over. The step goes on."
                     self.log.emit(RUN, "note", what="waited", provider=spec.provider, message=said)
             elif self.waiting.get(spec.provider) is wait:  # it failed for another reason
                 self._tell_wait(spec.provider)
+        return asked
 
     def _answers(self, w: Walker, spec: AgentSpec) -> bool:
         """One small call to the same model, without tools and away from the project."""
@@ -1471,6 +1558,7 @@ class Engine:
         binding: str,
         *,
         small: bool = False,
+        last: bool = False,
     ) -> AgentResult:
         """One claim per attempt, including swarm plans, leaves, synthesis and retries."""
         halt = self.halts.get(w.lane, self.cancel)
@@ -1494,9 +1582,11 @@ class Engine:
                     return reply
                 if "research" in self.flow.spec and not spec.lounge:
                     raise ArenaError("Research requires an isolated client.")
-                if self._over() or self._stopping(w):
+                if self._over() or self._stopping(w) or w.lane in self._short:
                     self._keep_back(w)
-                    raise ArenaError(self._broke or "stopped before dispatch")
+                    raise ArenaError(
+                        self._broke or self._short.get(w.lane) or "stopped before dispatch"
+                    )
                 ceiling = self.flow.limits.usd
                 if ceiling is not None:
                     if not priceable(spec.provider, spec.model, self.prices):
@@ -1516,12 +1606,14 @@ class Engine:
                     "agent": name,
                     "slot": slot,
                     "provider": spec.provider,
+                    "model": spec.model,
                     "lane": w.lane,
                     "binding": binding,
                     "before": self._candidate_revs[w.lane]
                     if w.branch and spec.access == "write"
                     else "",
                     **({"small": True} if small else {}),
+                    **({"last": True} if last else {}),  # refused again, the step gives up
                 }
                 self._journal_spend()
             result: AgentResult | None = None
@@ -1533,6 +1625,8 @@ class Engine:
                     prices=self.prices,
                     cancel=halt,
                 )
+                if not result.ok and result.error != STOPPED and self._going_down():
+                    result = replace(result, error=STOPPED)  # Resume makes this call again
             finally:
                 with self._lock:
                     self._settle(key, result)
@@ -1604,16 +1698,29 @@ class Engine:
             self.log.emit(RUN, "note", message=CLAUDE_SIGN_IN, warning="authentication")
             return
         away = result is not None and not result.ok and self._out_of_reach(result.error)
-        late = self._wait_for(claim["provider"], str(result.error)) if away and result else ""
+        waited = claim["provider"] in self.waiting
+        late = self._wait_for(claim, str(result.error)) if away and result else ""
+        lane, limit = claim["lane"], f"{claim['provider']} usage limit reached{late}."
         if result and not result.ok and quota_refusal(result.error) and (late or not away):
-            self._keep_back(self.walkers[claim["lane"]])
-            pause = f"{claim['provider']} usage limit reached{late}. "
-            pause += "Resume after the allowance resets."
+            self._keep_back(self.walkers[lane])
+            pause = f"{limit} Resume after the allowance resets."
             if "research" in self.flow.spec:
                 pause = "Claude usage limit reached. Start a new session when it resets."
-            self.spent["quota_pause"] = pause
-            self._broke = self._broke or pause
-            self.log.emit(RUN, "note", message=pause, warning="quota")
+            said, ends = pause, {}
+            if self.night and lane not in (TRUNK, MERGED):
+                self._short[lane] = pause  # _without_tool ends the run when nothing else goes on
+                over = (TRUNK, *self._short)
+                if any(w.status == "running" for k, w in self.walkers.items() if k not in over):
+                    name = self._part_of(self.walkers[lane]) or lane
+                    said = f"{limit} {name[0].upper()}{name[1:]} stops here. The rest goes on."
+                if waited and late:
+                    ends = {"what": "waited", "provider": claim["provider"]}
+            else:
+                self.spent["quota_pause"] = pause
+                self._broke = self._broke or pause
+            self.log.emit(RUN, "note", message=said, warning="quota", **ends)
+        if result is not None and result.ok and not claim.get("small"):
+            self._overdue.discard((claim["provider"], claim.get("model", "")))
 
         if away and claim["before"]:
             self._keep_partial(key, claim)
@@ -2049,11 +2156,14 @@ class Engine:
                                     )
             except (ArenaError, OSError) as exc:
                 outcome, detail = "error", str(exc)
-        if outcome != "stopped" and self._stopping(w):
+        if outcome != "stopped" and (
+            self._stopping(w) or (outcome == "error" and self._going_down())
+        ):
             outcome, detail = "stopped", ""
             w.builds = built  # this visit is not over, so Resume must not take it for a repair
         if outcome == "error" and w.lane in self._kept_back:
-            outcome, detail = "stopped", self._broke  # it was cut off by the limit, not by a fault
+            # It was cut off by the limit, not by a fault.
+            outcome, detail = "stopped", self._short.get(w.lane) or self._broke
         if node.kind in GATES and outcome == "pass" and self._revision(w) != bound_rev:
             outcome, detail = "error", f"approved an earlier candidate ({bound_rev[:8]})"
         if node.kind in GATES and outcome == "pass" and w.branch:
@@ -2324,6 +2434,7 @@ class Engine:
         known = {key: getattr(w, key) for key in (*kept, "part", "files")}
         extra = {"gate": gate, "revision": revision, "detail": detail}
         extra["findings"] = w.night.get("findings", 1)
+        extra["objections"] = w.night.get("objections", [])
         return dict(json.loads(json.dumps({**known, **extra})))
 
     def _carry_on(self, w: Walker, node: Node, detail: str, revision: str) -> Node | None:
@@ -2365,7 +2476,13 @@ class Engine:
                 w.cursor = writer.id  # nothing was judged yet, so the same step starts again
                 return None
             return self.flow.nodes[good["gate"]]
-        if not good.get("gate") or all(one["down"] for one in tried):
+        nobody, asked = all(one["down"] for one in tried), state.get("asked", 0) + 1
+        if nobody and node.kind == "plan" and not node.recovery and asked < LIMIT_REPEATS:
+            state.update(asked=asked, tried=[])
+            w.cursor = node.id  # nothing can start without a plan, so ask both once more later
+            self._ask_later(node, tried[0]["by"].partition(":")[0], "could not be done")
+            return None
+        if not good.get("gate") or nobody:
             return self._end(w, node, detail)  # neither tool can run, so nothing else would help
         record = night.set_aside(state)
         self._tell(
@@ -2386,7 +2503,7 @@ class Engine:
             return ""  # the checks that failed before pass now
         now = w.night.get("findings", 1)
         more = f"{node.id} still refuses the change with {now} finding{'s' if now > 1 else ''}"
-        return "" if now < good["findings"] else more
+        return "" if now < good["findings"] or night.answered(w.night, good) else more
 
     def _aim(self, w: Walker) -> bool:
         """Choose the failure to work on next. False if nothing is left to try."""
@@ -2495,10 +2612,11 @@ class Engine:
     def _follow(self, w: Walker, edge: Edge) -> None:
         """A completed gate has already chosen its edge. Resume that decision exactly once."""
         with self._lock:
-            if self.flow.bounds[edge.key] is not None:
+            if edge.key in self.flow.loops:
                 if self.spent["cycles"] >= self.flow.limits.cycles:
                     self._broke = f"the limit of {self.flow.limits.cycles} loop cycles was reached"
-                    w.pending_edge = edge.key
+                    # Overnight the repair can be for an earlier gate than the one it stands at.
+                    w.pending_edge, w.cursor = edge.key, edge.source
                     w.status, w.reason = "broke", self._broke
                     return
                 self.spent["cycles"] += 1
@@ -2547,6 +2665,8 @@ class Engine:
 
     def _another(self, w: Walker, key: str) -> bool:
         """Whether the limits allow one more try. If only they do not, Resume can still make it."""
+        if w.lane in self._short:
+            return False
         if key in self._replies or not self._over():
             return True
         if self._resumable("out of budget"):
@@ -3170,8 +3290,16 @@ class Engine:
         changed = self._commit(w, node, visit, model_name(model))
         if (changed or result.ok) and model_name(model) not in w.built_by:
             w.built_by.append(model_name(model))
-        if not result.ok:
+        late = self.night and changed and "timed out after" in (result.error or "")
+        if not result.ok and not late:
             return "error", result.error or "the agent failed"
+        if late:
+            self._tell(
+                w,
+                "partial",
+                f"The time for the {node.id} step ran out. The checks judge what it finished.",
+                authors=sorted({name.partition(":")[0] for name in w.built_by}),
+            )
         if recovering and not changed:
             return self._no_repair(w, log, self._idle_repair(w))
         if node.require_files:
@@ -3339,6 +3467,8 @@ class Engine:
         if self._stopping(w):
             return "stopped", ""
         result, _ = checked[0]
+        if result.status != "PASS" and not _named(result.evidence) and self._going_down():
+            return "stopped", ""  # the shutdown reached the check first
         if self._cut_off(result.detail):
             return "stopped", self._broke
         w.attempts[node.id] = attempt_of(
@@ -3385,10 +3515,12 @@ class Engine:
             else ""
         )
         tries = 1 + self.flow.limits.retries
+        most = tries * (LIMIT_REPEATS if self.night else 1)
         revision = self._candidate_revs[w.lane] if w.branch else ""
         log = log.tagged(revision=revision, allow_reply=has_new_notes)
         with verification_tree(place, revision) as clean:
-            for attempt in range(1, tries + 1):
+            for attempt in range(1, most + 1):
+                known = _attempt_id(name, attempt) in self._replies  # Resume reads it once more
                 result = self._call(
                     w,
                     AgentSpec(
@@ -3416,10 +3548,14 @@ class Engine:
                 )
                 if (
                     verdict is not None
-                    or attempt == tries
+                    or attempt == most
                     or not self._another(w, _attempt_id(name, attempt + 1))
                 ):
                     break
+                if attempt % tries == 0:
+                    if not known:
+                        self._ask_later(node, model[0])
+                    continue
                 why = result.error or "the reply was not the JSON that was asked for"
                 log.emit(
                     RUN, "note", message=f"{node.id} gave no verdict ({why}); asking once more."
@@ -3433,6 +3569,7 @@ class Engine:
         w.feedback = f"### {node.id} did not approve\n{listed}"
         if self.night:
             w.night["findings"] = max(1, len(findings))
+            w.night["objections"] = [finding[:500] for finding in findings[:50]]
         return "fail", primary_rejection_finding(findings)[:300]
 
     def _diff(self, place: Path, w: Walker) -> str:
@@ -3481,6 +3618,8 @@ class Engine:
                     "assigned_files": part.files,
                     "changed_files": files if files is not None else "unknown",
                 }
+                if why := part.night.get("unfinished"):
+                    evidence["note"] = f"Neither tool could finish this part. {why}"
                 lines.append(json.dumps(evidence))
         return "\n".join(lines) + "\n"
 
@@ -3788,7 +3927,7 @@ class Engine:
             winner = carrier
         elif flow.merge:
             short = [w for w in takes if w.status != "parked"]
-            if short:
+            if short and not self._go_without(trunk, short, takes):
                 why = "; ".join(f"{w.lane} {w.reason or w.status}" for w in short)
                 trunk.status, trunk.reason = "failed", f"{flow.merge} needs every take, and {why}"
                 return False
@@ -3805,6 +3944,30 @@ class Engine:
         self._inherit(trunk, self._current(winner), winner.judged)
         trunk.cursor, trunk.status = flow.deliver, "running"
         self._save()
+        return True
+
+    def _go_without(self, trunk: Walker, short: list[Walker], takes: list[Walker]) -> bool:
+        """Overnight, whether the merge can go on although neither tool could finish some parts.
+
+        What helped nothing is undone there, so such a part can be empty. The checks of the merged
+        work show what is missing, and its repairs can still finish that.
+        """
+        assert self.repo is not None
+        if not self._spares_parts() or self._stopping(trunk):
+            return False
+        if any(w.status != "failed" or not w.tip or w.night.get("put_back") for w in short):
+            return False
+        if not any(diff_paths(self.repo, self.base, w.tip) for w in takes):
+            return False  # nobody has finished anything, so there is nothing to go on with
+        for w in short:
+            why = ending.sentence(w.reason or "")[:300]
+            self._tell(
+                w,
+                "set_aside",
+                f"{w.name or w.lane} could not be finished. The work goes on without it, and "
+                f"repairs after the merge can still finish it. {why}",
+            )
+            w.status, w.reason, w.night["unfinished"] = "parked", "", why
         return True
 
     def _past_merge(self, carrier: Walker) -> None:
@@ -4031,8 +4194,12 @@ class Engine:
         again = [id(w) for w in self._startable()]
         failed = [w for w in walks if w.status == "failed" and id(w) not in again]
         # Attempts at the same work do not need each other.
-        rivals = len(self.flow.lanes) > 1 and not self.flow.merge
-        return failed[0] if failed and (not rivals or len(failed) == len(walks)) else None
+        apart = len(self.flow.lanes) > 1 and (not self.flow.merge or self._spares_parts())
+        return failed[0] if failed and (not apart or len(failed) == len(walks)) else None
+
+    def _spares_parts(self) -> bool:
+        """Overnight, whether the merge can still go on without a part, as repairs follow it."""
+        return self.night and "repair" in self.flow.nodes and not self.result.get("merged")
 
     def _ready(self) -> Walker | None:
         """Work that passed every step before delivery, if the run ended just before that."""
@@ -4063,6 +4230,8 @@ class Engine:
             and w.status in ends
             and not any(self.walkers[need].status in down for need in w.needs)
         ]
+        # A part whose tool was away can have stopped alone, long before this limit.
+        own.sort(key=lambda w: w.reason != self._broke)
         return next((w for w in own if w.lane == MERGED), own[0] if own else trunk)
 
     def _stopped_by(self, state: str, reason: str, resumable: bool) -> dict[str, Any]:
@@ -4093,8 +4262,8 @@ class Engine:
                 advice = "Resume to go on from there" if resumable else ending.UNPRICED
         elif state == "out of budget":
             cause = reason
-            if self.waiting:
-                cause += f" while it waited for {night.tools(self.waiting)}"
+            if self._held_up:
+                cause += f" while it waited for {night.tools(self._held_up)}"
             if limit := ending.limit_reached(reason):
                 least = self._least(limit[0])
                 advice = ending.raised(limit[0], least) if resumable else ending.UNPRICED
@@ -4278,36 +4447,69 @@ class Engine:
             (extract_final(text) or "") + "\n", encoding="utf-8"
         )
 
+    def _best(self, w: Walker, state: str) -> dict[str, Any]:
+        """The version that the last message describes, with what is known about it.
+
+        ``good`` is the best one that a step refused. A newer one is better if the checks that
+        failed there pass now and none fails, also when the run ended before its review did.
+        """
+        good, tip = w.night.get("good") or {}, self._revision(w)
+        before = good.get("attempts") or {}
+        needed = [name for name, one in before.items() if one["status"] != "PASS"] or list(before)
+        here = {
+            check.name: w.gates.get(check.name)
+            for check in self.flow.checks
+            if w.judged.get(check.name) == tip
+        }
+        better = (
+            tip != good.get("revision")
+            and not w.night.get("put_back")
+            and bool(needed)
+            and all(here.get(name) == "pass" for name in needed)
+            and "fail" not in here.values()
+        )
+        if state == "passed" or not good.get("gate") or better:
+            return self._snapshot(w, "", tip)
+        return good
+
     def _morning(self, state: str) -> dict[str, str]:
         """After a night: what works now and what is left, from the best version judged."""
         winner = self.result.get("winner")
-        w = self.walkers[winner] if winner else self._culprit(state)
-        good = w.night.get("good") or {}
-        if state == "passed" or not good.get("gate"):
-            good = {
-                "revision": self._revision(w),
-                **{key: getattr(w, key) for key in ("attempts", "gates", "judged")},
-            }
+        w = self.walkers[winner] if winner else self._ready() or self._culprit(state)
+        good = self._best(w, state)
         revision = good["revision"]
         judged = {gate for gate, seen in good["judged"].items() if seen == revision}
         passing = [g for g in self.flow.gates if g in judged and good["gates"].get(g) == "pass"]
-        tests = [c.name for c in self.flow.checks]
-        results = {key: good["attempts"][key] for key in tests if key in good["attempts"]}
+        results = {
+            check.name: good["attempts"][check.name]
+            for check in self.flow.checks
+            if good["attempts"].get(check.name, {}).get("revision") == revision
+        }
         if not judged:
             return {}
         names = night.left(results)
         said = {"Works now": night.works(remaining(results)[1], passing)}
         if state == "passed":
+            short = [
+                one.name or one.lane for one in self.walkers.values() if one.night.get("unfinished")
+            ]
+            if short and all(self.flow.nodes[gate].kind == "check" for gate in passing):
+                left = f"{', '.join(short)} could not be finished as a separate part, and no step "
+                return {**said, "Left": left + "reviewed whether something of it is missing."}
             return {**said, "Left": "Nothing."}
         refused = good.get("gate") and self.flow.nodes[good["gate"]].kind != "check"
         blocked = [one["repair_blocked"] for one in results.values() if one.get("repair_blocked")]
         blocked += [one["partly_blocked"] for one in results.values() if one.get("partly_blocked")]
         objection = f"the reviewer's objection ({good.get('detail', '').rstrip('.')})"
         rest = objection if refused else blocked[0].rstrip(".") if blocked else ""
+        if not names and not rest:
+            rest = night.open_steps([gate for gate in self.flow.gates if gate not in passing])
+            rest = ending.sentence(rest or f"the {self.flow.deliver} step").rstrip(".")
         said["Left"] = night.unfinished(names, w.night.get("aside") or {}, rest)
-        said["Left"] = said["Left"] or "The steps after the checks."
         if w.branch and revision != self.base:
             said["Branch"] = f"The work so far is on {w.branch} at {revision[:8]}."
+            if self._revision(w) != revision:
+                said["Branch"] += " Newer commits there have not passed every step."
         return said
 
     def _resumable(self, state: str) -> bool:
@@ -4416,7 +4618,8 @@ class Engine:
         }
         self.log.emit(RUN, "run_finished", **outcome)
         self._save({"state": state, "reason": reason, "paused": paused, "resume": resume})
-        (self.run_dir / PAUSE_FILE).unlink(missing_ok=True)
+        if paused or not stopped_by_signal(self.run_dir):  # else he paused it before a shutdown
+            (self.run_dir / PAUSE_FILE).unlink(missing_ok=True)
         return {**outcome, "run_dir": str(self.run_dir), "answer": "" if branch else trunk.said}
 
     def _save(
@@ -4467,9 +4670,7 @@ def write_checkpoint(folder: Path, data: dict[str, Any]) -> None:
     """Detect partial or out-of-band changes, including edits to a saved balance."""
     data.pop("digest", None)
     data["digest"] = approval(data, folder.name, None)
-    scratch = folder / (STATE_FILE + ".tmp")
-    scratch.write_text(json.dumps(data, indent=1) + "\n", encoding="utf-8")
-    os.replace(scratch, folder / STATE_FILE)
+    write_whole(folder / STATE_FILE, json.dumps(data, indent=1) + "\n")
 
 
 def check_checkpoint(folder: Path, data: dict[str, Any]) -> None:
@@ -4487,6 +4688,11 @@ _GIT_IDENTITY = {
     "GIT_COMMITTER_NAME": os.environ.get("GIT_COMMITTER_NAME", "team flow"),
     "GIT_COMMITTER_EMAIL": os.environ.get("GIT_COMMITTER_EMAIL", "team-flow@localhost"),
 }
+
+
+def _named(evidence: Mapping[str, Any]) -> bool:
+    """Whether a failed check says which tests failed. Then it ran to its end."""
+    return bool(evidence.get("failures") or evidence.get("unloaded"))
 
 
 def _attempt_id(name: str, attempt: int) -> str:
@@ -4578,7 +4784,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 def _with_limits(spec: dict[str, Any], values: list[str]) -> dict[str, Any]:
     if not values:
         return spec
-    limits = dict(spec.get("limits") or {})
+    limits = open_limits(spec)
     for value in values:
         name, sep, number = value.partition("=")
         if not sep or name.strip() not in (*LIMIT_RANGES, "usd"):

@@ -68,8 +68,10 @@ def check(
     checked: dict[str, Any] = {"spec": plain, "shape": shape(flow), "needs_repo": needs_repo(spec)}
     if flow.limits.usd is not None and (issue := budget_issue(flow, load_prices(None))):
         checked["budget_issue"] = issue
-    from . import intent
+    from . import controls, intent
 
+    if controls.names_repairs(plain["task"]):
+        checked["repairs_named"] = True  # his own number, which a switch to overnight keeps
     return intent.enrich_checked_workflow(
         checked,
         task=plain["task"],

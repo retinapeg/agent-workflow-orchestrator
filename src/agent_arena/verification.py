@@ -579,6 +579,8 @@ def attempt_of(check: Mapping[str, Any]) -> dict[str, Any]:
     record = {key: check[key] for key in keys.split() if key in check}
     if check["status"] == "PASS":
         record["failures"] = {}
+    if record.get("repair_blocked"):
+        record["ran_at_start"] = check.get("baseline", {}).get("status") in ("PASS", "FAIL")
     return record
 
 

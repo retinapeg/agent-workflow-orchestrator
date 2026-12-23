@@ -16,9 +16,25 @@ asks for a higher limit, refuses one that is still too low and then finishes the
 clearly a question nor clearly work, so the page has to ask before it proposes anything. An
 open plan takes a polite addition and survives an unclear message. Two
 projects keep functions for their owner. Both stop before a builder starts, “go ahead” only
-opens the question, and the allowed run is accepted. The last project has a test that only the
-check sandbox fails, so the run stops before any agent and names the folder it needed. The
-stand-ins can only do what each case says. The screenshot directory is optional. It takes under a minute.
+opens the question, and the allowed run is accepted. The last project has six tests that fail for
+real and one that only the check sandbox blocks. The six are repaired. Then the run stops and
+names the folder that the blocked test needs. The stand-ins can only do what each case says. The
+screenshot directory is optional. It takes about a minute and a half.
+
+Run `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/overnight.py .venv/night-shots`
+on macOS for one overnight run that nobody looks after. One sentence is typed in Chrome, the
+plan has to show eight hours and 240 calls, and approving it is the last input that the run
+gets. The project starts with six failing tests. The builder finishes one function per turn, so
+the run needs five repairs. On the way Claude and Codex each report a usage limit, and the page
+has to say when the next try is. The worker is killed during a test and its supervisor replaces
+it. Then the supervisor and that worker are killed in the middle of a builder's turn, and the
+app closes. When the app is opened again, it has to say that the run went on by itself. The same
+run then has to finish. Its commit must pass the project's own tests in a fresh clone, and the
+original checkout must be as it was. Opening the app once more must start nothing. The exercise
+signals only processes that it has verified as its own. Every model is a local stand-in, and so
+are the programs that name the power source and the time of the last start. The Mac itself is not
+restarted, and the charger is never out. The screenshot directory is optional. It takes about a
+minute.
 
 Run `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/research.py .venv/notes-shots`
 for the task-free session and per-agent log journeys in Chrome. It compiles a local
@@ -34,6 +50,9 @@ server restart. The screenshot directory is optional.
 
 These tools exercise the page separately when native window automation is unavailable.
 Report which interface was exercised. None of these tools is part of the application.
+To run an exercise from a copy, use a Python environment whose `.pth` file names the copy's
+`src`. The Evals worker starts without `PYTHONPATH`. Otherwise it loads the checkout and reports
+that the harness changed.
 
 Run `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/conversation.py .venv/chat-visuals`
 for the everyday journey. A fresh Chrome profile drives the real local page with keyboard

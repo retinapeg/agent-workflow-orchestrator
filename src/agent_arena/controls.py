@@ -80,6 +80,17 @@ def edit_text(text: str) -> str:
     return _NEGATED_EDIT.sub("", text.lower().replace("’", "'"))
 
 
+def independent_review(low: str) -> bool:
+    """Whether the words ask for a reviewer from a provider that built none of the work."""
+    return bool(
+        re.search(
+            r"\b(?:independent(?:ly)?\s+(?:code\s+)?review|review\w*\s+independently|"
+            r"(?:another|different|separate)\s+provider\s+(?:to|for)\s+review)",
+            low,
+        )
+    )
+
+
 def _one(values: set[Any], name: str) -> Any:
     if len(values) > 1:
         raise Clarify(f"Which {name} should I use? The request gives conflicting choices.")
@@ -251,6 +262,20 @@ def limit_edit(text: str) -> bool:
     )
 
 
+def _amounts(low: str, unit: str) -> list[str]:
+    """Every number that the text gives for this unit, as written."""
+    found = re.findall(rf"(?<![\w.-])({_NUMBER})[\s-]*{unit}\b", low)
+    return found + re.findall(
+        rf"\b{unit}(?:\s+(?:cap|limit|budget))?\s*(?:to|of|at|=|:|is)\s*({_NUMBER})\b", low
+    )
+
+
+def names_repairs(text: str) -> bool:
+    """Whether the request itself says how often work may go back. A default does not."""
+    low = text.lower().replace("’", "'")
+    return any(_amounts(low, _UNITS[key]) for key in ("repairs", "rounds", "cycles"))
+
+
 def parse(text: str, models: list[str]) -> Controls:
     """Parse explicit units and role assignments, keeping provider retries separate from repairs."""
     low = text.lower().replace("’", "'").replace("claude code", "claude")
@@ -258,10 +283,7 @@ def parse(text: str, models: list[str]) -> Controls:
     if _NO_CALLS.search(low):
         raise Clarify("The proposed work would use a model. Keep it as a preview?")
     for key, unit in _UNITS.items():
-        amounts = re.findall(rf"(?<![\w.-])({_NUMBER})[\s-]*{unit}\b", low)
-        amounts += re.findall(
-            rf"\b{unit}(?:\s+(?:cap|limit|budget))?\s*(?:to|of|at|=|:|is)\s*({_NUMBER})\b", low
-        )
+        amounts = _amounts(low, unit)
         if key == "repairs" and re.search(
             r"\b(?:(?:do not|don't|must not|never) (?:automatically )?"
             r"(?:(?:use|attempt|enable|allow|run|try) )?|disable |without |avoid )"
@@ -356,13 +378,7 @@ def parse(text: str, models: list[str]) -> Controls:
             )
         choices.roles[role] = selected
 
-    choices.independent = bool(
-        re.search(
-            r"\b(?:independent(?:ly)?\s+(?:code\s+)?review|review\w*\s+independently|"
-            r"(?:another|different|separate)\s+provider\s+(?:to|for)\s+review)",
-            low,
-        )
-    )
+    choices.independent = independent_review(low)
     edits = edit_text(low)
     for role in ("review", "plan"):
         name = r"(?:code\s+)?review(?:er)?" if role == "review" else r"plan(?:ner|ning)?"

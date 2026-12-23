@@ -42,15 +42,19 @@ from .runs import (
     STOP_FILE,
     new_run_dir,
     pause_requested,
+    request_stop,
     sign_of_life,
     stop_requested,
     stopped_by_signal,
+    write_whole,
 )
 from .workflow import validate
 
 RESTARTS = 2
 BEAT = 5.0  # seconds between two signs of life
 ASLEEP = 5.0  # a second that took this much longer by the clock was spent asleep
+GRACE = 30.0  # seconds for the worker to end at its own time limit and say so
+SETTLED = 600.0  # seconds after which a signal was no shutdown, if the Mac still runs
 SUPERVISOR_LOCK = "supervisor.lock"
 CRASH = 70  # distinct from every ordinary flow exit, including failed gates
 UNCONFIRMED = 71  # reap owned groups, but never redispatch the affected writer
@@ -65,6 +69,11 @@ def _checkpoint(folder: Path) -> dict[str, Any]:
     return data
 
 
+def _by_signal(ended: dict[str, Any]) -> bool:
+    """Whether an ending can come from a signal. A pause and every other ending are final."""
+    return ended.get("state") == "stopped" and not ended.get("paused")
+
+
 def _interrupted(folder: Path, owner: int, deadline: float, cut: str = "") -> bool:
     """Reap the worker's strays and charge elapsed time without advancing a single step.
 
@@ -77,12 +86,7 @@ def _interrupted(folder: Path, owner: int, deadline: float, cut: str = "") -> bo
         saved = _checkpoint(folder)
         ended = saved.get("ended")
         restart = cut == "restart"
-        shut_down = (
-            restart
-            and ended is not None
-            and ended.get("state") == "stopped"
-            and not ended.get("paused")
-        )
+        shut_down = restart and ended is not None and _by_signal(ended)
         if (
             saved.get("owner") != owner
             or saved.get("run") != folder.name
@@ -101,7 +105,8 @@ def _interrupted(folder: Path, owner: int, deadline: float, cut: str = "") -> bo
                 active = bool(cut) or event.get("pid") == os.getpid()
                 failed.clear()
             elif kind == "run_finished":
-                active = active and shut_down and event.get("state") == "stopped"
+                # An earlier takeover clears the ending, and can be cut off before it writes a word.
+                active = active and _by_signal(event) and (shut_down or bool(cut and not ended))
             elif kind == "step_started":
                 failed.pop(event["lane"], None)
             elif kind == "step_finished" and event.get("outcome") in (
@@ -113,7 +118,7 @@ def _interrupted(folder: Path, owner: int, deadline: float, cut: str = "") -> bo
         flow.Ledger(folder / flow.CHILDREN_FILE).stop_strays()
         # A long step might have run all night since its last checkpoint. An explicit
         # resume tomorrow must inherit that time too, even after the final crash.
-        budget = saved["spec"]["limits"]["minutes"] * 60
+        budget = ending.time_limit(saved, sign_of_life(folder))
         elapsed = round(budget - max(0.0, deadline - time.time()), 3)
         saved["spent"]["seconds"] = max(saved["spent"]["seconds"], elapsed)
         saved["updated"] = None  # the supervisor already charged time through the interruption
@@ -124,14 +129,26 @@ def _interrupted(folder: Path, owner: int, deadline: float, cut: str = "") -> bo
             (folder / STOP_FILE).unlink()
         flow.write_checkpoint(folder, saved)
         over = ("failed", "broke") if restart and not his else ("stopped", "failed", "broke")
+        works = any(
+            lane != flow.TRUNK and w["status"] in ("running", "stopped") and w["status"] not in over
+            for lane, w in walkers.items()
+        )
+        # A part whose tool is away until after the night does not hold up one that still works.
+        away = {
+            lane
+            for lane, w in walkers.items()
+            if works and w["status"] == "broke" and "usage limit" in w.get("reason", "")
+        }
         if (
             stop_requested(folder)
             or pause_requested(folder)
             or saved["spent"].get("quota_pause")
-            or any(w["status"] in over for w in walkers.values())
+            or any(w["status"] in over for lane, w in walkers.items() if lane not in away)
         ):
             return False
-        return not any(walkers[lane]["cursor"] == step for lane, step in failed.items())
+        return not any(
+            walkers[lane]["cursor"] == step for lane, step in failed.items() if lane not in away
+        )
 
 
 @contextlib.contextmanager
@@ -149,25 +166,37 @@ def _sign(folder: Path, deadline: float, resumes: int, **more: Any) -> None:
     """What this supervisor knows now, for whoever finds the run after a power cut."""
     now = time.time()
     data = {"pid": os.getpid(), "at": now, "left": deadline - now, "resumes": resumes, **more}
-    scratch = folder / (ALIVE_FILE + ".tmp")
     with contextlib.suppress(OSError):  # a full disk must not end the work itself
-        scratch.write_text(json.dumps(data) + "\n", encoding="utf-8")
-        os.replace(scratch, folder / ALIVE_FILE)
+        write_whole(folder / ALIVE_FILE, json.dumps(data) + "\n")
 
 
-def supervise(folder: Path, argv: list[str], deadline: float) -> int:
+def supervise(
+    folder: Path, argv: list[str], deadline: float, *, limit: float = 0, grace: float = 0
+) -> int:
     with _sole(folder):
-        return _supervise(folder, argv, deadline)
+        return _supervise(folder, argv, deadline, limit=limit, grace=grace)
 
 
-def _supervise(folder: Path, argv: list[str], deadline: float, why: str = "") -> int:
+def _supervise(
+    folder: Path,
+    argv: list[str],
+    deadline: float,
+    why: str = "",
+    *,
+    limit: float = 0,
+    grace: float = 0,
+) -> int:
+    """``limit`` is the run's time limit in seconds, kept next to the time that is left of it.
+
+    The worker ends at that limit by itself and says so. This stops it ``grace`` seconds later.
+    """
     awake = IdleSleepAssertion()
-    stopping = False
+    stopping = signalled = False
     resumes = int(sign_of_life(folder).get("resumes") or 0)
 
     def stop(*_: object) -> None:
-        nonlocal stopping
-        stopping = True
+        nonlocal stopping, signalled
+        stopping = signalled = True
 
     previous = {sig: signal.signal(sig, stop) for sig in INTERRUPTS}
     try:
@@ -187,22 +216,23 @@ def _supervise(folder: Path, argv: list[str], deadline: float, why: str = "") ->
                 str(folder),
                 *argv,
             ]
-            _sign(folder, deadline, resumes, why=why)
+            _sign(folder, deadline, resumes, limit=limit, why=why)
             signed = time.monotonic()
             with subprocess.Popen(command) as child:
-                while not stopping and time.time() < deadline:
+                while not stopping and time.time() < deadline + grace:
                     awake.update()
                     looked, ticked = time.time(), time.monotonic()
                     if ticked - signed >= BEAT:
-                        _sign(folder, deadline, resumes, why=why)
+                        _sign(folder, deadline, resumes, limit=limit, why=why)
                         signed = ticked
+                    resting = (folder / CHARGER_FILE).exists()
                     try:
-                        code = child.wait(timeout=min(1.0, max(0, deadline - looked)))
+                        code = child.wait(timeout=min(1.0, max(0, deadline + grace - looked)))
                         break
                     except subprocess.TimeoutExpired:
                         passed = time.time() - looked
                         asleep = passed - (time.monotonic() - ticked)
-                        if (folder / CHARGER_FILE).exists():
+                        if resting or (folder / CHARGER_FILE).exists():
                             deadline += passed  # the run's own clock stands still
                         elif asleep > ASLEEP:
                             deadline += asleep
@@ -222,7 +252,8 @@ def _supervise(folder: Path, argv: list[str], deadline: float, why: str = "") ->
                 return 2
             if code >= 0 and code != CRASH:
                 return code
-            if not _interrupted(folder, child.pid, deadline) or stopping or -code in INTERRUPTS:
+            signalled = signalled or -code in INTERRUPTS
+            if not _interrupted(folder, child.pid, deadline) or stopping or signalled:
                 return 3
             if attempt == RESTARTS or resumes >= RESUMES or time.time() + 1 >= deadline:
                 break
@@ -233,7 +264,10 @@ def _supervise(folder: Path, argv: list[str], deadline: float, why: str = "") ->
         print("Overnight recovery limit reached. Checkpoint kept for manual resume.", flush=True)
         return 3
     finally:
-        _sign(folder, deadline, resumes, over=True)  # it left on purpose
+        if signalled:  # its worker may have been too young to leave this mark itself
+            with contextlib.suppress(OSError):
+                request_stop(folder, by_signal=True)
+        _sign(folder, deadline, resumes, limit=limit, over=True)  # it left on purpose
         for sig, handler in previous.items():
             signal.signal(sig, handler)
         awake.release()
@@ -281,21 +315,26 @@ def _cut_off(folder: Path, boot: float) -> str:
 def carry_on(root: Path) -> list[str]:
     """Go on with each overnight run that a restart, crash or power cut interrupted.
 
-    The app calls this when it starts. The new supervisor checks everything again under its lock,
-    so two windows that open together never run one twice.
+    Every way to open the app calls this. It never raises, because the page has to open in any
+    case. The new supervisor checks everything again under its lock, so two windows that open
+    together never run one twice.
     """
     names, boot = [], booted()
-    for file in sorted(root.glob(f"*/{ALIVE_FILE}")):
+    found: list[Path] = []
+    with contextlib.suppress(OSError):
+        found = sorted(root.glob(f"*/{ALIVE_FILE}"))
+    for file in found:
         folder = file.parent
         try:
-            if (
-                not _cut_off(folder, boot)
-                or being_written(folder / SUPERVISOR_LOCK)
-                or being_written(folder / EVENTS_FILE)
-            ):
+            if not _cut_off(folder, boot):
+                last = sign_of_life(folder).get("at", 0)
+                if boot and boot <= last < time.time() - SETTLED and stopped_by_signal(folder):
+                    request_stop(folder)  # the Mac went on, so someone ended it. That holds
+                continue
+            if being_written(folder / SUPERVISOR_LOCK) or being_written(folder / EVENTS_FILE):
                 continue
             ended = _checkpoint(folder).get("ended")
-            if ended and not stopped_by_signal(folder):
+            if ended and not (stopped_by_signal(folder) and _by_signal(ended)):
                 continue
             inbox = root / launch.INBOX
             inbox.mkdir(parents=True, exist_ok=True)
@@ -305,6 +344,7 @@ def carry_on(root: Path) -> list[str]:
         except (ArenaError, OSError, ValueError, KeyError) as exc:
             print(f"{folder.name} could not go on by itself: {exc}", file=sys.stderr)
             continue
+        print(f"{folder.name} was interrupted. It goes on by itself.", file=sys.stderr)
         names.append(folder.name)
     return names
 
@@ -317,12 +357,15 @@ def _adopt(folder: Path) -> int:
         if not why:
             raise ArenaError(f"{folder.name} was not cut off")
         deadline, owner = time.time() + sign["left"], saved["owner"]
+        limit = ending.time_limit(saved, sign)
         if not _interrupted(folder, owner, deadline, why):
-            _sign(folder, deadline, sign["resumes"], over=True)  # do not try this at every start
+            # Do not try this at every start.
+            _sign(folder, deadline, sign["resumes"], limit=limit, over=True)
             raise ArenaError(f"{folder.name} cannot go on by itself")
-        _sign(folder, deadline, sign["resumes"] + 1, why=why)
+        _sign(folder, deadline, sign["resumes"] + 1, limit=limit, why=why)
         print(f"{folder.name} goes on after a {why}.", flush=True)
-        return _supervise(folder, _again(folder, owner), deadline, why)
+        again = _again(folder, owner)
+        return _supervise(folder, again, deadline, why, limit=limit, grace=GRACE)
 
 
 def main(argv: list[str]) -> int:
@@ -355,10 +398,12 @@ def main(argv: list[str]) -> int:
         if checked.spec.get("overnight") is not True:
             raise ArenaError("only overnight workflows can be supervised")
         spent = ending.used(saved, sign_of_life(folder)) if folder and saved else 0.0
-        deadline = time.time() + checked.limits.minutes * 60 - spent
+        limit = checked.limits.minutes * 60
+        deadline = time.time() + limit - spent
         if deadline <= time.time():
             raise ArenaError("time limit reached. Raise the minutes limit to carry on")
-        return supervise(folder or new_run_dir(root, "flow").resolve(), argv, deadline)
+        folder = folder or new_run_dir(root, "flow").resolve()
+        return supervise(folder, argv, deadline, limit=limit, grace=GRACE)
     except ProcessTerminationError as exc:
         print(f"team: error: {exc}", file=sys.stderr)
         return UNCONFIRMED

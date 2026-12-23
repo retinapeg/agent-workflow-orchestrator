@@ -97,7 +97,7 @@ def _settle(data: dict[str, Any], history: History | None, worker: bool) -> None
     decides: still going (the run outlived the worker), ended in its own way, or cut short.
     """
     for item in data["items"]:
-        if item["state"] not in (RUNNING, "interrupted", "failed"):
+        if item["state"] not in (RUNNING, "interrupted", "failed", "stopped"):
             continue
         run = None
         if history is not None and isinstance(item.get("pid"), int):

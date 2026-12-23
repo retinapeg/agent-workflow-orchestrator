@@ -109,13 +109,6 @@ def _parent_holds_stdin() -> bool:
         return False
 
 
-def _carry_on(root: Path) -> None:
-    """Overnight runs that a restart, crash or power cut interrupted go on now."""
-    with contextlib.suppress(OSError):  # the page has to open in any case
-        for name in detached.carry_on(root):
-            print(f"{name} was interrupted. It goes on by itself.", file=sys.stderr)
-
-
 def serve(root: Path, port: int) -> int:
     """The page server behind the application's window.
 
@@ -134,7 +127,7 @@ def serve(root: Path, port: int) -> int:
         registry.discover(root)
     except OSError as exc:
         print(f"Model discovery could not be saved: {exc}", file=sys.stderr)
-    _carry_on(root)
+    detached.carry_on(root)
     print(f"READY http://127.0.0.1:{server.server_address[1]}/", flush=True)
     if _parent_holds_stdin():
         threading.Thread(target=_stop_with_parent, args=(server,), daemon=True).start()
@@ -398,7 +391,7 @@ def run(args: argparse.Namespace) -> int:
             f"cannot listen on port {args.port}: {exc.strerror or exc}. If an older copy of "
             "this page is still open, close it and try again."
         ) from exc
-    _carry_on(root)
+    detached.carry_on(root)
     print(f"{APP_NAME} is running at {url}   (Ctrl-C to close)")
     open_window(url)
     try:

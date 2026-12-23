@@ -200,14 +200,14 @@ CASES: list[dict[str, Any]] = [
     },
     {
         "folder": "refused",
-        "steps": "6",
+        "steps": "3 6",
         "files": {"tests/test_save.py": SAVES},
         "say": "Get this project working and tested.",
         "plan": ["part of this job"],
-        "during": [],
+        "during": ["One repair"],
         "end": [
-            "The check sandbox blocked access to ~/.numbers-kit (test_save)",
-            "while 6 other tests failed for another reason",
+            "The check sandbox blocked access to ~/.numbers-kit (test_save).",
+            "It stopped at the tests step, on commit ",
             "Point the blocked tests at a temporary folder",
             "or leave them out of the test command, then start again",
         ],
@@ -311,17 +311,23 @@ def exercise(home: Path, shots: Path | None) -> None:
     assert original_tests(home / "owned", env).returncode == 0
     assert git(home / "owned_team", "rev-parse", "HEAD") == bases["owned_team"]
 
-    # Six real failures and one that only the sandbox caused. No agent was asked to repair it.
+    # Six real failures and one that only the sandbox caused. The six were repaired. Then the run
+    # stopped, because the blocked test was never sent for repair and never counts as passed.
     [(saved, log)] = results["refused"]
-    assert not [e for e in log if e["kind"] == "agent_started"] and saved["spent"]["calls"] == 0
-    assert not (home / ".numbers-kit").exists()
+    sent = [e for e in log if e["kind"] == "agent_started"]
+    assert [e["step"] for e in sent] == ["plan", "build", "recover", "repair"], sent
+    assert [e["status"] for e in log if e["kind"] == "check"] == ["FAIL", "FAIL"]
+    assert saved["ended"]["state"] == "failed" and saved["spent"]["calls"] == 4
+    made = git(home / "refused", "show", saved["walkers"]["b1"]["branch"] + ":numbers_kit.py")
+    assert "NotImplementedError" not in made and not (home / ".numbers-kit").exists()
+    assert git(home / "refused", "rev-parse", "HEAD") == bases["refused"]
     for name in bases:
         assert git(home / name, "status", "--porcelain") == ""
     print("Offline outcomes passed. A red project was finished, one without progress stopped,")
     print("one out of calls went on after its limit was raised, an open plan survived a polite")
     print("addition and an unclear one, an unclear sentence got one")
     print("question first, code kept for the owner was left alone, and")
-    print("a failure that only the check sandbox caused was never sent for repair.")
+    print("a failure that only the check sandbox caused did not hold up the repair of the others.")
 
 
 if __name__ == "__main__":

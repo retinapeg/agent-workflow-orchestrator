@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from agent_arena import allowance
-from agent_arena.agents import AgentSpec, quota_refusal, run_agent
+from agent_arena.agents import AgentResult, AgentSpec, quota_refusal, run_agent
 from agent_arena.events import EventLog
 
 from .test_flow import PY
@@ -125,12 +125,16 @@ def tool(folder: Path, name: str, rows: list[dict[str, object]], code: int = 1) 
     return str(path)
 
 
-def said(folder: Path, provider: str, rows: list[dict[str, object]]) -> str:
+def asked(folder: Path, provider: str, rows: list[dict[str, object]], code: int) -> AgentResult:
     spec = AgentSpec(
-        "a", provider, "m", "task", executable=tool(folder, provider, rows), cwd=folder
+        "a", provider, "m", "task", executable=tool(folder, provider, rows, code), cwd=folder
     )
     with EventLog(folder / "events.jsonl") as log:
-        result = run_agent(spec, log)
+        return run_agent(spec, log)
+
+
+def said(folder: Path, provider: str, rows: list[dict[str, object]]) -> str:
+    result = asked(folder, provider, rows, 1)
     assert not result.ok and result.error
     return result.error
 
@@ -176,3 +180,119 @@ def test_codex_keeps_the_reset_time_in_its_own_words(tmp_path: Path) -> None:
     error = said(tmp_path, "codex", [{"type": "turn.failed", "error": {"message": words}}])
     assert quota_refusal(error)
     assert allowance.resets(error, time.time()) == pytest.approx(time.time() + 3900, abs=20)
+
+
+LIMITED = {"type": "rate_limit_event"}
+REFUSED = {"type": "assistant", "error": "rate_limit", "message": {"content": []}}
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "You've reached your Opus limit · resets 3am",
+        "You've hit your Opus 4.6 limit · resets 3am",
+        "Something new",
+    ],
+)
+@pytest.mark.parametrize("signals", [["event"], ["error"], ["event", "error"]])
+def test_claudes_own_signal_counts_whatever_its_message_says(
+    tmp_path: Path, signals: list[str], words: str
+) -> None:
+    at = int(time.time()) + 4000
+    limit = {**LIMITED, "rate_limit_info": {"status": "rejected", "resetsAt": at}}
+    rows = [{"event": limit, "error": REFUSED}[signal] for signal in signals]
+    rows.append({"type": "result", "subtype": "success", "is_error": True, "result": words})
+    error = said(tmp_path, "claude", rows)
+    assert quota_refusal(error), error
+    if "event" in signals:
+        assert allowance.resets(error, time.time()) == at, error
+    elif "3am" in words:
+        assert allowance.resets(error, time.time()) is not None, error
+
+
+def test_a_refusal_without_any_result_is_a_usage_limit_too(tmp_path: Path) -> None:
+    at = int(time.time()) + 4000
+    limit = {**LIMITED, "rate_limit_info": {"status": "rejected", "resetsAt": at}}
+    error = said(tmp_path, "claude", [limit])
+    assert quota_refusal(error) and allowance.resets(error, time.time()) == at, error
+
+
+ANSWER = {"type": "assistant", "message": {"content": [{"type": "text", "text": "Working."}]}}
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        # It went on after the refusal, and then failed for another reason.
+        [REFUSED, ANSWER, {"type": "result", "subtype": "success", "is_error": True, "result": ""}],
+        [REFUSED, ANSWER, {"type": "result", "subtype": "error_max_turns", "is_error": True}],
+        [REFUSED, {"type": "result", "subtype": "error_max_turns", "is_error": True}],
+        # Extra usage that he has switched on takes the calls that his plan refuses.
+        [
+            {
+                **LIMITED,
+                "rate_limit_info": {"status": "rejected", "resetsAt": 1, "isUsingOverage": True},
+            },
+            {"type": "result", "subtype": "success", "is_error": True, "result": "Tool failed"},
+        ],
+    ],
+)
+def test_another_failure_after_a_refusal_is_no_usage_limit(
+    tmp_path: Path, rows: list[dict[str, object]]
+) -> None:
+    error = said(tmp_path, "claude", rows)
+    assert not quota_refusal(error) and not allowance.unreachable(error), error
+
+
+@pytest.mark.parametrize(
+    "signal", [{**LIMITED, "rate_limit_info": {"status": "rejected"}}, REFUSED]
+)
+def test_a_call_that_went_on_after_a_refusal_is_kept(
+    tmp_path: Path, signal: dict[str, object]
+) -> None:
+    done = {"type": "result", "subtype": "success", "is_error": False, "result": "All done."}
+    result = asked(tmp_path, "claude", [signal, ANSWER, done], 0)
+    assert result.ok and result.text == "All done.", result.error
+
+
+def test_a_refusal_that_calls_itself_a_success_is_still_a_failure(tmp_path: Path) -> None:
+    """Its text is the refusal and not an answer, whatever the result event says."""
+    words = "You've reached your Opus limit · resets 3am"
+    done = {"type": "result", "subtype": "success", "is_error": False, "result": words}
+    result = asked(tmp_path, "claude", [REFUSED, done], 0)
+    assert not result.ok and quota_refusal(result.error), result.error
+
+
+DROPPED = {
+    "type": "error",
+    "message": "Reconnecting... 1/5 (stream disconnected before completion: idle timeout)",
+}
+DONE = [
+    {"type": "item.completed", "item": {"type": "agent_message", "text": "All done."}},
+    {"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}},
+]
+
+
+def test_a_codex_call_that_reconnected_and_finished_is_kept(tmp_path: Path) -> None:
+    result = asked(tmp_path, "codex", [DROPPED, DROPPED, *DONE], 0)
+    assert result.ok and result.text == "All done.", result.error
+    assert result.calls and result.calls[0]["output"] == 1
+
+
+@pytest.mark.parametrize(
+    ("rows", "code"),
+    [
+        ([DROPPED], 1),  # it never came back
+        ([DROPPED], 0),
+        ([DROPPED, DONE[0]], 0),  # an answer, but no end of the turn
+        ([DROPPED, *DONE], 1),
+        ([DROPPED, {"type": "turn.failed", "error": {"message": DROPPED["message"]}}], 1),
+        ([*DONE, DROPPED], 0),
+    ],
+)
+def test_a_codex_call_that_did_not_finish_after_a_drop_has_failed(
+    tmp_path: Path, rows: list[dict[str, object]], code: int
+) -> None:
+    result = asked(tmp_path, "codex", rows, code)
+    assert not result.ok and result.error
+    assert allowance.unreachable(result.error) or rows[0] is DONE[0], result.error
