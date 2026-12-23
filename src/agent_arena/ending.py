@@ -181,8 +181,25 @@ def outlook(ended: Mapping[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def used(saved: Mapping[str, Any], sign: Mapping[str, Any]) -> float:
+    """The seconds of run time that this checkpoint has used.
+
+    ``sign`` is a supervisor's last sign of life. Time after it was not worked. Without a
+    supervisor nobody knows when the worker was lost, so all the time since then counts.
+    """
+    spent = float(saved["spent"]["seconds"])
+    if saved.get("ended") or not saved.get("updated"):
+        return spent
+    if sign:
+        return max(spent, saved["spec"]["limits"]["minutes"] * 60 - float(sign["left"]))
+    return spent + max(0.0, time.time() - saved["updated"])
+
+
 def cut_short(saved: Mapping[str, Any]) -> dict[str, Any]:
-    """What Resume would do for a run whose worker was lost, from its last checkpoint."""
+    """What Resume would do for a run whose worker was lost, from its last checkpoint.
+
+    ``saved["alive"]`` is its supervisor's last sign of life, if it had one.
+    """
     try:
         spent, limits = saved["spent"], saved["spec"]["limits"]
         research = "research" in saved["spec"]  # it keeps its limits and has no plan
@@ -192,12 +209,11 @@ def cut_short(saved: Mapping[str, Any]) -> dict[str, Any]:
                 "never": True,
                 "say": "Start a new session." if research else UNPRICED,
             }
-        # Nothing recorded when the worker was lost, so all the time since then counts.
-        used = (float(spent["seconds"]) + max(0.0, time.time() - saved["updated"])) / 60
-        if used >= limits["minutes"] and research:
+        gone = used(saved, saved.get("alive") or {}) / 60
+        if gone >= limits["minutes"] and research:
             return {"same": True, "never": True, "say": "Start a new session."}
-        if used >= limits["minutes"]:
-            return limited(("minutes", f"{limits['minutes']} minutes", int(used) + 2))
+        if gone >= limits["minutes"]:
+            return limited(("minutes", f"{limits['minutes']} minutes", int(gone) + 2))
     except (KeyError, TypeError, ValueError):
         pass  # an older checkpoint: the engine checks it when it goes on
     return outlook(None)

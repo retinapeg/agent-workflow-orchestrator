@@ -315,7 +315,9 @@ export function timelineHTML(run, said, live) {
   const blocked = teamBlock(run);
   const add = (item, html) => items.push({ time: item.time || item.started, seq: item.seq ?? 0, html });
   for (const event of run.boundaries) {
-    if (event.kind === "run_resumed") add(event, entry("resumed", "Resumed from checkpoint", limitSummary(event.limits)));
+    if (event.kind === "run_resumed") add(event, event.automatic
+      ? entry("resumed", "Went on by itself", event.message)
+      : entry("resumed", "Resumed from checkpoint", limitSummary(event.limits)));
     else add(event, entry(event.paused ? "paused" : "stopped", event.paused ? "Paused" : event.state, event.reason));
   }
   const agents = [...run.agents.values()];

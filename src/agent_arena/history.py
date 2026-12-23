@@ -21,7 +21,7 @@ from typing import Any
 
 from . import ending
 from .events import RUN, being_written
-from .runs import EVENTS_FILE, FLOW_STATE_FILE, stop_requested
+from .runs import EVENTS_FILE, FLOW_STATE_FILE, sign_of_life, stop_requested
 
 TITLE_CHARS = 140
 PREVIEW_CHARS = 400
@@ -88,6 +88,8 @@ class Summary:
         self.title = ""
         self.started: str | None = None
         self.pid: int | None = None
+        self.pids: list[int] = []  # of every process that carried it on
+        self.went_on: dict[str, str] | None = None  # by itself, after a restart or a crash
         self.ended: dict[str, Any] | None = None
         self.can_pause = False
         self.waiting: dict[str, str] | None = None  # for a tool or the charger
@@ -148,10 +150,14 @@ class Summary:
                 self._started(event)
             elif kind == "run_resumed":  # carried on by a new process: it has not ended after all
                 self.ended = None
+                self.went_on = None
+                if event.get("why") in ("restart", "crash"):
+                    self.went_on = {key: str(event.get(key) or "") for key in ("time", "message")}
                 self._repeated = None
                 self._merged_checks.clear()
                 pid = event.get("pid")
                 self.pid = pid if isinstance(pid, int) and not isinstance(pid, bool) else None
+                self.pids += [self.pid] if self.pid else []
             elif kind == "note" and event.get("what") == "baseline":
                 failures = event.get("failures")
                 key = str(event.get("name")), str(event.get("command"))
@@ -260,6 +266,7 @@ class Summary:
         self.started = str(event.get("time") or "") or None
         pid = event.get("pid")
         self.pid = pid if isinstance(pid, int) and not isinstance(pid, bool) else None
+        self.pids += [self.pid] if self.pid else []
         self.title = _title(event.get("question") or event.get("task")) or self.title
         path = event.get("repo")
         if self.mode == "ask":
@@ -499,6 +506,7 @@ class Summary:
             "finished": ended.get("time") if ended else None,
             "modified": modified,
             "pid": self.pid,
+            "went_on": self.went_on if state == "running" else None,
             "seconds": None if seconds is None else round(seconds, 1),
             "agent_seconds": round(self.agent_seconds, 1),
             "agents": self._research_seats
@@ -528,7 +536,7 @@ def _checkpoint(folder: Path) -> dict[str, Any] | None:
         saved = json.loads((folder / FLOW_STATE_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return saved if isinstance(saved, dict) else None
+    return {**saved, "alive": sign_of_life(folder)} if isinstance(saved, dict) else None
 
 
 class History:
@@ -574,11 +582,15 @@ class History:
         return next((run for run in self.runs() if run["name"] == name), None)
 
     def by_pid(self, pid: int, not_before: str | None = None) -> dict[str, Any] | None:
-        """The run a process wrote. Process numbers are reused, so ``not_before`` narrows it."""
+        """The run a process wrote, also if another carried it on since.
+
+        Process numbers are reused, so ``not_before`` narrows it.
+        """
         earliest = _when(not_before)
         for run in self.runs():
             begun = _when(run["started"])
-            if run["pid"] != pid or (earliest and begun and begun < earliest):
+            known = self._read[run["name"]][1].pids if run["name"] in self._read else []
+            if pid not in (run["pid"], *known) or (earliest and begun and begun < earliest):
                 continue
             return run
         return None

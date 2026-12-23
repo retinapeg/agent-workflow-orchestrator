@@ -165,6 +165,7 @@ from .runs import (
     EVENTS_FILE,
     FLOW_STATE_FILE,
     PAUSE_FILE,
+    RESUMES,
     STOP_FILE,
     Inbox,
     cancel_now,
@@ -172,6 +173,7 @@ from .runs import (
     pause_requested,
     read_inbox,
     request_stop,
+    sign_of_life,
     stop_requested,
     stoppable,
 )
@@ -227,6 +229,11 @@ LIMIT_RETRY = 20 * 60.0
 LIMIT_MARGIN = 5.0
 LIMIT_REPEATS = 5
 CHARGER_POLL = 2.0  # seconds between two looks at the power source
+WENT_ON = {  # why an overnight run goes on without anyone asking for it
+    "restart": "The Mac restarted during this run",
+    "crash": "This run was cut off",
+    "worker": "The worker of this run was lost",
+}
 SMALL_CALL = "Reply with the word ready and nothing else."
 CUT_OFF = """
 ## Go on from here
@@ -560,7 +567,7 @@ class Engine:
         if saved.get("updated") and not saved.get("ended") and not recovering:
             # An unsupervised crash has no trustworthy stop time. Keep the whole
             # unaccounted interval. Deliberate stops have a terminal checkpoint.
-            self._carried += max(0.0, time.time() - saved["updated"])
+            self._carried = ending.used(saved, sign_of_life(run_dir))
         self._began = time.monotonic()
         self._lock = threading.RLock()
         # A sibling can checkpoint while this lane is still in a provider or a
@@ -825,9 +832,16 @@ class Engine:
                 for lane, walker in self.walkers.items()
                 if not self._resume_pause and walker.status in ("stopped", "broke", "failed")
             ]
+            sign = sign_of_life(self.run_dir) if self.recovering else {}
+            went_on: dict[str, Any] = {}
+            if (why := str(sign.get("why") or "")) in WENT_ON:
+                times = f"{sign['resumes']} of at most {RESUMES} times"
+                said = f"{WENT_ON[why]}. It went on from its last checkpoint by itself ({times})."
+                went_on = {"why": why, "automatic": sign["resumes"], "message": said}
             self.log.emit(
                 RUN,
                 "run_resumed",
+                **went_on,
                 pid=self.pid,
                 can_pause=True,
                 implementation=implementation_stamp(),
@@ -4702,7 +4716,7 @@ def _ends_on_terminate(run_dir: Path) -> Iterator[None]:
     """While the run works, ``kill`` (SIGTERM) asks it to stop cleanly and keep its checkpoint."""
     previous = None
     with contextlib.suppress(ValueError):  # not the main thread (a test): leave signals alone
-        previous = signal.signal(signal.SIGTERM, lambda *_: request_stop(run_dir))
+        previous = signal.signal(signal.SIGTERM, lambda *_: request_stop(run_dir, by_signal=True))
     try:
         yield
     finally:
@@ -5108,7 +5122,8 @@ def run(
                 )
             return 0 if diagnostic["status"] == "PASS" else 1
         if not (args.json or args.quiet):
-            print(ending.before_resume(saved, flow.spec["limits"]), file=stream)
+            known = {**saved, "alive": sign_of_life(run_dir)}
+            print(ending.before_resume(known, flow.spec["limits"]), file=stream)
         repo = Path(saved["repo"]) if saved.get("repo") else None
         base = str(saved.get("base") or "")
     else:

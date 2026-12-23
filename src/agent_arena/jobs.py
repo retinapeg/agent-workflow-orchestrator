@@ -97,11 +97,15 @@ def _settle(data: dict[str, Any], history: History | None, worker: bool) -> None
     decides: still going (the run outlived the worker), ended in its own way, or cut short.
     """
     for item in data["items"]:
-        if item["state"] != RUNNING:
+        if item["state"] not in (RUNNING, "interrupted", "failed"):
             continue
         run = None
         if history is not None and isinstance(item.get("pid"), int):
             run = history.by_pid(item["pid"], item.get("started"))
+        if item["state"] != RUNNING:
+            if run is None or run["state"] != RUNNING:
+                continue
+            item.update(state=RUNNING, finished=None, note=None)  # it goes on after all
         if run is not None:
             item["run"] = run["name"]  # lets the page open the run while it is going
         if worker or (run is not None and run["state"] == RUNNING):

@@ -47,9 +47,9 @@ NOT_YET = (
         "Use Custom to connect steps or edit a template. The task text sets the objective.",
     ),
     (
-        "Automatic restart after a reboot",
-        "Overnight mode can recover a lost worker while its supervisor stays alive. "
-        "Use Resume after a reboot or a manual stop.",
+        "Starting the Mac or the app by itself",
+        "An interrupted overnight run goes on when this app starts. "
+        "Other runs, and a run that you stopped, need Resume.",
     ),
 )
 

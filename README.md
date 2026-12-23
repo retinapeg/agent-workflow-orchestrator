@@ -223,10 +223,15 @@ Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser
   percent, the run finishes its current step, saves its place and goes on when there is power.
   Waiting for the charger does not count toward the hours.
 - **Continuous** starts a supervised build with up to 480 minutes and 240 calls. Other
-  workflows can opt in under Limits. It ends like any overnight run. The worker runs independently of the window. Its supervisor requests macOS
-  idle-sleep prevention and replaces a lost worker at most twice within the same deadline.
-  Keep the Mac powered on. Forced sleep suspends work and shutdown ends it. After an
-  interruption, use **Resume** on the workflow to continue from the last checkpoint.
+  workflows can opt in under Limits. It ends like any overnight run. The worker runs
+  independently of the window. Its supervisor requests macOS idle-sleep prevention and
+  replaces a lost worker at most twice within the same deadline.
+- **Restarts at night.** If a restart, crash or power cut interrupts an overnight run, the run
+  goes on from its last checkpoint when the app starts, and says so. That happens at most three
+  times per run, counting the workers that its supervisor replaced. Time while the Mac was off
+  or asleep does not count. A run that you stopped or paused, that ended or that has no time
+  left stays as it is. Stage does not start the Mac, log in or open the app. To open it when you
+  log in, add it under Login Items in System Settings. Other runs need **Resume**.
 - The revision in the header identifies the server at startup. `/api/version` also gives
   its full Git revision, source status and Python source hash. The model menu shows what
   the installed tools list. Only **Check selected** makes probe calls. Each consumes
@@ -441,7 +446,7 @@ measurements live separately under `_evals/offline/` and `_evals/live/`.
 | `handoffs.py` | What the parts of shared-out work need from each other: which must wait for which, and where a plan leaves that unsaid. |
 | `coderun.py`, `process.py` | Run agent-written Python in the macOS sandbox, and run any process so it can be stopped cleanly. |
 | `registry.py`, `catalog.py` | Local discovery and the results of explicitly selected probes. |
-| `detached.py`, `awake.py` | Bounded worker recovery and idle-sleep prevention. |
+| `detached.py`, `awake.py`, `power.py` | Bounded worker recovery, going on after a restart, idle-sleep prevention and the charger. |
 | `context.py`, `context_mcp.py` | Shared project records, export, import, measurement and MCP tools. |
 | `version.py` | Loaded backend revision and source hash. |
 | `intent.py`, `recipe.py`, `launch.py`, `jobs.py` | Local zero-probe intent routing, role-conflict checks and proposal revision binding; build/answer proposals; starting or resuming runs; the persistent queue. |

@@ -20,7 +20,7 @@ from .ask import earlier_sessions
 from .build import EFFORTS, approval, parse_agent, parse_agents, parse_efforts
 from .errors import ArenaError
 from .events import being_written
-from .runs import EVENTS_FILE
+from .runs import EVENTS_FILE, sign_of_life
 from .swarm import build_tree, count_calls, describe, parse_check, parse_layers, parse_models, walk
 from .workflow import LIMIT_RANGES, validate
 
@@ -341,7 +341,7 @@ def resume(
         )
     intent.assert_no_workflow_conflicts(validated_saved)
     flow.check_checkpoint(run_dir, saved)
-    if why := ending.unchanged(saved, limits):
+    if why := ending.unchanged({**saved, "alive": sign_of_life(run_dir)}, limits):
         raise ArenaError(why)
     argv = [*_flow_command(saved["spec"]), "--resume", str(run_dir)]
     for name, value in (limits or {}).items():

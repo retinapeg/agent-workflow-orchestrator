@@ -3,37 +3,55 @@
 Only the first worker can begin a run or accept new limits. A replacement must claim
 the dead worker's checkpoint under the engine's run lock. The supervisor has one PID
 for the page and queue, one deadline and at most two replacements.
+
+It holds a lock for as long as it lives and leaves a sign of life every few seconds. When
+the app starts, ``carry_on`` looks for overnight runs whose supervisor is gone without a
+word. A new supervisor takes over the checkpoint, with the time that was left at the last sign.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import os
+import re
+import shutil
 import signal
 import subprocess
 import sys
 import time
 import traceback
+from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import flow
+from . import ending, flow, launch
 from .awake import IdleSleepAssertion
 from .errors import ArenaError
-from .events import RUN, read_events
+from .events import RUN, being_written, read_events
 from .process import ProcessTerminationError
 from .runs import (
+    ALIVE_FILE,
     CHARGER_FILE,
     DEFAULT_RUN_ROOT,
     EVENTS_FILE,
+    RESUMES,
+    STOP_FILE,
     new_run_dir,
     pause_requested,
+    sign_of_life,
     stop_requested,
+    stopped_by_signal,
 )
 from .workflow import validate
 
 RESTARTS = 2
+BEAT = 5.0  # seconds between two signs of life
+ASLEEP = 5.0  # a second that took this much longer by the clock was spent asleep
+SUPERVISOR_LOCK = "supervisor.lock"
 CRASH = 70  # distinct from every ordinary flow exit, including failed gates
 UNCONFIRMED = 71  # reap owned groups, but never redispatch the affected writer
 INTERRUPTS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
@@ -47,17 +65,29 @@ def _checkpoint(folder: Path) -> dict[str, Any]:
     return data
 
 
-def _interrupted(folder: Path, owner: int, deadline: float) -> bool:
-    """Reap the worker's strays and charge elapsed time without advancing a single step."""
+def _interrupted(folder: Path, owner: int, deadline: float, cut: str = "") -> bool:
+    """Reap the worker's strays and charge elapsed time without advancing a single step.
+
+    ``cut`` says that the supervisor is gone too, after a "restart" or a "crash". On its way down
+    the Mac ends every program with a signal. A run that ended like that was not stopped by him.
+    """
     if not (folder / flow.STATE_FILE).is_file() or _checkpoint(folder).get("owner") != owner:
         return False
     with flow._claimed(folder):
         saved = _checkpoint(folder)
+        ended = saved.get("ended")
+        restart = cut == "restart"
+        shut_down = (
+            restart
+            and ended is not None
+            and ended.get("state") == "stopped"
+            and not ended.get("paused")
+        )
         if (
             saved.get("owner") != owner
             or saved.get("run") != folder.name
             or saved["spec"].get("overnight") is not True
-            or saved.get("ended") is not None
+            or (ended is not None and not shut_down)
         ):
             return False
         # A kill can land between a terminal event and its corresponding checkpoint.
@@ -68,13 +98,15 @@ def _interrupted(folder: Path, owner: int, deadline: float) -> bool:
                 continue
             kind = event["kind"]
             if kind in ("run_started", "run_resumed"):
-                active = event.get("pid") == os.getpid()
+                active = bool(cut) or event.get("pid") == os.getpid()
                 failed.clear()
             elif kind == "run_finished":
-                active = False
+                active = active and shut_down and event.get("state") == "stopped"
             elif kind == "step_started":
                 failed.pop(event["lane"], None)
-            elif kind == "step_finished" and event.get("outcome") in ("fail", "error", "stopped"):
+            elif kind == "step_finished" and event.get("outcome") in (
+                ("fail", "error") if restart else ("fail", "error", "stopped")
+            ):
                 failed[event["lane"]] = event["step"]
         if not active:
             return False
@@ -85,21 +117,53 @@ def _interrupted(folder: Path, owner: int, deadline: float) -> bool:
         elapsed = round(budget - max(0.0, deadline - time.time()), 3)
         saved["spent"]["seconds"] = max(saved["spent"]["seconds"], elapsed)
         saved["updated"] = None  # the supervisor already charged time through the interruption
-        flow.write_checkpoint(folder, saved)
         walkers = saved["walkers"]
+        his = any(w.get("reason") == "stopped by you" for w in walkers.values())
+        if restart and not his and stopped_by_signal(folder):
+            saved["ended"] = None
+            (folder / STOP_FILE).unlink()
+        flow.write_checkpoint(folder, saved)
+        over = ("failed", "broke") if restart and not his else ("stopped", "failed", "broke")
         if (
             stop_requested(folder)
             or pause_requested(folder)
             or saved["spent"].get("quota_pause")
-            or any(w["status"] in ("stopped", "failed", "broke") for w in walkers.values())
+            or any(w["status"] in over for w in walkers.values())
         ):
             return False
         return not any(walkers[lane]["cursor"] == step for lane, step in failed.items())
 
 
+@contextlib.contextmanager
+def _sole(folder: Path) -> Iterator[None]:
+    """One supervisor per run. The system gives the lock back when its holder dies."""
+    with (folder / SUPERVISOR_LOCK).open("a", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ArenaError(f"{folder.name} already has a supervisor") from exc
+        yield
+
+
+def _sign(folder: Path, deadline: float, resumes: int, **more: Any) -> None:
+    """What this supervisor knows now, for whoever finds the run after a power cut."""
+    now = time.time()
+    data = {"pid": os.getpid(), "at": now, "left": deadline - now, "resumes": resumes, **more}
+    scratch = folder / (ALIVE_FILE + ".tmp")
+    with contextlib.suppress(OSError):  # a full disk must not end the work itself
+        scratch.write_text(json.dumps(data) + "\n", encoding="utf-8")
+        os.replace(scratch, folder / ALIVE_FILE)
+
+
 def supervise(folder: Path, argv: list[str], deadline: float) -> int:
+    with _sole(folder):
+        return _supervise(folder, argv, deadline)
+
+
+def _supervise(folder: Path, argv: list[str], deadline: float, why: str = "") -> int:
     awake = IdleSleepAssertion()
     stopping = False
+    resumes = int(sign_of_life(folder).get("resumes") or 0)
 
     def stop(*_: object) -> None:
         nonlocal stopping
@@ -123,16 +187,25 @@ def supervise(folder: Path, argv: list[str], deadline: float) -> int:
                 str(folder),
                 *argv,
             ]
+            _sign(folder, deadline, resumes, why=why)
+            signed = time.monotonic()
             with subprocess.Popen(command) as child:
                 while not stopping and time.time() < deadline:
                     awake.update()
-                    looked = time.time()
+                    looked, ticked = time.time(), time.monotonic()
+                    if ticked - signed >= BEAT:
+                        _sign(folder, deadline, resumes, why=why)
+                        signed = ticked
                     try:
                         code = child.wait(timeout=min(1.0, max(0, deadline - looked)))
                         break
                     except subprocess.TimeoutExpired:
+                        passed = time.time() - looked
+                        asleep = passed - (time.monotonic() - ticked)
                         if (folder / CHARGER_FILE).exists():
-                            deadline += time.time() - looked  # the run's own clock stands still
+                            deadline += passed  # the run's own clock stands still
+                        elif asleep > ASLEEP:
+                            deadline += asleep
                 else:
                     # Only signal our own unreaped child. SIGTERM is a checkpointed stop.
                     if not stopping:
@@ -151,36 +224,120 @@ def supervise(folder: Path, argv: list[str], deadline: float) -> int:
                 return code
             if not _interrupted(folder, child.pid, deadline) or stopping or -code in INTERRUPTS:
                 return 3
-            if attempt == RESTARTS or time.time() + 1 >= deadline:
+            if attempt == RESTARTS or resumes >= RESUMES or time.time() + 1 >= deadline:
                 break
             print(f"Worker {child.pid} exited ({code}). Resuming {folder.name}.", flush=True)
-            argv = [
-                "--recover-owner",
-                str(child.pid),
-                "--resume",
-                str(folder),
-                "--out",
-                str(folder.parent),
-                "--quiet",
-            ]
+            resumes, why = resumes + 1, "worker"
+            argv = _again(folder, child.pid)
             time.sleep(1)
         print("Overnight recovery limit reached. Checkpoint kept for manual resume.", flush=True)
         return 3
     finally:
+        _sign(folder, deadline, resumes, over=True)  # it left on purpose
         for sig, handler in previous.items():
             signal.signal(sig, handler)
         awake.release()
+
+
+def _again(folder: Path, owner: int) -> list[str]:
+    """The command line that carries on from the checkpoint of a worker that is gone."""
+    recover = ["--recover-owner", str(owner), "--resume", str(folder)]
+    return [*recover, "--out", str(folder.parent), "--quiet"]
+
+
+# --------------------------------------------------------------------------- after a restart
+
+
+def booted() -> float:
+    """When this Mac last started, or 0 if it does not say."""
+    program = shutil.which("sysctl")
+    if program is None:
+        return 0.0
+    try:
+        said = subprocess.run(
+            [program, "-n", "kern.boottime"], capture_output=True, text=True, timeout=10
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0.0
+    found = re.search(r"\bsec = (\d+)", said)
+    return float(found[1]) if found else 0.0
+
+
+def _cut_off(folder: Path, boot: float) -> str:
+    """What cut this overnight run off: "restart", "crash" or, if nothing did, "".
+
+    A supervisor that leaves on purpose says so. Only a restart may undo such an ending, because
+    the system ends every program with a signal on its way down. His own Stop is never undone.
+    """
+    sign = sign_of_life(folder)
+    if not sign or sign["left"] <= 1 or sign["resumes"] >= RESUMES or pause_requested(folder):
+        return ""
+    restart = boot > sign["at"]
+    if (sign.get("over") or stop_requested(folder)) and not (restart and stopped_by_signal(folder)):
+        return ""
+    return "restart" if restart else "crash"
+
+
+def carry_on(root: Path) -> list[str]:
+    """Go on with each overnight run that a restart, crash or power cut interrupted.
+
+    The app calls this when it starts. The new supervisor checks everything again under its lock,
+    so two windows that open together never run one twice.
+    """
+    names, boot = [], booted()
+    for file in sorted(root.glob(f"*/{ALIVE_FILE}")):
+        folder = file.parent
+        try:
+            if (
+                not _cut_off(folder, boot)
+                or being_written(folder / SUPERVISOR_LOCK)
+                or being_written(folder / EVENTS_FILE)
+            ):
+                continue
+            ended = _checkpoint(folder).get("ended")
+            if ended and not stopped_by_signal(folder):
+                continue
+            inbox = root / launch.INBOX
+            inbox.mkdir(parents=True, exist_ok=True)
+            log = inbox / f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}.log"
+            command = [sys.executable, "-P", "-m", "agent_arena.detached", "--adopt", str(folder)]
+            launch.spawn(command, log)
+        except (ArenaError, OSError, ValueError, KeyError) as exc:
+            print(f"{folder.name} could not go on by itself: {exc}", file=sys.stderr)
+            continue
+        names.append(folder.name)
+    return names
+
+
+def _adopt(folder: Path) -> int:
+    """Take over a run whose supervisor is gone, with the time that it had left."""
+    with _sole(folder):
+        why = _cut_off(folder, booted())
+        sign, saved = sign_of_life(folder), _checkpoint(folder)
+        if not why:
+            raise ArenaError(f"{folder.name} was not cut off")
+        deadline, owner = time.time() + sign["left"], saved["owner"]
+        if not _interrupted(folder, owner, deadline, why):
+            _sign(folder, deadline, sign["resumes"], over=True)  # do not try this at every start
+            raise ArenaError(f"{folder.name} cannot go on by itself")
+        _sign(folder, deadline, sign["resumes"] + 1, why=why)
+        print(f"{folder.name} goes on after a {why}.", flush=True)
+        return _supervise(folder, _again(folder, owner), deadline, why)
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--recover-owner", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--adopt", type=Path, help=argparse.SUPPRESS)
     flow.add_arguments(parser)
     args = parser.parse_args(argv)
     try:
         if args.worker:
-            if not args.resume and any(args.worker.iterdir()):
+            if not args.resume and any(
+                path.name not in (ALIVE_FILE, ALIVE_FILE + ".tmp", SUPERVISOR_LOCK)
+                for path in args.worker.iterdir()
+            ):
                 raise ArenaError("a new workflow needs its own empty run directory")
             return flow.run(
                 args,
@@ -188,6 +345,8 @@ def main(argv: list[str]) -> int:
                 new_dir=None if args.resume else args.worker,
                 recover_owner=args.recover_owner,
             )
+        if args.adopt:
+            return _adopt(args.adopt)
         root = Path(args.out) if args.out else DEFAULT_RUN_ROOT
         folder = flow.find_run(root, args.resume) if args.resume else None
         saved = _checkpoint(folder) if folder else None
@@ -195,7 +354,7 @@ def main(argv: list[str]) -> int:
         checked = validate(flow._with_limits(spec, args.limit))
         if checked.spec.get("overnight") is not True:
             raise ArenaError("only overnight workflows can be supervised")
-        spent = float(saved["spent"]["seconds"]) if saved else 0.0
+        spent = ending.used(saved, sign_of_life(folder)) if folder and saved else 0.0
         deadline = time.time() + checked.limits.minutes * 60 - spent
         if deadline <= time.time():
             raise ArenaError("time limit reached. Raise the minutes limit to carry on")

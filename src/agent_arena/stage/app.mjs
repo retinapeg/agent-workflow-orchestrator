@@ -39,6 +39,7 @@ const $ = (name) => root.querySelector(`[data-el=${name}]`);
 const HEADERS = { "Content-Type": "application/json", "X-Team-Watch": "1" };
 
 const S = {
+  told: new Set(), // runs that went on by themselves, said once per window
   power: null, // the Mac's power source, as the server last saw it
   runs: [],
   queue: { held: false, worker: false, items: [] },
@@ -115,9 +116,11 @@ function keep(key, value) {
 // ---------------------------------------------------------------- small pieces of the page
 
 let hintTimer = 0;
-function hint(text, bad = false) {
+function hint(text, bad = false, stay = 0) {
   const over = $("over");
-  over.querySelector(".st-hint")?.remove();
+  const old = over.querySelector(".st-hint");
+  if (!text && old?.dataset.stays) return; // a notice outlasts the page that it appeared on
+  old?.remove();
   if (!text) return;
   const el = document.createElement("div");
   el.className = `st-hint st-glass${bad ? " is-bad" : ""}`;
@@ -126,7 +129,8 @@ function hint(text, bad = false) {
   el.setAttribute("role", bad ? "alert" : "status");
   over.appendChild(el);
   clearTimeout(hintTimer);
-  hintTimer = setTimeout(() => el.remove(), bad ? 9000 : 3200);
+  if (stay) el.dataset.stays = "1";
+  hintTimer = setTimeout(() => el.remove(), stay || (bad ? 9000 : 3200));
   el.addEventListener("click", () => el.remove());
 }
 
@@ -798,6 +802,11 @@ async function refreshRuns() {
     const old = S.room.kind === "run" ? summaryOf(S.room.name) : null;
     S.runs = data.runs || [];
     S.power = data.power || null;
+    const news = S.runs.filter((run) => run.went_on && !S.told.has(run.name + run.went_on.time));
+    for (const run of news) S.told.add(run.name + run.went_on.time);
+    const said = news.filter((run) => Date.now() - Date.parse(run.went_on.time) < 600000)
+      .map((run) => `${titleOf(run)}: ${run.went_on.message}`);
+    if (said.length) hint(said.join("\n"), false, 15000);
     const current = old && summaryOf(old.name);
     if (current && S.run?.end && S.changes.get(current.name)?.finalizing &&
         !changeRequests.has(current.name)) loadChange(current.name);
@@ -1127,7 +1136,7 @@ function limitsPopover(anchor, resume = false) {
   const protect = hasBuild
     ? `<label class="st-wfield">Protect tracked files · one pattern per line<textarea class="st-field" name="protect" rows="2" spellcheck="false" placeholder="tests/*">${esc(shownProtect)}</textarea></label><p class="st-icap">Restore changes to these files before testing the build.</p>` : "";
   const extra = resume ? "<p>Leave blanks to keep the current limits. Supply new totals to extend a budget.</p>" :
-    `${protect}<label class="st-wtick"><input type="checkbox" name="overnight"${shownOvernight ? " checked" : ""}> Overnight supervision</label><p>Leave the charger in and the lid open. On battery the run waits for the charger. Shutdown ends the process.</p>`;
+    `${protect}<label class="st-wtick"><input type="checkbox" name="overnight"${shownOvernight ? " checked" : ""}> Overnight supervision</label><p>Leave the charger in and the lid open. On battery the run waits for the charger. After a restart it goes on when this app starts.</p>`;
   const discardBtn = !resume ? `<button class="st-btn" data-do="discard"${pending?.dirty ? "" : " hidden"}>Discard</button>` : "";
   const el = popover(anchor, `<b>${resume ? resumeLabel(again) : "Run limits"}</b>${again ? `<p>${esc(again.say)}</p>` : ""}${limitsHTML(shownLimits, resume, shownContext, checksOnly(spec))}${extra}
     <p class="st-bad" data-el="limerr" role="alert"></p>
@@ -2443,7 +2452,7 @@ const NOT_ON_STAGE = [
   ["Speaking to a standalone swarm or side-by-side answers", "Direct ask and standalone swarm calls have no multi-step inbox. Builds and workflows receive notes and show who answered."],
   ["Resuming a Direct run", "Only workflows keep checkpoints. Resume reuses completed calls and checks. An unfinished command may run again. Older checkpoints without integrity evidence cannot resume."],
   ["Changing the graph structure after Start", "During a run you can send notes, stop a take and adjust editable step settings. Add or connect steps before starting."],
-  ["Sleep and reboot survival for unattended runs", "Queued and overnight runs continue when the window closes and keep an idle-sleep assertion while active, but forced sleep suspends work and reboot requires Resume."],
+  ["Working while the Mac is asleep or off", "Runs go on when the window closes and keep the Mac from idle sleep. A closed lid suspends them. An overnight run that a restart, crash or power cut interrupted goes on when this app starts, at most three times. Stage does not start the Mac, log in or open the app. Other runs need Resume."],
   ["Carrying a coding session directly into a new task", "A question with a saved session can continue after approval. Explanations use the run log. New coding work starts on a fresh isolated branch."],
   ["Live token-by-token context metering", "The workflow summary counts shared project records prepared per step after completion. In-call tool reads are separate."],
 ];

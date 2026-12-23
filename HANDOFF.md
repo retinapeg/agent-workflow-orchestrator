@@ -37,6 +37,7 @@ approval checks. The shipping UI lives in `stage/`. Historical prototypes under
 | Repairs at night | `intent.py` _other_tools → `flow.py` _carry_on, _put_back, _morning → `night.py` | `test_night.py` |
 | Usage limits at night | `agents.py` → `allowance.py` → `flow.py` _wait_for, _stand_by, _carried_on | `test_waiting.py`, `test_allowance.py` |
 | Power at night | `power.py` → `flow.py` _await_charger, _rest → `detached.py` supervise → `stage/conversation.mjs` batteryNote | `test_power.py`, `js/power.test.mjs` |
+| After a restart | `app.py` _carry_on → `detached.py` carry_on, _cut_off, _adopt, with the supervisor's `alive.json` and lock → `flow.py` _open | `test_restart.py`, `test_detached.py`, `js/restart.test.mjs` |
 | Evaluation | `stage/evals.mjs`, `evals/` plans → worker → trial → isolation | `test_evals.py`, `test_eval_auth.py` |
 
 **Routing limits.** “Get the demo working” proposes work. “Run the tests” proposes

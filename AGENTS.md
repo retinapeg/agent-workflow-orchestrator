@@ -86,6 +86,10 @@ TEAM_LIVE=1 .venv/bin/python -m pytest tests/test_live.py -q
 - **Overnight, begin a step only with enough power.** `power.py` reads `pmset`. On battery a new
   run waits for the charger, unless he chose to start without it. At 20 percent every overnight
   run waits after its current step. That wait stops the clock of the run and its supervisor.
+- **Overnight, go on after a restart, once and by itself.** A supervisor holds a lock and leaves a
+  sign of life (`alive.json`). When the app starts, `detached.py:carry_on` takes over a run whose
+  supervisor vanished, at most three times per run. A restart ends programs with a signal, which
+  is not his stop. His Stop and Pause always hold. Time while the Mac was off does not count.
 - **Bind launch to the exact proposal revision.** `/api/propose`, `/api/workflows/prepare`,
   `/api/flow/check`, `/api/start` and `/api/queue` bind `revision` and `repo_head` across task, graph,
   roles, checks, protected paths and limits. Queue execution, resume and live edits re-verify conflicts.

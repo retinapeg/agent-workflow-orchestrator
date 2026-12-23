@@ -39,6 +39,9 @@ PAUSE_FILE = "PAUSE"
 CHARGER_FILE = "CHARGER"  # there while an overnight run waits for power and its clock stands still
 FLOW_STATE_FILE = "state.json"
 INBOX_FILE = "inbox.jsonl"
+ALIVE_FILE = "alive.json"  # the last thing a supervisor knew about its overnight run
+RESUMES = 3  # an overnight run goes on by itself at most this often in all
+BY_SIGNAL = "signal\n"
 INBOX_KINDS = ("note", "effort", "model", "reviewer", "stop", "edit")
 POLL_SECONDS = 0.2
 
@@ -50,8 +53,33 @@ def new_run_dir(root: Path, label: str) -> Path:
     return run_dir
 
 
-def request_stop(run_dir: Path) -> None:
-    (run_dir / STOP_FILE).touch()
+def request_stop(run_dir: Path, *, by_signal: bool = False) -> None:
+    """``by_signal``: the system ended the process, as a restart does. It never hides his stop."""
+    if by_signal:
+        with contextlib.suppress(FileExistsError), (run_dir / STOP_FILE).open("x") as stop:
+            stop.write(BY_SIGNAL)
+    else:
+        (run_dir / STOP_FILE).write_text("", encoding="utf-8")
+
+
+def stopped_by_signal(run_dir: Path) -> bool:
+    try:
+        return (run_dir / STOP_FILE).read_text(encoding="utf-8") == BY_SIGNAL
+    except OSError:
+        return False
+
+
+def sign_of_life(run_dir: Path) -> dict[str, Any]:
+    """What a supervisor last wrote: its ``pid``, when (``at``), the seconds ``left`` and how
+    often the run went on by itself (``resumes``). Empty for a run that never had one."""
+    try:
+        sign = json.loads((run_dir / ALIVE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    known = isinstance(sign, dict) and all(
+        isinstance(sign.get(key), int | float) for key in ("pid", "at", "left", "resumes")
+    )
+    return sign if known else {}
 
 
 def stop_requested(run_dir: Path) -> bool:
