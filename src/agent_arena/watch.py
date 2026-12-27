@@ -147,7 +147,8 @@ def resolve_run(root: Path, name: str) -> Path:
     if not name or name in {".", ".."} or "/" in name or "\\" in name or "\x00" in name:
         raise ArenaError("bad run name")
     path = root / name
-    if not (path / EVENTS_FILE).is_file():
+    log = path / EVENTS_FILE
+    if path.is_symlink() or log.is_symlink() or not log.is_file():
         raise ArenaError(f"no such run: {name}")
     return path
 
@@ -651,7 +652,7 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
                 if url.path == "/api/stop":
                     name = parse_qs(url.query).get("run", [""])[0]
                     folder = resolve_run(root, name)
-                    with contextlib.suppress(OSError):  # nothing may keep his Stop from working
+                    with contextlib.suppress(ArenaError, OSError):  # Stop must still work
                         # The queue worker, which holds the queue afterwards, may be gone by now.
                         jobs.hold_for_pause(root, history.get(name) or {"name": name})
                     request_stop(folder)

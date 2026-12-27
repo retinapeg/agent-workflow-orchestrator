@@ -18,8 +18,10 @@ window’s `/api/version` with Git HEAD. Stop or finish active work before switc
 Each linked worktree defaults to its own run root and an OS-assigned loopback port.
 The source checkout takes precedence over the current directory. Root and port
 overrides remain available. Keep one lead for the shared run and its delivery.
-The queue of a separate development server is independent. See
-`tests/test_worktree_runtime.py` for queue isolation, restarts and browser routing.
+The queue of a separate development server is independent. A standalone repository
+with separate Git metadata under a folder named `worktrees` keeps its ordinary history.
+`tests/test_worktree_runtime.py` runs three loopback previews with a shared fixture home,
+reopens a held queue and reads earlier history with an explicit root and port.
 Run the offline gates on the integrated commit before promoting it.
 
 ## Team and swarm routing
@@ -292,9 +294,13 @@ compares the result with what Resume had said.
 If worker shutdown is unconfirmed, check the process ledger and preserve the worktree
 before manual recovery. The supervisor checks for strays without replacing that worker.
 
-After a queue worker dies, `jobs.py` follows the recorded run name once known. Its supervisor
-lock keeps the next item waiting while an overnight worker is replaced. A recovery that finishes
-between queue snapshots also updates the outcome. See `tests/test_recovery_parallel.py`.
+After a queue worker dies, `jobs.py` checks the detached process start time before its
+first event, then follows the original start record and run name across PID reuse. The
+next item waits through supervisor replacement. When Stage recovers a queued run, its
+supervisor can restart that queue after the run ends. Pause and Stop hold the queue
+even before the next page refresh. Clear keeps a run awaiting recovery. A damaged
+queue file needs inspection before more work can be added. The offline tests in
+`tests/test_recovery_parallel.py` use scripted jobs and disposable processes.
 
 **Reproduce the offline engineering run.** From this checkout run
 `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/engineering.py`. Add

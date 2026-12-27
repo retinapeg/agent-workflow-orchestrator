@@ -47,11 +47,16 @@ def runtime_defaults(source: Path, cwd: Path) -> tuple[Path, int]:
         marker = folder / ".git"
         if marker.is_file() and not marker.is_symlink():
             with marker.open("rb") as fh:
-                line = fh.readline(8192).rstrip(b"\r\n")
-            if (
-                line.startswith(b"gitdir: ")
-                and Path(os.fsdecode(line[8:])).parent.name == "worktrees"
-            ):
+                # A Git directory can contain a newline. Only the trailing newline is syntax.
+                record = fh.read(8192).rstrip(b"\r\n")
+            if not record.startswith(b"gitdir: "):
+                continue
+            admin = folder / os.fsdecode(record[8:])
+            if admin.parent.name == "worktrees":
+                # A standalone --separate-git-dir may also be under "worktrees".
+                # Preserve isolation if a linked checkout's metadata is temporarily missing.
+                if (admin / "HEAD").is_file() and not (admin / "commondir").is_file():
+                    continue
                 # The gitfile is stable across commits and replaced on a fresh checkout.
                 identity = (
                     os.fsencode(folder.resolve()) + b"\0" + str(marker.stat().st_ino).encode()

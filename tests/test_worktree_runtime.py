@@ -17,8 +17,11 @@ from pathlib import Path
 import pytest
 
 from agent_arena import app, jobs, runs, watch
+from agent_arena.events import RUN, EventLog
 
 from .conftest import git
+from .test_flow import wait_for
+from .test_watch import approved
 
 
 def test_worktrees_keep_their_own_queue_across_restarts(tmp_path: Path, monkeypatch) -> None:
@@ -51,6 +54,26 @@ def test_worktrees_keep_their_own_queue_across_restarts(tmp_path: Path, monkeypa
     assert jobs.snapshot(reopened.expanduser())["held"]
 
 
+def test_gitfile_paths_do_not_decide_which_queue_is_ordinary(tmp_path: Path) -> None:
+    main = tmp_path / "two\nlines"
+    main.mkdir()
+    git(main, "init", "-q")
+    git(main, "commit", "--allow-empty", "-qm", "initial")
+    preview = tmp_path / "preview"
+    git(main, "worktree", "add", "-q", "--detach", str(preview))
+    assert git(preview, "rev-parse", "--is-inside-work-tree") == "true"
+    root, port = runs.runtime_defaults(preview, main)
+    assert port == 0 and root.is_relative_to("~/.team/worktrees")
+
+
+def test_standalone_git_directory_under_worktrees_keeps_ordinary_history(tmp_path: Path) -> None:
+    project, metadata = tmp_path / "project", tmp_path / "worktrees"
+    project.mkdir()
+    metadata.mkdir()
+    git(project, "init", "-q", "--separate-git-dir", str(metadata / "ordinary"))
+    assert runs.runtime_defaults(project, project) == (Path("~/.team/runs"), 8765)
+
+
 def test_three_previews_share_a_home_but_not_a_queue(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     main = tmp_path / "main"
@@ -79,31 +102,63 @@ def test_three_previews_share_a_home_but_not_a_queue(tmp_path: Path, monkeypatch
                 process.kill()
                 process.wait()
 
+    def serve(stack: ExitStack, folder: Path, *options: str) -> str:
+        process = subprocess.Popen(
+            [sys.executable, "-m", "agent_arena", "app", "--serve", *options],
+            cwd=folder,
+            env=dict(os.environ, PYTHONPATH=str(folder / "src"), PATH="/usr/bin:/bin"),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        stack.callback(stop, process)
+        assert process.stdout is not None and select.select([process.stdout], [], [], 10)[0]
+        ready = process.stdout.readline().strip()
+        assert ready.startswith("READY http://127.0.0.1:")
+        return ready.removeprefix("READY ")
+
+    folders = [tmp_path / f"preview {number}" for number in range(3)]
+    for folder in folders:
+        git(main, "worktree", "add", "-q", "--detach", str(folder))
     with ExitStack() as stack:
-        urls: list[str] = []
-        for number in range(3):
-            folder = tmp_path / f"preview {number}"
-            git(main, "worktree", "add", "-q", "--detach", str(folder))
-            process = subprocess.Popen(
-                [sys.executable, "-m", "agent_arena", "app", "--serve"],
-                cwd=folder,
-                env=dict(os.environ, PYTHONPATH=str(folder / "src"), PATH="/usr/bin:/bin"),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                text=True,
-            )
-            stack.callback(stop, process)
-            assert process.stdout is not None and select.select([process.stdout], [], [], 10)[0]
-            ready = process.stdout.readline().strip()
-            assert ready.startswith("READY http://127.0.0.1:")
-            urls.append(ready.removeprefix("READY "))
+        urls = [serve(stack, folder) for folder in folders]
         assert len(set(urls)) == 3
         roots = [Path(request(url, "api/runs")["root"]) for url in urls]
         assert len(set(roots)) == 3
         assert all(root.is_relative_to(tmp_path.resolve() / ".team/worktrees") for root in roots)
         request(urls[1], "api/queue", b'{"action":"hold"}')
         assert [request(url, "api/queue")["held"] for url in urls] == [False, True, False]
+        for number, url in enumerate(urls):
+            body = approved({"mode": "ask", "text": f"task {number}", "agents": "scripted"})
+            request(url, "api/queue", json.dumps({"action": "add", "request": body}).encode())
+
+        def drained(url: str) -> bool:
+            queue = request(url, "api/queue")
+            return not queue["worker"] and queue["items"][0]["state"] == "done"
+
+        wait_for("the two independent queues", lambda: drained(urls[0]) and drained(urls[2]))
+        titles = [[r["title"] for r in request(url, "api/runs")["runs"]] for url in urls]
+        assert titles == [["task 0"], [], ["task 2"]]
         assert not (tmp_path / ".team/runs").exists()
+    with ExitStack() as stack:
+        reopened = serve(stack, folders[1])
+        assert Path(request(reopened, "api/runs")["root"]) == roots[1]
+        queue = request(reopened, "api/queue")
+        assert queue["held"] and not queue["worker"] and queue["items"][0]["state"] == "waiting"
+        request(reopened, "api/queue", b'{"action":"resume"}')
+        wait_for("explicit queue continuation", lambda: drained(reopened))
+        assert [r["title"] for r in request(reopened, "api/runs")["runs"]] == ["task 1"]
+
+        ordinary = tmp_path / ".team/runs"
+        with EventLog(ordinary / "earlier" / runs.EVENTS_FILE) as log:
+            log.emit(RUN, "run_started", mode="ask", question="Earlier question")
+            log.emit(RUN, "run_finished", ok=True)
+        port = urls[0].rsplit(":", 1)[1].strip("/")
+        explicit = serve(stack, folders[0], "--root", str(ordinary), "--port", port)
+        assert explicit == urls[0]
+        assert [r["title"] for r in request(explicit, "api/runs")["runs"]] == ["Earlier question"]
+    for folder in [main, *folders]:
+        assert not git(folder, "status", "--porcelain")
 
 
 @pytest.mark.parametrize("entry", ["watch", "app"])
