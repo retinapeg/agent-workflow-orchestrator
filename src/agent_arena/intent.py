@@ -3667,7 +3667,18 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             return _ask_reading(repo)
         # A fresh research question can explicitly ask for a team. Preserve project
         # questions, active drafts, continuations and engineering delegation above.
-        fresh = not (repo or selected_run or existing_task or pending or draft.get("answer_models"))
+        # On opening a new room Stage preloads a solo proposal with no question.
+        # Its default model and revision do not represent a conversation to preserve.
+        empty_preview = pending.get("mode") == "ask" and not any(
+            pending.get(key) for key in ("text", "continue", "continuation_digest", "cwd")
+        )
+        fresh = not (
+            repo
+            or selected_run
+            or existing_task
+            or (pending and not empty_preview)
+            or draft.get("answer_models")
+        )
         if fresh and (swarm_request := _SWARM_QUESTION.match(target_text)):
             task = text[-len(swarm_request["task"]) :]
             return _create_workflow(root, text, "", models, swarm_task=task)

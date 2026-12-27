@@ -14,9 +14,9 @@ MODELS = ["codex:gpt-6.3-astra", "claude:sonnet"]
 INDEPENDENT = "Create a workflow with three independent researchers to investigate heat capacity"
 
 
-def decide(root: Path, text: str, **draft: Any) -> dict[str, Any]:
+def decide(root: Path, message: str, **draft: Any) -> dict[str, Any]:
     return intent.resolve(
-        root, {"text": text, "conversational": True, "models": MODELS, "draft": draft}
+        root, {"text": message, "conversational": True, "models": MODELS, "draft": draft}
     )
 
 
@@ -128,3 +128,19 @@ def test_smoke_requires_a_correct_final_without_giving_away_the_answer(
     assert command == ("grep", "-Fxq", "42", "final.txt")
     (tmp_path / "final.txt").write_text(final + "\n")
     assert (subprocess.run(command, cwd=tmp_path).returncode == 0) is passes
+
+
+def test_stage_default_solo_preview_keeps_explicit_team_request(tmp_path: Path) -> None:
+    message = (
+        "Use a swarm of two agents to calculate 19 + 23 using two different methods. "
+        "No retries. Limit to 5 calls."
+    )
+    default = {"mode": "ask", "text": "", "agents": "claude:sonnet", "revision": "rev-default"}
+    draft = {"text": "", "flow": None, "proposal": {"request": default, "ready": False}}
+    result = decide(tmp_path, message, **draft)
+    assert result["intent"] == "create"
+    assert result["spec"]["limits"]["calls"] == 5
+    assert result["spec"]["nodes"][0]["layers"] == [1, 2]
+    for existing in ({"continue": "older"}, {"text": "Existing task."}, {"cwd": str(tmp_path)}):
+        result = decide(tmp_path, message, proposal={"request": {**default, **existing}})
+        assert result.get("intent") != "create"

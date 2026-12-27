@@ -52,13 +52,17 @@ def exercise(protocol: str, answer: str) -> None:
         with app_server(folder, env) as url:
             stamp = api(url, "version")
             assert stamp["python_source_sha256"] == implementation_stamp()["python_source_sha256"]
+            # Stage preloads a default model and revision even in a brand-new conversation.
+            blank = api(url, "propose", {"text": "", "repo": "", "team": "solo"})
+            assert not blank["ready"] and blank["request"]["mode"] == "ask"
             decision = api(
                 url,
                 "intent",
                 {
                     "text": text,
                     "conversational": True,
-                    "draft": {},
+                    "room": {"kind": "draft"},
+                    "draft": {"text": "", "flow": None, "proposal": blank},
                     "models": ["codex:fixture", "claude:haiku"],
                 },
             )

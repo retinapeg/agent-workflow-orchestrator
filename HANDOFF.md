@@ -14,7 +14,8 @@ window’s `/api/version` with Git HEAD. Stop or finish active work before switc
 ## Swarm verification
 
 Start a new conversation without a project and try “Use a swarm of two agents to
-calculate 19 + 23. No retries. Limit to 5 calls.” The preview should show two workers,
+calculate 19 + 23. No retries. Limit to 5 calls.” A blank Stage conversation already has a default solo proposal. The new request
+should replace that empty preview and show two workers,
 a lead and a verifier. The lead both plans and synthesises. Independent research instead
 freezes all first reports before a challenge round, then reconciles and verifies.
 “Test whether the swarm interface works” prepares a separate four-call diagnostic.
