@@ -547,7 +547,7 @@ def prepare_workflow(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         models = _models(body)
         text = str(body.get("text") or "")
         choices = controls.Controls()
-        if workflows.needs_repo(spec):
+        if workflows.needs_repo(spec) or name == "swarm":
             # The catalogue validates explicit selections. Only the selected team
             # supplies defaults and the number of parallel builders.
             available = (
@@ -565,7 +565,25 @@ def prepare_workflow(root: Path, body: dict[str, Any]) -> dict[str, Any]:
                 parts["reviewer"],
             )
         spec = workflows.fill(spec, parts, checks)
-        if choices.explicit:
+        if name == "swarm":
+            # Keep the built-in gate. The engine reserves the whole team (including
+            # Python follow-ups) before dispatch, and verification needs one more call.
+            spec["limits"].update(choices.limits)
+            team = next(node for node in spec["nodes"] if node["kind"] == "swarm")
+            team["code"] = controls.swarm_code(text, default=bool(team.get("code")))
+            if choices.repairs == 0:
+                spec["edges"] = [e for e in spec["edges"] if e.get("when") != "refused"]
+            elif choices.repairs is not None:
+                for edge in spec["edges"]:
+                    if edge.get("when") == "refused":
+                        edge["max"] = choices.repairs
+            needed = workflows.swarm_calls(team) + 1
+            if spec["limits"]["calls"] < needed:
+                raise controls.Clarify(
+                    f"Allow at least {needed} calls for one Swarm pass including verification, "
+                    "or choose a smaller workflow."
+                )
+        elif choices.explicit:
             from . import intent
 
             spec = intent._modify_workflow(

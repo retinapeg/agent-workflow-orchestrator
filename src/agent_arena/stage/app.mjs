@@ -966,8 +966,9 @@ async function prepareFlow(name, panel = null) {
   const entry = S.workflows.find((item) => item.name === name);
   const repo = panel ? panel.querySelector("[name=repo]").value.trim() : entry?.needs_repo ? draft.repo : "";
   const body = { name, repo, text: $("input").value.trim() || draft.text };
-  if (entry?.builtin && entry.needs_repo) {
-    Object.assign(body, { models: draft.models, available_models: readyModels() }, draft.roleSelections);
+  if (entry?.builtin && (entry.needs_repo || name === "swarm")) {
+    Object.assign(body, { models: draft.models, available_models: readyModels() });
+    if (entry.needs_repo) Object.assign(body, draft.roleSelections);
   }
   const showError = (message) => {
     if (panel) panel.querySelector("[role=alert]").textContent = message;

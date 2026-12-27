@@ -20,6 +20,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
+from . import swarm
 from .ask import load_prices
 from .errors import ArenaError
 from .swarm import parse_check
@@ -36,6 +37,17 @@ def needs_repo(spec: dict[str, Any]) -> bool:
     return any(
         isinstance(node, dict) and node.get("kind") in NEEDS_REPO
         for node in (nodes if isinstance(nodes, list) else [])
+    )
+
+
+def swarm_calls(node: dict[str, Any]) -> int:
+    """Use the engine's upper bound, including two optional Python rounds per answer."""
+    layers = node.get("layers") or [1, len(node["workers"])]
+    models = swarm.parse_models([node["model"], ",".join(node["workers"])], len(layers))
+    return swarm.count_calls(
+        swarm.build_tree(layers, models),
+        2 if node.get("code") else 0,
+        protocol=node.get("protocol", "divide"),
     )
 
 

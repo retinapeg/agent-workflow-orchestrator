@@ -81,9 +81,11 @@ def plan(body: dict[str, Any]) -> dict[str, Any]:
     layers = parse_layers(_text(body, "layers", "1"))
     models = _words(body, "models")
     root = build_tree(layers, parse_models(models[: len(layers)], len(layers)))
-    rounds = _int(body, "code_rounds", 2, 0, 5) if body.get("code") else 0
-    tree = [row for row in describe(root) if row["role"] != "plan"]
-    return {"agents": len(walk(root)), "calls": count_calls(root, rounds), "tree": tree}
+    rounds = _int(body, "code_rounds", 2, 1, 5) if body.get("code") else 0
+    protocol = _text(body, "protocol", "divide")
+    calls = count_calls(root, rounds, protocol=protocol)
+    tree = [row for row in describe(root, protocol=protocol) if row["role"] != "plan"]
+    return {"agents": len(walk(root)), "calls": calls, "tree": tree, "protocol": protocol}
 
 
 def flow_spec(body: dict[str, Any]) -> dict[str, Any]:
@@ -165,6 +167,7 @@ def command(root: Path, body: dict[str, Any], request: Path) -> list[str]:
             )
         layers = _text(body, "layers", "1")
         argv += ["--layers", layers, "--models", *_words(body, "models")[: len(layers.split(","))]]
+        argv += ["--protocol", shape["protocol"]]
         argv += ["--parallel", str(_int(body, "parallel", 3, 1, 16)), "--max-calls", str(limit)]
         if body.get("code"):
             argv += ["--code", "--code-rounds", str(_int(body, "code_rounds", 2, 1, 5))]

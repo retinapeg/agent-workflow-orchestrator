@@ -336,6 +336,8 @@ def test_only_automatic_divided_work_reserves_a_provider(tmp_path: Path, sample_
         "Implement X using two competing takes.",
         "Implement X and split the work across two builders. No review.",
         "Implement X and split the work between Claude and Codex.",
+        "Implement X. Have Claude Code and Codex split the work.",
+        "Implement X. Ask Codex and Claude to split this task.",
     ):
         result = intent.resolve(
             tmp_path,
@@ -351,7 +353,7 @@ def test_only_automatic_divided_work_reserves_a_provider(tmp_path: Path, sample_
         assert build["takes"] == 2 and set(build["models"]) == set(CHAT_MODELS)
         assert bool(build.get("split")) == ("split" in request)
         assert any(n["kind"] == "review" for n in nodes) == ("No review" not in request)
-        assert any("second look" in s for s in result["prerequisites"]) == ("between" in request)
+        assert any("second look" in s for s in result["prerequisites"]) == ("Claude" in request)
 
 
 @pytest.mark.parametrize("style", ["split the work across two builders", "use two competing takes"])

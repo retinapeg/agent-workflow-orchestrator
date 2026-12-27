@@ -11,6 +11,22 @@ or install. Preserve unsent drafts before quitting it. Rebuild native changes wi
 `.venv/bin/team app --install --dock`. After relaunch, compare the Stage header and that
 window’s `/api/version` with Git HEAD. Stop or finish active work before switching branches.
 
+## Swarm verification
+
+Start a new conversation without a project and try “Use a swarm of two agents to
+calculate 19 + 23. No retries. Limit to 5 calls.” The preview should show two workers,
+a lead and a verifier. The lead both plans and synthesises. Independent research instead
+freezes all first reports before a challenge round, then reconciles and verifies.
+“Test whether the swarm interface works” prepares a separate four-call diagnostic.
+The arithmetic check reads the final line locally and costs no model call.
+
+Run the offline Stage integration check with
+`env -u TEAM_LIVE .venv/bin/python tools/stagecheck/swarm_check.py`. It checks the server
+source stamp, launches both CLI adapters against stand-ins and tests acceptance and
+rejection. A pass does not verify subscription access, native rendering, or overnight
+builds. Test those separately. Review the selected project and the proposed branches
+before accepting a code change.
+
 ## Trace a request
 
 Paths below start in `src/agent_arena/`. Conversation and Advanced share a draft and

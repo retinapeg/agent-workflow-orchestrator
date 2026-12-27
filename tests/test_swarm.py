@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from agent_arena import cli
+from agent_arena import cli, launch
 from agent_arena.agents import CLAUDE_SIGN_IN, AgentResult, AgentSpec
 from agent_arena.errors import ArenaError
 from agent_arena.events import EventLog, read_events
@@ -39,6 +39,45 @@ def tree(layers: str, *models: str) -> Any:
 
 
 # --------------------------------------------------------------------------- shape
+
+
+@pytest.mark.parametrize(
+    ("protocol", "rounds", "calls"),
+    [("divide", 0, 5), ("independent", 0, 7), ("independent", 2, 21)],
+)
+def test_launch_uses_the_previewed_protocol_and_reservation(
+    tmp_path: Path, protocol: str, rounds: int, calls: int
+) -> None:
+    body = {
+        "mode": "swarm",
+        "layers": "1,3",
+        "protocol": protocol,
+        "models": ["scripted"],
+        "code": bool(rounds),
+        "code_rounds": rounds,
+        "max_calls": calls,
+    }
+    assert launch.plan(body)["calls"] == calls
+    request = tmp_path / "q.md"
+    argv = launch.command(tmp_path, body, request)
+    args = cli._parser().parse_args(argv[3:])
+    assert args.protocol == protocol and args.max_calls == calls
+    with pytest.raises(ArenaError, match="call limit"):
+        launch.command(tmp_path, {**body, "max_calls": calls - 1}, request)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"protocol": "unknown"},
+        {"protocol": "independent", "layers": "1,1"},
+        {"protocol": "independent", "layers": "1,2,3"},
+        {"code": True, "code_rounds": 0},
+    ],
+)
+def test_launch_blocks_unrunnable_swarms_before_approval(invalid: dict[str, Any]) -> None:
+    with pytest.raises(ArenaError):
+        launch.plan({"models": ["scripted"], **invalid})
 
 
 def test_layers_must_start_at_one_and_never_shrink() -> None:

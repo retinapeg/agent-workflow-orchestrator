@@ -36,6 +36,7 @@ from .workflow import (
     GATES,
     LIMIT_RANGES,
     MAX_TAKES,
+    MAX_WORKERS,
     TEAM_PLANNERS,
     Node,
     affordable_repairs,
@@ -1229,6 +1230,20 @@ def _pick_evidence_run(
 # --------------------------------------------------------------------------- 2. Create
 
 
+_SWARM_NUMBER = r"(?:\d+|" + "|".join(controls.NUMBERS) + ")"
+_SWARM_QUESTION = re.compile(
+    r"^(?:use|ask|run|launch|start|spin up|have|get|assemble|deploy|spawn)\s+"
+    r"(?:(?:an? |the )?(?:agent )?swarm"
+    rf"(?: of (?:{_SWARM_NUMBER} )?(?:independent )?(?:agents|researchers|workers|models))?"
+    rf"|{_SWARM_NUMBER} independent (?:researchers|investigators|analysts|workers|agents|models))"
+    r"(?:\s+to|\s+for|\s*[:,])?\s+"
+    r"(?P<task>(?:compare|investigate|answer|research|explain|evaluate|analyse|analyze|solve|"
+    r"calculate|estimate|derive|summari[sz]e|discuss|explore|study|assess|critique|debate|"
+    r"what|why|where|when|how|which|whether)\b.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
 def _extract_topic_from_create(text: str) -> str:
     """Extract an explicit subject/task if one follows the topology request; otherwise empty."""
     match = re.search(
@@ -1250,20 +1265,22 @@ def _extract_topic_from_create(text: str) -> str:
 
 
 def _create_workflow(
-    root: Path, text: str, repo: str, models: list[str], prior_task: str = ""
+    root: Path,
+    text: str,
+    repo: str,
+    models: list[str],
+    prior_task: str = "",
+    *,
+    swarm_task: str = "",
 ) -> dict[str, Any]:
     low = text.lower()
-    count = _word_number(
-        low,
-        r"\b(two|three|four|five|\d+)[-\s]+(?:independent[-\s]+)?(?:researchers?|investigators?|analysts?|workers?|agents?|models?|builders?|takes?)\b",
-        3,
-    )
-    count = max(2, min(8, count))
+    divided = bool(swarm_task or re.search(r"\bswarm[ -](?:workflow|pipeline|flow|graph)\b", low))
 
     independent_research = bool(
         re.search(
             r"\b("
-            r"independent[-\s]+(?:research(?:ers?)?|investigat(?:ors?|ions?)|analysts?|reports?|workers?)"
+            r"independent[-\s]+(?:research(?:ers?)?|investigat(?:ors?|ions?)|analysts?|"
+            r"reports?|workers?|agents?|models?)"
             r"|independently"
             r"|researchers?\b.*\b(?:exchange|challeng|peer|reconcil|independent)"
             r"|exchange\s+(?:findings|reports?)"
@@ -1274,13 +1291,23 @@ def _create_workflow(
             low,
         )
     )
-    extracted_task = _extract_topic_from_create(text) or prior_task.strip()
+    extracted_task = swarm_task or _extract_topic_from_create(text) or prior_task.strip()
+    if divided and not extracted_task:
+        subject = re.search(
+            r"\bto\s+((?:compare|explain|calculate|derive|study)\s+.+)$", text, re.I
+        )
+        if subject:
+            extracted_task = subject[1].strip()
     needs_code_build = re.search(
         r"\b(engineering|repository|checkout|branch|merge\s+takes|build\s+step|builders?|"
         r"implementation|builds?|implements?|unit\s+tests?|pytest)\b",
         low,
     )
-    if needs_code_build and not re.search(r"\b(?:researchers?|investigat\w*|analysts?)\b", low):
+    if (
+        not swarm_task
+        and needs_code_build
+        and not re.search(r"\b(?:researchers?|investigat\w*|analysts?)\b", low)
+    ):
         return _engineering_proposal(root, text, repo, models, objective=extracted_task)
     choices = controls.parse(text, models)
     models = choices.restricted or models
@@ -1292,50 +1319,64 @@ def _create_workflow(
     if no_retry:
         max_repairs = 0
 
-    if independent_research:
+    if independent_research or divided:
+        size = re.search(
+            rf"\b({_SWARM_NUMBER})[-\s]+(?:independent[-\s]+)?"
+            r"(?:researchers?|investigators?|analysts?|workers?|agents?|models?)\b",
+            low,
+        )
+        count = 3
+        if size:
+            raw = size[1]
+            count = int(raw) if raw.isdigit() and len(raw) <= 3 else controls.NUMBERS.get(raw, 0)
+        if not 2 <= count <= MAX_WORKERS:
+            raise controls.Clarify(f"How many swarm workers should I use, from 2 to {MAX_WORKERS}?")
+        code = controls.swarm_code(text)
+        if choices.repairs is not None:
+            max_repairs = choices.repairs
+        step = "research" if independent_research else "team"
         worker_pool = [models[i % len(models)] for i in range(count)]
         edges: list[dict[str, Any]] = [
-            {"from": "research", "to": "verify"},
+            {"from": step, "to": "verify"},
             {"from": "verify", "to": "deliver", "when": "approved"},
         ]
         if max_repairs > 0:
-            edges.append(
-                {"from": "verify", "to": "research", "when": "refused", "max": max_repairs}
-            )
+            edges.append({"from": "verify", "to": step, "when": "refused", "max": max_repairs})
         nodes: list[dict[str, Any]] = [
             {
-                "id": "research",
+                "id": step,
                 "kind": "swarm",
-                "protocol": "independent",
+                "protocol": "independent" if independent_research else "divide",
                 "model": parts["lead"],
                 "workers": worker_pool,
                 "layers": [1, count],
-                "code": "python" in low or "code" in low,
-                "role": (
-                    "Coordinate independent replication: freeze all first reports before peer "
-                    "challenge, then reconcile with explicit evidence and any dissent."
-                ),
+                "code": code,
             },
-            {
-                "id": "verify",
-                "kind": "verify",
-                "model": parts["verifier"],
-                "role": (
-                    "Verify that every researcher reported independently before exchange, "
-                    "one bounded challenge ran, and reconciliation cites evidence and dissent."
-                ),
-            },
+            {"id": "verify", "kind": "verify", "model": parts["verifier"]},
             {"id": "deliver", "kind": "deliver"},
         ]
+        if independent_research:
+            nodes[0]["role"] = (
+                "Coordinate independent replication: freeze all first reports before peer "
+                "challenge, then reconcile with explicit evidence and any dissent."
+            )
+            nodes[1]["role"] = (
+                "Verify that every researcher reported independently before exchange, "
+                "one bounded challenge ran, and reconciliation cites evidence and dissent."
+            )
         if "summary" in low or "summarise" in low or "summarize" in low:
             nodes.append({"id": "summary", "kind": "summary", "model": parts["lead"]})
             edges.append({"from": "deliver", "to": "summary"})
-        # Each independent research visit makes count (reports) + count (challenges)
-        # + 1 (reconcile) calls, plus 1 verify call.
-        per_visit = count * 2 + 2
-        call_limit = per_visit * (1 + max_repairs) + (1 if nodes[-1]["kind"] == "summary" else 0)
+        per_visit = workflows.swarm_calls(nodes[0]) + 1  # include the verifier
+        summary_calls = int(nodes[-1]["kind"] == "summary")
+        call_limit = per_visit * (1 + max_repairs) + summary_calls
+        if choices.limits.get("calls", call_limit) < per_visit + summary_calls:
+            raise controls.Clarify(
+                f"This swarm and its checks need room for {per_visit + summary_calls} calls "
+                "on the first pass. Use fewer workers or raise the call limit?"
+            )
         spec: dict[str, Any] = {
-            "name": "Independent research",
+            "name": "Independent research" if independent_research else "Swarm",
             "task": extracted_task,
             "nodes": nodes,
             "edges": edges,
@@ -1360,6 +1401,9 @@ def _create_workflow(
                 f"Proposed editable independent-research graph: {count} isolated first reports → "
                 f"1 bounded peer challenge → reconciliation ({parts['lead']}) → "
                 f"verification gate ({parts['verifier']})."
+                if independent_research
+                else f"{parts['lead']} divides the question among {count} workers and combines "
+                f"their reports. {parts['verifier']} checks the answer."
             ),
             "needs_task": not bool(extracted_task),
         }
@@ -2811,8 +2855,8 @@ def build_disposable_smoke_test(models: list[str], kind: str = "swarm") -> dict[
         spec: dict[str, Any] = {
             "name": "Disposable swarm smoke test",
             "task": (
-                "Smoke test: have two workers independently compute 19 + 23 and confirm the lead "
-                'synthesizes the result ending with "FINAL ANSWER: 42".'
+                "Compute 19 + 23 using two different methods. Compare the results and end "
+                "with FINAL ANSWER: followed by just the integer."
             ),
             "nodes": [
                 {
@@ -2823,9 +2867,14 @@ def build_disposable_smoke_test(models: list[str], kind: str = "swarm") -> dict[
                     "layers": [1, 2],
                     "code": False,
                 },
+                # The expected answer belongs to the checker, never the workers' prompt.
+                {"id": "answer", "kind": "verify", "command": "grep -Fxq 42 final.txt"},
                 {"id": "deliver", "kind": "deliver"},
             ],
-            "edges": [{"from": "team", "to": "deliver"}],
+            "edges": [
+                {"from": "team", "to": "answer"},
+                {"from": "answer", "to": "deliver", "when": "approved"},
+            ],
             "limits": {
                 "minutes": 5,
                 "calls": 4,
@@ -3616,6 +3665,12 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             return _engineering_proposal(root, text, repo, models, settings=draft)
         if not action and repo:
             return _ask_reading(repo)
+        # A fresh research question can explicitly ask for a team. Preserve project
+        # questions, active drafts, continuations and engineering delegation above.
+        fresh = not (repo or selected_run or existing_task or pending or draft.get("answer_models"))
+        if fresh and (swarm_request := _SWARM_QUESTION.match(target_text)):
+            task = text[-len(swarm_request["task"]) :]
+            return _create_workflow(root, text, "", models, swarm_task=task)
         question = _refined_task(existing_task, text, refine and pending.get("mode") == "ask")
         return _chat_answer(question, draft, models)
     if not flow_box and (
@@ -3756,6 +3811,35 @@ def enrich_checked_workflow(
         spec, effective_task, source_name=source_name, builtin=builtin
     )
     out = dict(checked)
+    # Apply the same up-front reservation as Engine._do_swarm to edited templates too.
+    start = _as_dict(checked.get("shape")).get("start")
+    first = next((n for n in spec.get("nodes", []) if n["id"] == start), None)
+    if first and first["kind"] == "swarm" and not out.get("budget_issue"):
+        needed = workflows.swarm_calls(first)
+        # Reserve mandatory model calls on the success path, including the verifier.
+        # A local command check (as in the disposable smoke test) costs no calls.
+        by_id = {node["id"]: node for node in spec["nodes"]}
+        step = start
+        seen = {start}
+        while True:
+            onward = [
+                edge["to"]
+                for edge in spec["edges"]
+                if edge["from"] == step and edge.get("when") not in ("fail", "refused")
+            ]
+            if len(onward) != 1 or onward[0] in seen:
+                break
+            step = onward[0]
+            seen.add(step)
+            node = by_id[step]
+            if node["kind"] not in ("verify", "deliver", "summary"):
+                break
+            needed += int(bool(node.get("model")))
+        if needed > spec["limits"]["calls"]:
+            out["budget_issue"] = (
+                f"The swarm and its checks need room for {needed} calls. "
+                "Reduce the swarm size or raise the call limit before starting."
+            )
     if conflicts:
         out["conflicts"] = conflicts
     if ambiguous:

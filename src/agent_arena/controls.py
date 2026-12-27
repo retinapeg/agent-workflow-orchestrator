@@ -159,10 +159,15 @@ class Controls:
         self, text: str, writers: list[str], reviewer: str, *, default: str = ""
     ) -> list[str]:
         """Reserve a reviewer outside the merged work, respecting named builders."""
+        request = " ".join(text.replace("claude code", "claude").split())
         pair = re.search(
-            rf"\b(?:split|divide)(?: (?:the )?(?:work|task))? (?:across|between) "
+            rf"\b(?:split|divide)(?: (?:the |this )?(?:work|task))? (?:across|between) "
             rf"({_PROVIDER}) and ({_PROVIDER})\b",
-            " ".join(text.replace("claude code", "claude").split()),
+            request,
+        ) or re.search(
+            rf"(?:^|[.!?;,] )(?:please )?(?:have|ask|let|get) ({_PROVIDER}) and "
+            rf"({_PROVIDER}) (?:to )?(?:split|divide) (?:the |this )?(?:work|task)\b",
+            request,
         )
         if pair:
             chosen = []
@@ -267,6 +272,24 @@ def _amounts(low: str, unit: str) -> list[str]:
     found = re.findall(rf"(?<![\w.-])({_NUMBER})[\s-]*{unit}\b", low)
     return found + re.findall(
         rf"\b{unit}(?:\s+(?:cap|limit|budget))?\s*(?:to|of|at|=|:|is)\s*({_NUMBER})\b", low
+    )
+
+
+def swarm_code(text: str, *, default: bool = False) -> bool:
+    """Only explicit requests enable Python. A ban also applies to the Advanced template."""
+    words = " ".join(text.lower().replace("’", "'").replace("claude code", "claude").split())
+    if re.search(
+        r"\b(?:don't|do not|never|without|no|avoid|disable|must not) "
+        r"(?:(?:run|running|use|using|execute|executing|allow|any|the) )*(?:python|code)\b",
+        words,
+    ):
+        return False
+    return default or bool(
+        re.search(
+            r"\b(?:run|running|execute|executing|use|using|enable|allow|with|in) "
+            r"(?:python|code execution|code tools?)\b|\b(?:run|execute) code\b",
+            words,
+        )
     )
 
 
