@@ -13,6 +13,15 @@ or install. Preserve unsent drafts before quitting it. Rebuild native changes wi
 `.venv/bin/team app --install --dock`. After relaunch, compare the Stage header and that
 window’s `/api/version` with Git HEAD. Stop or finish active work before switching branches.
 
+## Parallel previews
+
+Each linked worktree defaults to its own run root and an OS-assigned loopback port.
+The source checkout takes precedence over the current directory. Root and port
+overrides remain available. Keep one lead for the shared run and its delivery.
+The queue of a separate development server is independent. See
+`tests/test_worktree_runtime.py` for queue isolation, restarts and browser routing.
+Run the offline gates on the integrated commit before promoting it.
+
 ## Team and swarm routing
 
 A request to have Claude and Codex split the work and get a project working may
@@ -55,6 +64,12 @@ answer, but must never enter the delivery step. A pass does not verify subscript
 access, native rendering, or overnight
 builds. Test those separately. Review the selected project and the proposed branches
 before accepting a code change.
+
+In both protocols, only a marked last line supplies `final.txt`. A failed or unknown
+`--check` sets `ok` to false in the CLI result and run log. Independent verification
+compares the prompts with the frozen reports and challenges and requires content
+under Evidence, Agreement and Dissent. This checks what was exchanged and the
+answer's structure. A separate gate must judge correctness and disputed claims.
 
 When iconutil rejects an otherwise complete icon set, the installer packs the ten
 rendered PNGs into an ICNS family. Check the installed icon, signature, launcher and
@@ -318,6 +333,14 @@ with `--seconds 3600`.
 Unverified: a real restart of the Mac (the time of its last start came from a stand-in), a real
 battery at 20 percent, the words that the real tools use for their limits, which come from their
 documentation and from reports, and whether real builders fill a night with progress.
+
+**Concurrent peer exchange (27 December 2026, offline).** `test_exchange_parallel.py`
+starts local MCP processes for two runs with the same builder addresses. They share
+project entries but exchange notes only within each run. Repeated reads produce one
+receipt per message. A symlink in place of the run directory or duplicate JSON fields
+cannot redirect mail. Pasted Unicode line separators stay inside project records.
+An unfinished last record blocks appends until repaired, leaving earlier entries readable.
+This exercise made no provider calls.
 
 **Peer exchange and observation (21 December 2026).** Two subscription Codex builders
 worked concurrently in separate worktrees on a synthetic library. A fixed plan assigned

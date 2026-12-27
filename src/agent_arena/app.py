@@ -35,7 +35,7 @@ from typing import Any
 
 from . import detached, registry, watch
 from .errors import ArenaError
-from .runs import DEFAULT_RUN_ROOT
+from .runs import DEFAULT_PORT, DEFAULT_RUN_ROOT
 from .version import implementation_stamp
 
 APP_NAME = "Agent Workflow Orchestrator"
@@ -60,7 +60,7 @@ LSREGISTER = (
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--root", help=f"where runs are kept (default {DEFAULT_RUN_ROOT})")
-    parser.add_argument("--port", type=int, default=watch.DEFAULT_PORT)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument(
         "--install", action="store_true", help=f"build {APP_NAME} in ~/Applications (macOS)"
     )
@@ -72,8 +72,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def is_ours(port: int) -> bool:
-    """Is this version of the page already being served on that port?"""
+def is_ours(port: int, root: Path | None = None) -> bool:
+    """Only reuse a compatible server that owns the requested run directory."""
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/runs", timeout=2) as reply:
             data = json.loads(reply.read())
@@ -81,7 +81,11 @@ def is_ours(port: int) -> bool:
         return False
     if not isinstance(data, dict):
         return False
-    return data.get("app") == watch.APP_ID and data.get("api") == watch.API_VERSION
+    return (
+        data.get("app") == watch.APP_ID
+        and data.get("api") == watch.API_VERSION
+        and (root is None or data.get("root") == str(root))
+    )
 
 
 def window_command(url: str, applications: Path = Path("/Applications")) -> list[str] | None:
@@ -405,9 +409,8 @@ def run(args: argparse.Namespace) -> int:
         return 0
     if args.serve:
         return serve(root, args.port)
-    url = f"http://127.0.0.1:{args.port}/"
-    if is_ours(args.port):  # already running: just bring up a window
-        open_window(url)
+    if args.port and is_ours(args.port, root):
+        open_window(f"http://127.0.0.1:{args.port}/")
         return 0
     root.mkdir(parents=True, exist_ok=True)
     try:
@@ -418,6 +421,7 @@ def run(args: argparse.Namespace) -> int:
             "this page is still open, close it and try again."
         ) from exc
     detached.carry_on(root)
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
     print(f"{APP_NAME} is running at {url}   (Ctrl-C to close)")
     open_window(url)
     try:

@@ -89,6 +89,7 @@ from .evals import store as evals
 from .events import being_written
 from .history import History
 from .runs import (
+    DEFAULT_PORT,
     DEFAULT_RUN_ROOT,
     EVENTS_FILE,
     INBOX_KINDS,
@@ -101,7 +102,6 @@ from .runs import (
 )
 from .version import implementation_stamp
 
-DEFAULT_PORT = 8765
 APP_ID = "agent-workflow-orchestrator"
 API_VERSION = 6  # Research preview and visible agent logs
 MAX_CHUNK_BYTES = 2_000_000  # per poll; the page asks again straight away if there is more
@@ -780,7 +780,7 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
 def make_server(root: Path, port: int = DEFAULT_PORT) -> ThreadingHTTPServer:
     """Bound to the loopback address only: nothing off this machine can reach it."""
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(root, port))
-    if port == 0:  # an OS-chosen port (tests): rebuild the handler with the real number
+    if port == 0:  # Use the OS-assigned port when checking the Host header.
         server.RequestHandlerClass = make_handler(root, server.server_address[1])
     server.daemon_threads = True
     return server

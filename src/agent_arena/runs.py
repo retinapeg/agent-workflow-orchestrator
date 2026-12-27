@@ -22,6 +22,7 @@ the event log as a ``note`` event carrying the entry's ``id`` in ``re``, so a re
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import secrets
@@ -33,7 +34,34 @@ from typing import Any
 
 from .process import ProcessRunner, ProcessTerminationError
 
-DEFAULT_RUN_ROOT = Path("~/.team/runs")
+
+def runtime_defaults(source: Path, cwd: Path) -> tuple[Path, int]:
+    """Keep a developer preview separate from the installed app and sibling worktrees.
+
+    A Dock launch may start outside the checkout. An installed CLI can also run from
+    a linked worktree. Prefer the source checkout, then the nearest working project.
+    Never use a path from a project's gitfile as a destination for user data.
+    """
+    working = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), cwd)
+    for folder in (source, working):
+        marker = folder / ".git"
+        if marker.is_file() and not marker.is_symlink():
+            with marker.open("rb") as fh:
+                line = fh.readline(8192).rstrip(b"\r\n")
+            if (
+                line.startswith(b"gitdir: ")
+                and Path(os.fsdecode(line[8:])).parent.name == "worktrees"
+            ):
+                # The gitfile is stable across commits and replaced on a fresh checkout.
+                identity = (
+                    os.fsencode(folder.resolve()) + b"\0" + str(marker.stat().st_ino).encode()
+                )
+                key = hashlib.sha256(identity).hexdigest()[:24]
+                return Path("~/.team/worktrees") / key / "runs", 0
+    return Path("~/.team/runs"), 8765
+
+
+DEFAULT_RUN_ROOT, DEFAULT_PORT = runtime_defaults(Path(__file__).resolve().parents[2], Path.cwd())
 EVENTS_FILE = "events.jsonl"
 STOP_FILE = "STOP"
 PAUSE_FILE = "PAUSE"

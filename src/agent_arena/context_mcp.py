@@ -19,6 +19,7 @@ from typing import Any, TextIO
 
 from . import __version__, context, team_mail
 from .errors import ArenaError
+from .replies import unique_fields
 
 SERVER_NAME = "team-context"
 VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
@@ -284,8 +285,8 @@ class Server:
 
 def _answer_line(server: Server, line: str) -> dict[str, Any] | None:
     try:
-        message = json.loads(line)
-    except json.JSONDecodeError:
+        message = json.loads(line, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
         return _error(None, -32700, "that line is not valid JSON")
     if not isinstance(message, dict):
         return _error(None, -32700, "a message is a JSON object")
