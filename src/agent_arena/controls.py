@@ -171,7 +171,7 @@ class Controls:
 
         # Anchor the count to the assignment so "compare two models" remains a topic.
         size = re.search(
-            r"(?:^|\b(?:of|with|use|ask|have|assign|using|run|launch|start|spin up|"
+            r"(?:^|[.!?;,]\s+|\b(?:of|with|use|ask|have|assign|using|run|launch|start|spin up|"
             r"get|assemble|deploy|spawn|where|a|the)\s+)"
             rf"({SWARM_NUMBER})[-\s]+(?:independent[-\s]+)?"
             r"(?:researchers?|investigators?|analysts?|workers?|agents?|models?)\b",
@@ -270,7 +270,16 @@ class Controls:
 
 def split_assignment(text: str) -> tuple[tuple[str, ...], str]:
     """The named builders and any joint objective following a leading team request."""
-    request = " ".join(text.replace("claude code", "claude").split())
+    request = " ".join(text.lower().replace("claude code", "claude").split())
+    writers = re.search(
+        rf"(?:^|[.!?;,] )(?:please )?(?:(?:use|have|ask|let|get) )?(?:both )?"
+        rf"({_PROVIDER}) (?:and|&) ({_PROVIDER}) "
+        r"(?:as (?:the )?builders|(?:(?:to|must|should|will) )?(?:both |each )?"
+        r"(?:edit|modify|write|implement))\b",
+        request,
+    )
+    if writers:
+        return writers.groups(), ""
     pair = re.search(
         rf"\b(?:split|divide)(?: (?:the |this )?(?:work|task))? (?:across|between) "
         rf"({_PROVIDER}) and ({_PROVIDER})\b",
@@ -333,6 +342,36 @@ def _amounts(low: str, unit: str) -> list[str]:
     found = re.findall(rf"(?<![\w.-])({_NUMBER})[\s-]*{unit}\b", low)
     return found + re.findall(
         rf"\b{unit}(?:\s+(?:cap|limit|budget))?\s*(?:to|of|at|=|:|is)\s*({_NUMBER})\b", low
+    )
+
+
+def independent_research(text: str) -> bool:
+    return bool(
+        re.search(
+            r"\b("
+            r"independent[-\s]+(?:research(?:ers?)?|investigat(?:ors?|ions?)|analysts?|"
+            r"reports?|workers?|agents?|models?)"
+            r"|independently"
+            r"|researchers?\b.*\b(?:exchange|challeng|peer|reconcil|independent)"
+            r"|exchange\s+(?:findings|reports?)"
+            r"|peer\s+challeng(?:e|es|ing)"
+            r"|challeng(?:e|es|ing)\s+(?:each\s+other|peers?)"
+            r"|reconcil(?:e|iation)|consensus"
+            r")\b",
+            text.lower(),
+        )
+    )
+
+
+def independent_roles(team: dict[str, Any], verifier: dict[str, Any]) -> None:
+    team["protocol"] = "independent"
+    team["role"] = (
+        "Coordinate independent replication: freeze all first reports before peer "
+        "challenge, then reconcile with explicit evidence and any dissent."
+    )
+    verifier["role"] = (
+        "Verify that every researcher reported independently before exchange, "
+        "one bounded challenge ran, and reconciliation cites evidence and dissent."
     )
 
 

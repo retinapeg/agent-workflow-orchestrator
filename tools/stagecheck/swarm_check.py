@@ -56,6 +56,30 @@ def exercise(protocol: str, answer: str) -> None:
             # Stage preloads a default model and revision even in a brand-new conversation.
             blank = api(url, "propose", {"text": "", "repo": "", "team": "solo"})
             assert not blank["ready"] and blank["request"]["mode"] == "ask"
+            # Selecting Advanced first opens a task-free template. Entering the
+            # objective must apply exactly the same controls as preparing it last.
+            models = ["codex:fixture", "claude:haiku"]
+            template = {"name": "swarm", "models": models}
+            initial = api(url, "workflows/prepare", template)["spec"]
+            request = text + " No Python. No repairs."
+            edited = api(
+                url,
+                "intent",
+                {
+                    "text": request,
+                    "conversational": False,
+                    "models": models,
+                    "draft": {"flow": {"mode": "swarm", "spec": initial, "models": models}},
+                },
+            )
+            assert edited["intent"] == "modify" and edited["before_spec"] == initial
+            prepared = api(url, "workflows/prepare", {**template, "text": request})
+            assert edited["checked"]["revision"] == prepared["revision"]
+            advanced = edited["spec"]
+            team, verifier, _ = advanced["nodes"]
+            assert team["workers"] == models and not team.get("code")
+            assert team.get("protocol", "divide") == protocol and verifier["kind"] == "verify"
+            assert len(advanced["edges"]) == 2 and advanced["limits"]["calls"] == calls
             decision = api(
                 url,
                 "intent",

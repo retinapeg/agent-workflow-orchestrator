@@ -33,11 +33,13 @@ _MODELS = re.compile(
 )
 _COUNT = rf"(?:\d+|{'|'.join(controls.NUMBERS)})"
 _TEAM = re.compile(
-    r"(?:use|get|add|have|spin up|run|bring in) (?:the |only |a (?=single ))?(?:"
+    r"(?:(?:use|get|add|have|spin up|run|bring in|make it|"
+    r"(?:change|switch|resize)(?: (?:it|the plan|the team))? to) "
+    rf"|(?={_COUNT} builders?\b))(?:the |only |a (?=single ))?(?:"
     rf"(?P<count>(?:{_COUNT} )?more|another|(?:optimal|best) number of|{_COUNT})"
     r" (?:coding |parallel )?(?:agents?|builders?)\b"
     r"|(?:a )?(?:swarm|team)(?: of (?:coding )?agents?)?)"
-    r"(?: working)?(?: on (?:this(?: work)?|it))?(?: together)?(?: as a swarm)?"
+    r"(?: working)?(?: on (?:this(?: work)?|it))?(?: together)?(?: as a swarm)?(?: instead)?"
 )
 _UNSAFE = "This plan cannot be changed that way, so start a new task that asks for it."
 

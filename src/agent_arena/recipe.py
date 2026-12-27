@@ -572,6 +572,9 @@ def prepare_workflow(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             # Python follow-ups) before dispatch, and verification needs one more call.
             spec["limits"].update(choices.limits)
             team = next(node for node in spec["nodes"] if node["kind"] == "swarm")
+            if controls.independent_research(text):
+                verifier = next(node for node in spec["nodes"] if node["kind"] == "verify")
+                controls.independent_roles(team, verifier)
             team["code"] = controls.swarm_code(text, default=bool(team.get("code")))
             if choices.repairs == 0:
                 spec["edges"] = [e for e in spec["edges"] if e.get("when") != "refused"]

@@ -147,3 +147,54 @@ def test_advanced_size_respects_user_count_and_still_counts_the_verifier(tmp_pat
     spec = recipe.prepare_workflow(tmp_path, {**body, "limits": {"calls": 5}})["spec"]
     assert len(spec["nodes"][0]["workers"]) == 2
     assert not any(edge["to"] == "team" for edge in spec["edges"])
+
+
+@pytest.mark.parametrize(
+    ("task", "calls", "protocol"),
+    [
+        ("Use two workers to calculate 19 + 23.", 5, "divide"),
+        ("Calculate 19 + 23. Two workers,", 5, "divide"),
+        ("Use two independent researchers to calculate 19 + 23.", 6, "independent"),
+    ],
+)
+def test_selecting_swarm_before_typing_matches_preparing_afterwards(
+    tmp_path: Path, task: str, calls: int, protocol: str
+) -> None:
+    text = f"{task} No Python. No repairs. Limit to {calls} calls."
+    blank = recipe.prepare_workflow(tmp_path, {"name": "swarm"})["spec"]
+    body = {
+        "text": text,
+        "conversational": False,
+        "models": [CODEX, CLAUDE, "codex:another"],
+        "draft": {"flow": {"mode": "swarm", "spec": blank, "models": []}},
+    }
+    result = intent.resolve(tmp_path, body)
+    assert result["intent"] == "modify" and result["before_spec"] == blank
+    assert result["checked"] == recipe.prepare_workflow(tmp_path, {"name": "swarm", "text": text})
+    spec = result["spec"]
+    team, verifier, _ = spec["nodes"]
+    assert team["workers"] == [CODEX, CLAUDE] and not team.get("code")
+    assert team.get("protocol", "divide") == protocol
+    assert verifier["kind"] == "verify" and spec["limits"]["calls"] == calls
+    assert not any(e["to"] == "team" for e in spec["edges"])
+    assert blank["limits"]["calls"] == 40 and blank["task"] == ""
+    blocked = intent.resolve(tmp_path, {**body, "text": text.replace(f"{calls} calls", "4 calls")})
+    assert blocked["intent"] == "clarify" and not blocked["mutate_draft"]
+
+
+def test_first_task_cannot_overwrite_manual_swarm_edits(tmp_path: Path) -> None:
+    models = [CLAUDE, CODEX]
+    spec = recipe.prepare_workflow(tmp_path, {"name": "swarm", "models": models})["spec"]
+    spec["limits"]["calls"] = 4
+    spec["nodes"][0]["role"] = "Check all units."
+    result = intent.resolve(
+        tmp_path,
+        {
+            "text": "Calculate the mean with two workers. No Python. Limit to 5 calls.",
+            "models": models,
+            "conversational": False,
+            "draft": {"flow": {"mode": "swarm", "spec": spec}},
+        },
+    )
+    assert result["intent"] == "clarify" and not result["mutate_draft"]
+    assert spec["limits"]["calls"] == 4 and spec["nodes"][0]["role"] == "Check all units."

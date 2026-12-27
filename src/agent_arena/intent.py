@@ -1275,21 +1275,7 @@ def _create_workflow(
     low = text.lower()
     divided = bool(swarm_task or re.search(r"\bswarm[ -](?:workflow|pipeline|flow|graph)\b", low))
 
-    independent_research = bool(
-        re.search(
-            r"\b("
-            r"independent[-\s]+(?:research(?:ers?)?|investigat(?:ors?|ions?)|analysts?|"
-            r"reports?|workers?|agents?|models?)"
-            r"|independently"
-            r"|researchers?\b.*\b(?:exchange|challeng|peer|reconcil|independent)"
-            r"|exchange\s+(?:findings|reports?)"
-            r"|peer\s+challeng(?:e|es|ing)"
-            r"|challeng(?:e|es|ing)\s+(?:each\s+other|peers?)"
-            r"|reconcil(?:e|iation)|consensus"
-            r")\b",
-            low,
-        )
-    )
+    independent_research = controls.independent_research(text)
     extracted_task = swarm_task or _extract_topic_from_create(text) or prior_task.strip()
     if divided and not extracted_task:
         subject = re.search(
@@ -1335,7 +1321,6 @@ def _create_workflow(
             {
                 "id": step,
                 "kind": "swarm",
-                "protocol": "independent" if independent_research else "divide",
                 "model": parts["lead"],
                 "workers": parts["workers"],
                 "layers": [1, count],
@@ -1345,14 +1330,7 @@ def _create_workflow(
             {"id": "deliver", "kind": "deliver"},
         ]
         if independent_research:
-            nodes[0]["role"] = (
-                "Coordinate independent replication: freeze all first reports before peer "
-                "challenge, then reconcile with explicit evidence and any dissent."
-            )
-            nodes[1]["role"] = (
-                "Verify that every researcher reported independently before exchange, "
-                "one bounded challenge ran, and reconciliation cites evidence and dissent."
-            )
+            controls.independent_roles(nodes[0], nodes[1])
         if "summary" in low or "summarise" in low or "summarize" in low:
             nodes.append({"id": "summary", "kind": "summary", "model": parts["lead"]})
             edges.append({"from": "deliver", "to": "summary"})
@@ -2069,6 +2047,10 @@ def _changed_workflow(
 
     repo = str(spec.get("repo") or "")
     checked = workflows.check(spec, str(spec.get("task") or ""), repo)
+    return _workflow_edit(before_spec, checked)
+
+
+def _workflow_edit(before_spec: dict[str, Any], checked: dict[str, Any]) -> dict[str, Any]:
     diff = compute_graph_diff(before_spec, checked["spec"])
     return {
         "intent": "modify",
@@ -2619,11 +2601,16 @@ def _engineering_proposal(
             team_request,
         )
     )
-    wants_split = workers is not None or bool(
-        re.search(
-            r"\b((?:split|divide) (?:(?:the |this )?(?:work|task)|across|between)|"
-            r"share\s+parts|merge\s+branches)\b",
-            team_request,
+    names, joint = controls.split_assignment(team_request)
+    wants_split = (
+        workers is not None
+        or bool(names)
+        or bool(
+            re.search(
+                r"\b((?:split|divide) (?:(?:the |this )?(?:work|task)|across|between)|"
+                r"share\s+parts|merge\s+branches)\b",
+                team_request,
+            )
         )
     )
     takes = workers or (
@@ -2643,7 +2630,6 @@ def _engineering_proposal(
     builders = parts["builders"]
     split_notice = ""
     if wants_split and takes > 1:
-        names, joint = controls.split_assignment(team_request)
         # A leading "have Claude and Codex split the work and get the project working"
         # delegates the outcome. A separate assignment or "between" names the writers.
         if (
@@ -3275,7 +3261,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     if chat and selected_run and not any(r["name"] == selected_run for r in runs):
         raise controls.Clarify("That run is no longer available. Which conversation should I use?")
     reconfigure = chat and team_followup.requested(text)
-    if chat and not selected_run:
+    if not selected_run:
         active = _as_dict(_as_dict(draft.get("flow")).get("spec"))
         nodes = active.get("nodes", [])
         if reconfigure and any(n.get("require_files") or n.get("recovery") for n in nodes):
@@ -3292,7 +3278,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             (active.get("task") or draft.get("text"))
             and not draft.get("replace")
             and any(n.get("kind") == "build" for n in nodes)
-            and team_followup.size_edit(text)
+            and (team_followup.size_edit(text) or controls.split_assignment(text)[0])
         ):
             # An unsupported or mixed edit must never just append a size to the task.
             raise controls.Clarify(
@@ -3537,6 +3523,28 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     draft_flow = _as_dict(draft.get("flow"))
     draft_spec = _as_dict(draft_flow.get("spec"))
     existing_task = str(draft.get("text") or draft_spec.get("task") or "").strip()
+    if draft_flow.get("mode") == "swarm" and not draft_flow.get("saved") and not existing_task:
+        # Advanced can open the template before a task exists. Replay preparation only
+        # when the user has not changed the graph, roles or limits in the meantime.
+        from . import recipe
+
+        template = {
+            "name": "swarm",
+            "models": draft_flow.get("models", models),
+            "available_models": models,
+            "repo": draft_spec.get("repo", ""),
+        }
+        blank = recipe.prepare_workflow(root, template)["spec"]
+        if draft_spec == blank:
+            checked = recipe.prepare_workflow(root, {**template, "text": text})
+            return _workflow_edit(draft_spec, checked)
+        if controls.parse(text, models).explicit or re.search(
+            r"\b(?:swarm|agents?|workers?|researchers?|python|code execution)\b", text, re.I
+        ):
+            raise controls.Clarify(
+                "This Swarm has been edited. Set the team and limits in the editor "
+                "or reopen Swarm to apply the request to a fresh plan."
+            )
     action = reading(repo) if chat else ""
     refine = chat and not draft.get("replace")
     if (

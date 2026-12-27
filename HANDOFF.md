@@ -20,9 +20,22 @@ reserve one provider for independent review. An explicit assignment to both buil
 keeps both. Inspect the actual proposal before approving it. A change in builder count
 must update the plan or ask for clarification. Appending it to the task is insufficient.
 
-Fresh swarm requests and Advanced preparation share the same worker count and
-lead/verifier selection. Test both paths with an explicit ban on Python, limited calls
-and a named verifier. Separately check changes to an already open custom graph.
+**27 December 2026, offline.** The Stage HTTP exercise compared selecting Swarm
+before and after entering a task. Both orders produced the same revision for two
+workers, no Python and no repairs. Divide used a five-call limit and independent
+research used six. With CLI stand-ins both accepted 42 and rejected 43. An edited
+template stays intact when the request needs clarification. Tests in
+`test_overnight.py` cover named co-writers, a three-builder edit that keeps the
+12-call cap and the return through recovery, repair and the original tests.
+The examples establish routing and fixture behavior only.
+
+For releases, run the offline gates in [AGENTS.md](AGENTS.md) on a clean commit.
+Record its full ID and the results locally. Check that the remote tip is its ancestor,
+push the exact tested commit to `main` with a fast-forward and verify the remote ID.
+With the app idle and drafts preserved, fast-forward the canonical checkout, run
+`.venv/bin/team app --install` and reopen it. Verify the signature, native header,
+`/api/version` revision and Python source hash, and confirm the original history.
+Keep a single maintained branch and the original Dock launcher.
 
 ## Swarm verification
 

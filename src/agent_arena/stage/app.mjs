@@ -3015,6 +3015,8 @@ async function submit(override = "", rediscover = false, fromFailure = "", readi
           spec: draftSnap.flow.spec,
           mode: draftSnap.flow.mode,
           saved: draftSnap.flow.saved,
+          // The catalogue above includes alternatives. Only selected models size the template.
+          models: draftSnap.models || [],
         } : null,
         proposal: rediscover ? null : draftSnap.proposal,
       } : {},

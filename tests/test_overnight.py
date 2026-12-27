@@ -960,3 +960,47 @@ def test_the_page_learns_if_he_named_the_number_of_repairs(
     spec = ask(tmp_path, project, "Get this project working.")["spec"]
     checked = workflows.check(spec, text, str(project))
     assert checked.get("repairs_named", False) is named
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "Change the plan to three builders.",
+        "Make it 3 builders.",
+        "Three builders please.",
+        "Use three builders instead.",
+    ],
+)
+def test_resize_changes_the_graph_and_keeps_the_task(
+    tmp_path: Path, project: Path, words: str
+) -> None:
+    text = f"{SPLIT}. Limit to 12 calls."
+    first = ask(tmp_path, project, text)["spec"]
+    later = reply(tmp_path, project, words, first, MODELS)
+    assert later["task"] == text and later["limits"]["calls"] == 12
+    nodes = workflow.validate(later).nodes
+    assert nodes["build"].takes == 3 and nodes["review"].independent
+    assert way_back(later, "tests") == ["tests", "recover", "repair", "tests"]
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "Both Claude and Codex must edit files.",
+        "Have Claude and Codex both edit files.",
+        "Use Claude Code and Codex as builders.",
+    ],
+)
+def test_explicit_pair_cannot_become_solo_or_displace_a_reviewer(
+    tmp_path: Path, project: Path, words: str
+) -> None:
+    text = f"Fix the parser overnight. {words}"
+    for request in (text, f"{SPLIT}. {words}"):
+        spec = ask(tmp_path, project, request)["spec"]
+        build = next(n for n in spec["nodes"] if n["id"] == "build")
+        assert build["split"] and [m.split(":")[0] for m in build["models"]] == ["claude", "codex"]
+        assert ask(tmp_path, project, request, models=ONE_TOOL)["intent"] == "clarify"
+    first = ask(tmp_path, project, SPLIT)["spec"]
+    draft = {"text": SPLIT, "flow": {"mode": "engineering", "spec": first}}
+    refused = ask(tmp_path, project, words, draft)
+    assert refused["intent"] == "clarify" and not refused["mutate_draft"]
