@@ -9,7 +9,7 @@ from typing import Any
 
 from .build import WRITERS
 from .errors import ArenaError
-from .workflow import LIMIT_RANGES, _limits
+from .workflow import LIMIT_RANGES, MAX_WORKERS, _limits
 
 
 class Clarify(ArenaError):
@@ -40,6 +40,7 @@ NUMBERS = {
     "twice": 2,
     "single": 1,
 }
+SWARM_NUMBER = r"(?:\d+|" + "|".join(NUMBERS) + ")"
 _NUMBER = r"(?:-?\d+(?:\.\d+)?|" + "|".join(NUMBERS) + ")"
 _PROVIDER = r"(?:claude|codex|gemini|anthropic|openai)(?::[\w.+-]*[\w-])?"
 _PROVIDERS = rf"{_PROVIDER}\b(?:\s*(?:,\s*(?:or|and)?|\bor\b|\band\b)\s*{_PROVIDER}\b)*"
@@ -145,6 +146,45 @@ class Controls:
                 raise Clarify(f"Which limit on {key} should I use?")
             self.limits[key] = value
 
+    def swarm_team(
+        self, text: str, models: list[str], parts: dict[str, Any], *, default_count: int
+    ) -> None:
+        """Apply the requested lead, verifier and team size before pricing the swarm."""
+        lead = self.roles.get("plan")
+        verifier = self.roles.get("review")
+
+        def other(model: str, default: str) -> str:
+            provider = model.partition(":")[0]
+            return next((m for m in models if m.partition(":")[0] != provider), default)
+
+        if lead:
+            parts["lead"] = lead
+            parts["verifier"] = verifier or other(lead, parts["verifier"])
+        elif verifier:
+            parts["verifier"] = verifier
+            parts["lead"] = other(verifier, parts["lead"])
+        if (
+            self.independent
+            and parts["lead"].partition(":")[0] == parts["verifier"].partition(":")[0]
+        ):
+            raise Clarify("Which different provider should independently verify the lead's answer?")
+
+        # Anchor the count to the assignment so "compare two models" remains a topic.
+        size = re.search(
+            r"(?:^|\b(?:of|with|use|ask|have|assign|using|run|launch|start|spin up|"
+            r"get|assemble|deploy|spawn|where|a|the)\s+)"
+            rf"({SWARM_NUMBER})[-\s]+(?:independent[-\s]+)?"
+            r"(?:researchers?|investigators?|analysts?|workers?|agents?|models?)\b",
+            text.lower(),
+        )
+        count = default_count
+        if size:
+            raw = size[1]
+            count = int(raw) if raw.isdigit() and len(raw) <= 3 else NUMBERS.get(raw, 0)
+        if not 2 <= count <= MAX_WORKERS:
+            raise Clarify(f"How many swarm workers should I use, from 2 to {MAX_WORKERS}?")
+        parts["workers"] = [models[i % len(models)] for i in range(count)]
+
     def builder(self, models: list[str], default: str) -> str:
         """When only the reviewer is named, leave that provider free to review."""
         if "build" in self.roles or "review" not in self.roles:
@@ -156,22 +196,12 @@ class Controls:
         )
 
     def split_builders(
-        self, text: str, writers: list[str], reviewer: str, *, default: str = ""
+        self, names: tuple[str, ...], writers: list[str], reviewer: str, *, default: str = ""
     ) -> list[str]:
         """Reserve a reviewer outside the merged work, respecting named builders."""
-        request = " ".join(text.replace("claude code", "claude").split())
-        pair = re.search(
-            rf"\b(?:split|divide)(?: (?:the |this )?(?:work|task))? (?:across|between) "
-            rf"({_PROVIDER}) and ({_PROVIDER})\b",
-            request,
-        ) or re.search(
-            rf"(?:^|[.!?;,] )(?:please )?(?:have|ask|let|get) ({_PROVIDER}) and "
-            rf"({_PROVIDER}) (?:to )?(?:split|divide) (?:the |this )?(?:work|task)\b",
-            request,
-        )
-        if pair:
+        if names:
             chosen = []
-            for name in pair.groups():
+            for name in names:
                 model = next((m for m in writers if name in (m.lower(), m.partition(":")[0])), None)
                 if not model or self.roles.get("build", model) != model:
                     raise Clarify(f"Cannot assign {name}. Which builders should share the work?")
@@ -238,6 +268,37 @@ class Controls:
                 del node["other_tool"]
 
 
+def split_assignment(text: str) -> tuple[tuple[str, ...], str]:
+    """The named builders and any joint objective following a leading team request."""
+    request = " ".join(text.replace("claude code", "claude").split())
+    pair = re.search(
+        rf"\b(?:split|divide)(?: (?:the |this )?(?:work|task))? (?:across|between) "
+        rf"({_PROVIDER}) and ({_PROVIDER})\b",
+        request,
+    )
+    if pair:
+        return pair.groups(), ""
+    pair = re.search(
+        rf"(?:^|[.!?;,] )(?:please )?(?:have|ask|let|get) ({_PROVIDER}) and "
+        rf"({_PROVIDER}) (?:to )?(?:split|divide) (?:the |this )?(?:work|task)\b",
+        request,
+    )
+    if not pair:
+        return (), ""
+    tail = request[pair.end() :]
+    if (
+        pair.start()
+        or not tail.startswith(" and ")
+        or re.search(
+            r"\b(?:both|each) (?:(?:tools?|agents?|providers?|must|should|to) )*"
+            r"(?:edit|write|modify|build|implement)\b",
+            tail,
+        )
+    ):
+        return pair.groups(), ""
+    return pair.groups(), tail.removeprefix(" and ")
+
+
 def answer_model_edit(text: str, models: list[str]) -> list[str] | None:
     """Only changing the answerer should not create a new workflow."""
     match = re.fullmatch(
@@ -279,8 +340,9 @@ def swarm_code(text: str, *, default: bool = False) -> bool:
     """Only explicit requests enable Python. A ban also applies to the Advanced template."""
     words = " ".join(text.lower().replace("’", "'").replace("claude code", "claude").split())
     if re.search(
-        r"\b(?:don't|do not|never|without|no|avoid|disable|must not) "
-        r"(?:(?:run|running|use|using|execute|executing|allow|any|the) )*(?:python|code)\b",
+        r"\b(?:don't|do not|never|without|no|avoid|disable|must not|should not|shouldn't) "
+        r"(?:(?:run|running|use|using|execute|executing|allow|allowing|enable|enabling|any|the) )*"
+        r"(?:python|code)\b",
         words,
     ):
         return False

@@ -36,7 +36,6 @@ from .workflow import (
     GATES,
     LIMIT_RANGES,
     MAX_TAKES,
-    MAX_WORKERS,
     TEAM_PLANNERS,
     Node,
     affordable_repairs,
@@ -1230,12 +1229,12 @@ def _pick_evidence_run(
 # --------------------------------------------------------------------------- 2. Create
 
 
-_SWARM_NUMBER = r"(?:\d+|" + "|".join(controls.NUMBERS) + ")"
 _SWARM_QUESTION = re.compile(
     r"^(?:use|ask|run|launch|start|spin up|have|get|assemble|deploy|spawn)\s+"
     r"(?:(?:an? |the )?(?:agent )?swarm"
-    rf"(?: of (?:{_SWARM_NUMBER} )?(?:independent )?(?:agents|researchers|workers|models))?"
-    rf"|{_SWARM_NUMBER} independent (?:researchers|investigators|analysts|workers|agents|models))"
+    rf"(?: of (?:{controls.SWARM_NUMBER} )?(?:independent )?(?:agents|researchers|workers|models))?"
+    rf"|{controls.SWARM_NUMBER} independent "
+    r"(?:researchers|investigators|analysts|workers|agents|models))"
     r"(?:\s+to|\s+for|\s*[:,])?\s+"
     r"(?P<task>(?:compare|investigate|answer|research|explain|evaluate|analyse|analyze|solve|"
     r"calculate|estimate|derive|summari[sz]e|discuss|explore|study|assess|critique|debate|"
@@ -1320,22 +1319,12 @@ def _create_workflow(
         max_repairs = 0
 
     if independent_research or divided:
-        size = re.search(
-            rf"\b({_SWARM_NUMBER})[-\s]+(?:independent[-\s]+)?"
-            r"(?:researchers?|investigators?|analysts?|workers?|agents?|models?)\b",
-            low,
-        )
-        count = 3
-        if size:
-            raw = size[1]
-            count = int(raw) if raw.isdigit() and len(raw) <= 3 else controls.NUMBERS.get(raw, 0)
-        if not 2 <= count <= MAX_WORKERS:
-            raise controls.Clarify(f"How many swarm workers should I use, from 2 to {MAX_WORKERS}?")
+        choices.swarm_team(text, models, parts, default_count=3)
+        count = len(parts["workers"])
         code = controls.swarm_code(text)
         if choices.repairs is not None:
             max_repairs = choices.repairs
         step = "research" if independent_research else "team"
-        worker_pool = [models[i % len(models)] for i in range(count)]
         edges: list[dict[str, Any]] = [
             {"from": step, "to": "verify"},
             {"from": "verify", "to": "deliver", "when": "approved"},
@@ -1348,7 +1337,7 @@ def _create_workflow(
                 "kind": "swarm",
                 "protocol": "independent" if independent_research else "divide",
                 "model": parts["lead"],
-                "workers": worker_pool,
+                "workers": parts["workers"],
                 "layers": [1, count],
                 "code": code,
             },
@@ -2652,9 +2641,25 @@ def _engineering_proposal(
         (m for m in models if m.partition(":")[0] != builder.partition(":")[0]), builder
     )
     builders = parts["builders"]
+    split_notice = ""
     if wants_split and takes > 1:
+        names, joint = controls.split_assignment(team_request)
+        # A leading "have Claude and Codex split the work and get the project working"
+        # delegates the outcome. A separate assignment or "between" names the writers.
+        if (
+            joint
+            and set(names) == {"claude", "codex"}
+            and project_intent.OUTCOME.match(project_intent.goal(joint))
+        ):
+            names = ()
+            available = {m.partition(":")[0] for m in builders}
+            if missing := {"claude", "codex"} - available:
+                split_notice = (
+                    f"{missing.pop().title()} is unavailable or excluded. "
+                    f"This split uses only {builder.partition(':')[0].title()}."
+                )
         builders = choices.split_builders(
-            team_request,
+            names,
             builders,
             reviewer if wants_review else "",
             default=builder if workers is not None else "",
@@ -2822,6 +2827,7 @@ def _engineering_proposal(
             {**n, "command": ""} if n.get("kind") == "check" else n
             for n in checked["spec"]["nodes"]
         ]
+    notice = split_notice if planned else owner.NO_PLANNER
     return {
         "intent": "create" if creating else "engineering",
         "mutate_draft": True,
@@ -2833,7 +2839,7 @@ def _engineering_proposal(
         "checked": checked,
         "checks": {"lines": checks, "source": checks_source},
         "prerequisites": missing_prereqs,
-        **({} if planned else {"rechecked": owner.NO_PLANNER}),
+        **({"rechecked": notice} if notice else {}),
         "projects": [
             {"name": p["name"], "path": p["path"], "branch": p.get("branch", "")}
             for p in known_projects[:8]
@@ -3269,9 +3275,10 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
     if chat and selected_run and not any(r["name"] == selected_run for r in runs):
         raise controls.Clarify("That run is no longer available. Which conversation should I use?")
     reconfigure = chat and team_followup.requested(text)
-    if reconfigure and not selected_run:
+    if chat and not selected_run:
         active = _as_dict(_as_dict(draft.get("flow")).get("spec"))
-        if any(n.get("require_files") or n.get("recovery") for n in active.get("nodes", [])):
+        nodes = active.get("nodes", [])
+        if reconfigure and any(n.get("require_files") or n.get("recovery") for n in nodes):
             spec = copy.deepcopy(active)
             notice = team_followup.adjust(spec, text, models)
             return _reconfigure_team(
@@ -3280,6 +3287,17 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
                 models,
                 "Check the updated roles before approval." + notice,
                 from_run=False,
+            )
+        if (
+            (active.get("task") or draft.get("text"))
+            and not draft.get("replace")
+            and any(n.get("kind") == "build" for n in nodes)
+            and team_followup.size_edit(text)
+        ):
+            # An unsupported or mixed edit must never just append a size to the task.
+            raise controls.Clarify(
+                "The team size is unchanged. Request just the new count on a guided plan "
+                "or start a new task with those roles."
             )
     if body.get("from_failure") or (selected_run and reconfigure):
         if (
@@ -3339,7 +3357,8 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
 
     team = project_intent.team_size(text) if chat and not create_workflow else None
     in_project = bool(draft.get("repo")) and not selected_run  # there the choice below is offered
-    if team is not None and not in_project and not reading(""):
+    swarm_request = _SWARM_QUESTION.match(target_text) if chat and not selected_run else None
+    if team is not None and not in_project and not swarm_request and not reading(""):
         raise controls.Clarify("What should the team change or get working in this project?")
 
     # 1. Viewing a finished run: default to local evidence conversation so an explanation request
@@ -3679,7 +3698,7 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             or (pending and not empty_preview)
             or draft.get("answer_models")
         )
-        if fresh and (swarm_request := _SWARM_QUESTION.match(target_text)):
+        if fresh and swarm_request:
             task = text[-len(swarm_request["task"]) :]
             return _create_workflow(root, text, "", models, swarm_task=task)
         question = _refined_task(existing_task, text, refine and pending.get("mode") == "ask")

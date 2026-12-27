@@ -564,6 +564,8 @@ def prepare_workflow(root: Path, body: dict[str, Any]) -> dict[str, Any]:
                 (m for m in models if _provider(m) != _provider(parts["builder"])),
                 parts["reviewer"],
             )
+        if name == "swarm":
+            choices.swarm_team(text, models, parts, default_count=len(parts["workers"]))
         spec = workflows.fill(spec, parts, checks)
         if name == "swarm":
             # Keep the built-in gate. The engine reserves the whole team (including

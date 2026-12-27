@@ -28,7 +28,8 @@ if "## The answer to check" in prompt:
 elif '"subtasks"' in prompt:
     reply = json.dumps({"subtasks":["Use tens and units.", "Use rounding."]})
 elif "## Your team's reports" in prompt or "## Bounded peer challenges" in prompt:
-    reply = "## Evidence\\nBoth sums agree.\\n## Dissent\\nNone.\\nFINAL ANSWER: " + ANSWER
+    reply = ("## Evidence\n20 + 23 - 1.\n## Agreement\nBoth sums agree.\n"
+             "## Dissent\nNone.\nFINAL ANSWER: " + ANSWER)
 else:
     reply = "Rounding and compensation give 20 + 23 - 1."
 if "--cd" in args:
@@ -100,6 +101,20 @@ def exercise(protocol: str, answer: str) -> None:
             launches = [e for e in events if e["kind"] == "agent_started"]
             expected = "passed" if answer == "42" else "failed"
             assert state["ended"]["state"] == expected, state["ended"]
+            # Failed runs can retain an answer for diagnosis. The delivery step
+            # itself must only be reached after an approving verifier.
+            steps = [e["step"] for e in events if e["kind"] == "step_started"]
+            expected_steps = [first["id"], judge["id"]]
+            if expected == "passed":
+                expected_steps.append(deliver["id"])
+                run = paths[0].parent
+                assert (run / "final.txt").read_text().strip() == answer
+                report = (run / "answer.md").read_text()
+                assert report.strip().endswith(f"FINAL ANSWER: {answer}")
+                if independent:
+                    for heading in ("## Evidence", "## Agreement", "## Dissent"):
+                        assert heading in report.splitlines()
+            assert steps == expected_steps, steps
             assert len(launches) == calls and launches[-1]["step"] == judge["id"]
             assert {e["provider"] for e in launches} == {"claude", "codex"}
             assert not any("FINAL ANSWER: 42" in e["task"] for e in launches[:-1])
@@ -111,3 +126,4 @@ if __name__ == "__main__":
     exercise("divide", "42")
     exercise("divide", "43")
     exercise("independent", "42")
+    exercise("independent", "43")

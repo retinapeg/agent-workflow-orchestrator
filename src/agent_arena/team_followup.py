@@ -33,9 +33,9 @@ _MODELS = re.compile(
 )
 _COUNT = rf"(?:\d+|{'|'.join(controls.NUMBERS)})"
 _TEAM = re.compile(
-    r"(?:use|get|add|have|spin up|run|bring in) (?:the )?(?:"
+    r"(?:use|get|add|have|spin up|run|bring in) (?:the |only |a (?=single ))?(?:"
     rf"(?P<count>(?:{_COUNT} )?more|another|(?:optimal|best) number of|{_COUNT})"
-    r" (?:coding )?(?:agents?|builders?)"
+    r" (?:coding |parallel )?(?:agents?|builders?)\b"
     r"|(?:a )?(?:swarm|team)(?: of (?:coding )?agents?)?)"
     r"(?: working)?(?: on (?:this(?: work)?|it))?(?: together)?(?: as a swarm)?"
 )
@@ -66,6 +66,15 @@ def requested(text: str) -> bool:
         return False
     words = _words(text)
     return bool(_MODELS.fullmatch(words) or _TEAM.fullmatch(words))
+
+
+def size_edit(text: str) -> bool:
+    """Catch a requested builder count even alongside a limit or another instruction."""
+    for clause in re.split(r"[.!?;,]\s+| and ", text, flags=re.I):
+        team = _TEAM.match(_words(clause))
+        if team and team["count"]:
+            return True
+    return False
 
 
 def control_like(text: str) -> bool:
@@ -494,8 +503,12 @@ def adjust(spec: dict[str, Any], text: str, models: list[str]) -> str:
             number, _, more = count.partition(" ")
             if count in ("more", "another"):
                 number, more = "1", "more"
-            takes = controls.NUMBERS.get(number) or (int(number) if len(number) <= 3 else 0)
-            if more:
+            takes = (
+                int(number)
+                if number.isdigit() and len(number) <= 3
+                else controls.NUMBERS.get(number, 0)
+            )
+            if more and takes:
                 takes += build.get("takes", 1)
             if not 2 <= takes <= MAX_TAKES:
                 raise controls.Clarify(f"Choose between 2 and {MAX_TAKES} builders for a team.")

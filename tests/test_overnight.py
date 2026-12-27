@@ -509,6 +509,72 @@ def test_shared_out_work_is_repaired_on_the_merged_branch(
     assert not any("second look" in said for said in found["prerequisites"])
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        BETWEEN,
+        "Implement X. Have Claude Code and Codex split the work with at most 10 calls.",
+        "Implement X. Ask Claude and Codex to divide this task overnight.",
+        "Have Claude and Codex split the work and fix the parser overnight.",
+        f"{SPLIT}. Both tools must edit files.",
+        "Have Claude:sonnet and Codex:gpt-6.3-astra split the work and get the app running.",
+    ],
+)
+def test_named_writers_survive_constraints(tmp_path: Path, project: Path, text: str) -> None:
+    found = ask(tmp_path, project, text)
+    build = next(n for n in found["spec"]["nodes"] if n["id"] == "build")
+    assert [m.partition(":")[0] for m in build["models"]] == ["claude", "codex"]
+    if "10 calls" in text:
+        assert found["spec"]["limits"]["calls"] == 10
+    for result in (
+        ask(tmp_path, project, text, models=ONE_TOOL),
+        ask(tmp_path, project, text + " Require independent review."),
+    ):
+        assert result["intent"] == "clarify" and not result["mutate_draft"]
+
+
+@pytest.mark.parametrize("reviewer", ["Codex", "Claude"])
+def test_joint_outcome_reserves_the_named_reviewer_and_resizes_the_plan(
+    tmp_path: Path, project: Path, reviewer: str
+) -> None:
+    text = f"{SPLIT}, with independent review from {reviewer}. At most 12 calls."
+    first = ask(tmp_path, project, text)["spec"]
+    later = reply(tmp_path, project, "Use 3 builders", first, MODELS)
+    for spec, count in ((first, 2), (later, 3)):
+        assert spec["task"] == text and spec["limits"]["calls"] == 12
+        nodes = {n["id"]: n for n in spec["nodes"]}
+        assert nodes["build"]["takes"] == count
+        assert nodes["review"]["independent"]
+        assert nodes["review"]["model"].partition(":")[0] == reviewer.lower()
+        assert all(m.partition(":")[0] != reviewer.lower() for m in nodes["build"]["models"])
+        assert way_back(spec, "tests") == ["tests", "recover", "repair", "tests"]
+
+
+def test_joint_outcome_discloses_an_unavailable_provider(tmp_path: Path, project: Path) -> None:
+    found = ask(tmp_path, project, SPLIT, models=ONE_TOOL)
+    assert "Claude" in found["rechecked"] and "only Codex" in found["rechecked"]
+    assert ask(tmp_path, project, BETWEEN, models=ONE_TOOL)["intent"] == "clarify"
+
+
+@pytest.mark.parametrize(
+    ("models", "words"),
+    [
+        (NO_PLANNER, "Use 3 builders"),
+        (MODELS, "Use 3 builders with at most 10 calls."),
+        (MODELS, "Allow $1 and use three builders."),
+        (MODELS, "Use no builders."),
+    ],
+)
+def test_unsupported_resize_cannot_become_task_text_or_a_partial_edit(
+    tmp_path: Path, project: Path, models: list[str], words: str
+) -> None:
+    spec = ask(tmp_path, project, SPLIT, models=models)["spec"]
+    draft = {"text": SPLIT, "flow": {"mode": "engineering", "spec": spec}}
+    found = ask(tmp_path, project, words, draft, models)
+    assert found["intent"] == "clarify" and not found["mutate_draft"]
+    assert spec["task"] == SPLIT and workflow.validate(spec).nodes["build"].takes == 2
+
+
 @pytest.mark.parametrize("models", [MODELS, NO_PLANNER])
 @pytest.mark.parametrize("text", [f"{SPLIT}.", TEAM])
 def test_shared_out_work_keeps_to_the_repairs_that_he_names(

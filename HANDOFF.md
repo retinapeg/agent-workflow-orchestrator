@@ -2,7 +2,9 @@
 
 Start with [AGENTS.md](AGENTS.md) for invariants, the module map and all required gates.
 Use [README.md](README.md) for commands and [the matrix](docs/MATRIX.md) for evidence.
-Develop on `testing`. Push and promotion require explicit approval.
+The consolidation target is a single `main` branch. During migration, repair on the existing
+`testing` branch and verify its exact revision before promotion. Keep the original application,
+drafts and runs until the replacement has been verified. Do not recreate retired branches.
 
 **Canonical checkout.** Use `~/Projects/agent-workflow-orchestrator` and its own `.venv`.
 Open **Agent Workflow Orchestrator** from the Dock or Spotlight. The native window owns its
@@ -10,6 +12,17 @@ own loopback server. A running instance can keep the old Python code across a ch
 or install. Preserve unsent drafts before quitting it. Rebuild native changes with
 `.venv/bin/team app --install --dock`. After relaunch, compare the Stage header and that
 window’s `/api/version` with Git HEAD. Stop or finish active work before switching branches.
+
+## Team and swarm routing
+
+A request to have Claude and Codex split the work and get a project working may
+reserve one provider for independent review. An explicit assignment to both builders
+keeps both. Inspect the actual proposal before approving it. A change in builder count
+must update the plan or ask for clarification. Appending it to the task is insufficient.
+
+Fresh swarm requests and Advanced preparation share the same worker count and
+lead/verifier selection. Test both paths with an explicit ban on Python, limited calls
+and a named verifier. Separately check changes to an already open custom graph.
 
 ## Swarm verification
 
@@ -24,9 +37,15 @@ The arithmetic check reads the final line locally and costs no model call.
 Run the offline Stage integration check with
 `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/swarm_check.py`. It checks the server
 source stamp, launches both CLI adapters against stand-ins and tests acceptance and
-rejection. A pass does not verify subscription access, native rendering, or overnight
+rejection in both divided and independent modes. Failed runs may retain a diagnostic
+answer, but must never enter the delivery step. A pass does not verify subscription
+access, native rendering, or overnight
 builds. Test those separately. Review the selected project and the proposed branches
 before accepting a code change.
+
+When iconutil rejects an otherwise complete icon set, the installer packs the ten
+rendered PNGs into an ICNS family. Check the installed icon, signature, launcher and
+running revision together. A valid bundle alone does not identify the Python it launches.
 
 ## Trace a request
 

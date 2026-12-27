@@ -96,3 +96,54 @@ def test_advanced_bans_python_and_repair_even_with_template_defaults(tmp_path: P
     assert not any(e["to"] == "team" for e in spec["edges"])
     spec["limits"]["calls"] = 5
     assert "6 calls" in recipe.workflows.check(spec)["budget_issue"]
+
+
+@pytest.mark.parametrize("advanced", [False, True])
+@pytest.mark.parametrize(
+    "ban", ["Do not enable Python.", "Never enable Python.", "Avoid enabling code execution."]
+)
+def test_explicit_python_ban_and_worker_count_apply_before_budget(
+    tmp_path: Path, advanced: bool, ban: str
+) -> None:
+    text = f"Use a swarm of two agents to calculate 19 + 23. {ban} No repairs. Limit to 5 calls."
+    body = {"name": "swarm", "text": text, "models": [CODEX, CLAUDE]}
+    if advanced:
+        result = recipe.prepare_workflow(tmp_path, body)
+    else:
+        result = intent.resolve(tmp_path, {**body, "conversational": True})
+        assert result["intent"] == "create", result
+    spec = result["spec"]
+    team, verifier, _ = spec["nodes"]
+    assert team["workers"] == [CODEX, CLAUDE] and not team.get("code")
+    assert verifier["kind"] == "verify" and spec["limits"]["calls"] == 5
+    assert not result.get("budget_issue")
+
+
+@pytest.mark.parametrize("advanced", [False, True])
+@pytest.mark.parametrize(
+    "selection",
+    [
+        "Use Codex for planning and Claude for verification.",
+        "Use Claude for verification.",
+        "Use Codex for planning.",
+    ],
+)
+def test_swarm_honours_explicit_roles(tmp_path: Path, advanced: bool, selection: str) -> None:
+    text = f"Use a swarm of two agents to calculate 19 + 23. {selection}"
+    body = {"name": "swarm", "text": text, "models": [CODEX, CLAUDE]}
+    if advanced:
+        result = recipe.prepare_workflow(tmp_path, body)
+    else:
+        result = intent.resolve(tmp_path, {**body, "conversational": True})
+    team, verifier, _ = result["spec"]["nodes"]
+    assert team["model"] == CODEX and verifier["model"] == CLAUDE
+
+
+def test_advanced_size_respects_user_count_and_still_counts_the_verifier(tmp_path: Path) -> None:
+    text = "Use a swarm of two agents to calculate 19 + 23. Do not run Python. No repairs."
+    body = {"name": "swarm", "text": text}
+    with pytest.raises(controls.Clarify, match="5 calls"):
+        recipe.prepare_workflow(tmp_path, {**body, "limits": {"calls": 4}})
+    spec = recipe.prepare_workflow(tmp_path, {**body, "limits": {"calls": 5}})["spec"]
+    assert len(spec["nodes"][0]["workers"]) == 2
+    assert not any(edge["to"] == "team" for edge in spec["edges"])

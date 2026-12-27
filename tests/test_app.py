@@ -164,7 +164,12 @@ def test_install_builds_a_real_window_with_an_icon(tmp_path: Path) -> None:
         }
     ]
     assert info["StageRevision"] == app.implementation_stamp()["revision"]
-    assert (bundle / "Contents" / "Resources" / "AppIcon.icns").stat().st_size > 10_000
+    icon = bundle / "Contents" / "Resources" / "AppIcon.icns"
+    assert icon.stat().st_size > 10_000
+    data = icon.read_bytes()
+    assert data[:4] == b"icns" and int.from_bytes(data[4:8], "big") == len(data)
+    size = subprocess.check_output(["sips", "-g", "pixelWidth", str(icon)], text=True)
+    assert "pixelWidth: 1024" in size
 
 
 def test_serve_says_where_the_page_is_and_stops_when_its_window_goes(tmp_path: Path) -> None:

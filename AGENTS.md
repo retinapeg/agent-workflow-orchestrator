@@ -12,15 +12,12 @@ launch. Check `git rev-parse --show-toplevel HEAD`, `git status --short --branch
 `git worktree list` before editing. Preserve outstanding work and read [HANDOFF.md](HANDOFF.md).
 The [audit](docs/AUDIT.md) describes an earlier revision.
 
-GitHub has exactly three permanent branches.
-
-| Branch | Role |
-| --- | --- |
-| `testing` | Active development. Start changes here. |
-| `staging` | Integrate a selected `testing` commit and run the full offline gates. |
-| `main` | Stable application. Promote the exact verified `staging` commit and verify GitHub's SHA. |
-
-Keep promotions fast-forward where possible. Resolve divergence on `testing` and reverify.
+The release target is one maintained branch, `main`, and one installed Mac application.
+During consolidation, finish fixes on the existing `testing` branch, run all gates on the
+exact candidate, and fast-forward `main` only after verification. Preserve local work,
+drafts and run history. Verify the installed app and the remote SHA before retiring
+fully merged and unused `testing` and `staging` refs. Once retired, do not recreate them.
+Use temporary isolated worktrees for simultaneous changes and reverify after integration.
 Do not create or push permanent feature branches without explicit permission. Temporary
 isolated local worktrees are permitted. Keep them local, coordinate one writer per checkout
 and retire them only after preserving work and checking for active processes.

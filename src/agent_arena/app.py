@@ -21,6 +21,7 @@ import os
 import plistlib
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -43,7 +44,14 @@ EXECUTABLE = "AgentWorkflowOrchestrator"  # the file in Contents/MacOS; no space
 LEGACY_NAME, LEGACY_ID = "Team", "local.team.app"  # what --install made before the rename
 BROWSERS = ("Google Chrome", "Microsoft Edge", "Brave Browser", "Chromium")
 TOOL_FOLDERS = ("$HOME/.local/bin", "/opt/homebrew/bin", "/usr/local/bin")  # always searched
-ICON_POINTS = (16, 32, 128, 256, 512)  # each also at twice the size, as macOS expects
+# Standard and Retina PNG representations in a modern macOS icon family.
+ICON_SIZES = {
+    16: (b"icp4", b"ic11"),
+    32: (b"icp5", b"ic12"),
+    128: (b"ic07", b"ic13"),
+    256: (b"ic08", b"ic14"),
+    512: (b"ic09", b"ic10"),
+}
 LSREGISTER = (
     "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
     "LaunchServices.framework/Support/lsregister"
@@ -218,14 +226,32 @@ def make_icon(window: Path, folder: Path) -> bool:
         iconset.mkdir()
         if not _quietly([str(window), "--icon", str(drawing)]):
             return False
-        for points in ICON_POINTS:
-            for scale, suffix in ((1, ""), (2, "@2x")):
-                size = str(points * scale)
+        representations = []
+        for points, tags in ICON_SIZES.items():
+            for tag, suffix, scale in zip(tags, ("", "@2x"), (1, 2), strict=True):
+                size = points * scale
                 out = iconset / f"icon_{points}x{points}{suffix}.png"
-                if not _quietly(["sips", "-z", size, size, str(drawing), "--out", str(out)]):
+                if not _quietly(
+                    ["sips", "-z", str(size), str(size), str(drawing), "--out", str(out)]
+                ):
                     return False
+                representations.append((tag, size, out))
         packed = folder / "AppIcon.icns"
-        return _quietly(["iconutil", "-c", "icns", str(iconset), "-o", str(packed)])
+        if _quietly(["iconutil", "-c", "icns", str(iconset), "-o", str(packed)]):
+            return True
+        # Some macOS hosts reject the iconset even when all ten PNGs are valid.
+        # ICNS wraps each PNG in a four-byte tag and a big-endian inclusive length.
+        body = bytearray()
+        for tag, size, path in representations:
+            data = path.read_bytes()
+            if not data.startswith(b"\x89PNG\r\n\x1a\n") or data[16:24] != struct.pack(
+                ">II", size, size
+            ):
+                return False
+            body.extend(struct.pack(">4sI", tag, len(data) + 8))
+            body.extend(data)
+        packed.write_bytes(struct.pack(">4sI", b"icns", len(body) + 8) + body)
+        return True
 
 
 def _bundle_id(bundle: Path) -> str | None:

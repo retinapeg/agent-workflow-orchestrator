@@ -30,6 +30,13 @@ def decide(root: Path, message: str, **draft: Any) -> dict[str, Any]:
             "compare two explanations for superconductivity.",
         ),
         ("Ask a swarm what a qubit is.", 3, "divide", "what a qubit is."),
+        ("Use a swarm to compare two models.", 3, "divide", "compare two models."),
+        (
+            "Use a swarm of two models to compare four workers.",
+            2,
+            "divide",
+            "compare four workers.",
+        ),
         ("Please use a swarm of 4 agents to explain QED.", 4, "divide", "explain QED."),
         (
             "Use six independent researchers to compare ideal gases.",
@@ -144,3 +151,18 @@ def test_stage_default_solo_preview_keeps_explicit_team_request(tmp_path: Path) 
     for existing in ({"continue": "older"}, {"text": "Existing task."}, {"cwd": str(tmp_path)}):
         result = decide(tmp_path, message, proposal={"request": {**default, **existing}})
         assert result.get("intent") != "create"
+
+
+@pytest.mark.parametrize("restriction", ["Only use Codex.", "Use only Codex.", "Codex only."])
+def test_provider_only_instruction_keeps_a_fresh_question_as_a_swarm(
+    tmp_path: Path, restriction: str
+) -> None:
+    result = decide(
+        tmp_path,
+        f"Use a swarm of two agents to calculate 19 + 23. {restriction}",
+        proposal={"request": {"mode": "ask", "text": "", "agents": MODELS[1]}},
+    )
+    assert result["intent"] == "create"
+    team, verifier, _ = result["spec"]["nodes"]
+    assert team["workers"] == [MODELS[0]] * 2
+    assert team["model"] == verifier["model"] == MODELS[0]

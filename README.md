@@ -4,7 +4,7 @@ The macOS app and its `team` command coordinate Claude Code and Codex on questio
 engineering projects. Builders work on isolated branches. The engine checks the results
 against explicit gates before delivery.
 
-> **`main` is the stable application.** Develop on `testing` and verify releases on `staging`.
+> **`main` is the stable application.** Run the [release checks](AGENTS.md) before updating it.
 > The [historical audit](docs/AUDIT.md) covers `8ceb07cb`.
 >
 > [Working rules](AGENTS.md) · [Handoff](HANDOFF.md) · [Capability matrix](docs/MATRIX.md) ·
