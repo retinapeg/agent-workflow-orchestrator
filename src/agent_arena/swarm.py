@@ -27,7 +27,7 @@ import shlex
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -37,9 +37,9 @@ from typing import Any, TextIO
 from . import ending
 from .agents import CLAUDE_SIGN_IN, PROVIDERS, AgentError, AgentResult, AgentSpec, run_agent
 from .ask import LivePrinter, format_usd, load_prices
-from .coderun import CodeRunner, extract_run_block, tool_instructions
+from .coderun import CodeResult, CodeRunner, extract_run_block, tool_instructions
 from .errors import ArenaError, ProviderError
-from .events import RUN, EventLog, Listener
+from .events import RUN, EventLog, Listener, read_events
 from .pricing import PriceTable
 from .process import ProcessRunner, sanitized_environment
 from .replies import extract_json_object
@@ -253,6 +253,8 @@ def count_calls(root: Node, code_rounds: int = 0, *, protocol: str = "divide") -
     """
     if protocol not in PROTOCOLS:
         raise ArenaError(f"protocol must be one of {', '.join(PROTOCOLS)}")
+    if code_rounds < 0:
+        raise ArenaError("--code-rounds cannot be negative")
     if protocol == "independent":
         _validate_independent_root(root)
         return (2 * len(root.children) + 1) * (1 + code_rounds)
@@ -306,8 +308,14 @@ def parse_subtasks(text: str, count: int) -> list[str] | None:
 
 def extract_final(text: str) -> str | None:
     """Only a marked last line can supply a checker, never an inline quote or a draft."""
-    lines = text.rstrip().splitlines()
-    line = lines[-1].lstrip().lstrip("*_`") if lines else ""
+    # A pasted Unicode separator is still part of the same line. Markdown code
+    # quotes and indented code are examples, even when they contain a marker.
+    line = text.rstrip().rpartition("\n")[2]
+    if line.startswith(("    ", "\t")):
+        return None
+    line = line.lstrip(" ").lstrip("*_")
+    if line.startswith(f"`{FINAL_MARKER}`"):
+        line = line[1:]
     if not line.startswith(FINAL_MARKER):
         return None
     return line[len(FINAL_MARKER) :].strip().strip("*_` ").strip() or None
@@ -315,6 +323,19 @@ def extract_final(text: str) -> str | None:
 
 def _report_digest(text: str) -> str:
     return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()[:16]
+
+
+def _freeze(events: Iterable[Mapping[str, Any]], root_id: str) -> Mapping[str, Any] | None:
+    return next(
+        (
+            ev
+            for ev in events
+            if ev.get("kind") == "note"
+            and ev.get("phase") == "reports_frozen"
+            and ev.get("agent") == root_id
+        ),
+        None,
+    )
 
 
 def _challenge_prompt(question: str, frozen: Sequence[tuple[str, str, str]], index: int) -> str:
@@ -353,15 +374,81 @@ def _recorded_reply(event: Mapping[str, Any]) -> str:
     return text.strip() if event.get("ok") is True and isinstance(text, str) else ""
 
 
+def _code_transcript(reply: str, event: Mapping[str, Any]) -> str:
+    """Use the journal's timing precision both originally and on Resume."""
+    outcome = CodeResult(event["exit_code"], event["timed_out"], event["output"], event["seconds"])
+    return (
+        f"\n\n### Your reply {event['round']}\n{reply.strip()}"
+        f"\n\n### What run {event['round']} printed ({outcome.summary})\n```\n{outcome.output}\n```"
+    )
+
+
+def _attempt_error(events: Sequence[Mapping[str, Any]], agents: set[str]) -> str | None:
+    """A retry can replace a cut-off call, never a completed answer."""
+    pending: dict[str, Mapping[str, Any]] = {}
+    prompts: dict[str, tuple[Any, ...]] = {}
+    answered: dict[str, str] = {}
+    continuations: dict[str, str] = {}
+    for event in events:
+        aid = str(event.get("agent") or "")
+        if aid not in agents:
+            continue
+        kind = event.get("kind")
+        if kind == "agent_started":
+            seq = event.get("seq")
+            if type(seq) is not int or seq <= 0:
+                return f"missing request sequence for {aid}"
+            if aid in answered:
+                if aid.endswith(":challenge"):
+                    worker = aid.removesuffix(":challenge")
+                    return f"unbounded peer challenge calls (2) for {worker}"
+                return f"duplicate answer from {aid}"
+            prompt = tuple(event.get(k) for k in ("provider", "model", "system", "task"))
+            if prompts.setdefault(aid, prompt) != prompt:
+                return f"changed inputs on retry for {aid}"
+            task = event.get("task")
+            if aid in continuations and (
+                not isinstance(task, str) or task.rpartition("\n\n")[0] != continuations[aid]
+            ):
+                return f"incorrect calculation transcript for {aid}"
+            pending[aid] = event
+        elif kind == "agent_finished":
+            start = pending.pop(aid, None)
+            if start is None or any(
+                event.get(k) != start.get(k) for k in ("dispatch", "lane", "step", "visit")
+            ):
+                return f"reply without a matching dispatch for {aid}"
+            begin, end = start.get("seq"), event.get("seq")
+            if type(begin) is not int or type(end) is not int or not 0 < begin < end:
+                return f"reply out of order for {aid}"
+            if reply := _recorded_reply(event):
+                answered[aid] = reply
+        elif kind == "code":
+            # A real Python turn permits one continuation with a new transcript.
+            reply = answered.pop(aid, "")
+            block = extract_run_block(reply)
+            if not block or block != event.get("code"):
+                return f"unexpected code round for {aid}"
+            task = prompts.pop(aid)[-1]
+            previous = continuations.get(aid, f"{task}\n\n## Your work so far")
+            try:
+                continuations[aid] = previous + _code_transcript(reply, event)
+            except (KeyError, TypeError, ValueError):
+                return f"missing calculation evidence for {aid}"
+    if pending:
+        return f"missing reply to the last request for {next(iter(pending))}"
+    return None
+
+
 def _missing_section(text: str) -> str | None:
     """Verify the requested structure. A final answer cannot stand in for dissent."""
     populated = set()
     section = ""
     for line in text.splitlines():
         body = line.strip()
-        if body.startswith("## "):
-            section = body[3:].strip().lower()
-        elif body and not body.lstrip("*_`").startswith(FINAL_MARKER):
+        if body.startswith("#") and body.lstrip("#").startswith(" "):
+            section = body[3:].strip().lower() if body.startswith("## ") else ""
+        elif any(c.isalnum() for c in body) and not body.lstrip("*_`").startswith(FINAL_MARKER):
             populated.add(section)
     return next((s for s in ("evidence", "agreement", "dissent") if s not in populated), None)
 
@@ -387,17 +474,9 @@ def verify_independent_protocol(
        and supplied evidence, agreement and dissent sections.
     """
     workers = list(expected_workers or [])
-    if not workers:
-        for ev in events:
-            if (
-                ev.get("kind") == "note"
-                and ev.get("phase") == "reports_frozen"
-                and ev.get("agent") == root_id
-            ):
-                digests = ev.get("digests")
-                if isinstance(digests, Mapping):
-                    workers = [str(k) for k in digests]
-                    break
+    freeze = _freeze(events, root_id)
+    if not workers and freeze and isinstance(freeze.get("digests"), Mapping):
+        workers = [str(k) for k in freeze["digests"]]
     if not workers:
         prefix = f"{root_id}."
         seen_w: list[str] = []
@@ -415,16 +494,9 @@ def verify_independent_protocol(
     if len(workers) < 2:
         return CheckResult("protocol", "FAIL", "at least two independent researchers are required")
 
-    freeze = next(
-        (
-            ev
-            for ev in events
-            if ev.get("kind") == "note"
-            and ev.get("phase") == "reports_frozen"
-            and str(ev.get("agent") or "") == root_id
-        ),
-        None,
-    )
+    agents = {root_id, *workers, *(f"{wid}:challenge" for wid in workers)}
+    if error := _attempt_error(events, agents):
+        return CheckResult("protocol", "FAIL", error)
 
     p1_starts: dict[str, list[Mapping[str, Any]]] = {w: [] for w in workers}
     p1_finishes: dict[str, list[Mapping[str, Any]]] = {w: [] for w in workers}
@@ -436,6 +508,12 @@ def verify_independent_protocol(
     for ev in events:
         aid = str(ev.get("agent") or "")
         kind = str(ev.get("kind") or "")
+        if (
+            kind in ("agent_started", "agent_finished")
+            and aid.startswith(f"{root_id}.")
+            and aid not in agents
+        ):
+            return CheckResult("protocol", "FAIL", f"unaccounted researcher {aid}")
         if aid == f"{root_id}:plan" and kind == "agent_started":
             return CheckResult(
                 "protocol", "FAIL", "independent protocol must not split work through a planner"
@@ -503,9 +581,13 @@ def verify_independent_protocol(
     # 2. Check freeze barrier exists, has matching SHA-256 digests, and precedes every exchange.
     if freeze is None:
         return CheckResult("protocol", "FAIL", "first reports were not frozen before exchange")
-    freeze_seq = int(freeze.get("seq") or 0)
+    freeze_seq = freeze.get("seq")
+    if type(freeze_seq) is not int or freeze_seq <= 0:
+        return CheckResult("protocol", "FAIL", "invalid freeze sequence")
     raw_digests = freeze.get("digests")
     digests = dict(raw_digests) if isinstance(raw_digests, Mapping) else {}
+    if freeze.get("count") != len(workers) or len(digests) != len(workers):
+        return CheckResult("protocol", "FAIL", "frozen researcher count does not match the team")
     for wid in workers:
         fin_seq = int(p1_finishes[wid][-1].get("seq") or 0)
         if fin_seq >= freeze_seq:
@@ -525,20 +607,6 @@ def verify_independent_protocol(
     for index, wid in enumerate(workers):
         if not ch_starts[wid] or not ch_finishes[wid]:
             return CheckResult("protocol", "FAIL", f"missing peer challenge from {wid}")
-        # Without code blocks, each researcher gets exactly 1 challenge call.
-        code_events = [
-            ev
-            for ev in events
-            if ev.get("kind") == "code" and ev.get("agent") == f"{wid}:challenge"
-        ]
-        # One that was cut off gave no answer, so Resume can make it again.
-        answers = [f for f in ch_finishes[wid] if _recorded_reply(f)]
-        if len(answers) > 1 + len(code_events):
-            return CheckResult(
-                "protocol",
-                "FAIL",
-                f"unbounded peer challenge calls ({len(answers)}) for {wid}",
-            )
         start_seq = int(ch_starts[wid][0].get("seq") or 0)
         end_seq = int(ch_finishes[wid][-1].get("seq") or 0)
         if start_seq <= freeze_seq:
@@ -624,6 +692,13 @@ class Swarm:
         self._effort, self._timeout, self._max_tokens = effort, timeout_seconds, max_output_tokens
         self._scripts = scripts or {}
         self._code, self._code_rounds = code, code_rounds
+        # Workflow agent IDs include the lane and visit. A recovered model call
+        # must get its original calculation back, including the reported time.
+        self._saved_code = {}
+        if code and dispatch:
+            self._saved_code = {
+                (e["agent"], e["round"]): e for e in read_events(log.path) if e["kind"] == "code"
+            }
         self._script_turn: dict[str, int] = {}
         self._results: list[AgentResult] = []
         # CLI agents can read files where they start. An empty directory keeps them away
@@ -639,12 +714,22 @@ class Swarm:
                 lead = self._solve_independent(self.root, self.question)
             else:
                 lead = self._solve(self.root, self.question)
-        ok = lead.ok and bool(lead.text.strip())
         stopped = self._cancel.is_set()
+        ok = not stopped and lead.ok and bool(lead.text.strip())
+        recorded = []
+        if not stopped and (self.protocol == "independent" or (ok and self._dispatch)):
+            recorded = list(read_events(self.log.path))
+        if ok and self._dispatch:
+            # On Resume a dispatch may return a saved reply without another call.
+            # Only the last completed turn per agent can supply this answer.
+            logged = {
+                e["agent"]: e for e in recorded if e["kind"] in ("agent_started", "agent_finished")
+            }
+            for aid, result in {r.agent_id: r for r in self._results}.items():
+                last = logged.get(aid, {})
+                if result.ok and (last.get("ok") is not True or last.get("text") != result.text):
+                    raise AgentError(f"The reply from {aid} differs from the recorded answer.")
         if self.protocol == "independent" and not stopped:
-            from .events import read_events
-
-            recorded = list(read_events(self.log.path)) if self.log.path.is_file() else []
             verified = verify_independent_protocol(
                 recorded,
                 root_id=self.root.id,
@@ -708,6 +793,8 @@ class Swarm:
                     cancel=self._cancel,
                 )
             )
+            if result.agent_id != agent_id:
+                raise AgentError(f"Expected a reply from {agent_id}, got {result.agent_id}.")
             if result.error == CLAUDE_SIGN_IN:
                 self._sign_in_required.set()
         with self._results_lock:
@@ -751,21 +838,22 @@ class Swarm:
             code = extract_run_block(result.text) if result.ok else None
             if code is None:
                 break
-            outcome = self._code.run(code)
-            self.log.emit(
-                aid,
-                "code",
-                round=used,
-                code=code,
-                output=outcome.output,
-                exit_code=outcome.exit_code,
-                timed_out=outcome.timed_out,
-                seconds=round(outcome.seconds, 3),
-            )
-            transcript += (
-                f"\n\n### Your reply {used}\n{result.text.strip()}"
-                f"\n\n### What run {used} printed ({outcome.summary})\n```\n{outcome.output}\n```"
-            )
+            record = self._saved_code.get((aid, used))
+            if record is None:
+                outcome = self._code.run(code)
+                record = self.log.emit(
+                    aid,
+                    "code",
+                    round=used,
+                    code=code,
+                    output=outcome.output,
+                    exit_code=outcome.exit_code,
+                    timed_out=outcome.timed_out,
+                    seconds=round(outcome.seconds, 3),
+                )
+            elif record["code"] != code:
+                raise AgentError(f"The code for {aid} round {used} changed before recovery.")
+            transcript += _code_transcript(result.text, record)
             left = self._code_rounds - used
             status = (
                 f"You have {left} run{'s' if left != 1 else ''} left."
@@ -819,15 +907,20 @@ class Swarm:
             (child.id, rep.text.strip(), _report_digest(rep.text))
             for child, rep in zip(children, first_reports, strict=True)
         )
-        self.log.emit(
-            node.id,
-            "note",
-            phase="reports_frozen",
-            protocol="independent",
-            count=count,
-            digests={wid: sha for wid, _, sha in frozen},
-            message=f"Froze {count} independent first reports before peer challenge.",
-        )
+        digests = {wid: sha for wid, _, sha in frozen}
+        prior = _freeze(read_events(self.log.path), node.id)
+        if prior is None:
+            self.log.emit(
+                node.id,
+                "note",
+                phase="reports_frozen",
+                protocol="independent",
+                count=count,
+                digests=digests,
+                message=f"Froze {count} independent first reports before peer challenge.",
+            )
+        elif prior.get("digests") != digests:
+            raise AgentError("The first reports changed after they were frozen.")
 
         # Phase 2: one bounded peer challenge per researcher using frozen peer reports.
         def run_challenge(pair: tuple[int, Node]) -> AgentResult:

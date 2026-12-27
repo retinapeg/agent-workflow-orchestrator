@@ -57,19 +57,26 @@ freezes all first reports before a challenge round, then reconciles and verifies
 The arithmetic check reads the final line locally and costs no model call.
 
 Run the offline Stage integration check with
-`env -u TEAM_LIVE .venv/bin/python tools/stagecheck/swarm_check.py`. It checks the server
-source stamp, launches both CLI adapters against stand-ins and tests acceptance and
-rejection in both divided and independent modes. Failed runs may retain a diagnostic
-answer, but must never enter the delivery step. A pass does not verify subscription
-access, native rendering, or overnight
-builds. Test those separately. Review the selected project and the proposed branches
-before accepting a code change.
+`env -u TEAM_LIVE .venv/bin/python tools/stagecheck/swarm_check.py`. Its 12 loopback trials
+launch the conversational plan and both Advanced setup orders with CLI stand-ins.
+They vary worker and challenge order, check the server and worker revisions, and compare
+the terminal, checkpoint, journal and HTTP results. Failed runs can retain diagnostic
+files but must never enter delivery. This does not test live providers, the native UI
+or overnight builds. Test those separately. Review the selected project and the
+proposed branches before accepting a code change.
 
-In both protocols, only a marked last line supplies `final.txt`. A failed or unknown
-`--check` sets `ok` to false in the CLI result and run log. Independent verification
-compares the prompts with the frozen reports and challenges and requires content
-under Evidence, Agreement and Dissent. This checks what was exchanged and the
-answer's structure. A separate gate must judge correctness and disputed claims.
+In both protocols, only a marked last line outside a code quote supplies `final.txt`.
+A failed or unknown `--check` sets `ok` to false in the CLI result and run log. Divide
+passes a failed member's partial report to the lead with the failure marked.
+Independent requires every report and challenge, one freeze, matching dispatches and
+populated Evidence, Agreement and Dissent sections. A separate gate must judge
+correctness and disputed claims.
+
+Resume charges an interrupted call and reuses completed replies and recorded calculations
+for that visit. `tests/test_swarm_parallel.py` checks that an insufficient call allowance
+starts nothing more and that each finished contribution reaches the lead once.
+The standalone swarm approval still omits `protocol` from its revision in `intent.py`.
+The Advanced workflow binds it in the graph.
 
 When iconutil rejects an otherwise complete icon set, the installer packs the ten
 rendered PNGs into an ICNS family. Check the installed icon, signature, launcher and
