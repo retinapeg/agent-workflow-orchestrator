@@ -68,6 +68,9 @@ class Run:
 
     def power_cut(self) -> None:
         worker = detached._checkpoint(self.folder)["owner"]
+        assert self.supervisor.poll() is None and worker != self.supervisor.pid
+        assert os.getpgid(worker) == self.supervisor.pid
+        assert being_written(self.folder / EVENTS_FILE)
         self.supervisor.kill()
         self.supervisor.wait()
         os.kill(worker, signal.SIGKILL)
@@ -780,11 +783,18 @@ def test_every_way_to_open_the_app_looks_for_interrupted_runs(
     monkeypatch.setattr(app.registry, "discover", lambda root: None)
     monkeypatch.setattr(app, "_parent_holds_stdin", lambda: False)
     monkeypatch.setattr(app, "open_window", lambda url: None)
-    monkeypatch.setattr(app, "is_ours", lambda port: False)
+    probes: list[tuple[int, Path]] = []
+
+    def occupied(port: int, root: Path) -> bool:
+        probes.append((port, root))
+        return False
+
+    monkeypatch.setattr(app, "is_ours", occupied)
     root = tmp_path.resolve()
     assert app.serve(root, 0) == 0
     assert app.run(Namespace(root=str(root), install=False, serve=False, port=1)) == 0
     assert app.watch.run(Namespace(root=str(root), run=None, port=1, no_open=True)) == 0
+    assert probes == [(1, root)]
     assert seen == [root] * 3
 
 

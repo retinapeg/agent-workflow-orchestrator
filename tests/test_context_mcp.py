@@ -143,6 +143,49 @@ def test_a_private_record_and_an_unknown_id_give_the_same_answer(tmp_path: Path)
         assert text_of(result) == NOT_FOUND
 
 
+@pytest.mark.parametrize("first_scope", context.SCOPES)
+@pytest.mark.parametrize("legacy", [False, True])
+def test_same_text_in_two_scopes_keeps_separate_ids_and_paths(
+    tmp_path: Path, first_scope: str, legacy: bool
+) -> None:
+    server, store = make(tmp_path)
+    note = {"kind": "note", "title": "Use metres"}
+    paths = [first_scope + ".py"]
+    if legacy:
+        # The old store assigned this ID in either scope.
+        first = {**note, "id": "c2a5c2bb6a68", "scope": first_scope, "paths": paths}
+        store.path.write_text(json.dumps(first) + "\n")
+    else:
+        first = store.add(**note, scope=first_scope, paths=paths)
+
+    private = store.add(**note, scope="private", paths=["private.py"])
+    added = call(server, "context_add", {**note, "paths": ["project.py"]})
+    assert not added["isError"]
+    project_id = text_of(added).removeprefix("Recorded as ").removesuffix(".")
+    assert project_id != private["id"]
+    assert text_of(call(server, "context_get", {"id": private["id"]})) == NOT_FOUND
+    project = json.loads(text_of(call(server, "context_get", {"id": project_id})))
+    assert project["paths"] == ["project.py"] and private["paths"] == ["private.py"]
+    reopened = context.Store(store.path)
+    assert reopened.add(**note, scope=first_scope) == first
+    assert len(reopened.records()) == 2
+    assert context.export_bundle(reopened)["records"] == [project]
+
+
+def test_conflicting_scopes_cannot_publish_private_text(tmp_path: Path) -> None:
+    server, store = make(tmp_path)
+    earlier = store.add("note", "Earlier")
+    with store.path.open("a") as handle:
+        handle.write(
+            '{"id":"ambiguous","kind":"note","title":"Confidential",'
+            '"scope":"private","scope":"project"}\n'
+        )
+    later = store.add("note", "Later")
+    assert text_of(call(server, "context_get", {"id": "ambiguous"})) == NOT_FOUND
+    assert text_of(call(server, "context_search", {"query": "confidential"})) == NOTHING
+    assert context.export_bundle(store)["records"] == [earlier, later]
+
+
 def test_add_records_who_said_it_and_where_from(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

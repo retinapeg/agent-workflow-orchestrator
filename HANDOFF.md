@@ -13,6 +13,17 @@ or install. Preserve unsent drafts before quitting it. Rebuild native changes wi
 `.venv/bin/team app --install --dock`. After relaunch, compare the Stage header and that
 window’s `/api/version` with Git HEAD. Stop or finish active work before switching branches.
 
+## Parallel previews
+
+Each linked worktree defaults to its own run root and an OS-assigned loopback port.
+The source checkout takes precedence over the current directory. Root and port
+overrides remain available. Keep one lead for the shared run and its delivery.
+The queue of a separate development server is independent. A standalone repository
+with separate Git metadata under a folder named `worktrees` keeps its ordinary history.
+`tests/test_worktree_runtime.py` runs three loopback previews with a shared fixture home,
+reopens a held queue and reads earlier history with an explicit root and port.
+Run the offline gates on the integrated commit before promoting it.
+
 ## Team and swarm routing
 
 A request to have Claude and Codex split the work and get a project working may
@@ -24,7 +35,10 @@ must update the plan or ask for clarification. Appending it to the task is insuf
 before and after entering a task. Both orders produced the same revision for two
 workers, no Python and no repairs. Divide used a five-call limit and independent
 research used six. With CLI stand-ins both accepted 42 and rejected 43. An edited
-template stays intact when the request needs clarification. Tests in
+template stays intact when the request needs clarification. The first full suite
+caught an ordinary objective (“Have the workers examine the data”) being mistaken
+for a settings edit. The correction passed 82 focused tests, including the three
+control-verb objectives in `test_intent_safety.py`. Tests in
 `test_overnight.py` cover named co-writers, a three-builder edit that keeps the
 12-call cap and the return through recovery, repair and the original tests.
 The examples establish routing and fixture behavior only.
@@ -48,13 +62,29 @@ freezes all first reports before a challenge round, then reconciles and verifies
 The arithmetic check reads the final line locally and costs no model call.
 
 Run the offline Stage integration check with
-`env -u TEAM_LIVE .venv/bin/python tools/stagecheck/swarm_check.py`. It checks the server
-source stamp, launches both CLI adapters against stand-ins and tests acceptance and
-rejection in both divided and independent modes. Failed runs may retain a diagnostic
-answer, but must never enter the delivery step. A pass does not verify subscription
-access, native rendering, or overnight
-builds. Test those separately. Review the selected project and the proposed branches
-before accepting a code change.
+`env -u TEAM_LIVE .venv/bin/python tools/stagecheck/swarm_check.py`. Its 12 loopback trials
+launch the conversational plan and both Advanced setup orders with CLI stand-ins.
+They vary worker and challenge order, check the server and worker revisions, and compare
+the terminal, checkpoint, journal and HTTP results. Failed runs can retain diagnostic
+files but must never enter delivery. This does not test live providers, the native UI
+or overnight builds. Test those separately. Review the selected project and the
+proposed branches before accepting a code change.
+
+In both protocols, only a marked last line outside a code quote supplies `final.txt`.
+A failed or unknown `--check` sets `ok` to false in the CLI result and run log. Divide
+passes a failed member's partial report to the lead with the failure marked.
+Independent requires every report and challenge, one freeze, matching dispatches and
+populated Evidence, Agreement and Dissent sections. A separate gate must judge
+correctness and disputed claims.
+
+Resume charges an interrupted call and reuses completed replies and recorded calculations
+for that visit. `tests/test_swarm_parallel.py` checks that an insufficient call allowance
+starts nothing more and that each finished contribution reaches the lead once.
+A standalone swarm binds its protocol and call cap to the approval. Switching a
+two-worker, code-free run from divide (four calls) to independent (five) requires
+a fresh approval. Use Advanced for time and dollar limits. The Advanced workflow
+binds the protocol in the graph and adds a separate verifier call.
+`test_swarm_recipe.py` covers stale approval and a cap below the required calls.
 
 When iconutil rejects an otherwise complete icon set, the installer packs the ten
 rendered PNGs into an ICNS family. Check the installed icon, signature, launcher and
@@ -277,6 +307,14 @@ compares the result with what Resume had said.
 If worker shutdown is unconfirmed, check the process ledger and preserve the worktree
 before manual recovery. The supervisor checks for strays without replacing that worker.
 
+After a queue worker dies, `jobs.py` checks the detached process start time before its
+first event, then follows the original start record and run name across PID reuse. The
+next item waits through supervisor replacement. When Stage recovers a queued run, its
+supervisor can restart that queue after the run ends. Pause and Stop hold the queue
+even before the next page refresh. Clear keeps a run awaiting recovery. A damaged
+queue file needs inspection before more work can be added. The offline tests in
+`tests/test_recovery_parallel.py` use scripted jobs and disposable processes.
+
 **Reproduce the offline engineering run.** From this checkout run
 `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/engineering.py`. Add
 `--keep .venv/leap-demo` with a new directory name to retain the repository and log.
@@ -314,6 +352,20 @@ with `--seconds 3600`.
 Unverified: a real restart of the Mac (the time of its last start came from a stand-in), a real
 battery at 20 percent, the words that the real tools use for their limits, which come from their
 documentation and from reports, and whether real builders fill a night with progress.
+
+**Concurrent peer exchange (27 December 2026, offline).** `test_exchange_parallel.py`
+starts local MCP processes for two runs with the same builder addresses. They share
+project entries but exchange notes only within each run. Repeated reads produce one
+receipt per message. A symlink in place of the run directory or duplicate JSON fields
+cannot redirect mail. Pasted Unicode line separators stay inside project records.
+An unfinished last record blocks appends until repaired, leaving earlier entries readable.
+This exercise made no provider calls.
+
+Private and shared entries with identical text now keep separate IDs and provenance.
+Retries still recognise older IDs within the original scope. The store skips records
+with duplicate JSON fields, and a bundle with duplicate fields fails before import.
+`test_context.py` and `test_context_mcp.py` cover both write orders, reopening,
+lookup and export. Both previously blocked context tests passed in the local shell.
 
 **Peer exchange and observation (21 December 2026).** Two subscription Codex builders
 worked concurrently in separate worktrees on a synthetic library. A fixed plan assigned

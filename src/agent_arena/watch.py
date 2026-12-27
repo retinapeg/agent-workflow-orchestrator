@@ -89,6 +89,7 @@ from .evals import store as evals
 from .events import being_written
 from .history import History
 from .runs import (
+    DEFAULT_PORT,
     DEFAULT_RUN_ROOT,
     EVENTS_FILE,
     INBOX_KINDS,
@@ -101,7 +102,6 @@ from .runs import (
 )
 from .version import implementation_stamp
 
-DEFAULT_PORT = 8765
 APP_ID = "agent-workflow-orchestrator"
 API_VERSION = 6  # Research preview and visible agent logs
 MAX_CHUNK_BYTES = 2_000_000  # per poll; the page asks again straight away if there is more
@@ -147,7 +147,8 @@ def resolve_run(root: Path, name: str) -> Path:
     if not name or name in {".", ".."} or "/" in name or "\\" in name or "\x00" in name:
         raise ArenaError("bad run name")
     path = root / name
-    if not (path / EVENTS_FILE).is_file():
+    log = path / EVENTS_FILE
+    if path.is_symlink() or log.is_symlink() or not log.is_file():
         raise ArenaError(f"no such run: {name}")
     return path
 
@@ -651,7 +652,7 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
                 if url.path == "/api/stop":
                     name = parse_qs(url.query).get("run", [""])[0]
                     folder = resolve_run(root, name)
-                    with contextlib.suppress(OSError):  # nothing may keep his Stop from working
+                    with contextlib.suppress(ArenaError, OSError):  # Stop must still work
                         # The queue worker, which holds the queue afterwards, may be gone by now.
                         jobs.hold_for_pause(root, history.get(name) or {"name": name})
                     request_stop(folder)
@@ -780,7 +781,7 @@ def make_handler(root: Path, port: int) -> type[BaseHTTPRequestHandler]:
 def make_server(root: Path, port: int = DEFAULT_PORT) -> ThreadingHTTPServer:
     """Bound to the loopback address only: nothing off this machine can reach it."""
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(root, port))
-    if port == 0:  # an OS-chosen port (tests): rebuild the handler with the real number
+    if port == 0:  # Use the OS-assigned port when checking the Host header.
         server.RequestHandlerClass = make_handler(root, server.server_address[1])
     server.daemon_threads = True
     return server

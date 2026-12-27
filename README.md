@@ -35,8 +35,16 @@ in `~/Applications`, run `team app --install` with the virtual environment activ
 ## The application
 
 Open **Agent Workflow Orchestrator** from Spotlight or the Dock. For the browser UI run
-`.venv/bin/team watch --port 8790` from the checkout. Match the Stage header to
+`.venv/bin/team watch` from the checkout. Match the Stage header to
 `git rev-parse --short=8 HEAD` after restarting.
+
+**Parallel development.** In a linked Git worktree, `team watch` and `team app` choose
+a free loopback port. Each checkout gets its own queue, recovery state and history
+under `~/.team/worktrees/<id>/runs`. Reopening the same worktree reuses its data.
+Builders within one run still share the assigned project record and can message one
+another. Separate previews are independent. Use `--root` and `--port` to override
+the defaults or `--out` for commands that produce runs. The primary checkout keeps
+its existing data and port 8765.
 
 - **Stage opens in conversation.** Choose a project in the left sidebar or enter a local
   folder path. On macOS, **Projects +** or **File → Open Folder…** (⌘O) opens the folder
@@ -451,7 +459,8 @@ usage or guarantee a provider-side billing ceiling.
 
 ## Where things are kept
 
-Runs live in `~/.team/runs/`, one folder each. A run's `events.jsonl` is the only record of what
+In the primary checkout, runs live in `~/.team/runs/`, one folder each. A run's
+`events.jsonl` is the only record of what
 happened: every model call goes through `run_agent` in `agents.py`, and everything an agent does
 is appended there, one JSON object on each line, numbered by `seq`. Anything that shows a run
 (the stage, a terminal, a test) reads that file. `inbox.jsonl` in the same folder is what you

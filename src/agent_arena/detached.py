@@ -341,6 +341,8 @@ def carry_on(root: Path) -> list[str]:
     for file in found:
         folder = file.parent
         try:
+            if folder.is_symlink() or file.is_symlink():
+                continue  # Never adopt or change a neighbouring root's run.
             if not _cut_off(folder, boot):
                 last = sign_of_life(folder).get("at", 0)
                 if boot and boot <= last < time.time() - SETTLED and stopped_by_signal(folder):
@@ -380,7 +382,16 @@ def _adopt(folder: Path) -> int:
         _sign(folder, deadline, sign["resumes"] + 1, limit=limit, why=why)
         print(f"{folder.name} goes on after a {why}.", flush=True)
         again = _again(folder, owner)
-        return _supervise(folder, again, deadline, why, limit=limit, grace=GRACE)
+        code = _supervise(folder, again, deadline, why, limit=limit, grace=GRACE)
+        if code in (0, 1, 4) and not stop_requested(folder) and not pause_requested(folder):
+            # The restart may have taken the queue worker as well as this supervisor.
+            from . import jobs
+
+            try:
+                jobs.ensure_worker(folder.parent, recovered=folder.name)
+            except (ArenaError, OSError) as exc:
+                print(f"Could not continue the queue: {exc}", file=sys.stderr)
+        return code
 
 
 def main(argv: list[str]) -> int:

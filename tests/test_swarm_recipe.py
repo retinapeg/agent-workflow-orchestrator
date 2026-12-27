@@ -182,7 +182,8 @@ def test_selecting_swarm_before_typing_matches_preparing_afterwards(
     assert blocked["intent"] == "clarify" and not blocked["mutate_draft"]
 
 
-def test_first_task_cannot_overwrite_manual_swarm_edits(tmp_path: Path) -> None:
+@pytest.mark.parametrize("control", ["Use two workers.", "No Python.", "Limit to 5 calls."])
+def test_first_task_cannot_overwrite_manual_swarm_edits(tmp_path: Path, control: str) -> None:
     models = [CLAUDE, CODEX]
     spec = recipe.prepare_workflow(tmp_path, {"name": "swarm", "models": models})["spec"]
     spec["limits"]["calls"] = 4
@@ -190,7 +191,7 @@ def test_first_task_cannot_overwrite_manual_swarm_edits(tmp_path: Path) -> None:
     result = intent.resolve(
         tmp_path,
         {
-            "text": "Calculate the mean with two workers. No Python. Limit to 5 calls.",
+            "text": f"Calculate the mean. {control}",
             "models": models,
             "conversational": False,
             "draft": {"flow": {"mode": "swarm", "spec": spec}},
@@ -198,3 +199,34 @@ def test_first_task_cannot_overwrite_manual_swarm_edits(tmp_path: Path) -> None:
     )
     assert result["intent"] == "clarify" and not result["mutate_draft"]
     assert spec["limits"]["calls"] == 4 and spec["nodes"][0]["role"] == "Check all units."
+
+
+def test_standalone_swarm_approval_binds_protocol_and_cost(tmp_path: Path) -> None:
+    from agent_arena import launch
+
+    body = {
+        "team": "team",
+        "models": [CODEX, CLAUDE],
+        "text": "Compute 19 + 23.",
+        "code": False,
+        "layers": "1,2",
+        "max_calls": 5,
+    }
+    divide = recipe.propose(tmp_path, body)
+    independent = recipe.propose(tmp_path, {**body, "protocol": "independent"})
+    stale = {**divide["request"], "protocol": "independent", "revision": divide["revision"]}
+    with pytest.raises(ArenaError, match="Stale"):
+        launch.check(tmp_path, stale)
+    assert independent["revision"] != divide["revision"]
+    assert divide["calls"] == 4 and independent["calls"] == 5
+    assert independent["request"]["max_calls"] == 5
+    assert "splits" not in str(independent["stages"])
+    approved = {**independent["request"], "revision": independent["revision"]}
+    assert launch.check(tmp_path, approved) == body["text"]
+    assert "--protocol independent" in " ".join(launch.command(tmp_path, approved, tmp_path / "q"))
+    with pytest.raises(ArenaError, match="limits"):
+        launch.check(tmp_path, {**approved, "usd": 1})
+    with pytest.raises(ArenaError, match="limit"):
+        recipe.propose(tmp_path, {**body, "protocol": "independent", "max_calls": 4})
+    with pytest.raises(ArenaError, match="limit"):
+        recipe.propose(tmp_path, {**body, "text": "Compute 19 + 23. Limit to $1."})

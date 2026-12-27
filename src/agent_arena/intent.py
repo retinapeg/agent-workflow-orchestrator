@@ -465,6 +465,7 @@ def canonical_proposal_payload(request: dict[str, Any], repo_head: str = "") -> 
             "effort",
             "efforts",
             "layers",
+            "protocol",
             "models",
             "code",
             "code_rounds",
@@ -1307,7 +1308,7 @@ def _create_workflow(
     if independent_research or divided:
         choices.swarm_team(text, models, parts, default_count=3)
         count = len(parts["workers"])
-        code = controls.swarm_code(text)
+        code = bool(controls.swarm_code(text))
         if choices.repairs is not None:
             max_repairs = choices.repairs
         step = "research" if independent_research else "team"
@@ -3538,8 +3539,11 @@ def _resolve(root: Path, body: dict[str, Any]) -> dict[str, Any]:
         if draft_spec == blank:
             checked = recipe.prepare_workflow(root, {**template, "text": text})
             return _workflow_edit(draft_spec, checked)
-        if controls.parse(text, models).explicit or re.search(
-            r"\b(?:swarm|agents?|workers?|researchers?|python|code execution)\b", text, re.I
+        if (
+            controls.parse(text, models).explicit
+            or controls.SWARM_SIZE.search(text)
+            or controls.independent_research(text)
+            or controls.swarm_code(text) is not None
         ):
             raise controls.Clarify(
                 "This Swarm has been edited. Set the team and limits in the editor "

@@ -91,34 +91,36 @@ def test_an_item_left_running_by_a_dead_worker_is_called_interrupted(tmp_path: P
     assert jobs.snapshot(tmp_path)["items"] == []
 
 
-class FakeProcess:
-    pid = 4242
-
-    def wait(self) -> int:
-        return 3
-
-
-class FakeHistory:
-    def __init__(self, run: dict[str, Any] | None) -> None:
-        self.run = run
-
-    def by_pid(self, pid: int, not_before: str | None = None) -> dict[str, Any] | None:
-        assert pid == FakeProcess.pid
-        return self.run
-
-
 def test_a_stopped_run_holds_the_queue_and_a_failed_one_does_not(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(jobs.launch, "spawn", lambda argv, log: FakeProcess())
+    from agent_arena.events import EventLog
+    from agent_arena.runs import EVENTS_FILE
+
+    pids = iter((4242, 4243, 4244))
     for text in ("one", "two", "three"):
         jobs.add(tmp_path, {**ASK, "text": text})
 
     def run_next(outcome: dict[str, Any] | None) -> dict[str, Any]:
+        class FakeProcess:
+            pid = next(pids)
+
+            def wait(self) -> int:
+                if outcome:
+                    with EventLog(tmp_path / outcome["name"] / EVENTS_FILE) as log:
+                        log.emit("run", "run_started", mode="ask", pid=self.pid)
+                        log.emit(
+                            "run", "run_finished", ok=False, stopped=outcome["state"] == "stopped"
+                        )
+                return 3
+
+        monkeypatch.setattr(jobs.launch, "spawn", lambda argv, log: FakeProcess())
         item, busy = jobs._take(tmp_path, History(tmp_path))
         assert item is not None and not busy
-        jobs._run(tmp_path, item, FakeHistory(outcome))  # type: ignore[arg-type]
-        return next(i for i in jobs.snapshot(tmp_path)["items"] if i["id"] == item["id"])
+        jobs._run(tmp_path, item, History(tmp_path))
+        result = next(i for i in jobs.snapshot(tmp_path)["items"] if i["id"] == item["id"])
+        assert result["pid"] == FakeProcess.pid
+        return result
 
     failed = run_next({"name": "r1", "state": "failed"})
     assert (failed["state"], failed["run"]) == ("failed", "r1")

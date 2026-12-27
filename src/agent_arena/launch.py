@@ -158,6 +158,8 @@ def command(root: Path, body: dict[str, Any], request: Path) -> list[str]:
                 raise ArenaError("Stale conversation. Preview the follow-up again.")
             argv += ["--continue", earlier]
     elif mode == "swarm":
+        if body.get("limits") or "usd" in body:
+            raise ArenaError("Use an Advanced workflow to enforce spending or time limits.")
         shape = plan(body)
         limit = _int(body, "max_calls", 60, 1, 5000)
         if shape["calls"] > limit:

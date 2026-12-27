@@ -575,7 +575,13 @@ def prepare_workflow(root: Path, body: dict[str, Any]) -> dict[str, Any]:
             if controls.independent_research(text):
                 verifier = next(node for node in spec["nodes"] if node["kind"] == "verify")
                 controls.independent_roles(team, verifier)
-            team["code"] = controls.swarm_code(text, default=bool(team.get("code")))
+            if (code := controls.swarm_code(text)) is not None:
+                team["code"] = code
+            spec["about"] = (
+                "Researchers work independently, challenge frozen reports and reconcile findings."
+                if team.get("protocol") == "independent"
+                else "A lead divides the question and combines the workers’ reports."
+            ) + " A verifier checks the answer."
             if choices.repairs == 0:
                 spec["edges"] = [e for e in spec["edges"] if e.get("when") != "refused"]
             elif choices.repairs is not None:
@@ -717,6 +723,10 @@ def _answer(body: dict[str, Any], text: str, models: list[str]) -> dict[str, Any
     if body.get("answer") is not True:
         models = sorted(models, key=lambda model: _provider(model) != "claude")  # Claude leads
     if style == "team":  # a lead, and workers that take the models in turn
+        options = controls.answer_controls(text, models)
+        models = options.restricted or models
+        if body.get("limits") or "usd" in body:
+            raise ArenaError("Use an Advanced workflow to enforce spending or time limits.")
         lead, workers = models[0], ",".join(models)
         # Customize: either may be named outright.
         if str(body.get("lead") or "").strip():
@@ -726,17 +736,34 @@ def _answer(body: dict[str, Any], text: str, models: list[str]) -> dict[str, Any
             for model in _split(body["workers"]):
                 parse_agent(model, "worker", ("claude", "codex", "anthropic", "openai", "scripted"))
             workers = ",".join(_split(body["workers"]))
+        if options.restricted and any(m not in models for m in [lead, *workers.split(",")]):
+            raise controls.Clarify("The chosen team conflicts with the requested providers.")
         layers = str(body.get("layers") or "1,3").replace(" ", "")
+        if size := controls.SWARM_SIZE.search(text):
+            raw = size[1].lower()
+            count = int(raw) if raw.isdigit() and len(raw) <= 3 else controls.NUMBERS.get(raw, 0)
+            if count < 2 or (body.get("layers") and layers != f"1,{count}"):
+                raise controls.Clarify("Which worker count should the swarm use?")
+            layers = f"1,{count}"
+        independent = controls.independent_research(text)
+        protocol = body.get("protocol") or ("independent" if independent else "divide")
+        if independent and protocol != "independent":
+            raise controls.Clarify("Should the workers research independently or divide the work?")
+        cap = launch._int(body, "max_calls", 200, 1, 5000)
+        code = controls.swarm_code(text)
         request: dict[str, Any] = {
             "mode": "swarm",
             "text": text,
             "layers": layers,
             "models": [lead, workers],
-            "code": body.get("code", True) is not False,
+            "protocol": protocol,
+            "code": body.get("code", True) is not False and code is not False,
             "parallel": 3,
-            "max_calls": 200,
+            "max_calls": min(cap, options.limits.get("calls", cap)),
         }
         shape = launch.plan(request)
+        if shape["calls"] > request["max_calls"]:
+            raise controls.Clarify("This swarm exceeds the call limit. Use fewer workers?")
         team = shape["agents"] - 1
         tools = ", and may run Python" if request["code"] else ""
         stages = [
@@ -744,6 +771,12 @@ def _answer(body: dict[str, Any], text: str, models: list[str]) -> dict[str, Any
             _stage("work", "Work", _names(models), f"{team} agents take a part each{tools}"),
             _stage("result", "Answer", lead, "reads their reports and writes one answer"),
         ]
+        if protocol == "independent":
+            stages = [
+                _stage("work", "Research", _names(models), f"{team} independent reports{tools}"),
+                _stage("challenge", "Challenge", _names(models), "challenge frozen reports"),
+                _stage("result", "Answer", lead, "reconciles the evidence and dissent"),
+            ]
         return {
             "kind": "swarm",
             "style": style,

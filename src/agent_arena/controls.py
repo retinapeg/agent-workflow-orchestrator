@@ -41,6 +41,14 @@ NUMBERS = {
     "single": 1,
 }
 SWARM_NUMBER = r"(?:\d+|" + "|".join(NUMBERS) + ")"
+# Anchor the count to the assignment so "compare two models" remains a topic.
+SWARM_SIZE = re.compile(
+    r"(?:^|[.!?;,]\s+|\b(?:of|with|use|ask|have|assign|using|run|launch|start|spin up|"
+    r"get|assemble|deploy|spawn|where|a|the)\s+)"
+    rf"({SWARM_NUMBER})[-\s]+(?:independent[-\s]+)?"
+    r"(?:researchers?|investigators?|analysts?|workers?|agents?|models?)\b",
+    re.I,
+)
 _NUMBER = r"(?:-?\d+(?:\.\d+)?|" + "|".join(NUMBERS) + ")"
 _PROVIDER = r"(?:claude|codex|gemini|anthropic|openai)(?::[\w.+-]*[\w-])?"
 _PROVIDERS = rf"{_PROVIDER}\b(?:\s*(?:,\s*(?:or|and)?|\bor\b|\band\b)\s*{_PROVIDER}\b)*"
@@ -169,17 +177,10 @@ class Controls:
         ):
             raise Clarify("Which different provider should independently verify the lead's answer?")
 
-        # Anchor the count to the assignment so "compare two models" remains a topic.
-        size = re.search(
-            r"(?:^|[.!?;,]\s+|\b(?:of|with|use|ask|have|assign|using|run|launch|start|spin up|"
-            r"get|assemble|deploy|spawn|where|a|the)\s+)"
-            rf"({SWARM_NUMBER})[-\s]+(?:independent[-\s]+)?"
-            r"(?:researchers?|investigators?|analysts?|workers?|agents?|models?)\b",
-            text.lower(),
-        )
+        size = SWARM_SIZE.search(text)
         count = default_count
         if size:
-            raw = size[1]
+            raw = size[1].lower()
             count = int(raw) if raw.isdigit() and len(raw) <= 3 else NUMBERS.get(raw, 0)
         if not 2 <= count <= MAX_WORKERS:
             raise Clarify(f"How many swarm workers should I use, from 2 to {MAX_WORKERS}?")
@@ -375,8 +376,8 @@ def independent_roles(team: dict[str, Any], verifier: dict[str, Any]) -> None:
     )
 
 
-def swarm_code(text: str, *, default: bool = False) -> bool:
-    """Only explicit requests enable Python. A ban also applies to the Advanced template."""
+def swarm_code(text: str) -> bool | None:
+    """Return None when the user left the current Python setting alone."""
     words = " ".join(text.lower().replace("’", "'").replace("claude code", "claude").split())
     if re.search(
         r"\b(?:don't|do not|never|without|no|avoid|disable|must not|should not|shouldn't) "
@@ -385,13 +386,13 @@ def swarm_code(text: str, *, default: bool = False) -> bool:
         words,
     ):
         return False
-    return default or bool(
-        re.search(
-            r"\b(?:run|running|execute|executing|use|using|enable|allow|with|in) "
-            r"(?:python|code execution|code tools?)\b|\b(?:run|execute) code\b",
-            words,
-        )
-    )
+    if re.search(
+        r"\b(?:run|running|execute|executing|use|using|enable|allow|with|in) "
+        r"(?:python|code execution|code tools?)\b|\b(?:run|execute) code\b",
+        words,
+    ):
+        return True
+    return None
 
 
 def names_repairs(text: str) -> bool:

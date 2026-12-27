@@ -80,10 +80,20 @@ def _exchange(
     """Check quotas and record sends or first retrievals under one cross-process lock."""
     write = outgoing is not None or reader is not None
     flags = os.O_RDWR | os.O_APPEND if write else os.O_RDONLY
-    if outgoing:
-        flags |= os.O_CREAT
+    flags |= os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        fd = os.open(run_dir / _FILE, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        # Anchor the file lookup to this run. O_NOFOLLOW on the file alone still
+        # follows a run directory redirected to another team's mailbox.
+        directory = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            # On macOS concurrent openat(O_CREAT) can return ENOENT for a
+            # losing creator. Create exclusively, then open the winner's file.
+            create = os.O_CREAT | os.O_EXCL if outgoing else 0
+            fd = os.open(_FILE, flags | create, 0o600, dir_fd=directory)
+        except FileExistsError:
+            fd = os.open(_FILE, flags, dir_fd=directory)
+        finally:
+            os.close(directory)
         with os.fdopen(fd, "a+b" if write else "rb") as file:
             fcntl.flock(file, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
             info = os.fstat(file.fileno())
