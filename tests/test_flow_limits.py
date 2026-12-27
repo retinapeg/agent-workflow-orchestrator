@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from agent_arena import flow
+from agent_arena import agents, flow
 from agent_arena.agents import AgentResult, AgentSpec, claude_argv
 from agent_arena.errors import ArenaError
 
@@ -484,29 +484,37 @@ def test_five_dollar_ceiling_across_nested_calls_simulated_time_and_save_reopen_
     # each call costs $1.50 -> after call 4 ($6.00 > $5.00), gate is refused before dispatch!
     seen_remaining: list[str | None] = []
 
-    def nested_priced(spec: AgentSpec, *args: Any, **kwargs: Any) -> AgentResult:
+    # Keep the real dispatch journal so each priced reply is bound to its call.
+    def nested_priced(spec: AgentSpec, *args: Any, **kwargs: Any) -> agents._Outcome:
         seen_remaining.append(spec.remaining_usd)
         reply = (
             '{"subtasks": ["part 1", "part 2"]}'
             if spec.agent_id.endswith(":plan")
             else "FINAL ANSWER: 42"
         )
-        return AgentResult(spec.agent_id, True, reply, None, [{}], "1.50", "cli")
+        return agents._Outcome(text=reply, calls=[{}], cli_cost="1.50")
 
-    monkeypatch.setattr(flow, "run_agent", nested_priced)
+    monkeypatch.setitem(agents._HANDLERS, "scripted", nested_priced)
     code, result = go(tmp_path, capsys, {**reopened, "task": "Compute 6 * 7"})
     assert code == 3 and result["state"] == "out of budget"
     assert result["calls"] == 4 and result["cost_usd"] == "6.00"
     assert seen_remaining == ["5.00", "3.50", "2.00", "0.50"]
 
     # Raise ceiling on resume and confirm saved limits/context/protect persist!
-    monkeypatch.setattr(
-        flow,
-        "run_agent",
-        lambda spec, *a, **kw: AgentResult(spec.agent_id, True, APPROVE, None, [{}], "0.25", "cli"),
+    monkeypatch.setitem(
+        agents._HANDLERS,
+        "scripted",
+        lambda *a, **kw: agents._Outcome(text=APPROVE, calls=[{}], cli_cost="0.25"),
     )
     code, resumed = resume(tmp_path, capsys, result["run_dir"], "--limit", "usd=7.00")
     assert code == 0 and resumed["state"] == "passed" and resumed["cost_usd"] == "6.25"
+    assert [e["cost_usd"] for e in events(resumed) if e["kind"] == "agent_finished"] == [
+        "1.50",
+        "1.50",
+        "1.50",
+        "1.50",
+        "0.25",
+    ]
     final_ckpt = saved(resumed)
     assert final_ckpt["spec"]["limits"]["minutes"] == 480
     assert final_ckpt["spec"]["limits"]["calls"] == 12

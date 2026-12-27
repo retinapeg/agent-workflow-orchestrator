@@ -106,7 +106,12 @@ def test_three_previews_share_a_home_but_not_a_queue(tmp_path: Path, monkeypatch
         process = subprocess.Popen(
             [sys.executable, "-m", "agent_arena", "app", "--serve", *options],
             cwd=folder,
-            env=dict(os.environ, PYTHONPATH=str(folder / "src"), PATH="/usr/bin:/bin"),
+            env=dict(
+                os.environ,
+                PYTHONPATH=str(folder / "src"),
+                PATH="/usr/bin:/bin",
+                PYTHONDONTWRITEBYTECODE="1",
+            ),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,

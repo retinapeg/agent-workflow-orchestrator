@@ -41,7 +41,15 @@ elif "## Your team's reports" in prompt or "## Bounded peer challenges" in promp
 else:
     challenge = "## Peers' frozen first reports" in prompt
     if DELAY and (who == DELAY) != challenge:
+        # Sleep alone cannot enforce order when another CLI takes longer to start.
+        from pathlib import Path
         time.sleep(0.25)
+        ready = Path(__file__).parent / ("challenge.done" if challenge else "report.done")
+        deadline = time.monotonic() + 15
+        while not ready.exists():
+            if time.monotonic() >= deadline:
+                sys.exit("Peer did not finish in time.")
+            time.sleep(0.01)
     if CASE == "partial" and who == "codex":
         sys.exit("Fixture worker failed.")
     reply = who + (" challenged the arithmetic." if challenge else " computed 20 + 23 - 1.")
@@ -139,9 +147,22 @@ def exercise(protocol: str, answer: str, order: str = "conversation", case: str 
             assert started["started"], started
             terminal = folder / "runs" / INBOX / started["log"]
             deadline = time.monotonic() + 25
+            pending = {"report", "challenge"} if delay else set()
             while time.monotonic() < deadline:
                 paths = list((folder / "runs").glob("*/state.json"))
                 if paths:
+                    # Release the slower stand-in only after the other reply is recorded.
+                    if pending:
+                        for event in read_events(paths[0].with_name("events.jsonl")):
+                            agent = event["agent"]
+                            if event["kind"] != "agent_finished" or not agent.startswith(
+                                first["id"] + "-1."
+                            ):
+                                continue
+                            phase = "challenge" if agent.endswith(":challenge") else "report"
+                            if phase in pending:
+                                (folder / "bin" / f"{phase}.done").touch()
+                                pending.remove(phase)
                     state = json.loads(paths[0].read_text())
                     if state.get("ended") and "Watch:" in terminal.read_text():
                         break

@@ -43,6 +43,14 @@ control-verb objectives in `test_intent_safety.py`. Tests in
 12-call cap and the return through recovery, repair and the original tests.
 The examples establish routing and fixture behavior only.
 
+In the delayed independent exercise the slower CLI waits for the other reply
+to appear in the event log. This tests opposite completion orders even when
+process startup takes longer than the stagger. The nested spending test uses
+the real dispatch journal with a scripted provider. It checks four $1.50
+charges before the gate is refused and a single $0.25 charge on resume.
+The three-preview exercise passed five consecutive runs with bytecode writes
+disabled in the copied sources and the original startup deadline.
+
 For releases, run the offline gates in [AGENTS.md](AGENTS.md) on a clean commit.
 Record its full ID and the results locally. Check that the remote tip is its ancestor,
 push the exact tested commit to `main` with a fast-forward and verify the remote ID.
