@@ -342,6 +342,12 @@ cannot redirect mail. Pasted Unicode line separators stay inside project records
 An unfinished last record blocks appends until repaired, leaving earlier entries readable.
 This exercise made no provider calls.
 
+Private and shared entries with identical text now keep separate IDs and provenance.
+Retries still recognise older IDs within the original scope. The store skips records
+with duplicate JSON fields, and a bundle with duplicate fields fails before import.
+`test_context.py` and `test_context_mcp.py` cover both write orders, reopening,
+lookup and export. Both previously blocked context tests passed in the local shell.
+
 **Peer exchange and observation (21 December 2026).** Two subscription Codex builders
 worked concurrently in separate worktrees on a synthetic library. A fixed plan assigned
 one module each. Both sent and retrieved notes. Five of eight tests failed before

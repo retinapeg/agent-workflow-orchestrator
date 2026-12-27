@@ -311,3 +311,14 @@ def test_import_skips_private_records_and_redacts_provenance(
     assert marker not in json.dumps(context.export_bundle(store))
     with pytest.raises(ArenaError, match="version"):
         context.import_bundle(store, {"version": 2, "records": records})
+
+
+def test_import_rejects_conflicting_scopes_before_adding_anything(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle.json"
+    bundle.write_text(
+        '{"records":[{"kind":"note","title":"First"},'
+        '{"kind":"note","title":"Private","scope":"private","scope":"project"}]}'
+    )
+    args = ["--name", "copy", "--out", str(tmp_path)]
+    assert cli.main(["context", "import", str(bundle), *args]) == 2
+    assert context.Store(context.store_path(tmp_path, None, "copy")).records() == []

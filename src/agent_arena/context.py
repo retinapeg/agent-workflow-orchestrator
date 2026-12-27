@@ -42,6 +42,7 @@ from typing import Any
 from .errors import ArenaError
 from .events import read_events
 from .handoffs import overlap
+from .replies import unique_fields
 from .runs import DEFAULT_RUN_ROOT, EVENTS_FILE
 
 STORE = "_context"
@@ -187,7 +188,7 @@ def store_path(root: Path, repo: Path | None, name: str = "") -> Path:
 
 def _record(line: bytes) -> dict[str, Any] | None:
     try:
-        record = json.loads(line.decode("utf-8"))
+        record = json.loads(line.decode("utf-8"), object_pairs_hook=unique_fields)
     except (ValueError, RecursionError):
         return None
     if isinstance(record, dict) and isinstance(record.get("id"), str):
@@ -236,7 +237,7 @@ class Store:
         scope: str = "project",
         supersedes: str = "",
     ) -> dict[str, Any]:
-        """Write one thing down. Saying the same thing again adds nothing.
+        """Write one thing down. Repeating it in the same scope adds nothing.
 
         ``source`` is where it came from: the run, the step, who (``by``). ``revision`` is the
         version of the work it is about: a commit, or a hash of an answer.
@@ -250,8 +251,11 @@ class Store:
             raise ArenaError("a record needs a title: one line saying what it is")
         body = redact(body).strip()[:MAX_BODY]
         revision = redact(revision)
-        told = hashlib.sha256(f"{kind}\n{title}\n{body}\n{revision}".encode()).hexdigest()
-        record_id = f"c{told[:11]}"
+        told = f"{kind}\n{title}\n{body}\n{revision}".encode()
+        # Older IDs omitted scope. Keep them for retries without returning a private
+        # record or its provenance to a writer adding the same text to the project.
+        legacy_id = "c" + hashlib.sha256(told).hexdigest()[:11]
+        record_id = "c" + hashlib.sha256(scope.encode() + b"\n" + told).hexdigest()[:11]
         record = {
             "id": record_id,
             "time": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -270,16 +274,20 @@ class Store:
         if supersedes:
             record["supersedes"] = redact(supersedes)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        wanted = record_id.encode()
+        wanted, legacy = record_id.encode(), legacy_id.encode()
         with self.path.open("a+b") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX)  # one writer at a time, across processes
             handle.seek(0)
             for line in handle:
                 if not line.endswith(b"\n"):
                     raise ArenaError("The last project record is incomplete. No entry was added.")
-                if wanted in line:
+                if wanted in line or legacy in line:
                     existing = _record(line)
-                    if existing and existing["id"] == record_id:
+                    if (
+                        existing
+                        and existing.get("scope") == scope
+                        and existing["id"] in (record_id, legacy_id)
+                    ):
                         return existing
             handle.seek(0, os.SEEK_END)
             handle.write(json.dumps(record, ensure_ascii=False).encode() + b"\n")
@@ -603,7 +611,10 @@ def run(args: Any, out: Any = None) -> int:
         if not args.words:
             raise ArenaError("import which file?")
         try:
-            bundle = json.loads(Path(args.words[0]).expanduser().read_text(encoding="utf-8"))
+            bundle = json.loads(
+                Path(args.words[0]).expanduser().read_text(encoding="utf-8"),
+                object_pairs_hook=unique_fields,
+            )
         except (OSError, ValueError) as exc:
             raise ArenaError(f"cannot read that bundle: {exc}") from exc
         print(f"{import_bundle(store, bundle)} new entries.", file=stream)
