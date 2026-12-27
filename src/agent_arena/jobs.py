@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from . import launch
+from .detached import SUPERVISOR_LOCK
 from .errors import ArenaError
 from .events import being_written
 from .history import History
@@ -90,7 +91,7 @@ def _find(data: dict[str, Any], item_id: str) -> dict[str, Any]:
     raise ArenaError("that queue item is no longer there")
 
 
-def _settle(data: dict[str, Any], history: History | None, worker: bool) -> None:
+def _settle(data: dict[str, Any], history: History, worker: bool) -> None:
     """Give each item marked running its true state.
 
     While a worker lives, a running item is its business. With no worker, the item's run
@@ -100,15 +101,24 @@ def _settle(data: dict[str, Any], history: History | None, worker: bool) -> None
         if item["state"] not in (RUNNING, "interrupted", "failed", "stopped"):
             continue
         run = None
-        if history is not None and isinstance(item.get("pid"), int):
+        if item.get("run"):  # a later process can reuse the original PID
+            run = history.get(item["run"])
+        elif isinstance(item.get("pid"), int):
             run = history.by_pid(item["pid"], item.get("started"))
+        # Between overnight workers the log is quiet but the supervisor owns the run.
+        if run is not None and (
+            run["state"] == RUNNING or being_written(history.root / run["name"] / SUPERVISOR_LOCK)
+        ):
+            item.update(run=run["name"], state=RUNNING, finished=None, note=None)
+            continue
         if item["state"] != RUNNING:
-            if run is None or run["state"] != RUNNING:
-                continue
-            item.update(state=RUNNING, finished=None, note=None)  # it goes on after all
+            # A known run may have resumed and finished between two looks at the queue.
+            if run and item.get("run") and run["finished"] and run["state"] != item["state"]:
+                item.update(state=run["state"], finished=run["finished"], note=None)
+            continue
         if run is not None:
-            item["run"] = run["name"]  # lets the page open the run while it is going
-        if worker or (run is not None and run["state"] == RUNNING):
+            item["run"] = run["name"]
+        if worker:
             continue
         ended = run["state"] if run is not None and run["state"] in ENDED else "interrupted"
         item.update(state=ended, finished=_now())
@@ -123,7 +133,7 @@ def snapshot(root: Path, history: History | None = None) -> dict[str, Any]:
     """The queue as it stands, tidied: an item whose worker died is no longer called running."""
     with _editing(root) as data:
         worker = being_written(root / WORKER_LOCK)
-        _settle(data, history, worker)
+        _settle(data, history or History(root), worker)
         return {**data, "worker": worker}
 
 

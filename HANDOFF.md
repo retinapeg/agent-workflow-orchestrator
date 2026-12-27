@@ -277,6 +277,10 @@ compares the result with what Resume had said.
 If worker shutdown is unconfirmed, check the process ledger and preserve the worktree
 before manual recovery. The supervisor checks for strays without replacing that worker.
 
+After a queue worker dies, `jobs.py` follows the recorded run name once known. Its supervisor
+lock keeps the next item waiting while an overnight worker is replaced. A recovery that finishes
+between queue snapshots also updates the outcome. See `tests/test_recovery_parallel.py`.
+
 **Reproduce the offline engineering run.** From this checkout run
 `env -u TEAM_LIVE .venv/bin/python tools/stagecheck/engineering.py`. Add
 `--keep .venv/leap-demo` with a new directory name to retain the repository and log.
